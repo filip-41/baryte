@@ -20,7 +20,7 @@ use stury::model::cst::editor::apply_edits;
 use stury::model::cst::layout::EditError;
 use stury::model::cst::source::SourceBuf;
 use stury::model::cst::trivia::CommentPolicy;
-use stury::model::facts::{FactMask, FactStyle};
+use stury::model::facts::{FactKind, FactMask, FactStyle};
 use stury::model::format::FormatId;
 use stury::model::write::{FormatWriter, WriteError, WriteOptions};
 use stury::model::{NodeKind, TreeTape};
@@ -873,4 +873,1168 @@ ingress {
         hw.write_tree(&arr_tape, None, &mut Vec::new()),
         Err(WriteError::UnsupportedValue(_))
     ));
+}
+
+// ================================================================================================
+// DEEP NESTING, TEMPLATE ESCAPING, CST EDIT INVARIANTS, VALIDATION & CROSS-FORMAT REGRESSIONS
+// ================================================================================================
+
+#[test]
+fn toml_deep_nesting_inline_tables_arrays_and_writer_iterative() {
+    // 5,000-deep inline tables: parse, project, write, and reparse without stack overflow.
+    let d_tbl = 5_000usize;
+    let mut tbl_src = String::with_capacity(d_tbl * 4 + 8);
+    tbl_src.push_str("a = ");
+    for _ in 0..d_tbl {
+        tbl_src.push_str("{a=");
+    }
+    tbl_src.push('1');
+    for _ in 0..d_tbl {
+        tbl_src.push('}');
+    }
+    tbl_src.push('\n');
+    let tree = parse_toml_str(&tbl_src, TomlSpec::V1_1).expect("parse 5000-deep inline table");
+    let (tape, facts, _) = project_toml_tape(&tree).expect("project 5000-deep inline table");
+    let mut out = Vec::new();
+    write_toml(&tape, facts.as_ref(), WriteOptions::default(), &mut out)
+        .expect("write 5000-deep inline table");
+    toml::validate(&out).expect("re-validate 5000-deep written inline table");
+
+    // 9,500-deep arrays (just under DEFAULT_MAX_DEPTH = 10_000).
+    let d_arr = 9_500usize;
+    let mut arr_src = String::with_capacity(d_arr * 2 + 8);
+    arr_src.push_str("a = ");
+    arr_src.push_str(&"[".repeat(d_arr));
+    arr_src.push('1');
+    arr_src.push_str(&"]".repeat(d_arr));
+    arr_src.push('\n');
+    let atree = parse_toml_str(&arr_src, TomlSpec::V1_1).expect("parse 9500-deep array");
+    let (atape, afacts, _) = project_toml_tape(&atree).expect("project 9500-deep array");
+    let mut aout = Vec::new();
+    write_toml(&atape, afacts.as_ref(), WriteOptions::default(), &mut aout)
+        .expect("write 9500-deep array");
+    toml::validate(&aout).expect("re-validate 9500-deep written array");
+
+    // Exceeding default depth budget returns an error cleanly instead of overflowing the stack.
+    let over = format!("a = {}1{}\n", "[".repeat(10_005), "]".repeat(10_005));
+    assert!(toml::validate(over.as_bytes()).is_err());
+
+    // Writer handles a 5,000-deep JSON array tape iteratively.
+    let json_deep = format!(r#"{{"a":{}1{}}}"#, "[".repeat(5_000), "]".repeat(5_000));
+    let jtape = stury::formats::json::build(json_deep.as_bytes()).expect("build deep json");
+    let mut jout = Vec::new();
+    write_toml(&jtape, None, WriteOptions::default(), &mut jout).expect("write deep json as toml");
+    toml::validate(&jout).expect("validate deep json written as toml");
+}
+
+#[test]
+fn hcl_deep_nesting_blocks_arrays_and_writer_iterative() {
+    // 5,000-deep nested HCL blocks.
+    let d = 5_000usize;
+    let mut blk_src = String::with_capacity(d * 3 + 4);
+    for _ in 0..d {
+        blk_src.push_str("a{");
+    }
+    for _ in 0..d {
+        blk_src.push('}');
+    }
+    blk_src.push('\n');
+    let btree = parse_hcl_str(&blk_src).expect("parse 5000-deep hcl blocks");
+    let (btape, bfacts, _) = project_hcl_tape(&btree).expect("project 5000-deep hcl blocks");
+    let mut bout = Vec::new();
+    write_hcl(&btape, bfacts.as_ref(), WriteOptions::default(), &mut bout)
+        .expect("write 5000-deep hcl blocks");
+    hcl::validate(&bout).expect("re-validate 5000-deep written hcl blocks");
+
+    // 5,000-deep nested HCL arrays (also exercises memoized bracket matching).
+    let arr_src = format!("a = {}1{}\n", "[".repeat(d), "]".repeat(d));
+    let atree = parse_hcl_str(&arr_src).expect("parse 5000-deep hcl arrays");
+    let (atape, afacts, _) = project_hcl_tape(&atree).expect("project 5000-deep hcl arrays");
+    let mut aout = Vec::new();
+    write_hcl(&atape, afacts.as_ref(), WriteOptions::default(), &mut aout)
+        .expect("write 5000-deep hcl arrays");
+    hcl::validate(&aout).expect("re-validate 5000-deep written hcl arrays");
+
+    // Exceeding default depth budget returns an error cleanly.
+    let over = format!("a = {}1{}\n", "[".repeat(10_005), "]".repeat(10_005));
+    assert!(hcl::validate(over.as_bytes()).is_err());
+
+    // Writer handles a 5,000-deep JSON array tape iteratively.
+    let json_deep = format!(r#"{{"a":{}1{}}}"#, "[".repeat(5_000), "]".repeat(5_000));
+    let jtape = stury::formats::json::build(json_deep.as_bytes()).expect("build deep json");
+    let mut jout = Vec::new();
+    write_hcl(&jtape, None, WriteOptions::default(), &mut jout).expect("write deep json as hcl");
+    hcl::validate(&jout).expect("validate deep json written as hcl");
+}
+
+#[test]
+fn hcl_writer_escapes_plain_templates_and_preserves_live_templates() {
+    // 1. Foreign JSON strings containing unclosed `${` or `%{` must be escaped to `$${` / `%%{`.
+    let jsrc = br#"{"bad":"cost is ${unclosed","dir":"%{if x","both":"${a} and %{b}"}"#;
+    let jtape = stury::formats::json::build(jsrc).expect("build json");
+    let mut out = Vec::new();
+    write_hcl(&jtape, None, WriteOptions::default(), &mut out).expect("write foreign json to hcl");
+    let hcl_text = String::from_utf8(out).expect("utf8");
+    assert!(
+        hcl_text.contains(r#""cost is $${unclosed""#),
+        "got:\n{hcl_text}"
+    );
+    assert!(hcl_text.contains(r#""%%{if x""#), "got:\n{hcl_text}");
+    let reparsed = parse_hcl_str(&hcl_text).expect("reparse escaped hcl");
+    let (rtape, _, _) = project_hcl_tape(&reparsed).expect("reproject");
+    assert_eq!(tape_to_json(&rtape), core::str::from_utf8(jsrc).unwrap());
+
+    // 2. HCL literal escaped sequences `$${` / `%%{` stay escaped when rewritten.
+    let esc_src = "a = \"$${unclosed\"\nb = \"%%{literal\"\n";
+    let etree = parse_hcl_str(esc_src).expect("parse escaped hcl");
+    let (etape, efacts, _) = project_hcl_tape(&etree).expect("project escaped hcl");
+    let mut eout = Vec::new();
+    write_hcl(&etape, efacts.as_ref(), WriteOptions::default(), &mut eout).expect("write escaped");
+    let e_reparsed = parse_hcl_str(core::str::from_utf8(&eout).unwrap()).expect("reparse");
+    let (e_rtape, _, _) = project_hcl_tape(&e_reparsed).expect("reproject");
+    assert_eq!(tape_to_json(&etape), tape_to_json(&e_rtape));
+
+    // 3. Live HCL templates with inner double quotes round-trip without mangling inner quotes.
+    let live_src = "a = \"${join(\",\", [\"x\", \"y\"])}\"\nb = <<EOF\nhello ${var.name}\nEOF\n";
+    let ltree = parse_hcl_str(live_src).expect("parse live template");
+    let (ltape, lfacts, _) = project_hcl_tape(&ltree).expect("project live template");
+    let mut lout = Vec::new();
+    write_hcl(&ltape, lfacts.as_ref(), WriteOptions::default(), &mut lout).expect("write live");
+    let ltext = String::from_utf8(lout).expect("utf8");
+    assert!(
+        ltext.contains(r#"a = "${join(",", ["x", "y"])}""#),
+        "live template quotes mangled:\n{ltext}"
+    );
+    let l_reparsed = parse_hcl_str(&ltext).expect("reparse live template");
+    let (l_rtape, _, _) = project_hcl_tape(&l_reparsed).expect("reproject live");
+    assert_eq!(tape_to_json(&ltape), tape_to_json(&l_rtape));
+}
+
+#[test]
+fn toml_cst_edits_comments_aot_cascade_raw_validation_and_dup_keys() {
+    let adapter = TomlCstAdapter::new(TomlSpec::V1_1);
+
+    // 1. HeadComment and InlineComment on resolved value attach to owning entry, never after `=`.
+    let mut t1 = adapter
+        .parse_tree(SourceBuf::from_utf8(b"a = 1\nb = 2\n".to_vec()).unwrap())
+        .unwrap();
+    adapter
+        .set_fact_at(
+            &mut t1,
+            &[EditStep::Key("a")],
+            FactEdit::HeadComment("top note".into()),
+        )
+        .expect("head comment on entry");
+    adapter
+        .set_fact_at(
+            &mut t1,
+            &[EditStep::Key("b")],
+            FactEdit::InlineComment("side note".into()),
+        )
+        .expect("inline comment on entry");
+    let r1 = String::from_utf8(t1.render()).unwrap();
+    assert_eq!(r1, "# top note\na = 1\nb = 2 # side note\n");
+    toml::validate(r1.as_bytes()).expect("valid toml after comments");
+
+    // 2. Deleting an `[[fruits]]` element cascades to its `[fruits.physical]` and `[[fruits.varieties]]`.
+    let aot_src = "\
+[[fruits]]
+name = \"apple\"
+
+[fruits.physical]
+color = \"red\"
+
+[[fruits.varieties]]
+name = \"gala\"
+
+[[fruits]]
+name = \"banana\"
+
+[fruits.physical]
+color = \"yellow\"
+";
+    let mut t2 = adapter
+        .parse_tree(SourceBuf::from_utf8(aot_src.as_bytes().to_vec()).unwrap())
+        .unwrap();
+    adapter
+        .delete_path(
+            &mut t2,
+            &[EditStep::Key("fruits"), EditStep::Index(0)],
+            CommentPolicy::PreserveDetached,
+        )
+        .expect("delete first AoT element");
+    let r2 = String::from_utf8(t2.render()).unwrap();
+    let rep2 = parse_toml_str(&r2, TomlSpec::V1_1).expect("valid toml after AoT delete");
+    let (tape2, _, _) = project_toml_tape(&rep2).unwrap();
+    assert_eq!(
+        tape_to_json(&tape2),
+        r#"{"fruits":[{"name":"banana","physical":{"color":"yellow"}}]}"#
+    );
+
+    // 3. `replace_raw` and nested `ValueSpec::Raw` reject injection payloads.
+    let mut t3 = adapter
+        .parse_tree(SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap())
+        .unwrap();
+    for bad in ["1\nb = 2", "1 # comment", "1\n", "1\r\nb = 2", ""] {
+        assert!(
+            adapter
+                .set_path(&mut t3, &[EditStep::Key("a")], ValueSpec::Raw(bad.into()))
+                .is_err(),
+            "should reject raw payload {bad:?}"
+        );
+        assert!(
+            adapter
+                .set_path(
+                    &mut t3,
+                    &[EditStep::Key("a")],
+                    ValueSpec::Array(vec![ValueSpec::Raw(bad.into())]),
+                )
+                .is_err(),
+            "should reject nested raw payload {bad:?}"
+        );
+    }
+    adapter
+        .set_path(
+            &mut t3,
+            &[EditStep::Key("a")],
+            ValueSpec::Raw("0xff".into()),
+        )
+        .expect("valid single raw value");
+    assert_eq!(String::from_utf8(t3.render()).unwrap(), "a = 0xff\n");
+
+    // 4. Duplicate key rejection on insert and rename.
+    let mut t4 = adapter
+        .parse_tree(SourceBuf::from_utf8(b"a = 1\nb = 2\n[sec]\nx = 1\n".to_vec()).unwrap())
+        .unwrap();
+    assert_eq!(
+        adapter.insert_at(
+            &mut t4,
+            &[],
+            Position::Last,
+            InsertSpec::Member {
+                key: "a".into(),
+                value: ValueSpec::Int(3)
+            },
+        ),
+        Err(EditError::BadName)
+    );
+    assert_eq!(
+        adapter.insert_at(
+            &mut t4,
+            &[],
+            Position::Last,
+            InsertSpec::Member {
+                key: "sec".into(),
+                value: ValueSpec::Int(3)
+            },
+        ),
+        Err(EditError::BadName)
+    );
+    assert_eq!(
+        adapter.rename_path(&mut t4, &[EditStep::Key("b")], "a"),
+        Err(EditError::BadName)
+    );
+
+    // 5. Inserting into a comment-only document keeps the file header comment above the new entry.
+    let mut t5 = adapter
+        .parse_tree(SourceBuf::from_utf8(b"# header comment\n".to_vec()).unwrap())
+        .unwrap();
+    adapter
+        .insert_at(
+            &mut t5,
+            &[],
+            Position::Last,
+            InsertSpec::Member {
+                key: "a".into(),
+                value: ValueSpec::Int(1),
+            },
+        )
+        .expect("insert into comment-only doc");
+    let r5 = String::from_utf8(t5.render()).unwrap();
+    assert_eq!(r5, "# header comment\na = 1\n");
+    toml::validate(r5.as_bytes()).expect("valid toml");
+}
+
+#[test]
+fn hcl_cst_edits_heredocs_comments_raw_validation_and_dup_keys() {
+    let minimal = HclCstAdapter::new(HclAlignmentPolicy::MinimalDiff);
+
+    // 1. HeadComment on resolved attribute attaches above the attribute, never after `=`.
+    let mut t1 = minimal
+        .parse_tree(SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap())
+        .unwrap();
+    minimal
+        .set_fact_at(
+            &mut t1,
+            &[EditStep::Key("a")],
+            FactEdit::HeadComment("doc".into()),
+        )
+        .expect("head comment");
+    let r1 = String::from_utf8(t1.render()).unwrap();
+    assert_eq!(r1, "# doc\na = 1\n");
+    hcl::validate(r1.as_bytes()).expect("valid hcl");
+
+    // 2. Inserting after a heredoc inside an object or array keeps closing marker clean.
+    let obj_src = "x = {\n  a = <<EOF\nhi\nEOF\n}\n";
+    let mut t2 = minimal
+        .parse_tree(SourceBuf::from_utf8(obj_src.as_bytes().to_vec()).unwrap())
+        .unwrap();
+    minimal
+        .insert_at(
+            &mut t2,
+            &[EditStep::Key("x")],
+            Position::Last,
+            InsertSpec::Member {
+                key: "b".into(),
+                value: ValueSpec::Int(2),
+            },
+        )
+        .expect("insert after heredoc in object");
+    let r2 = String::from_utf8(t2.render()).unwrap();
+    assert!(
+        !r2.contains("EOF,"),
+        "comma must never land on heredoc marker:\n{r2}"
+    );
+    let rep2 = parse_hcl_str(&r2).expect("reparse object with heredoc");
+    let (tape2, _, _) = project_hcl_tape(&rep2).unwrap();
+    assert_eq!(tape_to_json(&tape2), r#"{"x":{"a":"hi\n","b":2}}"#);
+
+    let arr_src = "x = [\n  <<EOF\nhi\nEOF\n]\n";
+    let mut t3 = minimal
+        .parse_tree(SourceBuf::from_utf8(arr_src.as_bytes().to_vec()).unwrap())
+        .unwrap();
+    minimal
+        .insert_at(
+            &mut t3,
+            &[EditStep::Key("x")],
+            Position::Last,
+            InsertSpec::Item(ValueSpec::Int(2)),
+        )
+        .expect("insert after heredoc in array");
+    let r3 = String::from_utf8(t3.render()).unwrap();
+    assert!(
+        !r3.contains("EOF,"),
+        "comma must never land on heredoc marker:\n{r3}"
+    );
+    let rep3 = parse_hcl_str(&r3).expect("reparse array with heredoc");
+    let (tape3, _, _) = project_hcl_tape(&rep3).unwrap();
+    assert_eq!(tape_to_json(&tape3), r#"{"x":["hi\n",2]}"#);
+
+    // 3. InlineComment on a heredoc attribute is rejected as LayoutConflict.
+    let mut t4 = minimal
+        .parse_tree(SourceBuf::from_utf8(b"a = <<EOF\nhi\nEOF\n".to_vec()).unwrap())
+        .unwrap();
+    assert_eq!(
+        minimal.set_fact_at(
+            &mut t4,
+            &[EditStep::Key("a")],
+            FactEdit::InlineComment("bad".into())
+        ),
+        Err(EditError::LayoutConflict)
+    );
+
+    // 4. `replace_raw` and nested `ValueSpec::Raw` reject injection payloads.
+    let mut t5 = minimal
+        .parse_tree(SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap())
+        .unwrap();
+    for bad in ["1\nb = 2", "1 # comment", "1\n2", ""] {
+        assert!(
+            minimal
+                .set_path(&mut t5, &[EditStep::Key("a")], ValueSpec::Raw(bad.into()))
+                .is_err(),
+            "should reject raw payload {bad:?}"
+        );
+        assert!(
+            minimal
+                .set_path(
+                    &mut t5,
+                    &[EditStep::Key("a")],
+                    ValueSpec::Array(vec![ValueSpec::Raw(bad.into())]),
+                )
+                .is_err(),
+            "should reject nested raw payload {bad:?}"
+        );
+    }
+    minimal
+        .set_path(
+            &mut t5,
+            &[EditStep::Key("a")],
+            ValueSpec::Raw("var.x + 1".into()),
+        )
+        .expect("valid single raw expr");
+    assert_eq!(String::from_utf8(t5.render()).unwrap(), "a = var.x + 1\n");
+
+    // 5. Duplicate names rejected on insert & rename in bodies and objects.
+    let mut t6 = minimal
+        .parse_tree(
+            SourceBuf::from_utf8(b"a = 1\nb = 2\nblk {}\no = { k1 = 1, k2 = 2 }\n".to_vec())
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        minimal.insert_at(
+            &mut t6,
+            &[],
+            Position::Last,
+            InsertSpec::Member {
+                key: "a".into(),
+                value: ValueSpec::Int(9)
+            },
+        ),
+        Err(EditError::BadName)
+    );
+    assert_eq!(
+        minimal.insert_at(
+            &mut t6,
+            &[],
+            Position::Last,
+            InsertSpec::Member {
+                key: "blk".into(),
+                value: ValueSpec::Int(9)
+            },
+        ),
+        Err(EditError::BadName)
+    );
+    assert_eq!(
+        minimal.rename_path(&mut t6, &[EditStep::Key("b")], "a"),
+        Err(EditError::BadName)
+    );
+    assert_eq!(
+        minimal.insert_at(
+            &mut t6,
+            &[EditStep::Key("o")],
+            Position::Last,
+            InsertSpec::Member {
+                key: "k1".into(),
+                value: ValueSpec::Int(9)
+            },
+        ),
+        Err(EditError::BadName)
+    );
+    assert_eq!(
+        minimal.rename_path(&mut t6, &[EditStep::Key("o"), EditStep::Key("k2")], "k1"),
+        Err(EditError::BadName)
+    );
+
+    // 6. CanonicalGroupFmt preserves inline block comments between key and `=`.
+    let canon = HclCstAdapter::new(HclAlignmentPolicy::CanonicalGroupFmt);
+    let mut t7 = canon
+        .parse_tree(SourceBuf::from_utf8(b"a /* keep */ = 1\nb = 2\n".to_vec()).unwrap())
+        .unwrap();
+    canon
+        .insert_at(
+            &mut t7,
+            &[],
+            Position::Last,
+            InsertSpec::Member {
+                key: "very_long_key".into(),
+                value: ValueSpec::Int(3),
+            },
+        )
+        .expect("insert with canonical alignment");
+    let r7 = String::from_utf8(t7.render()).unwrap();
+    assert!(r7.contains("/* keep */"), "block comment lost:\n{r7}");
+    hcl::validate(r7.as_bytes()).expect("valid hcl after canonical align");
+}
+
+#[test]
+fn toml_and_hcl_linear_utf8_large_tables_and_deep_brackets() {
+    // 20,000 non-ASCII characters in strings and comments must parse/decode linearly.
+    let big_utf8 = "é".repeat(20_000);
+    let toml_utf8 = format!("# {big_utf8}\na = \"{big_utf8}\"\nb = '{big_utf8}'\n");
+    let tt = parse_toml_str(&toml_utf8, TomlSpec::V1_1).expect("parse 20k utf8 toml");
+    let (ttape, _, _) = project_toml_tape(&tt).expect("project 20k utf8 toml");
+    assert!(ttape.nodes().len() >= 5);
+
+    let hcl_utf8 = format!("a = \"{big_utf8}\"\nb = <<EOF\n{big_utf8}\nEOF\n");
+    let ht = parse_hcl_str(&hcl_utf8).expect("parse 20k utf8 hcl");
+    let (htape, _, _) = project_hcl_tape(&ht).expect("project 20k utf8 hcl");
+    assert!(htape.nodes().len() >= 5);
+
+    // 4,000 flat keys in TOML table and HCL body (exercises BTreeMap side-index).
+    let mut flat = String::with_capacity(4_000 * 14);
+    for i in 0..4_000 {
+        flat.push_str(&format!("k{i} = {i}\n"));
+    }
+    let t_flat = parse_toml_str(&flat, TomlSpec::V1_1).expect("parse 4k keys toml");
+    let (t_ftape, _, _) = project_toml_tape(&t_flat).expect("project 4k keys toml");
+    assert!(t_ftape.nodes().len() > 8_000);
+
+    let h_flat = parse_hcl_str(&flat).expect("parse 4k attrs hcl");
+    let (h_ftape, _, _) = project_hcl_tape(&h_flat).expect("project 4k attrs hcl");
+    assert!(h_ftape.nodes().len() > 8_000);
+}
+
+#[test]
+fn hcl_semantic_validation_bodies_objects_blocks_and_expressions() {
+    let invalid = [
+        "a { b = 2 }\na = 1\n",
+        "a = 1\na { b = 2 }\n",
+        "foo \"a\" \"b\" {}\nfoo \"c\" {}\n",
+        "foo {}\nfoo \"a\" {}\n",
+        "x = { a = 1, a = 2 }\n",
+        "x = { \"a\" = 1, a = 2 }\n",
+        "a {} b {}\n",
+        "a = # comment\n1\n",
+        "a = // comment\n1\n",
+        "a = ([)]\n",
+        "a = 1 +\n",
+        "a = 1.\n",
+        "a = (\0)\n",
+        "a = 1, 2\n",
+    ];
+    for case in invalid {
+        assert!(
+            hcl::validate(case.as_bytes()).is_err(),
+            "expected invalid HCL to be rejected: {case:?}"
+        );
+    }
+
+    // Valid unparenthesized expression object keys, splats, ellipsis, ternary, and nested one-line blocks.
+    let valid = "\
+x = { var.k = 1, local.a[0] = 2 }
+s = var.list.*.id
+e = merge(var.a...)
+t = var.flag ? 1 : 2
+m = (1 +
+  2)
+f = { for k, v in var.m : k => v }
+a { b {} }
+";
+    let tree = parse_hcl_str(valid).expect("valid hcl expressions");
+    assert_eq!(tree.render(), valid.as_bytes());
+    let (tape, _, _) = project_hcl_tape(&tree).expect("project valid hcl expressions");
+    let j = tape_to_json(&tape);
+    assert!(j.contains(r#""var.k":1"#));
+    assert!(j.contains(r#""s":"var.list.*.id""#));
+}
+
+#[test]
+fn hcl_heredoc_whitespace_templates_bom_and_surrogate_pairs() {
+    // 1. Indented heredoc strips common tabs and preserves blank whitespace-only lines.
+    let hd_src = "tabs = <<-EOF\n\t\thello\n\tEOF\nblank = <<-BW\n  \n    hello\nBW\n";
+    let t1 = parse_hcl_str(hd_src).expect("parse indented heredocs");
+    let (tape1, _, _) = project_hcl_tape(&t1).expect("project indented heredocs");
+    assert_eq!(
+        tape_to_json(&tape1),
+        r#"{"tabs":"hello\n","blank":"  \nhello\n"}"#
+    );
+
+    // 2. Heredoc missing final line break after closing marker is rejected.
+    assert!(hcl::validate(b"a = <<EOF\nhi\nEOF").is_err());
+
+    // 3. Comments inside `${...}` and `$${x}` inside live `${...}` in strings & heredocs.
+    let tpl_src = "s = \"${ /* } */ \"$${x}\" }\"\nh = <<EOF\n${\"$${x}\"}\nEOF\n";
+    let t2 = parse_hcl_str(tpl_src).expect("parse template with comment and escaped dollar");
+    let (tape2, _, _) = project_hcl_tape(&t2).expect("project template");
+    let j2 = tape_to_json(&tape2);
+    assert!(j2.contains(r#""s":"${ /* } */ \"$${x}\" }""#), "got: {j2}");
+    assert!(j2.contains(r#""h":"${\"$${x}\"}\n""#), "got: {j2}");
+
+    // 4. UTF-8 BOM accepted and preserved losslessly.
+    let bom_src = "\u{FEFF}a = 1\n";
+    let t3 = parse_hcl_str(bom_src).expect("parse bom hcl");
+    assert_eq!(t3.render(), bom_src.as_bytes());
+    let (tape3, _, _) = project_hcl_tape(&t3).expect("project bom hcl");
+    assert_eq!(tape_to_json(&tape3), r#"{"a":1}"#);
+
+    // 5. UTF-16 surrogate pairs decode cleanly; lone surrogates are rejected.
+    let sur_src = "emoji = \"\\uD83D\\uDE00\"\n";
+    let t4 = parse_hcl_str(sur_src).expect("parse surrogate pair");
+    let (tape4, _, _) = project_hcl_tape(&t4).expect("project surrogate pair");
+    assert_eq!(tape_to_json(&tape4), "{\"emoji\":\"😀\"}");
+    assert!(hcl::validate(b"bad = \"\\uD83D\"\n").is_err());
+    assert!(hcl::validate(b"bad = \"\\uDE00\"\n").is_err());
+}
+
+#[test]
+fn toml_and_hcl_writers_edge_cases_and_single_comment_facts() {
+    // 1. TomlWriter rejects unsigned integers exceeding i64::MAX.
+    let big_u64 = stury::formats::json::build(br#"{"big": 99999999999999999999}"#).unwrap();
+    let mut out = Vec::new();
+    assert!(matches!(
+        write_toml(&big_u64, None, WriteOptions::default(), &mut out),
+        Err(WriteError::UnsupportedValue(_))
+    ));
+
+    // 2. TomlWriter splits multiline block comments carried over from HCL into valid `#` lines.
+    let hcl_cm = "/* line one\nline two */\na = 1\n";
+    let htree = parse_hcl_str(hcl_cm).unwrap();
+    let (htape, hfacts, _) = project_hcl_tape(&htree).unwrap();
+    let mut toml_from_hcl = Vec::new();
+    write_toml(
+        &htape,
+        hfacts.as_ref(),
+        WriteOptions::default(),
+        &mut toml_from_hcl,
+    )
+    .expect("write hcl with block comment to toml");
+    let toml_str = String::from_utf8(toml_from_hcl).unwrap();
+    toml::validate(toml_str.as_bytes()).expect("multiline comment rendered as valid toml");
+    assert!(
+        toml_str.contains("line one\n# ") && toml_str.contains("line two"),
+        "expected every line of multiline comment prefixed with `# `:\n{toml_str}"
+    );
+
+    // 3. TOML section header comments are recorded once (never duplicated on super-table or rewrite).
+    let toml_sec =
+        "# banner\n[server]\nhost = \"x\"\n\n# on ab\n[a.b]\nx = 1\n\n# on a\n[a]\ny = 2\n";
+    let ttree = parse_toml_str(toml_sec, TomlSpec::V1_1).unwrap();
+    let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
+    let tf = tfacts.as_ref().expect("toml facts");
+    let cm_count = tf
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, FactKind::Comment(_)))
+        .count();
+    assert_eq!(
+        cm_count, 3,
+        "each TOML header comment must appear exactly once"
+    );
+    let mut rewritten = Vec::new();
+    write_toml(&ttape, Some(tf), WriteOptions::default(), &mut rewritten).unwrap();
+    let rw_str = String::from_utf8(rewritten).unwrap();
+    assert_eq!(rw_str.matches("# banner\n").count(), 1, "got:\n{rw_str}");
+    assert_eq!(rw_str.matches("# on ab\n").count(), 1, "got:\n{rw_str}");
+    assert_eq!(rw_str.matches("# on a\n").count(), 1, "got:\n{rw_str}");
+
+    // 4. HCL labeled block leading comments are recorded once and emitted once.
+    let hcl_blk = "# web comment\nresource \"aws_instance\" \"web\" {\n  ami = \"x\"\n}\n";
+    let btree = parse_hcl_str(hcl_blk).unwrap();
+    let (btape, bfacts, _) = project_hcl_tape(&btree).unwrap();
+    let bf = bfacts.as_ref().expect("hcl facts");
+    let b_cm_count = bf
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, FactKind::Comment(_)))
+        .count();
+    assert_eq!(b_cm_count, 1, "labeled block comment must be recorded once");
+    let mut b_rw = Vec::new();
+    write_hcl(&btape, Some(bf), WriteOptions::default(), &mut b_rw).unwrap();
+    let b_rw_str = String::from_utf8(b_rw).unwrap();
+    assert_eq!(
+        b_rw_str.matches("# web comment").count(),
+        1,
+        "got:\n{b_rw_str}"
+    );
+
+    // 5. Cross-format write_hcl handles TOML `[[fruits]]`, Date32, Timestamp64, and Plain strings.
+    let toml_x = "\
+d = 2024-06-15
+ts = 2024-06-15T12:30:00Z
+lt = 07:32:00
+
+[[fruits]]
+name = \"apple\"
+
+[[fruits]]
+name = \"banana\"
+";
+    let xtree = parse_toml_str(toml_x, TomlSpec::V1_1).unwrap();
+    let (xtape, xfacts, _) = project_toml_tape(&xtree).unwrap();
+    let mut hcl_x = Vec::new();
+    write_hcl(&xtape, xfacts.as_ref(), WriteOptions::default(), &mut hcl_x)
+        .expect("cross-format toml -> hcl");
+    let hcl_x_str = String::from_utf8(hcl_x).unwrap();
+    let hx_tree = parse_hcl_str(&hcl_x_str).expect("cross-format hcl must parse cleanly");
+    let (hx_tape, _, _) = project_hcl_tape(&hx_tree).unwrap();
+    let j = tape_to_json(&hx_tape);
+    assert!(j.contains(r#""d":"2024-06-15""#), "got: {j}");
+    assert!(j.contains(r#""ts":"2024-06-15T12:30:00Z""#), "got: {j}");
+    assert!(j.contains(r#""lt":"07:32:00""#), "got: {j}");
+    assert!(
+        j.contains(r#""fruits":[{"name":"apple"},{"name":"banana"}]"#),
+        "got: {j}"
+    );
+}
+
+#[test]
+fn toml_and_hcl_resolve_step_multilevel_paths_and_labeled_blocks() {
+    // TOML step-by-step resolution across dotted keys, inline dotted tables, out-of-order super
+    // tables, and nested `[[fruits]]` / `[fruits.physical]` / `[[fruits.varieties]]`.
+    let toml_src = "\
+p.q.r = 1
+t = { x.y = 2 }
+
+[a.b]
+c = 3
+
+[a]
+y = 4
+
+[[fruits]]
+name = \"apple\"
+
+[fruits.physical]
+color = \"red\"
+
+[[fruits.varieties]]
+name = \"gala\"
+
+[[fruits.varieties]]
+name = \"fuji\"
+";
+    let tdrv = TomlCstAdapter::new(TomlSpec::V1_1);
+    let ttree = tdrv
+        .parse_tree(SourceBuf::from_utf8(toml_src.as_bytes().to_vec()).unwrap())
+        .unwrap();
+    for (path, want) in [
+        (
+            &[EditStep::Key("p"), EditStep::Key("q"), EditStep::Key("r")][..],
+            b"1".as_slice(),
+        ),
+        (
+            &[EditStep::Key("t"), EditStep::Key("x"), EditStep::Key("y")][..],
+            b"2",
+        ),
+        (
+            &[EditStep::Key("a"), EditStep::Key("b"), EditStep::Key("c")][..],
+            b"3",
+        ),
+        (&[EditStep::Key("a"), EditStep::Key("y")][..], b"4"),
+        (
+            &[
+                EditStep::Key("fruits"),
+                EditStep::Index(0),
+                EditStep::Key("physical"),
+                EditStep::Key("color"),
+            ][..],
+            b"\"red\"",
+        ),
+        (
+            &[
+                EditStep::Key("fruits"),
+                EditStep::Index(0),
+                EditStep::Key("varieties"),
+                EditStep::Index(1),
+                EditStep::Key("name"),
+            ][..],
+            b"\"fuji\"",
+        ),
+    ] {
+        let nid = tdrv.resolve_path(&ttree, path).expect("toml resolve_path");
+        let tok = ttree.first_token(nid).unwrap();
+        assert_eq!(ttree.token_bytes(tok), want);
+    }
+
+    // HCL step-by-step resolution across labeled blocks and repeated unlabeled blocks.
+    let hcl_src = "\
+resource \"aws_instance\" \"web\" {
+  ami = \"ami-1\"
+}
+resource \"aws_instance\" \"db\" {
+  ami = \"ami-2\"
+}
+ingress {
+  port = 80
+}
+ingress {
+  port = 443
+}
+";
+    let hdrv = HclCstAdapter::default();
+    let htree = hdrv
+        .parse_tree(SourceBuf::from_utf8(hcl_src.as_bytes().to_vec()).unwrap())
+        .unwrap();
+    let db_ami = hdrv
+        .resolve_path(
+            &htree,
+            &[
+                EditStep::Key("resource"),
+                EditStep::Key("aws_instance"),
+                EditStep::Key("db"),
+                EditStep::Key("ami"),
+            ],
+        )
+        .expect("hcl labeled block resolve_path");
+    assert_eq!(
+        htree.token_bytes(htree.first_token(db_ami).unwrap()),
+        b"\"ami-2\""
+    );
+
+    let port2 = hdrv
+        .resolve_path(
+            &htree,
+            &[
+                EditStep::Key("ingress"),
+                EditStep::Index(1),
+                EditStep::Key("port"),
+            ],
+        )
+        .expect("hcl repeated block resolve_path");
+    assert_eq!(htree.token_bytes(htree.first_token(port2).unwrap()), b"443");
+}
+
+#[test]
+fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts() {
+    let tdrv = TomlCstAdapter::new(TomlSpec::V1_1);
+    let hdrv = HclCstAdapter::default();
+
+    // Synthetic key/block segment targets must be rejected for comment facts.
+    for src in ["[a.b]\nx = 1\n", "a.b = 1\n"] {
+        let mut tree = parse_toml_str(src, TomlSpec::V1_1).unwrap();
+        assert_eq!(
+            tdrv.set_fact_at(
+                &mut tree,
+                &[EditStep::Key("a")],
+                FactEdit::HeadComment("note".into())
+            ),
+            Err(EditError::InvalidTarget)
+        );
+        assert_eq!(
+            tdrv.set_fact_at(
+                &mut tree,
+                &[EditStep::Key("a")],
+                FactEdit::InlineComment("side".into())
+            ),
+            Err(EditError::InvalidTarget)
+        );
+    }
+    let mut hblk = parse_hcl_str("resource \"aws\" \"web\" {\n  ami = \"1\"\n}\n").unwrap();
+    for fact in [
+        FactEdit::HeadComment("note".into()),
+        FactEdit::InlineComment("side".into()),
+    ] {
+        assert_eq!(
+            hdrv.set_fact_at(
+                &mut hblk,
+                &[EditStep::Key("resource"), EditStep::Key("aws")],
+                fact
+            ),
+            Err(EditError::InvalidTarget)
+        );
+    }
+
+    // InlineComment must reject targets followed by another token on the same line.
+    let mut tarr = parse_toml_str("a = [1, 2]\n", TomlSpec::V1_1).unwrap();
+    for idx in [0, 1] {
+        assert_eq!(
+            tdrv.set_fact_at(
+                &mut tarr,
+                &[EditStep::Key("a"), EditStep::Index(idx)],
+                FactEdit::InlineComment("oops".into())
+            ),
+            Err(EditError::LayoutConflict)
+        );
+    }
+    let mut ttbl = parse_toml_str("t = {\n  a = 1, b = 2\n}\n", TomlSpec::V1_1).unwrap();
+    assert_eq!(
+        tdrv.set_fact_at(
+            &mut ttbl,
+            &[EditStep::Key("t"), EditStep::Key("a")],
+            FactEdit::InlineComment("oops".into())
+        ),
+        Err(EditError::LayoutConflict)
+    );
+
+    // InlineComment on a TOML section targets the header's `]` and preserves inner comments.
+    let mut tsec = parse_toml_str("[server]\nhost = \"x\" # keep me\n", TomlSpec::V1_1).unwrap();
+    tdrv.set_fact_at(
+        &mut tsec,
+        &[EditStep::Key("server")],
+        FactEdit::InlineComment("sec".into()),
+    )
+    .expect("inline comment on section header");
+    let rendered = String::from_utf8(tsec.render()).unwrap();
+    assert_eq!(rendered, "[server] # sec\nhost = \"x\" # keep me\n");
+    toml::validate(rendered.as_bytes()).unwrap();
+    tdrv.delete_fact_at(
+        &mut tsec,
+        &[EditStep::Key("server")],
+        FactSelector::InlineComment,
+    )
+    .expect("delete inline comment on section header");
+    assert_eq!(
+        String::from_utf8(tsec.render()).unwrap(),
+        "[server]\nhost = \"x\" # keep me\n"
+    );
+
+    // InlineComment at EOF (no following token) remains allowed.
+    let mut teof = parse_toml_str("a = 1", TomlSpec::V1_1).unwrap();
+    tdrv.set_fact_at(
+        &mut teof,
+        &[EditStep::Key("a")],
+        FactEdit::InlineComment("end".into()),
+    )
+    .expect("inline comment at EOF");
+    assert_eq!(String::from_utf8(teof.render()).unwrap(), "a = 1 # end");
+
+    // HCL single-line flow items, members, and one-line block attributes reject InlineComment.
+    for (src, path) in [
+        ("a = [1, 2]\n", vec![EditStep::Key("a"), EditStep::Index(0)]),
+        (
+            "a = { x = 1, y = 2 }\n",
+            vec![EditStep::Key("a"), EditStep::Key("x")],
+        ),
+        (
+            "b { a = 1 }\n",
+            vec![EditStep::Key("b"), EditStep::Key("a")],
+        ),
+    ] {
+        let mut tree = parse_hcl_str(src).unwrap();
+        assert_eq!(
+            hdrv.set_fact_at(&mut tree, &path, FactEdit::InlineComment("oops".into())),
+            Err(EditError::LayoutConflict),
+            "expected LayoutConflict on {src:?}"
+        );
+    }
+}
+
+#[test]
+fn hcl_heredoc_insert_and_replace_raw_preserve_valid_layout() {
+    let hdrv = HclCstAdapter::default();
+
+    // (a) Inserting a heredoc into single-line/empty arrays and objects emits a trailing newline.
+    for (src, spec) in [
+        (
+            "x = [1]\n",
+            InsertSpec::Item(ValueSpec::Raw("<<EOF\nhi\nEOF".into())),
+        ),
+        (
+            "x = []\n",
+            InsertSpec::Item(ValueSpec::Raw("<<EOF\nhi\nEOF".into())),
+        ),
+        (
+            "x = { a = 1 }\n",
+            InsertSpec::Member {
+                key: "b".into(),
+                value: ValueSpec::Raw("<<EOF\nhi\nEOF".into()),
+            },
+        ),
+    ] {
+        let mut tree = parse_hcl_str(src).unwrap();
+        hdrv.insert_at(&mut tree, &[EditStep::Key("x")], Position::Last, spec)
+            .expect("insert heredoc");
+        let rendered = String::from_utf8(tree.render()).unwrap();
+        let reparsed = parse_hcl_str(&rendered)
+            .unwrap_or_else(|e| panic!("invalid HCL after heredoc insert ({e:?}):\n{rendered}"));
+        let (tape, _, _) = project_hcl_tape(&reparsed).unwrap();
+        assert!(tape_to_json(&tape).contains("\"hi\\n\""));
+    }
+
+    // (b) Inserting a non-heredoc item after a heredoc item before another item emits a comma.
+    let mut t_mid = parse_hcl_str("x = [\n  <<EOF\nhi\nEOF\n  ,\n  3\n]\n").unwrap();
+    hdrv.insert_at(
+        &mut t_mid,
+        &[EditStep::Key("x")],
+        Position::At(1),
+        InsertSpec::Item(ValueSpec::Int(2)),
+    )
+    .expect("insert after heredoc");
+    let r_mid = String::from_utf8(t_mid.render()).unwrap();
+    let p_mid = parse_hcl_str(&r_mid)
+        .unwrap_or_else(|e| panic!("invalid HCL after mid insert ({e:?}):\n{r_mid}"));
+    let (tape_mid, _, _) = project_hcl_tape(&p_mid).unwrap();
+    assert_eq!(tape_to_json(&tape_mid), r#"{"x":["hi\n",2,3]}"#);
+
+    // (c) replace_raw with a heredoc rejects inline comments and adds a newline before `}`.
+    let mut t_cm = parse_hcl_str("a = 1 # note\n").unwrap();
+    assert_eq!(
+        hdrv.set_path(
+            &mut t_cm,
+            &[EditStep::Key("a")],
+            ValueSpec::Raw("<<EOF\nhi\nEOF".into())
+        ),
+        Err(EditError::LayoutConflict)
+    );
+    let mut t_one = parse_hcl_str("b { a = 1 }\n").unwrap();
+    hdrv.set_path(
+        &mut t_one,
+        &[EditStep::Key("b"), EditStep::Key("a")],
+        ValueSpec::Raw("<<EOF\nhi\nEOF".into()),
+    )
+    .expect("replace one-line block attr with heredoc");
+    let r_one = String::from_utf8(t_one.render()).unwrap();
+    let p_one = parse_hcl_str(&r_one)
+        .unwrap_or_else(|e| panic!("invalid HCL after replace_raw ({e:?}):\n{r_one}"));
+    let (tape_one, _, _) = project_hcl_tape(&p_one).unwrap();
+    assert_eq!(tape_to_json(&tape_one), r#"{"b":{"a":"hi\n"}}"#);
+}
+
+#[test]
+fn toml_section_rename_checks_entry_collisions_and_nested_aot_append_targets_parent_slice() {
+    let tdrv = TomlCstAdapter::new(TomlSpec::V1_1);
+
+    // Section rename collides with root entries and parent-section entries.
+    let mut t1 = parse_toml_str("a = 1\n[b]\nx = 2\n", TomlSpec::V1_1).unwrap();
+    assert_eq!(
+        tdrv.rename_path(&mut t1, &[EditStep::Key("b")], "a"),
+        Err(EditError::BadName)
+    );
+    let mut t2 = parse_toml_str("[a]\nb = 1\n[a.c]\nx = 2\n", TomlSpec::V1_1).unwrap();
+    assert_eq!(
+        tdrv.rename_path(&mut t2, &[EditStep::Key("a"), EditStep::Key("c")], "b"),
+        Err(EditError::BadName)
+    );
+    let mut t3 = parse_toml_str("[[fruits]]\nb = 1\n[fruits.c]\nx = 2\n", TomlSpec::V1_1).unwrap();
+    assert_eq!(
+        tdrv.rename_path(
+            &mut t3,
+            &[
+                EditStep::Key("fruits"),
+                EditStep::Index(0),
+                EditStep::Key("c")
+            ],
+            "b"
+        ),
+        Err(EditError::BadName)
+    );
+
+    // append_at on a nested AoT inserts inside the targeted parent slice, not after later siblings.
+    let nested_src = "\
+[[fruits]]
+name = \"apple\"
+[[fruits.items]]
+id = 1
+[[fruits]]
+name = \"banana\"
+[[fruits.items]]
+id = 2
+";
+    let mut tn = parse_toml_str(nested_src, TomlSpec::V1_1).unwrap();
+    tdrv.append_at(
+        &mut tn,
+        &[
+            EditStep::Key("fruits"),
+            EditStep::Index(0),
+            EditStep::Key("items"),
+        ],
+        ValueSpec::Object(vec![("id".into(), ValueSpec::Int(99))]),
+    )
+    .expect("append to fruits[0].items");
+    let rendered = String::from_utf8(tn.render()).unwrap();
+    let reparsed = parse_toml_str(&rendered, TomlSpec::V1_1).expect("reparse nested AoT");
+    let (tape, _, _) = project_toml_tape(&reparsed).unwrap();
+    assert_eq!(
+        tape_to_json(&tape),
+        r#"{"fruits":[{"name":"apple","items":[{"id":1},{"id":99}]},{"name":"banana","items":[{"id":2}]}]}"#
+    );
+}
+
+#[test]
+fn hcl_writer_uniform_block_label_arity_templates_and_foreign_comments() {
+    // Non-uniform implicit table depths from TOML must fall back to HCL object attributes.
+    for toml_src in [
+        "[a.b]\nx = 1\n\n[a.c.d]\ny = 2\n",
+        "[a.b.c]\n\n[a.\"b.c\"]\n",
+    ] {
+        let ttree = parse_toml_str(toml_src, TomlSpec::V1_1).unwrap();
+        let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
+        let mut out = Vec::new();
+        write_hcl(&ttape, tfacts.as_ref(), WriteOptions::default(), &mut out)
+            .expect("write_hcl cross-format");
+        let hcl_str = String::from_utf8(out).unwrap();
+        let htree = parse_hcl_str(&hcl_str)
+            .unwrap_or_else(|e| panic!("invalid cross-format HCL ({e:?}):\n{hcl_str}"));
+        let (htape, _, _) = project_hcl_tape(&htree).unwrap();
+        assert_eq!(tape_to_json(&htape), tape_to_json(&ttape));
+    }
+
+    // Template strings with literal `$` before `${...}` and escaped `\n` round-trip cleanly.
+    for hcl_src in [
+        "a = \"${var.x} $$${var.y}\"\n",
+        "a = \"${var.x} $${foo\\nbar}\"\n",
+    ] {
+        let h1 = parse_hcl_str(hcl_src).unwrap();
+        let (t1, f1, _) = project_hcl_tape(&h1).unwrap();
+        let mut out = Vec::new();
+        write_hcl(&t1, f1.as_ref(), WriteOptions::default(), &mut out).unwrap();
+        let emitted = String::from_utf8(out).unwrap();
+        assert_eq!(
+            emitted.lines().count(),
+            1,
+            "quoted template string must not emit raw newlines:\n{emitted}"
+        );
+        let h2 = parse_hcl_str(&emitted)
+            .unwrap_or_else(|e| panic!("emitted template string invalid ({e:?}):\n{emitted}"));
+        let (t2, _, _) = project_hcl_tape(&h2).unwrap();
+        assert_eq!(tape_to_json(&t2), tape_to_json(&t1));
+    }
+
+    // Unsafe foreign `/*` comments are prefixed with `# ` instead of emitting invalid HCL.
+    let base_tape = stury::formats::json::build(br#"{"a": 1}"#).unwrap();
+    for bad_cm in [
+        b"/* unclosed".as_slice(),
+        b"/* a */ b",
+        b"/* a */ b /* c */",
+        b"/*/",
+    ] {
+        let mut facts = stury::model::facts::TreeFacts::new();
+        let sp = facts.push_arena(bad_cm).unwrap();
+        facts.push(1, FactKind::Comment(sp));
+        let mut out = Vec::new();
+        write_hcl(&base_tape, Some(&facts), WriteOptions::default(), &mut out).unwrap();
+        let emitted = String::from_utf8(out).unwrap();
+        hcl::validate(emitted.as_bytes())
+            .unwrap_or_else(|e| panic!("unsafe comment broke HCL ({e:?}):\n{emitted}"));
+    }
+}
+
+#[test]
+fn toml_deep_inline_tables_seal_linearly_and_hcl_expr_keys_and_parens() {
+    // Deeply nested TOML inline tables seal in linear time without quadratic re-walking.
+    let depth = 1_500usize;
+    let mut deep = String::with_capacity(depth * 4 + 16);
+    deep.push_str("a = ");
+    for _ in 0..depth {
+        deep.push_str("{a=");
+    }
+    deep.push('1');
+    for _ in 0..depth {
+        deep.push('}');
+    }
+    deep.push('\n');
+    let tree = parse_toml_cst_with_limits(
+        SourceBuf::from_utf8(deep.into_bytes()).unwrap(),
+        TomlSpec::V1_1,
+        TomlLimits {
+            max_depth: 4_096,
+            max_nodes: 0,
+        },
+    )
+    .expect("deep inline tables parse and validate");
+    assert!(!tree.render().is_empty());
+
+    // Expression object keys starting with `"` decode by token kind, not leading quote byte.
+    for (src, want_key) in [
+        ("x = { \"a\"[0] = 1 }\n", "\"a\"[0]"),
+        ("x = { \"a\" == \"b\" = 1 }\n", "\"a\" == \"b\""),
+    ] {
+        let htree = parse_hcl_str(src).expect("parse expr key starting with quote");
+        let (tape, _, _) = project_hcl_tape(&htree).expect("project expr key starting with quote");
+        let want_json = format!("{{\"x\":{{{}:1}}}}", serde_quote_ascii(want_key));
+        assert_eq!(tape_to_json(&tape), want_json);
+    }
+
+    // Object keys with `?` inside strings/parens before `:` parse; dangling op before `)` fails.
+    for valid_src in [
+        "x = { (\"a?b\") : 1 }\n",
+        "x = { local.a[\"?\"] : 1 }\n",
+        "x = { (a ? b : c) : 1 }\n",
+        "a = foo()\nb = foo(1,)\nc = var.list[*]\n",
+    ] {
+        let t = parse_hcl_str(valid_src)
+            .unwrap_or_else(|e| panic!("expected valid HCL ({e:?}): {valid_src}"));
+        let (tape, _, _) = project_hcl_tape(&t).expect("project valid hcl");
+        assert!(!tape.nodes().is_empty());
+    }
+    for invalid_src in ["a = (1 + )\n", "a = [1 + ]\n", "a = x ? y\n"] {
+        assert!(
+            hcl::validate(invalid_src.as_bytes()).is_err(),
+            "expected invalid HCL to fail: {invalid_src:?}"
+        );
+    }
+}
+
+fn serde_quote_ascii(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push_str("\\\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
 }

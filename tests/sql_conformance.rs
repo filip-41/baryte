@@ -804,6 +804,11 @@ fn optional_duckdb_differential_check() {
             true,
         ),
         (
+            "decimal_mul_div_mod",
+            "SELECT id, price * tax, price / tax, price % tax, price * 2, price / 2 FROM orders ORDER BY id",
+            true,
+        ),
+        (
             "decimal_filter_sum",
             "SELECT dept, SUM(price) FROM orders WHERE price + tax > 20 GROUP BY dept ORDER BY dept",
             true,
@@ -4717,5 +4722,52 @@ fn query_error_source_and_clean_nav_embed_display() {
     assert!(
         !disp.contains("StepLimitExceeded"),
         "Display must not leak Debug variant name: {disp}"
+    );
+}
+
+#[test]
+fn static_pivot_approx_aggregates_and_variant_cast_neg_sql() {
+    use stury::lang::sql::TableSchema;
+    use stury::model::columnar::LogicalType;
+    use stury::ops::query::{BatchTableSource, QueryEngine};
+
+    // SQL CAST & unary negation on Variant column (e.g., from JSON/NDJSON).
+    let vtbl = Arc::new(
+        BatchTableSource::from_rows(
+            TableSchema::from_pairs([("v", LogicalType::Variant)]),
+            &[
+                vec![ScalarValue::Int64(42)],
+                vec![ScalarValue::Utf8("123".into())],
+                vec![ScalarValue::Null],
+            ],
+        )
+        .unwrap(),
+    );
+    let veng = QueryEngine::new().with_table("vt", vtbl);
+    let vcast = veng
+        .query_sql_serial("SELECT CAST(v AS BIGINT), CAST(v AS VARCHAR) FROM vt")
+        .unwrap();
+    assert_eq!(
+        vcast.rows(),
+        vec![
+            vec![ScalarValue::Int64(42), ScalarValue::Utf8("42".into())],
+            vec![ScalarValue::Int64(123), ScalarValue::Utf8("123".into())],
+            vec![ScalarValue::Null, ScalarValue::Null],
+        ]
+    );
+    let vneg_tbl = Arc::new(
+        BatchTableSource::from_rows(
+            TableSchema::from_pairs([("v", LogicalType::Variant)]),
+            &[vec![ScalarValue::Int64(7)], vec![ScalarValue::Null]],
+        )
+        .unwrap(),
+    );
+    let vneg = QueryEngine::new()
+        .with_table("vn", vneg_tbl)
+        .query_sql_serial("SELECT CAST(-v AS BIGINT) FROM vn")
+        .unwrap();
+    assert_eq!(
+        vneg.rows(),
+        vec![vec![ScalarValue::Int64(-7)], vec![ScalarValue::Null]]
     );
 }

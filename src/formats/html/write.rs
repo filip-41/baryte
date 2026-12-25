@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use super::atoms::TagAtom;
-use crate::host::ByteWrite;
+use crate::host::{ByteWrite, IoError};
 use crate::model::facts::{FactKind, FactMask, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{FormatWriter, WriteError, WriteOptions, WriteReport, present_facts};
@@ -19,12 +19,54 @@ const FLUSH_THRESHOLD: usize = 32 * 1024;
 #[cfg(feature = "__columnar")]
 const MAX_SCALAR_DEPTH: usize = 512;
 
+/// Shared HTML text/attribute escaper (`&`, `<`/`>` or `"`, and optionally U+00A0 -> `&nbsp;`).
+pub(crate) fn write_html_escaped(
+    out: &mut impl ByteWrite,
+    bytes: &[u8],
+    is_attr: bool,
+    escape_nbsp: bool,
+) -> Result<(), IoError> {
+    let mut i = 0;
+    while i < bytes.len() {
+        let stop = if is_attr {
+            memchr::memchr2(b'&', b'"', &bytes[i..])
+        } else {
+            memchr::memchr3(b'&', b'<', b'>', &bytes[i..])
+        }
+        .map_or(bytes.len(), |o| i + o);
+        let mut j = i;
+        while escape_nbsp && j < stop {
+            let Some(off) = memchr::memchr(0xC2, &bytes[j..stop]) else {
+                break;
+            };
+            let pos = j + off;
+            let is_nbsp = bytes.get(pos + 1) == Some(&0xA0);
+            out.write_all(&bytes[j..pos + usize::from(!is_nbsp)])?;
+            if is_nbsp {
+                out.write_all(b"&nbsp;")?;
+            }
+            j = pos + 1 + usize::from(is_nbsp);
+        }
+        if j < stop {
+            out.write_all(&bytes[j..stop])?;
+        }
+        i = stop;
+        if i >= bytes.len() {
+            break;
+        }
+        out.write_all(match bytes[i] {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            _ => unreachable!(),
+        })?;
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Streaming HTML5 serializer targeting any [`ByteWrite`] (`FormatWriter`).
-///
-/// Honors HTML5 §13.3 serialization rules: void elements emit no closing tag, rawtext elements
-/// (`script`, `style`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`) emit unescaped
-/// content, normal text/attributes escape special characters and U+00A0, DOCTYPE and comments
-/// are emitted from the tape / [`TreeFacts`], and pretty mode preserves whitespace-sensitive tags.
 #[derive(Debug, Clone)]
 pub struct HtmlWriter {
     opts: WriteOptions,
@@ -170,49 +212,30 @@ impl<'a> HtmlSink<'a> {
         self.flush_if_needed()
     }
 
-    fn push_escaped(&mut self, bytes: &[u8], is_attr: bool) -> Result<(), WriteError> {
-        let mut i = 0;
-        while i < bytes.len() {
-            let stop = if is_attr {
-                memchr::memchr2(b'&', b'"', &bytes[i..])
-            } else {
-                memchr::memchr3(b'&', b'<', b'>', &bytes[i..])
-            }
-            .map_or(bytes.len(), |o| i + o);
-            let mut j = i;
-            while j < stop {
-                if let Some(off) = memchr::memchr(0xC2, &bytes[j..stop]) {
-                    let pos = j + off;
-                    if bytes.get(pos + 1) == Some(&0xA0) {
-                        self.buf.extend_from_slice(&bytes[j..pos]);
-                        self.buf.extend_from_slice(b"&nbsp;");
-                        j = pos + 2;
-                        continue;
-                    }
-                    self.buf.extend_from_slice(&bytes[j..=pos]);
-                    j = pos + 1;
-                } else {
-                    self.buf.extend_from_slice(&bytes[j..stop]);
-                    break;
-                }
-            }
-            i = stop;
-            if i >= bytes.len() {
-                break;
-            }
-            match bytes[i] {
-                b'&' => self.buf.extend_from_slice(b"&amp;"),
-                b'<' => self.buf.extend_from_slice(b"&lt;"),
-                b'>' => self.buf.extend_from_slice(b"&gt;"),
-                b'"' => self.buf.extend_from_slice(b"&quot;"),
-                _ => unreachable!(),
-            }
-            i += 1;
+    #[inline]
+    fn indent_if(&mut self, cond: bool, depth: usize) -> Result<(), WriteError> {
+        if cond {
+            self.push_indent(depth)
+        } else {
+            Ok(())
         }
+    }
+
+    #[inline]
+    fn push_wrapped(&mut self, pre: &[u8], body: &[u8], suf: &[u8]) -> Result<(), WriteError> {
+        self.buf.extend_from_slice(pre);
+        self.buf.extend_from_slice(body);
+        self.buf.extend_from_slice(suf);
+        self.flush_if_needed()
+    }
+
+    fn push_escaped(&mut self, bytes: &[u8], is_attr: bool) -> Result<(), WriteError> {
+        write_html_escaped(&mut self.buf, bytes, is_attr, true)?;
         self.flush_if_needed()
     }
 }
 
+#[derive(Default)]
 struct WriteFrame<'a> {
     tag: &'a [u8],
     end: usize,
@@ -230,66 +253,55 @@ fn serialize_tape(
     sink: &mut HtmlSink<'_>,
 ) -> Result<(), WriteError> {
     let nodes = tape.nodes();
-    if nodes.is_empty() {
+    let Some(&first) = nodes.first() else {
         return Ok(());
-    }
-    let first = nodes[0];
+    };
     let mut stack: Vec<WriteFrame<'_>> = Vec::with_capacity(32);
-
-    if first.kind() == Some(NodeKind::Document) {
-        let end = (first.n() as usize).min(nodes.len());
-        let has_dt = nodes[1..end]
-            .iter()
-            .any(|n| n.kind() == Some(NodeKind::Doctype));
-        let mut emitted = false;
-        if !has_dt && let Some(f) = facts {
-            for e in f.facts_for(0) {
-                if let FactKind::XmlDoctype(span) = e.kind
-                    && let Some(raw) = f.resolve_span(span, tape.src())
-                {
-                    emit_doctype_raw(raw, sink)?;
-                    emitted = true;
+    match first.kind() {
+        Some(NodeKind::Document | NodeKind::Element) => {
+            let is_doc = first.kind() == Some(NodeKind::Document);
+            let end = (first.n().max(1) as usize).min(nodes.len());
+            let mut emitted = false;
+            if is_doc
+                && !nodes[1..end]
+                    .iter()
+                    .any(|n| n.kind() == Some(NodeKind::Doctype))
+                && let Some(f) = facts
+            {
+                for e in f.facts_for(0) {
+                    if let FactKind::XmlDoctype(span) = e.kind
+                        && let Some(raw) = f.resolve_span(span, tape.src())
+                    {
+                        emit_doctype_raw(raw, sink)?;
+                        emitted = true;
+                    }
                 }
             }
+            stack.push(WriteFrame {
+                end,
+                cur: usize::from(is_doc),
+                pretty_children: !sink.compact,
+                emitted_any: emitted,
+                ..Default::default()
+            });
         }
-        stack.push(WriteFrame {
-            tag: b"",
-            end,
-            cur: 1,
-            depth: 0,
-            raw_text: false,
-            preserve_ws: false,
-            pretty_children: !sink.compact,
-            emitted_any: emitted,
-        });
-    } else if first.kind() == Some(NodeKind::Element) {
-        stack.push(WriteFrame {
-            tag: b"",
-            end: (first.n() as usize).min(nodes.len()),
-            cur: 0,
-            depth: 0,
-            raw_text: false,
-            preserve_ws: false,
-            pretty_children: !sink.compact,
-            emitted_any: false,
-        });
-    } else {
-        if let Some(raw) = tape.raw_bytes(first) {
-            sink.push_escaped(raw, false)?;
+        _ => {
+            if let Some(raw) = tape.raw_bytes(first) {
+                sink.push_escaped(raw, false)?;
+            }
+            return Ok(());
         }
-        return Ok(());
     }
 
     while let Some(frame) = stack.last_mut() {
         if frame.cur >= frame.end {
             let done = stack.pop().expect("frame");
             if !done.tag.is_empty() {
-                if done.pretty_children && done.emitted_any && !done.preserve_ws {
-                    sink.push_indent(done.depth)?;
-                }
-                sink.push_bytes(b"</")?;
-                sink.push_bytes(done.tag)?;
-                sink.push_byte(b'>')?;
+                sink.indent_if(
+                    done.pretty_children && done.emitted_any && !done.preserve_ws,
+                    done.depth,
+                )?;
+                sink.push_wrapped(b"</", done.tag, b">")?;
             }
             continue;
         }
@@ -306,26 +318,19 @@ fn serialize_tape(
             frame.pretty_children,
             frame.emitted_any,
         );
+        let indent_child = pretty_parent && !preserve_ws && (had_prev || !frame.tag.is_empty());
 
         match node.kind() {
             Some(NodeKind::Doctype) => {
                 frame.cur = idx + 1;
-                if pretty_parent && had_prev {
-                    sink.push_indent(child_depth)?;
-                }
+                sink.indent_if(pretty_parent && had_prev, child_depth)?;
                 emit_doctype_raw(tape.raw_bytes(node).unwrap_or(b"DOCTYPE html"), sink)?;
                 frame.emitted_any = true;
             }
             Some(NodeKind::Comment) => {
                 frame.cur = idx + 1;
-                if pretty_parent && !preserve_ws && (had_prev || !frame.tag.is_empty()) {
-                    sink.push_indent(child_depth)?;
-                }
-                sink.push_bytes(b"<!--")?;
-                if let Some(raw) = tape.raw_bytes(node) {
-                    sink.push_bytes(raw)?;
-                }
-                sink.push_bytes(b"-->")?;
+                sink.indent_if(indent_child, child_depth)?;
+                sink.push_wrapped(b"<!--", tape.raw_bytes(node).unwrap_or(&[]), b"-->")?;
                 frame.emitted_any = true;
             }
             Some(NodeKind::String)
@@ -334,19 +339,10 @@ fn serialize_tape(
                     && nodes[idx + 1].kind() == Some(NodeKind::Pi) =>
             {
                 frame.cur = idx + 2;
-                if pretty_parent && !preserve_ws && (had_prev || !frame.tag.is_empty()) {
-                    sink.push_indent(child_depth)?;
-                }
-                sink.push_bytes(b"<?")?;
-                if let Some(t) = tape.raw_bytes(node) {
-                    sink.push_bytes(t)?;
-                }
+                sink.indent_if(indent_child, child_depth)?;
+                sink.push_wrapped(b"<?", tape.raw_bytes(node).unwrap_or(&[]), b"")?;
                 let data = tape.raw_bytes(nodes[idx + 1]).unwrap_or(&[]);
-                if !data.is_empty() {
-                    sink.push_byte(b' ')?;
-                    sink.push_bytes(data)?;
-                }
-                sink.push_bytes(b"?>")?;
+                sink.push_wrapped(if data.is_empty() { b"" } else { b" " }, data, b"?>")?;
                 frame.emitted_any = true;
             }
             Some(NodeKind::Text) => {
@@ -363,12 +359,12 @@ fn serialize_tape(
                 }
             }
             Some(NodeKind::Element) => {
-                let elem_end = idx.saturating_add(node.n() as usize).min(nodes.len());
+                let elem_end = idx
+                    .saturating_add(node.n().max(1) as usize)
+                    .min(nodes.len());
                 frame.cur = elem_end;
                 frame.emitted_any = true;
-                if pretty_parent && !preserve_ws && (had_prev || !frame.tag.is_empty()) {
-                    sink.push_indent(child_depth)?;
-                }
+                sink.indent_if(indent_child, child_depth)?;
                 let tag = nodes
                     .get(idx + 1)
                     .and_then(|&n| tape.raw_bytes(n))
@@ -381,7 +377,7 @@ fn serialize_tape(
                 };
                 sink.push_byte(b'<')?;
                 sink.push_bytes(tag)?;
-                let fc = tape.first_content(idx as u32);
+                let fc = tape.first_content(idx as u32).min(elem_end);
                 let mut acur = idx + 2;
                 while acur + 1 < fc {
                     if let Some(k) = tape.raw_bytes(nodes[acur]) {
@@ -396,8 +392,18 @@ fn serialize_tape(
                     acur += 2;
                 }
                 sink.push_byte(b'>')?;
-                if is_html && atom.is_void() {
+                if is_html && atom.is_serialize_void() {
                     continue;
+                }
+                if is_html
+                    && matches!(atom, TagAtom::Pre | TagAtom::Textarea | TagAtom::Listing)
+                    && fc < elem_end
+                    && nodes[fc].kind() == Some(NodeKind::Text)
+                    && tape
+                        .raw_bytes(nodes[fc])
+                        .is_some_and(|b| b.starts_with(b"\n"))
+                {
+                    sink.push_byte(b'\n')?;
                 }
                 let child_preserve = preserve_ws || (is_html && atom.preserves_ws());
                 stack.push(WriteFrame {
@@ -409,7 +415,7 @@ fn serialize_tape(
                     preserve_ws: child_preserve,
                     pretty_children: !sink.compact
                         && !child_preserve
-                        && has_element_content(tape, fc, elem_end),
+                        && should_pretty_children(tape, fc, elem_end),
                     emitted_any: false,
                 });
             }
@@ -419,15 +425,24 @@ fn serialize_tape(
     Ok(())
 }
 
-fn has_element_content(tape: &TreeTape<'_>, first_content: usize, elem_end: usize) -> bool {
+fn should_pretty_children(tape: &TreeTape<'_>, first_content: usize, elem_end: usize) -> bool {
     let nodes = tape.nodes();
     let (mut cur, mut saw_elem) = (first_content, false);
     while cur < elem_end {
         let n = nodes[cur];
         match n.kind() {
             Some(NodeKind::Element) => {
+                if n.is_html_ns() || n.ns_id() == node_ns::NONE {
+                    let tag = nodes
+                        .get(cur + 1)
+                        .and_then(|&tn| tape.raw_bytes(tn))
+                        .unwrap_or(b"");
+                    if !TagAtom::from_ascii_ci(tag).is_pretty_block() {
+                        return false;
+                    }
+                }
                 saw_elem = true;
-                cur = cur.saturating_add(n.n() as usize);
+                cur = cur.saturating_add(n.n().max(1) as usize);
             }
             Some(NodeKind::Text) if !n.is_ws_only() => return false,
             _ => cur = tape.next_sibling(cur),
@@ -440,9 +455,7 @@ fn emit_doctype_raw(raw: &[u8], sink: &mut HtmlSink<'_>) -> Result<(), WriteErro
     if raw.starts_with(b"<!") {
         sink.push_bytes(raw)
     } else {
-        sink.push_bytes(b"<!")?;
-        sink.push_bytes(raw)?;
-        sink.push_byte(b'>')
+        sink.push_wrapped(b"<!", raw, b">")
     }
 }
 

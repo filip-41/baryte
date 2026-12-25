@@ -886,7 +886,20 @@ pub(crate) fn format_literal_block_scalar(
         }
         return Some(out);
     }
-    if s.split('\n')
+    if content_indent == 0 {
+        if s.split('\n').any(|l| {
+            let b = l.as_bytes();
+            (b.starts_with(b"---") || b.starts_with(b"..."))
+                && b.get(3).is_none_or(|&c| c == b' ' || c == b'\t')
+        }) || s
+            .split('\n')
+            .find(|l| !l.is_empty())
+            .is_some_and(|l| l.starts_with([' ', '#']))
+        {
+            return None;
+        }
+    } else if s
+        .split('\n')
         .find(|l| !l.is_empty())
         .is_some_and(|l| l.starts_with(' '))
     {

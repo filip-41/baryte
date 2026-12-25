@@ -7,16 +7,119 @@ use alloc::vec::Vec;
 
 use super::HtmlError;
 use super::atoms::{AttrNs, MATHML_NS_URI, Namespace, SVG_NS_URI, TagAtom, XLINK_NS_URI};
-use crate::model::facts::{FactKind, FactSpan, NsBinding, NsScope, PrefixId, TreeFacts};
+use super::tokenizer::is_html_ws;
+use crate::model::facts::{
+    FactKind, FactSpan, NamespaceId, NsBinding, NsScope, PrefixId, TreeFacts,
+};
 use crate::model::{
-    ChildCount, Node, NodeKind, NodeRole, TreeTape, hash_name16, node_flags, node_ns,
-    pack_span_meta,
+    DemandSink as _, NodeKind, NodeRole, ParseErrorKind, SinkAction, TapeSink, TreeTape,
+    hash_name16, node_flags, node_ns, pack_span_meta,
 };
 
-/// Sentinel `u32` node index representing "none".
 pub(crate) const NONE: u32 = u32::MAX;
+const NAME_INDEX_LINEAR: usize = 16;
 
-/// Byte slice stored either in the original input `src` or in the arena's `utf8` buffer.
+/// Open-addressed hash index for O(1) amortized attribute-name deduplication and lookup above
+/// `NAME_INDEX_LINEAR` entries (`no_std + alloc`, zero `unsafe`).
+#[inline]
+fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), HtmlError> {
+    v.try_reserve(n).map_err(|_| HtmlError::OutOfMemory)
+}
+
+#[derive(Default)]
+pub(crate) struct NameIndex {
+    slots: Vec<u32>,
+    count: usize,
+}
+
+impl NameIndex {
+    #[inline]
+    pub(crate) const fn with_initial_count(count: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            count,
+        }
+    }
+
+    #[inline]
+    fn hash_ci(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x100_0000_01b3)
+        })
+    }
+
+    #[inline]
+    fn probe<'a>(&self, key: &[u8], get: &impl Fn(u32) -> &'a [u8]) -> (usize, Option<u32>) {
+        let mask = self.slots.len() - 1;
+        let mut pos = (Self::hash_ci(key) as usize) & mask;
+        while self.slots[pos] != NONE {
+            let s = self.slots[pos];
+            if get(s).eq_ignore_ascii_case(key) {
+                return (pos, Some(s));
+            }
+            pos = (pos + 1) & mask;
+        }
+        (pos, None)
+    }
+
+    fn ensure_table<'a>(&mut self, get: &impl Fn(u32) -> &'a [u8]) -> Result<(), HtmlError> {
+        if !self.slots.is_empty() && (self.count + 1) * 2 <= self.slots.len() {
+            return Ok(());
+        }
+        let min_cap = self
+            .count
+            .saturating_add(1)
+            .checked_next_power_of_two()
+            .and_then(|n| n.checked_mul(2))
+            .unwrap_or(64)
+            .max(64);
+        let new_cap = (self.slots.len().saturating_mul(2)).max(min_cap);
+        let mut slots = Vec::new();
+        reserve(&mut slots, new_cap)?;
+        slots.resize(new_cap, NONE);
+        let mask = new_cap - 1;
+        for i in 0..self.count as u32 {
+            let mut pos = (Self::hash_ci(get(i)) as usize) & mask;
+            while slots[pos] != NONE {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = i;
+        }
+        self.slots = slots;
+        Ok(())
+    }
+
+    pub(crate) fn insert_if_absent<'a>(
+        &mut self,
+        idx: u32,
+        key: &[u8],
+        get: impl Fn(u32) -> &'a [u8],
+    ) -> Result<bool, HtmlError> {
+        if self.slots.is_empty() && self.count < NAME_INDEX_LINEAR {
+            if (0..self.count as u32).any(|i| get(i).eq_ignore_ascii_case(key)) {
+                return Ok(false);
+            }
+            self.count += 1;
+            return Ok(true);
+        }
+        self.ensure_table(&get)?;
+        let (pos, found) = self.probe(key, &get);
+        if found.is_some() {
+            return Ok(false);
+        }
+        self.slots[pos] = idx;
+        self.count += 1;
+        Ok(true)
+    }
+
+    pub(crate) fn find<'a>(&self, key: &[u8], get: impl Fn(u32) -> &'a [u8]) -> Option<u32> {
+        if self.slots.is_empty() {
+            return (0..self.count as u32).find(|&i| get(i).eq_ignore_ascii_case(key));
+        }
+        self.probe(key, &get).1
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct StrSpan {
     pub(crate) lo: u32,
@@ -46,16 +149,12 @@ impl StrSpan {
     #[inline]
     pub(crate) fn as_bytes<'a>(self, src: &'a [u8], arena: &'a [u8]) -> &'a [u8] {
         let s = self.lo as usize;
-        let e = s + self.len as usize;
-        if self.in_arena {
-            arena.get(s..e).unwrap_or(&[])
-        } else {
-            src.get(s..e).unwrap_or(&[])
-        }
+        if self.in_arena { arena } else { src }
+            .get(s..s + self.len as usize)
+            .unwrap_or(&[])
     }
 }
 
-/// Attribute stored in [`StagingArena::attrs`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StagingAttr {
     pub(crate) name: StrSpan,
@@ -63,13 +162,10 @@ pub(crate) struct StagingAttr {
     pub(crate) ns: AttrNs,
 }
 
-/// Kind and payload of a [`StagingNode`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum StagingKind {
     Document,
-    Doctype {
-        text: StrSpan,
-    },
+    Doctype(StrSpan),
     Element {
         atom: TagAtom,
         ns: Namespace,
@@ -77,20 +173,11 @@ pub(crate) enum StagingKind {
         attr_lo: u32,
         attr_len: u16,
     },
-    Text {
-        span: StrSpan,
-    },
-    Comment {
-        span: StrSpan,
-    },
-    Pi {
-        target: StrSpan,
-        data: StrSpan,
-    },
+    Text(StrSpan),
+    Comment(StrSpan),
+    Pi(StrSpan, StrSpan),
 }
 
-/// Doubly-linked `u32`-indexed node in [`StagingArena`], supporting O(1) foster-parent
-/// `insert_before`, O(1) Adoption Agency detachment/reparenting, and O(1) adjacent text merging.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StagingNode {
     pub(crate) parent: u32,
@@ -101,29 +188,42 @@ pub(crate) struct StagingNode {
     pub(crate) kind: StagingKind,
 }
 
-/// Flat intermediate tree storage converted in one iterative preorder pass to [`TreeTape`].
+impl StagingNode {
+    #[inline]
+    const fn new(kind: StagingKind) -> Self {
+        Self {
+            parent: NONE,
+            first_child: NONE,
+            last_child: NONE,
+            prev_sib: NONE,
+            next_sib: NONE,
+            kind,
+        }
+    }
+}
+
+struct MergedAttrBag {
+    extra: Vec<StagingAttr>,
+    index: NameIndex,
+}
+
 pub(crate) struct StagingArena {
     pub(crate) nodes: Vec<StagingNode>,
     pub(crate) attrs: Vec<StagingAttr>,
+    merged_attrs: Vec<(u32, MergedAttrBag)>,
     pub(crate) utf8: Vec<u8>,
     pub(crate) max_nodes: usize,
 }
 
 impl StagingArena {
     pub(crate) fn new(src_len: usize, max_nodes: usize) -> Self {
-        let est_nodes = (src_len >> 5).clamp(16, 4096).min(max_nodes.max(1));
-        let mut nodes = Vec::with_capacity(est_nodes);
-        nodes.push(StagingNode {
-            parent: NONE,
-            first_child: NONE,
-            last_child: NONE,
-            prev_sib: NONE,
-            next_sib: NONE,
-            kind: StagingKind::Document,
-        });
+        let est = (src_len >> 5).clamp(16, 4096).min(max_nodes.max(1));
+        let mut nodes = Vec::with_capacity(est);
+        nodes.push(StagingNode::new(StagingKind::Document));
         Self {
             nodes,
-            attrs: Vec::with_capacity(est_nodes),
+            attrs: Vec::with_capacity(est),
+            merged_attrs: Vec::new(),
             utf8: Vec::with_capacity((src_len >> 3).min(64 * 1024)),
             max_nodes,
         }
@@ -132,12 +232,10 @@ impl StagingArena {
     #[inline]
     pub(crate) fn push_utf8(&mut self, bytes: &[u8]) -> Result<StrSpan, HtmlError> {
         let lo = self.utf8.len();
-        if self.utf8.try_reserve(bytes.len()).is_err() {
-            return Err(HtmlError::OutOfMemory);
-        }
+        reserve(&mut self.utf8, bytes.len())?;
         if lo
             .checked_add(bytes.len())
-            .is_none_or(|end| end > u32::MAX as usize)
+            .is_none_or(|e| e > u32::MAX as usize)
         {
             return Err(HtmlError::NodeLimitExceeded);
         }
@@ -151,67 +249,48 @@ impl StagingArena {
             return Err(HtmlError::NodeLimitExceeded);
         }
         let id = self.nodes.len() as u32;
-        if self.nodes.try_reserve(1).is_err() {
-            return Err(HtmlError::OutOfMemory);
-        }
-        self.nodes.push(StagingNode {
-            parent: NONE,
-            first_child: NONE,
-            last_child: NONE,
-            prev_sib: NONE,
-            next_sib: NONE,
-            kind,
-        });
+        reserve(&mut self.nodes, 1)?;
+        self.nodes.push(StagingNode::new(kind));
         Ok(id)
     }
 
-    /// Appends `child` as the last child of `parent` in O(1).
     #[inline]
     pub(crate) fn append_child(&mut self, parent: u32, child: u32) {
-        if self.nodes[child as usize].parent != NONE {
-            self.remove_from_parent(child);
-        }
-        let prev = self.nodes[parent as usize].last_child;
-        self.nodes[child as usize].parent = parent;
-        self.nodes[child as usize].prev_sib = prev;
-        self.nodes[child as usize].next_sib = NONE;
-        if prev == NONE {
-            self.nodes[parent as usize].first_child = child;
-        } else {
-            self.nodes[prev as usize].next_sib = child;
-        }
-        self.nodes[parent as usize].last_child = child;
+        self.insert_before(parent, NONE, child);
     }
 
-    /// Inserts `child` immediately before `before` (inside `before`'s parent) in O(1).
     pub(crate) fn insert_before(&mut self, parent: u32, before: u32, child: u32) {
-        if before == NONE {
-            self.append_child(parent, child);
-            return;
-        }
         if self.nodes[child as usize].parent != NONE {
             self.remove_from_parent(child);
         }
-        let prev = self.nodes[before as usize].prev_sib;
-        self.nodes[child as usize].parent = parent;
-        self.nodes[child as usize].prev_sib = prev;
-        self.nodes[child as usize].next_sib = before;
-        self.nodes[before as usize].prev_sib = child;
+        let prev = if before == NONE {
+            self.nodes[parent as usize].last_child
+        } else {
+            self.nodes[before as usize].prev_sib
+        };
+        let cn = &mut self.nodes[child as usize];
+        (cn.parent, cn.prev_sib, cn.next_sib) = (parent, prev, before);
         if prev == NONE {
             self.nodes[parent as usize].first_child = child;
         } else {
             self.nodes[prev as usize].next_sib = child;
         }
+        if before == NONE {
+            self.nodes[parent as usize].last_child = child;
+        } else {
+            self.nodes[before as usize].prev_sib = child;
+        }
     }
 
-    /// Detaches `child` from its current parent in O(1).
     pub(crate) fn remove_from_parent(&mut self, child: u32) {
         let p = self.nodes[child as usize].parent;
         if p == NONE {
             return;
         }
-        let prev = self.nodes[child as usize].prev_sib;
-        let next = self.nodes[child as usize].next_sib;
+        let (prev, next) = (
+            self.nodes[child as usize].prev_sib,
+            self.nodes[child as usize].next_sib,
+        );
         if prev == NONE {
             self.nodes[p as usize].first_child = next;
         } else {
@@ -222,12 +301,10 @@ impl StagingArena {
         } else {
             self.nodes[next as usize].prev_sib = prev;
         }
-        self.nodes[child as usize].parent = NONE;
-        self.nodes[child as usize].prev_sib = NONE;
-        self.nodes[child as usize].next_sib = NONE;
+        let cn = &mut self.nodes[child as usize];
+        (cn.parent, cn.prev_sib, cn.next_sib) = (NONE, NONE, NONE);
     }
 
-    /// Moves all children of `from` to the end of `to` in O(children).
     pub(crate) fn reparent_children(&mut self, from: u32, to: u32) {
         let mut cur = self.nodes[from as usize].first_child;
         while cur != NONE {
@@ -237,13 +314,10 @@ impl StagingArena {
         }
     }
 
-    /// Appends text to `parent` (or before `before` when foster-parenting), coalescing in O(1)
-    /// when the immediately preceding sibling is already a `Text` node at the tail of `utf8`.
     pub(crate) fn append_text(
         &mut self,
         parent: u32,
         before: u32,
-        src: &[u8],
         text: &[u8],
         src_span: Option<(usize, usize)>,
     ) -> Result<(), HtmlError> {
@@ -256,72 +330,51 @@ impl StagingArena {
             self.nodes[before as usize].prev_sib
         };
         if prev != NONE
-            && let StagingKind::Text { span } = self.nodes[prev as usize].kind
+            && let StagingKind::Text(span) = self.nodes[prev as usize].kind
+            && span.in_arena
+            && (span.lo as usize + span.len as usize) == self.utf8.len()
         {
-            if span.in_arena && (span.lo as usize + span.len as usize) == self.utf8.len() {
-                if self.utf8.try_reserve(text.len()).is_err() {
-                    return Err(HtmlError::OutOfMemory);
-                }
-                self.utf8.extend_from_slice(text);
-                let new_len = span
-                    .len
-                    .checked_add(text.len() as u32)
-                    .ok_or(HtmlError::NodeLimitExceeded)?;
-                self.nodes[prev as usize].kind = StagingKind::Text {
-                    span: StrSpan {
-                        lo: span.lo,
-                        len: new_len,
-                        in_arena: true,
-                    },
-                };
-                return Ok(());
-            }
-            // Promote previous source-backed text into `utf8` and coalesce.
-            let old = span.as_bytes(src, &self.utf8);
-            let total = old
+            if self
+                .utf8
                 .len()
                 .checked_add(text.len())
-                .ok_or(HtmlError::NodeLimitExceeded)?;
-            if self.utf8.try_reserve(total).is_err() {
-                return Err(HtmlError::OutOfMemory);
+                .is_none_or(|e| e > u32::MAX as usize)
+            {
+                return Err(HtmlError::NodeLimitExceeded);
             }
-            let new_lo = self.utf8.len();
-            if span.in_arena {
-                let s = span.lo as usize;
-                let e = s + span.len as usize;
-                self.utf8.extend_from_within(s..e);
-            } else {
-                let s = span.lo as usize;
-                let e = s + span.len as usize;
-                self.utf8.extend_from_slice(&src[s..e]);
-            }
+            reserve(&mut self.utf8, text.len())?;
             self.utf8.extend_from_slice(text);
-            self.nodes[prev as usize].kind = StagingKind::Text {
-                span: StrSpan::arena(new_lo, total),
-            };
+            self.nodes[prev as usize].kind = StagingKind::Text(StrSpan {
+                lo: span.lo,
+                len: span.len + text.len() as u32,
+                in_arena: true,
+            });
             return Ok(());
         }
         let span = if let Some((s, len)) = src_span
-            && s + len <= u32::MAX as usize
+            && s.checked_add(len).is_some_and(|e| e <= u32::MAX as usize)
         {
             StrSpan::src(s, len)
         } else {
             self.push_utf8(text)?
         };
-        let nid = self.alloc_node(StagingKind::Text { span })?;
+        let nid = self.alloc_node(StagingKind::Text(span))?;
         self.insert_before(parent, before, nid);
         Ok(())
     }
 
-    /// Clones an element node (shallow copy with same tag, namespace, and attributes) for the
-    /// Adoption Agency Algorithm.
     pub(crate) fn clone_element(&mut self, orig: u32) -> Result<u32, HtmlError> {
-        let kind = self.nodes[orig as usize].kind;
-        self.alloc_node(kind)
+        self.alloc_node(self.nodes[orig as usize].kind)
     }
 
-    /// Merges attributes from `extra` onto an existing element (`<html>` or `<body>`), keeping
-    /// first-attribute-wins semantics per WHATWG.
+    #[inline]
+    fn merged_extra(&self, elem_id: u32) -> &[StagingAttr] {
+        self.merged_attrs
+            .iter()
+            .find(|(id, _)| *id == elem_id)
+            .map_or(&[], |(_, bag)| bag.extra.as_slice())
+    }
+
     pub(crate) fn merge_attrs_onto(
         &mut self,
         elem_id: u32,
@@ -332,59 +385,50 @@ impl StagingArena {
             return Ok(());
         }
         let StagingKind::Element {
-            atom,
-            ns,
-            name,
-            attr_lo,
-            attr_len,
+            attr_lo, attr_len, ..
         } = self.nodes[elem_id as usize].kind
         else {
             return Ok(());
         };
-        let old_lo = attr_lo as usize;
-        let old_len = attr_len as usize;
-        let mut to_add = Vec::new();
+        let (base_lo, base_len) = (attr_lo as usize, attr_len as usize);
+        let bag_pos = match self.merged_attrs.iter().position(|(id, _)| *id == elem_id) {
+            Some(p) => p,
+            None => {
+                self.merged_attrs.push((
+                    elem_id,
+                    MergedAttrBag {
+                        extra: Vec::new(),
+                        index: NameIndex::with_initial_count(base_len),
+                    },
+                ));
+                self.merged_attrs.len() - 1
+            }
+        };
+        let (attrs, utf8) = (&self.attrs, &self.utf8);
+        let bag = &mut self.merged_attrs[bag_pos].1;
         for &cand in extra {
-            let cn = cand.name.as_bytes(src, &self.utf8);
-            let exists = (0..old_len).any(|i| {
-                self.attrs[old_lo + i]
-                    .name
-                    .as_bytes(src, &self.utf8)
-                    .eq_ignore_ascii_case(cn)
-            }) || to_add
-                .iter()
-                .any(|a: &StagingAttr| a.name.as_bytes(src, &self.utf8).eq_ignore_ascii_case(cn));
-            if !exists {
-                to_add.push(cand);
+            let total = base_len + bag.extra.len();
+            if total >= u16::MAX as usize {
+                return Err(HtmlError::NodeLimitExceeded);
+            }
+            let cn = cand.name.as_bytes(src, utf8);
+            let inserted = bag.index.insert_if_absent(total as u32, cn, |i| {
+                let i = i as usize;
+                let a = if i < base_len {
+                    attrs[base_lo + i]
+                } else {
+                    bag.extra[i - base_len]
+                };
+                a.name.as_bytes(src, utf8)
+            })?;
+            if inserted {
+                reserve(&mut bag.extra, 1)?;
+                bag.extra.push(cand);
             }
         }
-        if to_add.is_empty() {
-            return Ok(());
-        }
-        let new_lo = self.attrs.len() as u32;
-        let new_len = old_len + to_add.len();
-        if new_len > u16::MAX as usize {
-            return Err(HtmlError::NodeLimitExceeded);
-        }
-        if self.attrs.try_reserve(new_len).is_err() {
-            return Err(HtmlError::OutOfMemory);
-        }
-        for i in 0..old_len {
-            let a = self.attrs[old_lo + i];
-            self.attrs.push(a);
-        }
-        self.attrs.extend_from_slice(&to_add);
-        self.nodes[elem_id as usize].kind = StagingKind::Element {
-            atom,
-            ns,
-            name,
-            attr_lo: new_lo,
-            attr_len: new_len as u16,
-        };
         Ok(())
     }
 
-    /// Returns an attribute value on `elem_id` matching `name_lower` (ASCII case-insensitive).
     pub(crate) fn attr_value<'a>(
         &'a self,
         elem_id: u32,
@@ -398,182 +442,128 @@ impl StagingArena {
             return None;
         };
         let lo = attr_lo as usize;
-        let hi = lo + attr_len as usize;
-        for a in &self.attrs[lo..hi] {
-            if a.name
-                .as_bytes(src, &self.utf8)
-                .eq_ignore_ascii_case(name_lower)
-            {
-                return Some(a.value.as_bytes(src, &self.utf8));
-            }
-        }
-        None
+        self.attrs[lo..lo + attr_len as usize]
+            .iter()
+            .chain(self.merged_extra(elem_id))
+            .find(|a| {
+                a.name
+                    .as_bytes(src, &self.utf8)
+                    .eq_ignore_ascii_case(name_lower)
+            })
+            .map(|a| a.value.as_bytes(src, &self.utf8))
     }
 
-    /// Finalizes this staging tree into a flat preorder [`TreeTape`] + optional [`TreeFacts`]
-    /// using a single iterative (zero-recursion) pass.
+    /// Finalizes this staging tree directly into a [`TreeTape`] + optional [`TreeFacts`] via
+    /// [`TapeSink`] in a single iterative (zero-recursion) preorder pass.
     pub(crate) fn finalize<'src>(
         self,
         src: &'src [u8],
         root_id: u32,
     ) -> Result<(TreeTape<'src>, Option<TreeFacts>), HtmlError> {
         let mut facts = TreeFacts::new();
-        let mut out_nodes: Vec<Node> = Vec::with_capacity(self.nodes.len() * 2 + 4);
-        let mut out_arena: Vec<u8> = Vec::with_capacity(self.utf8.len());
-        let mut counts: Vec<ChildCount> = Vec::new();
+        let mut out = TapeOut::new(src);
         let mut pending_scopes: Vec<(u32, u32, Vec<NsBinding>)> = Vec::new();
+        let close_off = src.len() as u64;
+        let (mut svg_ns, mut math_ns, mut xlink_ns) = (None, None, None);
 
-        // Pre-intern SVG/MathML/XLink namespaces only on demand.
-        let mut svg_ns_id: Option<u8> = None;
-        let mut math_ns_id: Option<u8> = None;
-        let mut xlink_ns_id: Option<u8> = None;
+        let get_ns = |slot: &mut Option<(NamespaceId, u8)>, uri: &[u8], f: &mut TreeFacts| {
+            *slot.get_or_insert_with(|| {
+                let u = f.namespaces_mut().intern_uri(uri);
+                (u, u.compact_u8())
+            })
+        };
+        let get_xlink = |slot: &mut Option<(PrefixId, NamespaceId, u8)>, f: &mut TreeFacts| {
+            *slot.get_or_insert_with(|| {
+                let nst = f.namespaces_mut();
+                let (p, u) = (nst.intern_prefix(b"xlink"), nst.intern_uri(XLINK_NS_URI));
+                (p, u, u.compact_u8())
+            })
+        };
 
-        // Iterative DFS frame: `(tape_open_idx, parent_staging_id, next_child_staging_id, direct_children, ns_scope_bindings)`
-        struct Frame {
-            tape_idx: u32,
-            next_child: u32,
-            children: u32,
-            ns_bindings: Option<Vec<NsBinding>>,
-        }
-
-        let mut stack: Vec<Frame> = Vec::with_capacity(32);
-
-        // Emit Document container at index 0.
-        out_nodes.push(Node::new_raw(0, 1, NodeKind::Document, NodeRole::Value, 0));
-        stack.push(Frame {
-            tape_idx: 0,
-            next_child: self.nodes[root_id as usize].first_child,
-            children: 0,
-            ns_bindings: None,
-        });
+        type FinFrame = (u32, NodeKind, u32, Namespace, bool, Option<Vec<NsBinding>>);
+        let mut stack: Vec<FinFrame> = Vec::with_capacity(32);
+        let doc_idx = out.open(0, NodeKind::Document)?;
+        stack.push((
+            doc_idx,
+            NodeKind::Document,
+            self.nodes[root_id as usize].first_child,
+            Namespace::Html,
+            false,
+            None,
+        ));
 
         let mut scratch_text = Vec::new();
-
         while let Some(top) = stack.last_mut() {
-            let cur = top.next_child;
+            let cur = top.2;
             if cur == NONE {
-                let frame = stack.pop().expect("non-empty frame");
-                let cur_len = out_nodes.len() as u32;
-                let width = cur_len - frame.tape_idx;
-                let flags = if frame.children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
-                    frame.children as u16
-                } else {
-                    counts.push(ChildCount {
-                        node: frame.tape_idx,
-                        count: frame.children,
-                    });
-                    node_flags::CONTAINER_MAX_CHILDREN
-                };
-                out_nodes[frame.tape_idx as usize].n = width;
-                out_nodes[frame.tape_idx as usize].flags = flags;
-                if let Some(bindings) = frame.ns_bindings {
-                    pending_scopes.push((frame.tape_idx, cur_len, bindings));
+                let (tape_idx, kind, _, _, _, ns_bindings) = stack.pop().expect("non-empty frame");
+                out.close(close_off, kind)?;
+                if let Some(bindings) = ns_bindings {
+                    pending_scopes.push((tape_idx, out.count, bindings));
                 }
                 continue;
             }
-
-            // Advance sibling cursor before potentially pushing a new frame.
             let next_sib = self.nodes[cur as usize].next_sib;
-            top.next_child = next_sib;
+            top.2 = next_sib;
+            let (parent_ns, parent_xlink) = (top.3, top.4);
 
             match self.nodes[cur as usize].kind {
                 StagingKind::Document => {}
-                StagingKind::Doctype { text } => {
-                    top.children += 1;
-                    let idx = out_nodes.len() as u32;
-                    let bytes = text.as_bytes(src, &self.utf8);
-                    let (lo, len, flags) = emit_span(text, bytes, &mut out_arena)?;
-                    out_nodes.push(Node::new_raw(
-                        lo,
-                        len,
-                        NodeKind::Doctype,
-                        NodeRole::Value,
-                        flags,
-                    ));
-                    let fspan = to_fact_span(text, bytes, &mut facts);
-                    facts.push(idx, FactKind::XmlDoctype(fspan));
+                StagingKind::Doctype(span) | StagingKind::Comment(span) => {
+                    let is_dt = matches!(self.nodes[cur as usize].kind, StagingKind::Doctype(_));
+                    let b = span.as_bytes(src, &self.utf8);
+                    let nk = if is_dt {
+                        NodeKind::Doctype
+                    } else {
+                        NodeKind::Comment
+                    };
+                    let idx = out.plain(span, b, nk, NodeRole::Value, 0)?;
+                    let fs = to_fact_span(span, b, &mut facts);
+                    facts.push(
+                        idx,
+                        if is_dt {
+                            FactKind::XmlDoctype(fs)
+                        } else {
+                            FactKind::Comment(fs)
+                        },
+                    );
                 }
-                StagingKind::Comment { span } => {
-                    top.children += 1;
-                    let idx = out_nodes.len() as u32;
-                    let bytes = span.as_bytes(src, &self.utf8);
-                    let (lo, len, flags) = emit_span(span, bytes, &mut out_arena)?;
-                    out_nodes.push(Node::new_raw(
-                        lo,
-                        len,
-                        NodeKind::Comment,
-                        NodeRole::Value,
-                        flags,
-                    ));
-                    let fspan = to_fact_span(span, bytes, &mut facts);
-                    facts.push(idx, FactKind::Comment(fspan));
+                StagingKind::Pi(target, data) => {
+                    let (tb, db) = (
+                        target.as_bytes(src, &self.utf8),
+                        data.as_bytes(src, &self.utf8),
+                    );
+                    out.plain(target, tb, NodeKind::String, NodeRole::Key, 0)?;
+                    out.plain(data, db, NodeKind::Pi, NodeRole::Value, 0)?;
                 }
-                StagingKind::Pi { target, data } => {
-                    top.children += 1;
-                    let tb = target.as_bytes(src, &self.utf8);
-                    let (tlo, tlen, tfl) = emit_span(target, tb, &mut out_arena)?;
-                    out_nodes.push(Node::new_raw(
-                        tlo,
-                        tlen,
-                        NodeKind::String,
-                        NodeRole::Key,
-                        tfl,
-                    ));
-                    let db = data.as_bytes(src, &self.utf8);
-                    let (dlo, dlen, dfl) = emit_span(data, db, &mut out_arena)?;
-                    out_nodes.push(Node::new_raw(dlo, dlen, NodeKind::Pi, NodeRole::Value, dfl));
-                }
-                StagingKind::Text { span } => {
-                    // Coalesce any consecutive Text siblings (possible after Adoption Agency).
+                StagingKind::Text(span) => {
                     let mut last_sib = next_sib;
-                    let mut merged_any = false;
-                    if last_sib != NONE
-                        && matches!(self.nodes[last_sib as usize].kind, StagingKind::Text { .. })
+                    let (t_span, bytes) = if last_sib != NONE
+                        && matches!(self.nodes[last_sib as usize].kind, StagingKind::Text(_))
                     {
                         scratch_text.clear();
                         scratch_text.extend_from_slice(span.as_bytes(src, &self.utf8));
                         while last_sib != NONE {
-                            if let StagingKind::Text { span: s2 } =
-                                self.nodes[last_sib as usize].kind
-                            {
-                                scratch_text.extend_from_slice(s2.as_bytes(src, &self.utf8));
-                                last_sib = self.nodes[last_sib as usize].next_sib;
-                            } else {
+                            let StagingKind::Text(s2) = self.nodes[last_sib as usize].kind else {
                                 break;
-                            }
+                            };
+                            scratch_text.extend_from_slice(s2.as_bytes(src, &self.utf8));
+                            last_sib = self.nodes[last_sib as usize].next_sib;
                         }
-                        top.next_child = last_sib;
-                        merged_any = true;
-                    }
-                    top.children += 1;
-                    if merged_any {
-                        let lo = out_arena.len() as u64;
-                        if out_arena.try_reserve(scratch_text.len()).is_err() {
-                            return Err(HtmlError::OutOfMemory);
-                        }
-                        out_arena.extend_from_slice(&scratch_text);
-                        let mut fl = node_flags::IN_ARENA;
-                        if scratch_text.is_ascii() {
-                            fl |= node_flags::PURE_ASCII;
-                        }
-                        if is_ws_only(&scratch_text) {
-                            fl |= node_flags::IS_WS_ONLY;
-                        }
-                        out_nodes.push(Node::new_raw(
-                            lo,
-                            scratch_text.len() as u32,
-                            NodeKind::Text,
-                            NodeRole::Value,
-                            fl,
-                        ));
+                        top.2 = last_sib;
+                        (
+                            StrSpan::arena(0, scratch_text.len()),
+                            scratch_text.as_slice(),
+                        )
                     } else {
-                        let bytes = span.as_bytes(src, &self.utf8);
-                        let (lo, len, mut fl) = emit_span(span, bytes, &mut out_arena)?;
-                        if is_ws_only(bytes) {
-                            fl |= node_flags::IS_WS_ONLY;
-                        }
-                        out_nodes.push(Node::new_raw(lo, len, NodeKind::Text, NodeRole::Value, fl));
-                    }
+                        (span, span.as_bytes(src, &self.utf8))
+                    };
+                    let ws = if bytes.iter().all(|&b| is_html_ws(b)) {
+                        node_flags::IS_WS_ONLY
+                    } else {
+                        0
+                    };
+                    out.plain(t_span, bytes, NodeKind::Text, NodeRole::Value, ws)?;
                 }
                 StagingKind::Element {
                     ns,
@@ -582,108 +572,75 @@ impl StagingArena {
                     attr_len,
                     ..
                 } => {
-                    top.children += 1;
-                    let elem_idx = out_nodes.len() as u32;
                     let tag_bytes = name.as_bytes(src, &self.utf8);
                     let h16 = hash_name16(tag_bytes);
-
-                    let (ns_u8, scope_bindings) = match ns {
-                        Namespace::Html => (node_ns::NONE, None),
-                        Namespace::Svg => {
-                            let uri_id = facts.namespaces_mut().intern_uri(SVG_NS_URI);
-                            let id = *svg_ns_id.get_or_insert_with(|| uri_id.compact_u8());
-                            let b = alloc::vec![NsBinding {
-                                prefix: PrefixId::DEFAULT,
-                                uri: uri_id,
-                            }];
-                            (id, Some(b))
-                        }
-                        Namespace::MathMl => {
-                            let uri_id = facts.namespaces_mut().intern_uri(MATHML_NS_URI);
-                            let id = *math_ns_id.get_or_insert_with(|| uri_id.compact_u8());
-                            let b = alloc::vec![NsBinding {
-                                prefix: PrefixId::DEFAULT,
-                                uri: uri_id,
-                            }];
-                            (id, Some(b))
-                        }
-                    };
-
-                    let elem_lo = pack_html_element_lo(
-                        attr_len,
-                        u16::from(scope_bindings.is_some()),
-                        ns_u8,
-                        h16,
+                    let alo = attr_lo as usize;
+                    let (base_attrs, extra_attrs) = (
+                        &self.attrs[alo..alo + attr_len as usize],
+                        self.merged_extra(cur),
                     );
-                    out_nodes.push(Node::new_raw(
-                        elem_lo,
-                        1,
-                        NodeKind::Element,
-                        NodeRole::Value,
-                        0,
-                    ));
+                    let total_attrs =
+                        (base_attrs.len() + extra_attrs.len()).min(u16::MAX as usize) as u16;
+                    let has_xlink = base_attrs
+                        .iter()
+                        .chain(extra_attrs)
+                        .any(|a| a.ns == AttrNs::Xlink);
 
-                    // Tag name key node at `elem_idx + 1`.
-                    let (tlo, tlen, tfl) = emit_span(name, tag_bytes, &mut out_arena)?;
-                    out_nodes.push(Node::new_raw(
-                        pack_span_meta(tlo, ns_u8, h16),
-                        tlen,
+                    let (default_uri, ns_u8) = match ns {
+                        Namespace::Html => (NamespaceId::EMPTY, node_ns::NONE),
+                        Namespace::Svg => get_ns(&mut svg_ns, SVG_NS_URI, &mut facts),
+                        Namespace::MathMl => get_ns(&mut math_ns, MATHML_NS_URI, &mut facts),
+                    };
+                    let mut bindings = Vec::new();
+                    if ns != parent_ns {
+                        bindings.push(NsBinding {
+                            prefix: PrefixId::DEFAULT,
+                            uri: default_uri,
+                        });
+                    }
+                    if has_xlink && !parent_xlink {
+                        let (p, u, _) = get_xlink(&mut xlink_ns, &mut facts);
+                        bindings.push(NsBinding { prefix: p, uri: u });
+                    }
+                    let elem_lo = pack_elem_lo(total_attrs, bindings.len() as u16, ns_u8, h16);
+                    let elem_idx = out.open(elem_lo, NodeKind::Element)?;
+                    out.scalar(
+                        name,
+                        tag_bytes,
                         NodeKind::String,
                         NodeRole::Key,
-                        tfl,
-                    ));
+                        0,
+                        (ns_u8, h16),
+                    )?;
 
-                    // Emit attribute `(String(Key), Attr(Value))` pairs immediately following tag key.
-                    let alo = attr_lo as usize;
-                    let ahi = alo + attr_len as usize;
-                    for a in &self.attrs[alo..ahi] {
-                        let kb = a.name.as_bytes(src, &self.utf8);
-                        let vb = a.value.as_bytes(src, &self.utf8);
+                    for a in base_attrs.iter().chain(extra_attrs) {
+                        let (kb, vb) = (
+                            a.name.as_bytes(src, &self.utf8),
+                            a.value.as_bytes(src, &self.utf8),
+                        );
                         let ans = match a.ns {
-                            AttrNs::None => node_ns::NONE,
+                            AttrNs::None | AttrNs::Xmlns => node_ns::NONE,
                             AttrNs::Xml => node_ns::XML,
-                            AttrNs::Xlink => {
-                                let uid = facts.namespaces_mut().intern_uri(XLINK_NS_URI);
-                                *xlink_ns_id.get_or_insert_with(|| uid.compact_u8())
-                            }
-                            AttrNs::Xmlns => node_ns::NONE,
+                            AttrNs::Xlink => get_xlink(&mut xlink_ns, &mut facts).2,
                         };
                         let local = kb
                             .iter()
                             .position(|&b| b == b':')
                             .map_or(kb, |p| &kb[p + 1..]);
-                        let ah16 = hash_name16(local);
-                        let (klo, klen, kfl) = emit_span(a.name, kb, &mut out_arena)?;
-                        out_nodes.push(Node::new_raw(
-                            pack_span_meta(klo, ans, ah16),
-                            klen,
-                            NodeKind::String,
-                            NodeRole::Key,
-                            kfl,
-                        ));
-                        let (vlo, vlen, vfl) = emit_span(a.value, vb, &mut out_arena)?;
-                        out_nodes.push(Node::new_raw(
-                            pack_span_meta(vlo, ans, ah16),
-                            vlen,
-                            NodeKind::Attr,
-                            NodeRole::Value,
-                            vfl,
-                        ));
+                        let meta = (ans, hash_name16(local));
+                        out.scalar(a.name, kb, NodeKind::String, NodeRole::Key, 0, meta)?;
+                        out.scalar(a.value, vb, NodeKind::Attr, NodeRole::Value, 0, meta)?;
                     }
-
-                    // Push element frame to visit its content children.
-                    stack.push(Frame {
-                        tape_idx: elem_idx,
-                        next_child: self.nodes[cur as usize].first_child,
-                        children: 0,
-                        ns_bindings: scope_bindings,
-                    });
+                    stack.push((
+                        elem_idx,
+                        NodeKind::Element,
+                        self.nodes[cur as usize].first_child,
+                        ns,
+                        parent_xlink || has_xlink,
+                        (!bindings.is_empty()).then_some(bindings),
+                    ));
                 }
             }
-        }
-
-        if counts.len() > 1 {
-            counts.sort_unstable_by_key(|c| c.node);
         }
 
         if !pending_scopes.is_empty() {
@@ -693,69 +650,147 @@ impl StagingArena {
             }
             facts.namespaces_mut().recompute_parents();
         }
-
-        let tape = finish_tape_with_scopes(
-            src,
-            out_nodes,
-            out_arena,
-            counts,
-            &mut facts,
-            src.len() as u64,
-        )?;
+        let tape = out.finish(close_off, &mut facts)?;
         facts.finalize();
         Ok((tape, (!facts.is_empty()).then_some(facts)))
     }
 }
 
-#[inline]
-const fn pack_html_element_lo(
-    attr_count: u16,
-    ns_decl_count: u16,
-    ns_id: u8,
-    name_hash16: u16,
-) -> u64 {
-    let mut elem_flags = 0u8;
-    if attr_count > 0 || ns_decl_count > 0 {
-        elem_flags |= 1 << 0; // ELEM_FLAG_HAS_ATTR_OR_NS
-    }
-    if ns_id == node_ns::HTML {
-        elem_flags |= 1 << 1; // ELEM_FLAG_IS_HTML_NS
-    }
-    (attr_count as u64)
-        | ((ns_decl_count as u64) << 16)
-        | ((elem_flags as u64) << 32)
-        | ((ns_id as u64) << 40)
-        | ((name_hash16 as u64) << 48)
+struct TapeOut<'src> {
+    sink: TapeSink<'src>,
+    regs: <TapeSink<'src> as crate::model::DemandSink>::Regs,
+    count: u32,
 }
 
-#[inline]
-fn is_ws_only(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
+impl<'src> TapeOut<'src> {
+    fn new(src: &'src [u8]) -> Self {
+        let mut sink = TapeSink::new(src);
+        let regs = sink.init_regs();
+        Self {
+            sink,
+            regs,
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn map_err(kind: Option<ParseErrorKind>) -> HtmlError {
+        match kind {
+            Some(ParseErrorKind::OutOfMemory) => HtmlError::OutOfMemory,
+            _ => HtmlError::NodeLimitExceeded,
+        }
+    }
+
+    #[inline(always)]
+    fn check(&self, act: SinkAction) -> Result<(), HtmlError> {
+        if act == SinkAction::Continue {
+            Ok(())
+        } else {
+            Err(Self::map_err(self.sink.failure_kind()))
+        }
+    }
+
+    #[inline]
+    fn open(&mut self, lo: u64, kind: NodeKind) -> Result<u32, HtmlError> {
+        let idx = self.count;
+        let (r, act) = self.sink.on_open(self.regs, lo, kind, NodeRole::Value);
+        self.regs = r;
+        self.check(act)?;
+        self.count = idx + 1;
+        Ok(idx)
+    }
+
+    #[inline]
+    fn close(&mut self, off: u64, kind: NodeKind) -> Result<(), HtmlError> {
+        let (r, act) = self.sink.on_close(self.regs, off, kind);
+        self.regs = r;
+        self.check(act)
+    }
+
+    #[inline]
+    fn plain(
+        &mut self,
+        span: StrSpan,
+        bytes: &[u8],
+        kind: NodeKind,
+        role: NodeRole,
+        fl: u16,
+    ) -> Result<u32, HtmlError> {
+        self.scalar(span, bytes, kind, role, fl, (0, 0))
+    }
+
+    #[inline]
+    fn scalar(
+        &mut self,
+        span: StrSpan,
+        bytes: &[u8],
+        kind: NodeKind,
+        role: NodeRole,
+        extra_fl: u16,
+        (ns_id, h16): (u8, u16),
+    ) -> Result<u32, HtmlError> {
+        let idx = self.count;
+        let fl = extra_fl
+            | if bytes.is_ascii() {
+                node_flags::PURE_ASCII
+            } else {
+                0
+            };
+        let (r, act) = if !span.in_arena {
+            let lo = if ns_id != 0 || h16 != 0 {
+                pack_span_meta(u64::from(span.lo), ns_id, h16)
+            } else {
+                u64::from(span.lo)
+            };
+            self.sink.on_scalar(self.regs, lo, span.len, kind, role, fl)
+        } else {
+            self.sink.on_scalar_bytes(self.regs, bytes, kind, role, fl)
+        };
+        self.regs = r;
+        self.check(act)?;
+        #[cfg(feature = "fmt-xml")]
+        if span.in_arena && (ns_id != 0 || h16 != 0) {
+            self.sink.set_node_meta(self.regs, idx, ns_id, h16);
+        }
+        self.count = idx + 1;
+        Ok(idx)
+    }
+
+    fn finish(
+        mut self,
+        close_off: u64,
+        _facts: &mut TreeFacts,
+    ) -> Result<TreeTape<'src>, HtmlError> {
+        self.sink.finish_regs(self.regs);
+        #[cfg(feature = "fmt-xml")]
+        if let Some(scopes) = _facts.share_ns_scopes() {
+            self.sink.set_ns_scopes(scopes);
+        }
+        self.sink
+            .finish(close_off)
+            .map_err(|e| Self::map_err(Some(e.kind)))
+    }
 }
 
-#[inline]
-fn emit_span(
-    span: StrSpan,
-    bytes: &[u8],
-    out_arena: &mut Vec<u8>,
-) -> Result<(u64, u32, u16), HtmlError> {
-    let asc = if bytes.is_ascii() {
-        node_flags::PURE_ASCII
+#[cfg(feature = "fmt-xml")]
+#[inline(always)]
+const fn pack_elem_lo(attr_count: u16, ns_decl_count: u16, ns_id: u8, name_hash16: u16) -> u64 {
+    crate::model::pack_element_lo(attr_count, ns_decl_count, ns_id, name_hash16)
+}
+
+#[cfg(not(feature = "fmt-xml"))]
+#[inline(always)]
+const fn pack_elem_lo(attr_count: u16, ns_decl_count: u16, ns_id: u8, name_hash16: u16) -> u64 {
+    let elem_flags = (if attr_count > 0 || ns_decl_count > 0 {
+        1u64
     } else {
         0
-    };
-    if !span.in_arena {
-        Ok((u64::from(span.lo), span.len, asc))
-    } else {
-        let lo = out_arena.len() as u64;
-        if out_arena.try_reserve(bytes.len()).is_err() {
-            return Err(HtmlError::OutOfMemory);
-        }
-        out_arena.extend_from_slice(bytes);
-        Ok((lo, bytes.len() as u32, asc | node_flags::IN_ARENA))
-    }
+    }) | (if ns_id == node_ns::HTML { 2u64 } else { 0 });
+    (attr_count as u64)
+        | ((ns_decl_count as u64) << 16)
+        | (elem_flags << 32)
+        | ((ns_id as u64) << 40)
+        | ((name_hash16 as u64) << 48)
 }
 
 #[inline]
@@ -765,95 +800,4 @@ fn to_fact_span(span: StrSpan, bytes: &[u8], facts: &mut TreeFacts) -> FactSpan 
     } else {
         facts.push_arena(bytes).unwrap_or(FactSpan::EMPTY)
     }
-}
-
-/// Attaches `NsScopeTable` onto `TreeTape` when `fmt-xml` enables `TapeSink::set_ns_scopes`,
-/// otherwise constructs `TreeTape` directly via `TreeTape::from_parallel_parts`.
-#[cfg(not(feature = "fmt-xml"))]
-fn finish_tape_with_scopes<'src>(
-    src: &'src [u8],
-    nodes: Vec<Node>,
-    arena: Vec<u8>,
-    counts: Vec<ChildCount>,
-    _facts: &mut TreeFacts,
-    root_close: u64,
-) -> Result<TreeTape<'src>, HtmlError> {
-    Ok(TreeTape::from_parallel_parts(
-        src, nodes, arena, counts, root_close,
-    ))
-}
-
-#[cfg(feature = "fmt-xml")]
-fn finish_tape_with_scopes<'src>(
-    src: &'src [u8],
-    nodes: Vec<Node>,
-    arena: Vec<u8>,
-    counts: Vec<ChildCount>,
-    facts: &mut TreeFacts,
-    root_close: u64,
-) -> Result<TreeTape<'src>, HtmlError> {
-    let Some(scopes) = facts.share_ns_scopes() else {
-        return Ok(TreeTape::from_parallel_parts(
-            src, nodes, arena, counts, root_close,
-        ));
-    };
-    // Replay through `TapeSink` only when SVG/MathML namespace scopes need attachment on the tape.
-    use crate::model::{DemandSink as _, TapeSink};
-    let mut sink = TapeSink::new(src);
-    let mut regs = sink.init_regs();
-    let mut stack: Vec<(usize, NodeKind)> = Vec::new();
-    let mut i = 0usize;
-    while i < nodes.len() {
-        while stack.last().is_some_and(|&(end, _)| i >= end) {
-            let (_, k) = stack.pop().expect("frame");
-            let (r, act) = sink.on_close(regs, root_close, k);
-            regs = r;
-            if act != crate::model::SinkAction::Continue {
-                return Err(HtmlError::NodeLimitExceeded);
-            }
-        }
-        let n = nodes[i];
-        let kind = n.kind().unwrap_or(NodeKind::Text);
-        let role = n.role().unwrap_or(NodeRole::Value);
-        if kind.is_container() {
-            let (r, act) = sink.on_open(regs, n.lo(), kind, role);
-            regs = r;
-            if act != crate::model::SinkAction::Continue {
-                return Err(HtmlError::NodeLimitExceeded);
-            }
-            stack.push((i + n.n() as usize, kind));
-        } else if (n.flags() & node_flags::IN_ARENA) != 0 {
-            let off = (n.lo() & crate::model::SPAN_OFFSET_MASK) as usize;
-            let bytes = &arena[off..off + n.n() as usize];
-            let ns_id = n.ns_id();
-            let h16 = n.name_hash16();
-            let (r, act) =
-                sink.on_scalar_bytes(regs, bytes, kind, role, n.flags() & !node_flags::IN_ARENA);
-            regs = r;
-            if act != crate::model::SinkAction::Continue {
-                return Err(HtmlError::NodeLimitExceeded);
-            }
-            if ns_id != 0 || h16 != 0 {
-                sink.set_node_meta(regs, i as u32, ns_id, h16);
-            }
-        } else {
-            let (r, act) = sink.on_scalar(regs, n.lo(), n.n(), kind, role, n.flags());
-            regs = r;
-            if act != crate::model::SinkAction::Continue {
-                return Err(HtmlError::NodeLimitExceeded);
-            }
-        }
-        i += 1;
-    }
-    while let Some((_, k)) = stack.pop() {
-        let (r, act) = sink.on_close(regs, root_close, k);
-        regs = r;
-        if act != crate::model::SinkAction::Continue {
-            return Err(HtmlError::NodeLimitExceeded);
-        }
-    }
-    sink.finish_regs(regs);
-    sink.set_ns_scopes(scopes);
-    sink.finish(root_close)
-        .map_err(|_| HtmlError::NodeLimitExceeded)
 }

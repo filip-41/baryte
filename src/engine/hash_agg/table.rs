@@ -39,13 +39,27 @@ pub(super) fn view_slice<'a>(sv: &'a StringView, arena: &'a [u8]) -> &'a [u8] {
     })
 }
 
+const MAX_OUTLINE_ARENA_BYTES: usize = i32::MAX as usize;
+
 #[inline]
-fn intern_arena_view(bytes: &[u8], arena: &mut Vec<u8>) -> StringView {
-    StringView::try_new_inline(bytes).unwrap_or_else(|| {
-        let off = arena.len() as u32;
-        arena.extend_from_slice(bytes);
-        StringView::new_outline(bytes, 0, off)
-    })
+fn check_arena_cap(arena_len: usize, add_len: usize) -> Result<u32, EngineError> {
+    let Some(end) = arena_len.checked_add(add_len) else {
+        return Err(EngineError::OutOfMemory);
+    };
+    if end > MAX_OUTLINE_ARENA_BYTES {
+        return Err(EngineError::OutOfMemory);
+    }
+    Ok(arena_len as u32)
+}
+
+#[inline]
+fn intern_arena_view(bytes: &[u8], arena: &mut Vec<u8>) -> Result<StringView, EngineError> {
+    if let Some(inline) = StringView::try_new_inline(bytes) {
+        return Ok(inline);
+    }
+    let off = check_arena_cap(arena.len(), bytes.len())?;
+    arena.extend_from_slice(bytes);
+    Ok(StringView::new_outline(bytes, 0, off))
 }
 
 #[inline]
@@ -65,25 +79,26 @@ fn consume_dict_col(
     sel: Option<&[u32]>,
     n: usize,
     group_ids: &mut Vec<u32>,
-    mut on_entry: impl FnMut(Option<usize>) -> u32,
-) {
+    mut on_entry: impl FnMut(Option<usize>) -> Result<u32, EngineError>,
+) -> Result<(), EngineError> {
     let mut dict_map = vec![EMPTY_GROUP_U32; values.len()];
     for i in 0..n {
         let phys = sel.map_or(i, |s| s[i] as usize);
         if !col.is_valid(phys) {
-            group_ids.push(on_entry(None));
+            group_ids.push(on_entry(None)?);
             continue;
         }
         let code = keys.get(phys);
         let g = if dict_map[code] != EMPTY_GROUP_U32 {
             dict_map[code]
         } else {
-            let g = on_entry(Some(code));
+            let g = on_entry(Some(code))?;
             dict_map[code] = g;
             g
         };
         group_ids.push(g);
     }
+    Ok(())
 }
 
 fn finalize_agg_batches(
@@ -383,12 +398,14 @@ impl Int64AggTable {
         let sel = batch.sel.as_deref();
 
         if let ColumnData::Dictionary { keys, values } = &col.data {
-            consume_dict_col(col, keys, values, sel, n, group_ids, |code| match code {
-                Some(c) if !col_row_is_null(values, c) => {
-                    self.get_or_insert(extract_i64(values, c).unwrap_or(0))
-                }
-                _ => self.get_or_insert_null(),
-            });
+            consume_dict_col(col, keys, values, sel, n, group_ids, |code| {
+                Ok(match code {
+                    Some(c) if !col_row_is_null(values, c) => {
+                        self.get_or_insert(extract_i64(values, c).unwrap_or(0))
+                    }
+                    _ => self.get_or_insert_null(),
+                })
+            })?;
             return self.aggs.update_batch(batch, group_ids);
         }
 
@@ -686,10 +703,15 @@ impl KeyArenaCol {
         }
     }
 
-    fn push_from_batch(&mut self, col: &ColumnVector<'_>, row: usize, str_arena: &mut Vec<u8>) {
+    fn push_from_batch(
+        &mut self,
+        col: &ColumnVector<'_>,
+        row: usize,
+        str_arena: &mut Vec<u8>,
+    ) -> Result<(), EngineError> {
         if col_row_is_null(col, row) {
             self.push_null();
-            return;
+            return Ok(());
         }
         match self {
             Self::I64(v, n) => {
@@ -701,25 +723,27 @@ impl KeyArenaCol {
                 v.push(extract_i128(col, row).unwrap_or(0));
             }
             Self::Bytes(views, n, is_var) => {
-                n.push(0);
                 let sv = if *is_var {
                     intern_arena_view(
                         &extract_variant_framed(col, row).unwrap_or_default(),
                         str_arena,
-                    )
+                    )?
                 } else {
-                    intern_arena_view(extract_bytes(col, row).unwrap_or(&[]), str_arena)
+                    intern_arena_view(extract_bytes(col, row).unwrap_or(&[]), str_arena)?
                 };
+                n.push(0);
                 views.push(sv);
             }
             Self::Nested(views, n) => {
-                n.push(0);
                 let mut buf = Vec::new();
                 let _ = encode_scalar_into(&mut buf, &col.slice_row_typed_scalar(row));
-                views.push(intern_arena_view(&buf, str_arena));
+                let sv = intern_arena_view(&buf, str_arena)?;
+                n.push(0);
+                views.push(sv);
             }
             Self::Null(cnt) => *cnt += 1,
         }
+        Ok(())
     }
 
     fn into_column(
@@ -877,8 +901,8 @@ impl GeneralAggTable {
         &mut self,
         hash: u64,
         eq: impl Fn(&[usize], &[KeyArenaCol], &[u8], usize) -> bool,
-        push: impl FnOnce(&[usize], &mut [KeyArenaCol], &mut Vec<u8>),
-    ) -> u32 {
+        push: impl FnOnce(&[usize], &mut [KeyArenaCol], &mut Vec<u8>) -> Result<(), EngineError>,
+    ) -> Result<u32, EngineError> {
         if self.hashes.len() + 1 >= (self.dir.len() >> 2) * 3 {
             self.grow();
         }
@@ -887,19 +911,19 @@ impl GeneralAggTable {
         loop {
             let entry = self.dir[slot];
             if entry == EMPTY_DIR_U64 {
+                push(&self.key_cols_idx, &mut self.key_arena, &mut self.str_arena)?;
                 let gid = self.hashes.len() as u32;
                 self.dir[slot] = make_dir_entry(hash, gid);
                 self.hashes.push(hash);
-                push(&self.key_cols_idx, &mut self.key_arena, &mut self.str_arena);
                 self.aggs.push_empty_group();
-                return gid;
+                return Ok(gid);
             }
             if (entry >> 48) == salt {
                 let gid = (entry & 0xffff_ffff) as usize;
                 if self.hashes[gid] == hash
                     && eq(&self.key_cols_idx, &self.key_arena, &self.str_arena, gid)
                 {
-                    return gid as u32;
+                    return Ok(gid as u32);
                 }
             }
             slot = (slot + 1) & self.mask;
@@ -928,13 +952,22 @@ impl GeneralAggTable {
             let col = &batch.columns[self.key_cols_idx[0]];
             let mut null_gid: Option<u32> = None;
             consume_dict_col(col, keys, values, sel, n, group_ids, |code| match code {
-                None => *null_gid.get_or_insert_with(|| {
-                    self.get_or_insert_with(
-                        hash_null_key(self.seed),
-                        |_, ka, _, gid| ka[0].is_null_at(gid),
-                        |_, ka, _| ka[0].push_null(),
-                    )
-                }),
+                None => {
+                    if let Some(g) = null_gid {
+                        Ok(g)
+                    } else {
+                        let g = self.get_or_insert_with(
+                            hash_null_key(self.seed),
+                            |_, ka, _, gid| ka[0].is_null_at(gid),
+                            |_, ka, _| {
+                                ka[0].push_null();
+                                Ok(())
+                            },
+                        )?;
+                        null_gid = Some(g);
+                        Ok(g)
+                    }
+                }
                 Some(c) => {
                     let h = hash_col_row(values, c, self.seed);
                     self.get_or_insert_with(
@@ -943,7 +976,7 @@ impl GeneralAggTable {
                         |_, ka, arena| ka[0].push_from_batch(values, c, arena),
                     )
                 }
-            });
+            })?;
             return self.aggs.update_batch(batch, group_ids);
         }
 
@@ -962,10 +995,11 @@ impl GeneralAggTable {
                 },
                 |key_cols_idx, ka, arena| {
                     for (k_i, &c_idx) in key_cols_idx.iter().enumerate() {
-                        ka[k_i].push_from_batch(&batch.columns[c_idx], phys, arena);
+                        ka[k_i].push_from_batch(&batch.columns[c_idx], phys, arena)?;
                     }
+                    Ok(())
                 },
-            );
+            )?;
             group_ids.push(g);
         }
         self.aggs.update_batch(batch, group_ids)
@@ -998,10 +1032,11 @@ impl GeneralAggTable {
                 },
                 |_, ka, arena| {
                     for (k_i, kc) in ka.iter_mut().enumerate().take(n_keys) {
-                        kc.push_from_batch(&batch.columns[1 + k_i], phys, arena);
+                        kc.push_from_batch(&batch.columns[1 + k_i], phys, arena)?;
                     }
+                    Ok(())
                 },
-            );
+            )?;
             group_ids.push(g);
         }
         self.aggs
@@ -1169,14 +1204,19 @@ impl StringAggTable {
     }
 
     #[inline(always)]
-    fn get_or_insert_outline(&mut self, cand_head: u64, cand_bytes: &[u8], hash: u64) -> u32 {
+    fn get_or_insert_outline(
+        &mut self,
+        cand_head: u64,
+        cand_bytes: &[u8],
+        hash: u64,
+    ) -> Result<u32, EngineError> {
         let mut slot = (hash as usize) & self.mask;
         let hash_hi = (hash >> 32) as u32;
         loop {
             let entry = self.slots[slot];
             if entry.gid == EMPTY_GROUP_U32 {
+                let off = check_arena_cap(self.str_arena.len(), cand_bytes.len())?;
                 let new_g = self.keys.len() as u32;
-                let off = self.str_arena.len() as u32;
                 self.str_arena.extend_from_slice(cand_bytes);
                 let stored = StringView::new_outline(cand_bytes, 0, off);
                 self.slots[slot] = StrSlot {
@@ -1188,14 +1228,14 @@ impl StringAggTable {
                 if self.keys.len() >= (self.slots.len() >> 2) * 3 {
                     self.grow();
                 }
-                return new_g;
+                return Ok(new_g);
             }
             if entry.hash_hi == hash_hi {
                 let view = self.keys[entry.gid as usize];
                 if view.head_u64() == cand_head {
                     let off = view.offset().unwrap_or(0) as usize;
                     if eq_outline_arena(&self.str_arena, off, cand_bytes) {
-                        return entry.gid;
+                        return Ok(entry.gid);
                     }
                 }
             }
@@ -1204,10 +1244,14 @@ impl StringAggTable {
     }
 
     #[inline(always)]
-    fn get_or_insert_view(&mut self, sv: StringView, bufs: &[BufferBacking<'_>]) -> u32 {
+    fn get_or_insert_view(
+        &mut self,
+        sv: StringView,
+        bufs: &[BufferBacking<'_>],
+    ) -> Result<u32, EngineError> {
         if sv.is_inline() {
             let (lo, hi) = sv.words_u64();
-            self.get_or_insert_inline(sv, hash_inline_words(lo, hi, self.seed))
+            Ok(self.get_or_insert_inline(sv, hash_inline_words(lo, hi, self.seed)))
         } else {
             let b = sv.as_bytes(bufs);
             self.get_or_insert_outline(sv.head_u64(), b, hash_bytes_long(b, self.seed))
@@ -1215,9 +1259,9 @@ impl StringAggTable {
     }
 
     #[inline(always)]
-    fn get_or_insert_bytes(&mut self, bytes: &[u8], hash: u64) -> u32 {
+    fn get_or_insert_bytes(&mut self, bytes: &[u8], hash: u64) -> Result<u32, EngineError> {
         if let Some(inline) = StringView::try_new_inline(bytes) {
-            self.get_or_insert_inline(inline, hash)
+            Ok(self.get_or_insert_inline(inline, hash))
         } else {
             let p = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             self.get_or_insert_outline((bytes.len() as u64) | ((p as u64) << 32), bytes, hash)
@@ -1235,11 +1279,11 @@ impl StringAggTable {
         buffers: &[BufferBacking<'_>],
         pre_hashes: Option<&[u64]>,
         group_ids: &mut Vec<u32>,
-    ) {
+    ) -> Result<(), EngineError> {
         if col.is_fast_all_valid() {
-            self.probe_string_views_mlp_inner::<true>(col, views, buffers, pre_hashes, group_ids);
+            self.probe_string_views_mlp_inner::<true>(col, views, buffers, pre_hashes, group_ids)
         } else {
-            self.probe_string_views_mlp_inner::<false>(col, views, buffers, pre_hashes, group_ids);
+            self.probe_string_views_mlp_inner::<false>(col, views, buffers, pre_hashes, group_ids)
         }
     }
 
@@ -1250,7 +1294,7 @@ impl StringAggTable {
         buffers: &[BufferBacking<'_>],
         pre_hashes: Option<&[u64]>,
         group_ids: &mut Vec<u32>,
-    ) {
+    ) -> Result<(), EngineError> {
         const CHUNK: usize = 64;
         let n = views.len();
         let single_buf = (buffers.len() == 1).then(|| buffers[0].as_slice());
@@ -1284,7 +1328,7 @@ impl StringAggTable {
                             if sv.is_inline() {
                                 self.get_or_insert_inline(sv, h)
                             } else {
-                                self.get_or_insert_outline(sv.head_u64(), outline_bytes(sv), h)
+                                self.get_or_insert_outline(sv.head_u64(), outline_bytes(sv), h)?
                             }
                         } else if sv.is_inline() {
                             let (lo, hi) = sv.words_u64();
@@ -1295,7 +1339,7 @@ impl StringAggTable {
                                 sv.head_u64(),
                                 b,
                                 hash_bytes_long(b, self.seed),
-                            )
+                            )?
                         }
                     };
                     group_ids.push(g);
@@ -1416,13 +1460,14 @@ impl StringAggTable {
                     if sv.is_inline() {
                         self.get_or_insert_inline(sv, h)
                     } else {
-                        self.get_or_insert_outline(sv.head_u64(), outline_bytes(sv), h)
+                        self.get_or_insert_outline(sv.head_u64(), outline_bytes(sv), h)?
                     }
                 };
             }
             group_ids.extend_from_slice(&out_g[..clen]);
             pos += clen;
         }
+        Ok(())
     }
 
     pub(super) fn consume_batch_with_hashes(
@@ -1452,36 +1497,34 @@ impl StringAggTable {
                 if code_to_gid.len() < dict_len {
                     code_to_gid.resize(dict_len, EMPTY_GROUP_U32);
                 }
-                if dict_len <= 2048 {
+                let mut touched = core::mem::take(&mut self.dict_touched);
+                touched.clear();
+                let track = dict_len > 2048;
+                let res: Result<(), EngineError> = (|| {
                     for i in 0..n {
                         let c = keys.get(i);
                         let mut gid = code_to_gid[c];
                         if gid == EMPTY_GROUP_U32 {
-                            gid = self.get_or_insert_view(views[c], buffers);
+                            gid = self.get_or_insert_view(views[c], buffers)?;
                             code_to_gid[c] = gid;
+                            if track {
+                                touched.push(c as u16);
+                            }
                         }
                         group_ids.push(gid);
                     }
-                    code_to_gid[..dict_len].fill(EMPTY_GROUP_U32);
-                } else {
-                    let mut touched = core::mem::take(&mut self.dict_touched);
-                    touched.clear();
-                    for i in 0..n {
-                        let c = keys.get(i);
-                        let mut gid = code_to_gid[c];
-                        if gid == EMPTY_GROUP_U32 {
-                            gid = self.get_or_insert_view(views[c], buffers);
-                            code_to_gid[c] = gid;
-                            touched.push(c as u16);
-                        }
-                        group_ids.push(gid);
-                    }
+                    Ok(())
+                })();
+                if track {
                     for &c in &touched {
                         code_to_gid[c as usize] = EMPTY_GROUP_U32;
                     }
-                    self.dict_touched = touched;
+                } else {
+                    code_to_gid[..dict_len].fill(EMPTY_GROUP_U32);
                 }
+                self.dict_touched = touched;
                 self.dict_cache = code_to_gid;
+                res?;
                 return self.aggs.update_batch(batch, group_ids);
             }
             consume_dict_col(col, keys, values, sel, n, group_ids, |code| match code {
@@ -1493,8 +1536,8 @@ impl StringAggTable {
                         self.get_or_insert_bytes(b, hash_bytes(b, self.seed))
                     }
                 }
-                _ => self.get_or_insert_null(),
-            });
+                _ => Ok(self.get_or_insert_null()),
+            })?;
             return self.aggs.update_batch(batch, group_ids);
         }
 
@@ -1507,7 +1550,7 @@ impl StringAggTable {
                 buffers,
                 pre_hashes.map(|hs| &hs[..n]),
                 group_ids,
-            );
+            )?;
             return self.aggs.update_batch(batch, group_ids);
         }
 
@@ -1516,10 +1559,10 @@ impl StringAggTable {
             let g = if col_row_is_null(col, phys) {
                 self.get_or_insert_null()
             } else if let ColumnData::StringView { views, buffers } = &col.data {
-                self.get_or_insert_view(views[phys], buffers)
+                self.get_or_insert_view(views[phys], buffers)?
             } else {
                 let b = extract_bytes(col, phys).unwrap_or(&[]);
-                self.get_or_insert_bytes(b, hash_bytes(b, self.seed))
+                self.get_or_insert_bytes(b, hash_bytes(b, self.seed))?
             };
             group_ids.push(g);
         }
@@ -1551,7 +1594,7 @@ impl StringAggTable {
                 buffers.as_slice(),
                 Some(&hashes[..n]),
                 group_ids,
-            );
+            )?;
             return self
                 .aggs
                 .merge_partial_columns(&batch.columns[2..], None, group_ids);
@@ -1566,10 +1609,10 @@ impl StringAggTable {
                 if sv.is_inline() {
                     self.get_or_insert_inline(sv, h)
                 } else {
-                    self.get_or_insert_outline(sv.head_u64(), sv.as_bytes(buffers.as_slice()), h)
+                    self.get_or_insert_outline(sv.head_u64(), sv.as_bytes(buffers.as_slice()), h)?
                 }
             } else {
-                self.get_or_insert_bytes(extract_bytes(key_col, phys).unwrap_or(&[]), h)
+                self.get_or_insert_bytes(extract_bytes(key_col, phys).unwrap_or(&[]), h)?
             };
             group_ids.push(g);
         }
@@ -1853,5 +1896,26 @@ mod tests {
             td.consume_batch_with_hashes(&db, None, &mut gids).unwrap();
         }
         assert_eq!(td.num_groups(), dict_n);
+    }
+
+    #[test]
+    fn outline_arena_cap_returns_oom_without_panic() {
+        assert_eq!(check_arena_cap(0, 16), Ok(0));
+        assert_eq!(
+            check_arena_cap(MAX_OUTLINE_ARENA_BYTES - 16, 16),
+            Ok((MAX_OUTLINE_ARENA_BYTES - 16) as u32)
+        );
+        assert_eq!(
+            check_arena_cap(MAX_OUTLINE_ARENA_BYTES, 1),
+            Err(EngineError::OutOfMemory)
+        );
+        assert_eq!(
+            check_arena_cap(MAX_OUTLINE_ARENA_BYTES - 4, 16),
+            Err(EngineError::OutOfMemory)
+        );
+        assert_eq!(
+            check_arena_cap(usize::MAX, 1),
+            Err(EngineError::OutOfMemory)
+        );
     }
 }

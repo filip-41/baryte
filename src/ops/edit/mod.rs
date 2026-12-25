@@ -234,6 +234,7 @@ pub struct CommitResult {
     pub encoding: SourceEncoding,
 }
 
+#[cfg(feature = "__columnar")]
 impl ValueSpec {
     /// Converts an owned [`crate::model::columnar::ScalarValue`] into a [`ValueSpec`].
     #[must_use]

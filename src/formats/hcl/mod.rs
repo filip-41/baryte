@@ -28,11 +28,18 @@ pub const SK_BLOCK: SyntaxKind = SyntaxKind(202);
 pub const SK_HEREDOC: SyntaxKind = SyntaxKind(204);
 /// HCL2 CST syntax node kind for a general HCL2 expression (traversal, call, operator, `for`).
 pub const SK_EXPR: SyntaxKind = SyntaxKind(205);
+/// HCL2 CST syntax node kind wrapping a block type or label segment (`meta` = segment index).
+pub(crate) const SK_BLOCK_SEG: SyntaxKind = SyntaxKind(206);
 
 /// Token flag marking an indented (`<<-DELIM`) heredoc token.
 pub(crate) const TF_HEREDOC_INDENTED: u8 = 1 << 6;
 /// Token flag marking a string or heredoc containing live `${...}` / `%{...}` templates.
 pub(crate) const TF_TEMPLATE: u8 = 1 << 7;
+
+/// Private `TreeTape` scalar flag marking a native HCL2 expression string (`SK_EXPR`).
+pub(crate) const TAPE_FLAG_HCL_EXPR: u16 = 1 << 14;
+/// Private `TreeTape` scalar flag marking a native HCL2 string/heredoc containing live templates.
+pub(crate) const TAPE_FLAG_HCL_TEMPLATE: u16 = 1 << 15;
 
 /// Resource limits enforced during HCL2 CST parsing and projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

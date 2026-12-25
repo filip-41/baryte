@@ -21,10 +21,10 @@ use super::{
     push_col_row_as_variant, row_bytes, to_num_vec,
 };
 
-/// Computes the widened `(precision, scale, lhs_scale, rhs_scale)` for decimal `Add`/`Sub` when
-/// at least one operand is [`LogicalType::Decimal`] and the other is `Decimal` or an integer type.
+const DEC128_BOUND: u128 = 100_000_000_000_000_000_000_000_000_000_000_000_000;
+
 #[inline]
-pub(crate) fn decimal_add_sub_type(lt: &LogicalType, rt: &LogicalType) -> Option<(u8, i8, i8, i8)> {
+fn decimal_operands(lt: &LogicalType, rt: &LogicalType) -> Option<((u8, i8), (u8, i8))> {
     let as_dec = |t: &LogicalType| match t {
         LogicalType::Decimal { precision, scale } => Some((*precision, *scale, true)),
         LogicalType::Int32 => Some((10, 0, false)),
@@ -33,17 +33,112 @@ pub(crate) fn decimal_add_sub_type(lt: &LogicalType, rt: &LogicalType) -> Option
         _ => None,
     };
     let ((p1, s1, d1), (p2, s2, d2)) = (as_dec(lt)?, as_dec(rt)?);
-    if !d1 && !d2 {
-        return None;
+    (d1 || d2).then_some(((p1, s1), (p2, s2)))
+}
+
+/// Computes the output `(precision, scale, lhs_scale, rhs_scale)` for decimal binary arithmetic
+/// (`Add`, `Sub`, `Mul`, `Div`, `Mod`) when at least one operand is [`LogicalType::Decimal`] and
+/// the other is `Decimal` or an integer type.
+#[inline]
+pub(crate) fn decimal_binop_type(
+    op: BinaryOp,
+    lt: &LogicalType,
+    rt: &LogicalType,
+) -> Option<(u8, i8, i8, i8)> {
+    let ((p1, s1), (p2, s2)) = decimal_operands(lt, rt)?;
+    let (prec, scale) = match op {
+        BinaryOp::Add | BinaryOp::Sub => {
+            let out_scale = s1.max(s2);
+            let int_d = (i16::from(p1) - i16::from(s1)).max(i16::from(p2) - i16::from(s2));
+            (
+                (int_d + i16::from(out_scale) + 1).clamp(1, 38) as u8,
+                out_scale,
+            )
+        }
+        BinaryOp::Mod => {
+            let out_scale = s1.max(s2);
+            let int_d = (i16::from(p1) - i16::from(s1)).max(i16::from(p2) - i16::from(s2));
+            (
+                (int_d + i16::from(out_scale)).clamp(i16::from(out_scale).max(1), 38) as u8,
+                out_scale,
+            )
+        }
+        BinaryOp::Mul => {
+            let sc = (i16::from(s1) + i16::from(s2)).clamp(-38, 38) as i8;
+            (
+                (i16::from(p1) + i16::from(p2)).clamp(i16::from(sc).max(1), 38) as u8,
+                sc,
+            )
+        }
+        BinaryOp::Div => {
+            let out_scale = if s1 == 0 && s2 == 0 && p1.max(p2) >= 38 {
+                0i8
+            } else {
+                i16::from(s1).max(i16::from(s2)).clamp(6, 38) as i8
+            };
+            let int_d = (i16::from(p1) - i16::from(s1)) + i16::from(s2.max(0));
+            (
+                (int_d + i16::from(out_scale)).clamp(i16::from(out_scale).max(1), 38) as u8,
+                out_scale,
+            )
+        }
+        _ => return None,
+    };
+    Some((prec, scale, s1, s2))
+}
+
+/// Exact `round((a * 10^shift) / b)` for `b > 0` without intermediate `u128` overflow, returning
+/// `None` if the rounded result exceeds `Decimal(38, _)` (`>= 10^38`).
+fn div_round_scaled_u128(a: u128, b: u128, shift: i32) -> Option<u128> {
+    if a == 0 {
+        return Some(0);
     }
-    let out_scale = s1.max(s2);
-    let int_d = (i16::from(p1) - i16::from(s1)).max(i16::from(p2) - i16::from(s2));
-    Some((
-        (int_d + i16::from(out_scale) + 1).clamp(1, 38) as u8,
-        out_scale,
-        s1,
-        s2,
-    ))
+    if shift < 0 {
+        let Some(denom) = u32::try_from(-shift)
+            .ok()
+            .and_then(|e| 10u128.checked_pow(e))
+            .and_then(|p| b.checked_mul(p))
+        else {
+            return Some(0);
+        };
+        let q = a / denom + u128::from(a % denom >= denom - a % denom);
+        return (q < DEC128_BOUND).then_some(q);
+    }
+    let (mut q, mut rem, mut left) = (a / b, a % b, shift as u32);
+    while left > 0 {
+        if rem <= u128::MAX / 10 {
+            let k = if rem <= u128::MAX / 1_000_000_000 {
+                left.min(9)
+            } else {
+                1
+            };
+            let p10 = 10u128.pow(k);
+            let num = rem * p10;
+            q = q.checked_mul(p10)?.checked_add(num / b)?;
+            rem = num % b;
+            left -= k;
+        } else {
+            let (lo1, c1) = rem.overflowing_add(rem);
+            let (lo2, c2) = lo1.overflowing_add(lo1);
+            let (lo3, c3) = lo2.overflowing_add(lo2);
+            let (mut cur_lo, c4) = lo3.overflowing_add(lo1);
+            let mut hi = u128::from(c1) * 5 + u128::from(c2) * 2 + u128::from(c3) + u128::from(c4);
+            let mut digit = 0u128;
+            while hi > 0 || cur_lo >= b {
+                let (next_lo, borrow) = cur_lo.overflowing_sub(b);
+                cur_lo = next_lo;
+                hi -= u128::from(borrow);
+                digit += 1;
+            }
+            q = q.checked_mul(10)?.checked_add(digit)?;
+            rem = cur_lo;
+            left -= 1;
+        }
+    }
+    if rem >= b - rem {
+        q = q.checked_add(1)?;
+    }
+    (q < DEC128_BOUND).then_some(q)
 }
 
 struct BinCtx<'a, 'b, 'src> {
@@ -278,6 +373,95 @@ pub(super) fn eval_unary_neg<'src>(
     }
     propagate_arg_errors(arg_err, len, &mut val_bm, &mut abs_bm, &mut policy)?;
 
+    if matches!(base_logical_type(&m.logical_type), LogicalType::Variant) {
+        let (mut out_vc, mut owned, mut buffers, mut raw) = (
+            VariantColumn::with_capacity(len),
+            Vec::new(),
+            BufferBackingList::Empty,
+            Vec::with_capacity(32),
+        );
+        for i in 0..len {
+            let mut emitted = false;
+            if !policy.is_error(i) && val_bm.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                if col_row_kind(&m, i) != RowKind::Valid {
+                    mark_null(&mut val_bm, len, i);
+                } else {
+                    raw.clear();
+                    let res = match col_row_as_variant_ref(&m, i) {
+                        VariantRef::Null => Ok(false),
+                        VariantRef::Int8(x) => {
+                            variant_enc::encode_i64(&mut raw, -i64::from(x));
+                            Ok(true)
+                        }
+                        VariantRef::Int16(x) => {
+                            variant_enc::encode_i64(&mut raw, -i64::from(x));
+                            Ok(true)
+                        }
+                        VariantRef::Int32(x) => {
+                            variant_enc::encode_i64(&mut raw, -i64::from(x));
+                            Ok(true)
+                        }
+                        VariantRef::Int64(x) => match x.checked_neg() {
+                            Some(v) => {
+                                variant_enc::encode_i64(&mut raw, v);
+                                Ok(true)
+                            }
+                            None => Err(EvalErrorCode::Overflow),
+                        },
+                        VariantRef::Float64(x) => {
+                            variant_enc::encode_f64(&mut raw, -x);
+                            Ok(true)
+                        }
+                        VariantRef::Decimal4 { value, scale } => {
+                            variant_enc::encode_decimal(&mut raw, -i128::from(value), 9, scale);
+                            Ok(true)
+                        }
+                        VariantRef::Decimal8 { value, scale } => {
+                            variant_enc::encode_decimal(&mut raw, -i128::from(value), 18, scale);
+                            Ok(true)
+                        }
+                        VariantRef::Decimal16 { value, scale } => match value.checked_neg() {
+                            Some(v) => {
+                                variant_enc::encode_decimal(&mut raw, v, 38, scale);
+                                Ok(true)
+                            }
+                            None => Err(EvalErrorCode::Overflow),
+                        },
+                        _ => Err(EvalErrorCode::TypeMismatch),
+                    };
+                    match res {
+                        Ok(true) => {
+                            out_vc.metadata.push_row_meta(i, &VARIANT_EMPTY_METADATA);
+                            out_vc.values.push(append_arena_view(
+                                &raw,
+                                &mut owned,
+                                &mut buffers,
+                                None,
+                            )?);
+                            emitted = true;
+                        }
+                        Ok(false) => mark_null(&mut val_bm, len, i),
+                        Err(code) => {
+                            policy.record(i, code)?;
+                            mark_null(&mut val_bm, len, i);
+                        }
+                    }
+                }
+            }
+            if !emitted {
+                out_vc.push_null_row();
+            }
+        }
+        flush_arena_chunk(&mut owned, &mut buffers, None)?;
+        out_vc.buffers = buffers.into_owned();
+        return Ok(ColumnVector::with_validity_and_absent(
+            LogicalType::Variant,
+            ColumnData::Variant(Box::new(out_vc)),
+            val_bm,
+            abs_bm,
+        ));
+    }
+
     macro_rules! neg_signed {
         ($($var:ident),+) => {
             match (&m.logical_type, &m.data) {
@@ -405,32 +589,67 @@ pub(super) fn eval_binary<'src>(
         };
     }
 
-    if matches!(op, BinaryOp::Add | BinaryOp::Sub)
-        && let Some((prec, scale, sl, sr)) = decimal_add_sub_type(lt_base, rt_base)
-    {
+    if let Some((prec, scale, sl, sr)) = decimal_binop_type(op, lt_base, rt_base) {
         let out_ty = LogicalType::Decimal {
             precision: prec,
             scale,
         };
-        let narrow = sl == sr
-            && prec <= 18
-            && !matches!(l.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_))
-            && !matches!(r.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_));
-        if narrow {
-            return if prec <= 9
-                && matches!(
-                    (&l.data, &r.data),
-                    (ColumnData::FlatI32(_), ColumnData::FlatI32(_))
-                ) {
-                eval_int_promoted!(FlatI32, i32, out_ty)
-            } else {
-                eval_int_promoted!(FlatI64, i64, out_ty)
-            };
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            let narrow = sl == sr
+                && prec <= 18
+                && !matches!(l.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_))
+                && !matches!(r.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_));
+            if narrow {
+                return if prec <= 9
+                    && matches!(
+                        (&l.data, &r.data),
+                        (ColumnData::FlatI32(_), ColumnData::FlatI32(_))
+                    ) {
+                    eval_int_promoted!(FlatI32, i32, out_ty)
+                } else {
+                    eval_int_promoted!(FlatI64, i64, out_ty)
+                };
+            }
+            let jq_add = dialect == EvalDialect::Jq2vl && op == BinaryOp::Add;
+            let a = ctx.rescale_i128(&l, i32::from(scale) - i32::from(sl), jq_add)?;
+            let b = ctx.rescale_i128(&r, i32::from(scale) - i32::from(sr), jq_add)?;
+            return ctx.eval_int(op, &a, &b, out_ty);
         }
-        let jq_add = dialect == EvalDialect::Jq2vl && op == BinaryOp::Add;
-        let a = ctx.rescale_i128(&l, i32::from(scale) - i32::from(sl), jq_add)?;
-        let b = ctx.rescale_i128(&r, i32::from(scale) - i32::from(sr), jq_add)?;
-        return ctx.eval_int(op, &a, &b, out_ty);
+        if op == BinaryOp::Mod {
+            let a = ctx.rescale_i128(&l, i32::from(scale) - i32::from(sl), false)?;
+            let b = ctx.rescale_i128(&r, i32::from(scale) - i32::from(sr), false)?;
+            return ctx.eval_int(op, &a, &b, out_ty);
+        }
+        let safe_div = dialect.config().num_mode == NumMode::SqSafeDiv;
+        let (a, b) = (to_num_vec!(l, len, i128, 0), to_num_vec!(r, len, i128, 0));
+        let out = if op == BinaryOp::Mul {
+            let raw_sc = i16::from(sl) + i16::from(sr);
+            ctx.eval_num_loop(op, &a, &b, 0i128, i128::checked_add, |x, y| {
+                if !(-38..=38).contains(&raw_sc) {
+                    return Err(EvalErrorCode::Overflow);
+                }
+                x.checked_mul(y)
+                    .filter(|v| v.unsigned_abs() < DEC128_BOUND)
+                    .map(Some)
+                    .ok_or(EvalErrorCode::Overflow)
+            })?
+        } else {
+            let shift = i32::from(scale) + i32::from(sr) - i32::from(sl);
+            ctx.eval_num_loop(op, &a, &b, 0i128, i128::checked_add, |x, y| {
+                if y == 0 {
+                    return if safe_div {
+                        Ok(None)
+                    } else {
+                        Err(EvalErrorCode::DivisionByZero)
+                    };
+                }
+                let mag = div_round_scaled_u128(x.unsigned_abs(), y.unsigned_abs(), shift)
+                    .ok_or(EvalErrorCode::Overflow)?;
+                let signed = i128::try_from(mag).map_err(|_| EvalErrorCode::Overflow)?;
+                Ok(Some(if (x < 0) ^ (y < 0) { -signed } else { signed }))
+            })?
+        };
+        return Ok(ctx.finish(out_ty, ColumnData::FlatI128(out)));
     }
 
     let promoted = if let Some((lk, rk)) = num_kind(&l).zip(num_kind(&r)) {
@@ -560,7 +779,9 @@ fn eval_variant_arith<'src>(
                         col_row_as_variant_ref(ctx.r, i),
                     );
                     let res = match (decode_variant_num(va), decode_variant_num(vb)) {
-                        (Some(VariantNum::Int(a)), Some(VariantNum::Int(b))) => {
+                        (Some(VariantNum::Int(a)), Some(VariantNum::Int(b)))
+                            if !(op == BinaryOp::Div && ctx.dialect == EvalDialect::Jq2vl) =>
+                        {
                             enc_opt!(eval_int_pair(op, a, b, safe_div), variant_enc::encode_i64)
                         }
                         (Some(na), Some(nb)) => enc_opt!(

@@ -14,7 +14,7 @@ libfuzzer-sys = "0.4"
 [dependencies.stury]
 path = ".."
 default-features = false
-features = ["std", "cst", "fmt-json", "fmt-yaml", "fmt-xml", "fmt-csv", "fmt-parquet", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "lang-sq", "ops-query"]
+features = ["std", "cst", "fmt-json", "fmt-yaml", "fmt-xml", "fmt-csv", "fmt-parquet", "fmt-sheet", "ops-diff", "fmt-html", "fmt-toml", "fmt-hcl", "fmt-ini", "fmt-dotenv", "fmt-properties", "fmt-lua", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "lang-sq", "ops-query"]
 
 [[bin]]
 name = "json_parallel"
@@ -103,6 +103,41 @@ bench = false
 [[bin]]
 name = "write_and_escape"
 path = "fuzz_targets/write_and_escape.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sheet_zip_formula"
+path = "fuzz_targets/fuzz_sheet_zip_formula.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff_merge"
+path = "fuzz_targets/fuzz_diff_merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_html_parse_rewrite"
+path = "fuzz_targets/fuzz_html_parse_rewrite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config_cst_edit"
+path = "fuzz_targets/fuzz_config_cst_edit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_writers_transcode"
+path = "fuzz_targets/fuzz_writers_transcode.rs"
 test = false
 doc = false
 bench = false

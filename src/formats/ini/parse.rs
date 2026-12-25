@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::{borrow::Cow, vec, vec::Vec};
 
 use super::{IniOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
@@ -22,80 +22,36 @@ use crate::model::{
 
 pub(crate) const FLAG_CONT: u8 = TF::BLOCK_SCALAR;
 type KeyEntry<'a> = (&'a [u8], NodeId);
-type SecGroup<'a> = (&'a [u8], NodeId, Vec<KeyEntry<'a>>);
+type SecGroup<'a> = (&'a [u8], Vec<NodeId>, Vec<KeyEntry<'a>>);
 
-#[inline]
-pub(crate) const fn is_hws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t')
+macro_rules! ini_p_helpers {
+    ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) -> $r { $b } )*};
 }
-
-fn hex_n(b: &[u8], n: usize) -> Option<u32> {
-    b.get(..n)?.iter().try_fold(0u32, |v, &c| {
-        let d = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return None,
-        };
-        Some((v << 4) | u32::from(d))
-    })
-}
-
-fn trim_hws(b: &[u8], lo: usize, hi: usize) -> usize {
-    hi - b[lo..hi].iter().rev().take_while(|&&c| is_hws(c)).count()
-}
-
-fn push_hws(b: &[u8], mut i: usize, out: &mut Vec<Tp>) -> Result<usize, EE> {
-    while i < b.len() && is_hws(b[i]) {
-        let (s, k) = (i, if b[i] == b'\t' { TrK::Tab } else { TrK::Space });
-        while i < b.len() && b[i] == b[s] {
-            i += 1;
-        }
-        Tp::push_split(out, k, false, s, i - s)?;
-    }
-    Ok(i)
-}
-
-fn push_eol(b: &[u8], i: usize, out: &mut Vec<Tp>) -> Result<usize, EE> {
-    if i < b.len() && matches!(b[i], b'\n' | b'\r') {
-        let l = eol_len(b, i);
-        out.push(Tp::new(TrK::Newline, false, i, l)?);
-        return Ok(i + l);
-    }
-    Ok(i)
-}
-
-fn scan_tail(b: &[u8], i: usize, trail: &mut Vec<Tp>) -> Result<usize, EE> {
-    let i = push_hws(b, i, trail)?;
-    if i < b.len() && matches!(b[i], b';' | b'#') {
-        let ce = b[i..]
-            .iter()
-            .position(|&c| matches!(c, b'\n' | b'\r'))
-            .map_or(b.len(), |d| i + d);
-        Tp::push_split(trail, TrK::LineComment, false, i, ce - i)?;
-        push_eol(b, ce, trail)
-    } else if i < b.len() && !matches!(b[i], b'\n' | b'\r') {
-        Err(EE::SyntaxError)
-    } else {
-        push_eol(b, i, trail)
-    }
-}
+ini_p_helpers!(
+    pub(crate) fn is_hws(b: u8) -> bool = matches!(b, b' ' | b'\t');
+    fn hex_n(b: &[u8], n: usize) -> Option<u32> = b.get(..n)?.iter().try_fold(0u32, |v, &c| Some((v << 4) | u32::from(match c { b'0'..=b'9' => c - b'0', b'a'..=b'f' => c - b'a' + 10, b'A'..=b'F' => c - b'A' + 10, _ => return None })));
+    fn trim_hws(b: &[u8], lo: usize, hi: usize) -> usize = hi - b[lo..hi].iter().rev().take_while(|&&c| is_hws(c)).count();
+    fn push_hws(b: &[u8], i: usize, out: &mut Vec<Tp>) -> Result<usize, EE> = { let mut i = i; while i < b.len() && is_hws(b[i]) { let (s, k) = (i, if b[i] == b'\t' { TrK::Tab } else { TrK::Space }); while i < b.len() && b[i] == b[s] { i += 1; } Tp::push_split(out, k, false, s, i - s)?; } Ok(i) };
+    fn push_eol(b: &[u8], i: usize, out: &mut Vec<Tp>) -> Result<usize, EE> = { if i < b.len() && matches!(b[i], b'\n' | b'\r') { let l = eol_len(b, i); out.push(Tp::new(TrK::Newline, false, i, l)?); return Ok(i + l); } Ok(i) };
+    fn scan_tail(b: &[u8], i: usize, trail: &mut Vec<Tp>) -> Result<usize, EE> = { let i = push_hws(b, i, trail)?; if i < b.len() && matches!(b[i], b';' | b'#') { let ce = b[i..].iter().position(|&c| matches!(c, b'\n' | b'\r')).map_or(b.len(), |d| i + d); Tp::push_split(trail, TrK::LineComment, false, i, ce - i)?; push_eol(b, ce, trail) } else if i < b.len() && !matches!(b[i], b'\n' | b'\r') { Err(EE::SyntaxError) } else { push_eol(b, i, trail) } };
+    fn push_tok(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, l: &[Tp], r: &[Tp]) -> Result<(), EE> = { b.push_token(k, fl, SpanRef::source(lo, hi - lo)?, l, r)?; Ok(()) };
+    fn scan_name(b: &[u8], lo: usize, stop: fn(u8) -> bool) -> Result<(usize, usize), EE> = { let mut p = lo; while p < b.len() && !stop(b[p]) { if (b[p] < 0x20 && b[p] != b'\t') || b[p] == 0x7F { return Err(EE::SyntaxError); } p += 1; } let hi = trim_hws(b, lo, p); (p < b.len() && hi > lo).then_some((hi, p)).ok_or(EE::SyntaxError) };
+    pub(crate) fn section_name_token(t: &CstTree, s: NodeId) -> Option<TokenId> = t.children_of(s).get(1)?.as_token();
+    pub(crate) fn member_key_token(t: &CstTree, m: NodeId) -> Option<TokenId> = t.children_of(m).first()?.as_token();
+    pub(crate) fn member_sep_token(t: &CstTree, m: NodeId) -> Option<TokenId> = t.children_of(m).get(1)?.as_token();
+    pub(crate) fn member_val_node(t: &CstTree, m: NodeId) -> Option<NodeId> = t.children_of(m).get(2)?.as_node();
+    fn filter_dups(entries: Vec<KeyEntry<'_>>, dups: Duplicates) -> Result<Vec<NodeId>, EE> = { if dups == Duplicates::All { return Ok(entries.into_iter().map(|(_, n)| n).collect()); } let (mut keys, mut out) = (Vec::with_capacity(entries.len()), Vec::with_capacity(entries.len())); for (k, n) in entries { if let Some(p) = keys.iter().position(|&ek| ek == k) { if dups == Duplicates::Refuse { return Err(EE::SyntaxError); } else if dups == Duplicates::Last { out[p] = n; } } else { keys.push(k); out.push(n); } } Ok(out) };
+);
 
 fn decode_esc(b: &[u8], i: usize) -> Result<(char, usize), EE> {
-    let c = *b.get(i + 1).ok_or(EE::SyntaxError)?;
-    match c {
-        b'"' | b'\\' | b'\'' | b';' | b'#' | b'n' | b'r' | b't' | b'0' | b'b' | b'f' => {
-            let ch = match c {
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'0' => '\0',
-                b'b' => '\u{0008}',
-                b'f' => '\u{000C}',
-                _ => char::from(c),
-            };
-            Ok((ch, 2))
-        }
+    match *b.get(i + 1).ok_or(EE::SyntaxError)? {
+        b'n' => Ok(('\n', 2)),
+        b'r' => Ok(('\r', 2)),
+        b't' => Ok(('\t', 2)),
+        b'0' => Ok(('\0', 2)),
+        b'b' => Ok(('\u{0008}', 2)),
+        b'f' => Ok(('\u{000C}', 2)),
+        c @ (b'"' | b'\\' | b'\'' | b';' | b'#') => Ok((char::from(c), 2)),
         b'x' => Ok((
             char::from(hex_n(&b[i + 2..], 2).ok_or(EE::SyntaxError)? as u8),
             4,
@@ -109,17 +65,13 @@ fn decode_esc(b: &[u8], i: usize) -> Result<(char, usize), EE> {
             if !(0xD800..=0xDBFF).contains(&hi) {
                 return Ok((char::from_u32(hi).ok_or(EE::SyntaxError)?, 6));
             }
-            if b.get(i + 6..i + 8) != Some(b"\\u") {
-                return Err(EE::SyntaxError);
-            }
-            let lo = hex_n(&b[i + 8..], 4)
+            let lo = (b.get(i + 6..i + 8) == Some(b"\\u"))
+                .then(|| hex_n(&b[i + 8..], 4))
+                .flatten()
                 .filter(|v| (0xDC00..=0xDFFF).contains(v))
                 .ok_or(EE::SyntaxError)?;
-            Ok((
-                char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
-                    .ok_or(EE::SyntaxError)?,
-                12,
-            ))
+            let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            Ok((char::from_u32(cp).ok_or(EE::SyntaxError)?, 12))
         }
         _ => Err(EE::SyntaxError),
     }
@@ -159,15 +111,14 @@ pub fn decode_ini_value(raw: &[u8], flags: u8) -> Result<Cow<'_, [u8]>, EE> {
     let mut tr = raw;
     loop {
         tr = &tr[..trim_hws(tr, 0, tr.len())];
-        if let Some(r) = tr
+        let Some(r) = tr
             .strip_suffix(b"\\\r\n")
             .or_else(|| tr.strip_suffix(b"\\\n"))
             .or_else(|| tr.strip_suffix(b"\\\r"))
-        {
-            tr = r;
-        } else {
+        else {
             break;
-        }
+        };
+        tr = r;
     }
     let (mut out, mut i) = (Vec::with_capacity(tr.len()), 0);
     while i < tr.len() {
@@ -214,45 +165,19 @@ pub(crate) fn is_ini_number(b: &[u8]) -> Option<u16> {
         }
         (fe, i) = (true, s + d);
     }
-    (i == b.len()).then_some(if fe {
+    let fl = if fe {
         node_flags::HAS_FRAC_OR_EXP
     } else if b.strip_prefix(b"-").unwrap_or(b).len() <= 18 {
         node_flags::INT_FAST
     } else {
         0
-    })
-}
-
-fn push_tok(
-    b: &mut CstBuilder,
-    k: TK,
-    fl: u8,
-    lo: usize,
-    hi: usize,
-    l: &[Tp],
-    r: &[Tp],
-) -> Result<(), EE> {
-    b.push_token(k, fl, SpanRef::source(lo, hi - lo)?, l, r)?;
-    Ok(())
+    };
+    (i == b.len()).then_some(fl)
 }
 
 /// Parses `src` into a lossless INI [`CstTree`] with default options.
 pub fn parse_ini_cst(src: SourceBuf) -> Result<CstTree, EE> {
     parse_ini_cst_with_options(src, IniOptions::default())
-}
-
-fn scan_name(b: &[u8], lo: usize, stop: fn(u8) -> bool) -> Result<(usize, usize), EE> {
-    let mut p = lo;
-    while p < b.len() && !stop(b[p]) {
-        if (b[p] < 0x20 && b[p] != b'\t') || b[p] == 0x7F {
-            return Err(EE::SyntaxError);
-        }
-        p += 1;
-    }
-    let hi = trim_hws(b, lo, p);
-    (p < b.len() && hi > lo)
-        .then_some((hi, p))
-        .ok_or(EE::SyntaxError)
 }
 
 /// Parses `src` into a lossless INI [`CstTree`] under `opts`.
@@ -270,10 +195,7 @@ pub fn parse_ini_cst_with_options(src: SourceBuf, opts: IniOptions) -> Result<Cs
     loop {
         while pos < n {
             pos = push_hws(b, pos, &mut lead)?;
-            if pos >= n {
-                break;
-            }
-            if matches!(b[pos], b'\n' | b'\r' | b';' | b'#') {
+            if pos < n && matches!(b[pos], b'\n' | b'\r' | b';' | b'#') {
                 pos = scan_tail(b, pos, &mut lead)?;
             } else {
                 break;
@@ -397,9 +319,7 @@ fn scan_unquoted(
             p += 1;
         }
         if p < n && p > seg_lo && b[p - 1] == b'\\' {
-            cont = true;
-            prior |= p - 1 > seg_lo;
-            line_lo = p + eol_len(b, p);
+            (cont, prior, line_lo) = (true, prior | (p - 1 > seg_lo), p + eol_len(b, p));
             let s = line_lo + b[line_lo..].iter().take_while(|&&c| is_hws(c)).count();
             (seg_lo, seg_ws, p) = (s, s > line_lo, s);
             continue;
@@ -407,42 +327,6 @@ fn scan_unquoted(
         let hi = trim_hws(b, line_lo, p).max(val_lo);
         return Ok((hi, cont, scan_tail(b, hi, trail)?));
     }
-}
-
-pub(crate) fn section_name_token(t: &CstTree, s: NodeId) -> Option<TokenId> {
-    t.children_of(s).get(1)?.as_token()
-}
-pub(crate) fn member_key_token(t: &CstTree, m: NodeId) -> Option<TokenId> {
-    t.children_of(m).first()?.as_token()
-}
-pub(crate) fn member_sep_token(t: &CstTree, m: NodeId) -> Option<TokenId> {
-    t.children_of(m).get(1)?.as_token()
-}
-pub(crate) fn member_val_node(t: &CstTree, m: NodeId) -> Option<NodeId> {
-    t.children_of(m).get(2)?.as_node()
-}
-
-fn filter_dups(entries: Vec<KeyEntry<'_>>, dups: Duplicates) -> Result<Vec<NodeId>, EE> {
-    if dups == Duplicates::All {
-        return Ok(entries.into_iter().map(|(_, n)| n).collect());
-    }
-    let (mut keys, mut out) = (
-        Vec::with_capacity(entries.len()),
-        Vec::with_capacity(entries.len()),
-    );
-    for (k, n) in entries {
-        if let Some(p) = keys.iter().position(|&ek| ek == k) {
-            if dups == Duplicates::Refuse {
-                return Err(EE::SyntaxError);
-            } else if dups == Duplicates::Last {
-                out[p] = n;
-            }
-        } else {
-            keys.push(k);
-            out.push(n);
-        }
-    }
-    Ok(out)
 }
 
 struct Proj<'a> {
@@ -480,12 +364,18 @@ impl<'a> Proj<'a> {
         Ok(())
     }
     fn str_val(&mut self, off: Option<u64>, b: &[u8], role: NR, cid: ChildId) -> Result<(), EE> {
-        let fl = if b.is_ascii() {
-            node_flags::PURE_ASCII
-        } else {
-            0
-        };
-        self.emit(off, b, NK::String, role, fl, cid)
+        self.emit(
+            off,
+            b,
+            NK::String,
+            role,
+            if b.is_ascii() {
+                node_flags::PURE_ASCII
+            } else {
+                0
+            },
+            cid,
+        )
     }
     fn comments(&mut self, tid: TokenId, ti: u32) {
         if !self.tree.token(tid).is_some_and(|t| t.has_comment()) {
@@ -591,16 +481,17 @@ pub fn project_ini_tape_with_options(
                 if globals.iter().any(|(gk, _)| *gk == sb) {
                     return Err(EE::SyntaxError);
                 }
-                let si = sections
-                    .iter()
-                    .position(|(sn, _, _)| *sn == sb)
-                    .unwrap_or_else(|| {
-                        sections.push((sb, nid, Vec::new()));
-                        sections.len() - 1
-                    });
+                let si = if let Some(i) = sections.iter().position(|(sn, _, _)| *sn == sb) {
+                    sections[i].1.push(nid);
+                    i
+                } else {
+                    sections.push((sb, vec![nid], Vec::new()));
+                    sections.len() - 1
+                };
                 for &mc in tree.children_of(nid) {
-                    if let Some(mn) = mc.as_node()
-                        && tree.kind_of(mn) == Some(SK::MEMBER)
+                    if let Some(mn) = mc
+                        .as_node()
+                        .filter(|&n| tree.kind_of(n) == Some(SK::MEMBER))
                     {
                         sections[si].2.push((
                             tree.token_bytes(member_key_token(tree, mn).ok_or(EE::InvalidTarget)?),
@@ -615,7 +506,7 @@ pub fn project_ini_tape_with_options(
     let kept_globals = filter_dups(globals, opts.duplicates)?;
     let kept_secs: Vec<_> = sections
         .into_iter()
-        .map(|(_, h, ms)| Ok((h, filter_dups(ms, opts.duplicates)?)))
+        .map(|(_, hs, ms)| Ok((hs, filter_dups(ms, opts.duplicates)?)))
         .collect::<Result<_, EE>>()?;
     let src = tree.source().as_bytes();
     let mut sink = TapeSink::new(src);
@@ -641,29 +532,33 @@ pub fn project_ini_tape_with_options(
         for mn in kept_globals {
             p.member(mn)?;
         }
-        for (sn, members) in kept_secs {
-            let nt = section_name_token(tree, sn).ok_or(EE::InvalidTarget)?;
+        for (sec_nodes, members) in kept_secs {
+            let (first_sn, last_sn) = (sec_nodes[0], *sec_nodes.last().unwrap_or(&sec_nodes[0]));
+            let nt = section_name_token(tree, first_sn).ok_or(EE::InvalidTarget)?;
             let ntok = tree.token(nt).ok_or(EE::InvalidTarget)?;
             let ki = p.prov.len() as u32;
-            for idx in [0usize, 2] {
-                if let Some(t) = tree.children_of(sn).get(idx).and_then(|c| c.as_token()) {
-                    p.comments(t, ki);
+            for &sn in &sec_nodes {
+                for idx in [0usize, 2] {
+                    if let Some(t) = tree.children_of(sn).get(idx).and_then(|c| c.as_token()) {
+                        p.comments(t, ki);
+                    }
                 }
             }
             let koff = (!ntok.span.is_synth()).then_some(u64::from(ntok.span.offset()));
             p.str_val(koff, tree.token_bytes(nt), NR::Key, ChildId::token(nt)?)?;
             let oo = tree
-                .first_token(sn)
+                .first_token(first_sn)
                 .and_then(|t| tree.token(t))
                 .map_or(0, |t| u64::from(t.span.offset()));
             let r = p.sink.on_open(p.regs, oo, NK::Object, NR::Value);
             p.step(r)?;
-            p.prov.push(TapeProvenance::Direct(ChildId::node(sn)?));
+            p.prov
+                .push(TapeProvenance::Direct(ChildId::node(first_sn)?));
             for mn in members {
                 p.member(mn)?;
             }
             let co = tree
-                .last_token(sn)
+                .last_token(last_sn)
                 .and_then(|t| tree.token(t))
                 .map_or(0, |t| t.span.end() as u64);
             let r = p.sink.on_close(p.regs, co, NK::Object);

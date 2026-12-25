@@ -3,8 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use alloc::{string::String, vec, vec::Vec};
 
 use super::parse::{FLAG_LONG_STR, is_valid_ident};
 use crate::host::ByteWrite;
@@ -20,34 +19,37 @@ use crate::model::{NodeKind, TreeTape, node_flags};
 #[cfg(feature = "__columnar")]
 use crate::model::{DemandSink, NodeRole, SinkAction, TapeSink, columnar::ScalarValue};
 
-/// Formats a Lua `f64` (including `0/0`, `math.huge`, `-math.huge`) into `out`.
-pub(crate) fn format_lua_float(f: f64, out: &mut Vec<u8>) {
-    if f.is_nan() {
-        out.extend_from_slice(b"0/0");
-    } else if f.is_infinite() {
-        out.extend_from_slice(if f.is_sign_negative() {
-            b"-math.huge"
-        } else {
-            b"math.huge"
-        });
-    } else {
-        write_f64_json_bytes(f, out);
-    }
+macro_rules! lua_w_fns {
+    ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) $(-> $r:ty)? = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) $(-> $r)? { $b } )*};
 }
+lua_w_fns!(
+    pub(crate) fn format_lua_float(f: f64, out: &mut Vec<u8>) = if f.is_nan() { out.extend_from_slice(b"0/0"); } else if f.is_infinite() { out.extend_from_slice(if f.is_sign_negative() { b"-math.huge" } else { b"math.huge" }); } else { write_f64_json_bytes(f, out); };
+    fn push_indent(out: &mut Vec<u8>, depth: usize, opts: &WriteOptions) = { let (n, ch) = if opts.tab { (depth, b'\t') } else { (depth.saturating_mul(usize::from(opts.indent)), b' ') }; out.resize(out.len() + n, ch); };
+    fn decode_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> = { let n = *tape.nodes().get(idx).filter(|n| n.kind() == Some(NodeKind::String)).ok_or(WriteError::UnsupportedValue("expected string"))?; let bytes = if (n.flags() & node_flags::NEEDS_DECODE) == 0 { tape.raw_bytes(n).unwrap_or(&[]) } else if matches!(tape.decode_string(n, buf), Some(Ok(()))) { buf.as_slice() } else { return Err(WriteError::UnsupportedValue("decode failed")); }; core::str::from_utf8(bytes).map(String::from).map_err(|_| WriteError::UnsupportedValue("invalid UTF-8")) };
+);
 
 fn min_long_eq(s: &[u8]) -> usize {
-    for eq in 0usize.. {
-        let hit = (0..s.len().saturating_sub(eq + 1)).any(|i| {
-            s[i] == b']' && s[i + 1..i + 1 + eq].iter().all(|&c| c == b'=') && s[i + 1 + eq] == b']'
-        });
-        let tail = s.len() > eq
-            && s[s.len() - eq - 1] == b']'
-            && s[s.len() - eq..].iter().all(|&c| c == b'=');
-        if !hit && !tail {
-            return eq;
+    let cap = s.iter().filter(|&&b| b == b']').count();
+    if cap == 0 {
+        return 0;
+    }
+    let (mut used, mut i) = (vec![false; cap], 0usize);
+    while i < s.len() {
+        if s[i] == b']' {
+            let mut j = i + 1;
+            while j < s.len() && s[j] == b'=' {
+                j += 1;
+            }
+            let eq = j - (i + 1);
+            if (j == s.len() || s[j] == b']') && eq < used.len() {
+                used[eq] = true;
+            }
+            i = j;
+        } else {
+            i += 1;
         }
     }
-    unreachable!()
+    used.iter().position(|&u| !u).unwrap_or(cap)
 }
 
 /// Emits a Lua string literal in `style` (double, single, or long bracket) and returns CST flags.
@@ -91,12 +93,10 @@ pub(crate) fn emit_lua_string_bytes(
                 out.extend_from_slice(b"\\u{");
                 let (mut digs, mut dn, mut v) = ([0u8; 8], 0, cp);
                 while v > 0 || dn == 0 {
-                    digs[dn] = H[(v & 0xF) as usize];
-                    v >>= 4;
-                    dn += 1;
+                    (digs[dn], v, dn) = (H[(v & 0xF) as usize], v >> 4, dn + 1);
                 }
-                for k in (0..dn).rev() {
-                    out.push(digs[k]);
+                for &d in digs[..dn].iter().rev() {
+                    out.push(d);
                 }
                 out.push(b'}');
             } else {
@@ -105,21 +105,25 @@ pub(crate) fn emit_lua_string_bytes(
             }
             continue;
         }
-        match ch {
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            '\x07' => out.extend_from_slice(b"\\a"),
-            '\x08' => out.extend_from_slice(b"\\b"),
-            '\x0C' => out.extend_from_slice(b"\\f"),
-            '\x0B' => out.extend_from_slice(b"\\v"),
-            '"' if q == b'"' => out.extend_from_slice(b"\\\""),
-            '\'' if q == b'\'' => out.extend_from_slice(b"\\'"),
-            _ if cp < 0x20 || cp == 0x7F => {
-                out.extend_from_slice(&[b'\\', b'x', H[(cp >> 4) as usize], H[(cp & 0xF) as usize]])
-            }
-            _ => out.push(cp as u8),
+        let esc: Option<&[u8]> = match ch {
+            '\\' => Some(b"\\\\"),
+            '\n' => Some(b"\\n"),
+            '\r' => Some(b"\\r"),
+            '\t' => Some(b"\\t"),
+            '\x07' => Some(b"\\a"),
+            '\x08' => Some(b"\\b"),
+            '\x0C' => Some(b"\\f"),
+            '\x0B' => Some(b"\\v"),
+            '"' if q == b'"' => Some(b"\\\""),
+            '\'' if q == b'\'' => Some(b"\\'"),
+            _ => None,
+        };
+        if let Some(e) = esc {
+            out.extend_from_slice(e);
+        } else if cp < 0x20 || cp == 0x7F {
+            out.extend_from_slice(&[b'\\', b'x', H[(cp >> 4) as usize], H[(cp & 0xF) as usize]]);
+        } else {
+            out.push(cp as u8);
         }
     }
     out.push(q);
@@ -128,37 +132,6 @@ pub(crate) fn emit_lua_string_bytes(
     } else {
         TF::DOUBLE_QUOTED
     }
-}
-
-fn push_indent(out: &mut Vec<u8>, depth: usize, opts: &WriteOptions) {
-    if opts.tab {
-        out.resize(out.len() + depth, b'\t');
-    } else {
-        out.resize(
-            out.len() + depth.saturating_mul(usize::from(opts.indent)),
-            b' ',
-        );
-    }
-}
-
-fn decode_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> {
-    let n = *tape
-        .nodes()
-        .get(idx)
-        .ok_or(WriteError::UnsupportedValue("invalid node"))?;
-    if n.kind() != Some(NodeKind::String) {
-        return Err(WriteError::UnsupportedValue("expected string"));
-    }
-    let bytes = if (n.flags() & node_flags::NEEDS_DECODE) == 0 {
-        tape.raw_bytes(n).unwrap_or(&[])
-    } else if matches!(tape.decode_string(n, buf), Some(Ok(()))) {
-        buf.as_slice()
-    } else {
-        return Err(WriteError::UnsupportedValue("decode failed"));
-    };
-    core::str::from_utf8(bytes)
-        .map(String::from)
-        .map_err(|_| WriteError::UnsupportedValue("invalid UTF-8"))
 }
 
 fn write_tape_lua(
@@ -214,10 +187,7 @@ fn write_tape_lua(
                     if idx + 1 >= end {
                         buf.extend_from_slice(b"{}");
                     } else {
-                        buf.push(b'{');
-                        if !compact {
-                            buf.push(b'\n');
-                        }
+                        buf.extend_from_slice(if compact { b"{" } else { b"{\n" });
                         stack.push(Frame::Arr(idx + 1, end, 0));
                     }
                 }
@@ -241,10 +211,7 @@ fn write_tape_lua(
                         if opts.sort_keys {
                             es.sort_by(|a, b| a.0.cmp(&b.0));
                         }
-                        buf.push(b'{');
-                        if !compact {
-                            buf.push(b'\n');
-                        }
+                        buf.extend_from_slice(if compact { b"{" } else { b"{\n" });
                         stack.push(Frame::Obj(es, 0));
                     }
                 }
@@ -308,10 +275,7 @@ fn scalar_to_tape(root: &ScalarValue) -> Result<TreeTape<'static>, WriteError> {
         Close(NodeKind),
     }
     let mut sink = TapeSink::new(&[]);
-    let (mut regs, mut stack) = (
-        sink.init_regs(),
-        alloc::vec![Work::Val(root, NodeRole::Value)],
-    );
+    let (mut regs, mut stack) = (sink.init_regs(), vec![Work::Val(root, NodeRole::Value)]);
     while let Some(w) = stack.pop() {
         let (r, a) = match w {
             Work::Close(k) => sink.on_close(regs, 0, k),
@@ -341,9 +305,7 @@ fn scalar_to_tape(root: &ScalarValue) -> Result<TreeTape<'static>, WriteError> {
                 }
                 ScalarValue::List(xs) => {
                     stack.push(Work::Close(NodeKind::Array));
-                    for x in xs.iter().rev() {
-                        stack.push(Work::Val(x, NodeRole::Value));
-                    }
+                    stack.extend(xs.iter().rev().map(|x| Work::Val(x, NodeRole::Value)));
                     sink.on_open(regs, 0, NodeKind::Array, role)
                 }
                 ScalarValue::Struct(fs) => {
@@ -408,7 +370,7 @@ impl FormatWriter for LuaWriter {
         facts: Option<&TreeFacts>,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        let dropped = present_facts(tape, facts) - FormatId::Lua.caps().native_facts;
+        let dropped = present_facts(tape, facts) - FactMask::STYLE;
         let buf = write_tape_lua(tape, facts, &self.opts, self.is_compact())?;
         out.write_all(&buf)?;
         self.bytes_written += buf.len() as u64;

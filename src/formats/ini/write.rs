@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 
 use super::parse::{is_hws, is_ini_number};
 use crate::host::ByteWrite;
@@ -18,22 +18,14 @@ use crate::model::{NodeKind, TreeTape, node_flags};
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::ScalarValue;
 
-pub(crate) fn is_valid_ini_name(name: &str, is_section: bool) -> bool {
-    let b = name.as_bytes();
-    !b.is_empty()
-        && !is_hws(b[0])
-        && !is_hws(b[b.len() - 1])
-        && (is_section
-            || (!matches!(b[0], b'[' | b'#' | b';') && !b.starts_with(&[0xEF, 0xBB, 0xBF])))
-        && b.iter().all(|&c| {
-            !(c < 0x20 && c != b'\t' || c == 0x7F)
-                && if is_section {
-                    c != b']'
-                } else {
-                    !matches!(c, b'=' | b':')
-                }
-        })
+macro_rules! ini_w_helpers {
+    ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) -> $r { $b } )*};
 }
+ini_w_helpers!(
+    pub(crate) fn is_valid_ini_name(name: &str, is_section: bool) -> bool = { let b = name.as_bytes(); !b.is_empty() && !is_hws(b[0]) && !is_hws(b[b.len() - 1]) && (is_section || (!matches!(b[0], b'[' | b'#' | b';') && !b.starts_with(&[0xEF, 0xBB, 0xBF]))) && b.iter().all(|&c| !(c < 0x20 && c != b'\t' || c == 0x7F) && if is_section { c != b']' } else { !matches!(c, b'=' | b':') }) };
+    pub(crate) fn fmt_ini_f64_body(f: f64) -> Option<Vec<u8>> = { if !f.is_finite() { return None; } let mut o = Vec::new(); write_f64_json_bytes(f, &mut o); if o == b"-0" { o.remove(0); } Some(o) };
+    fn dec_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> = { let n = *tape.nodes().get(idx).filter(|n| n.kind() == Some(NodeKind::String)).ok_or(WriteError::UnsupportedValue("INI requires string"))?; let b = if (n.flags() & node_flags::NEEDS_DECODE) == 0 { tape.raw_bytes(n).unwrap_or(&[]) } else if matches!(tape.decode_string(n, buf), Some(Ok(()))) { buf.as_slice() } else { return Err(WriteError::UnsupportedValue("decode failed")); }; core::str::from_utf8(b).map(String::from).map_err(|_| WriteError::UnsupportedValue("invalid UTF-8")) };
+);
 
 pub(crate) fn fmt_ini_str_body(s: &str, style: Option<FactStyle>, ascii: bool) -> (u8, Vec<u8>) {
     let b = s.as_bytes();
@@ -69,24 +61,12 @@ pub(crate) fn fmt_ini_str_body(s: &str, style: Option<FactStyle>, ascii: bool) -
     }
 }
 
-pub(crate) fn fmt_ini_f64_body(f: f64) -> Option<Vec<u8>> {
-    if !f.is_finite() {
-        return None;
-    }
-    let mut o = Vec::new();
-    write_f64_json_bytes(f, &mut o);
-    if o == b"-0" {
-        o = b"0".to_vec();
-    }
-    Some(o)
-}
-
 type IniEntry = (String, Vec<u8>);
 
 fn emit_doc(
     mut scalars: Vec<IniEntry>,
     mut secs: Vec<(String, Vec<IniEntry>)>,
-    sort: bool,
+    opts: &WriteOptions,
     out: &mut dyn ByteWrite,
     total: &mut u64,
     dropped: FactMask,
@@ -104,19 +84,27 @@ fn emit_doc(
             "invalid or colliding INI key/section",
         ));
     }
-    if sort {
+    if opts.sort_keys {
         scalars.sort_by(|a, b| a.0.cmp(&b.0));
         secs.sort_by(|a, b| a.0.cmp(&b.0));
     }
+    let sec_ind = if opts.compact {
+        Vec::new()
+    } else if opts.tab {
+        vec![b'\t']
+    } else {
+        vec![b' '; usize::from(opts.indent)]
+    };
     let mut buf = Vec::new();
-    let emit_kv = |buf: &mut Vec<u8>, k: &str, v: &[u8]| {
+    let emit_kv = |buf: &mut Vec<u8>, ind: &[u8], k: &str, v: &[u8]| {
+        buf.extend_from_slice(ind);
         buf.extend_from_slice(k.as_bytes());
         buf.extend_from_slice(if v.is_empty() { b" =" } else { b" = " });
         buf.extend_from_slice(v);
         buf.push(b'\n');
     };
     for (k, v) in &scalars {
-        emit_kv(&mut buf, k, v);
+        emit_kv(&mut buf, &[], k, v);
     }
     for (sn, mut es) in secs {
         if !buf.is_empty() {
@@ -125,11 +113,11 @@ fn emit_doc(
         buf.push(b'[');
         buf.extend_from_slice(sn.as_bytes());
         buf.extend_from_slice(b"]\n");
-        if sort {
+        if opts.sort_keys {
             es.sort_by(|a, b| a.0.cmp(&b.0));
         }
         for (ek, ev) in &es {
-            emit_kv(&mut buf, ek, ev);
+            emit_kv(&mut buf, &sec_ind, ek, ev);
         }
     }
     out.write_all(&buf)?;
@@ -138,26 +126,6 @@ fn emit_doc(
         bytes_written: buf.len() as u64,
         dropped_facts: dropped,
     })
-}
-
-fn dec_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> {
-    let n = *tape
-        .nodes()
-        .get(idx)
-        .ok_or(WriteError::UnsupportedValue("invalid node"))?;
-    if n.kind() != Some(NodeKind::String) {
-        return Err(WriteError::UnsupportedValue("INI requires string keys"));
-    }
-    let b = if (n.flags() & node_flags::NEEDS_DECODE) == 0 {
-        tape.raw_bytes(n).unwrap_or(&[])
-    } else if matches!(tape.decode_string(n, buf), Some(Ok(()))) {
-        buf.as_slice()
-    } else {
-        return Err(WriteError::UnsupportedValue("decode failed"));
-    };
-    core::str::from_utf8(b)
-        .map(String::from)
-        .map_err(|_| WriteError::UnsupportedValue("invalid UTF-8"))
 }
 
 fn fmt_tape_val(
@@ -191,11 +159,7 @@ fn fmt_tape_val(
             });
             return Ok(fmt_ini_str_body(&dec_str(tape, vn, sc)?, st, ascii).1);
         }
-        _ => {
-            return Err(WriteError::UnsupportedValue(
-                "INI forbids null, arrays, or nested objects",
-            ));
-        }
+        _ => return Err(WriteError::UnsupportedValue("unsupported INI value")),
     }
     Ok(o)
 }
@@ -236,7 +200,7 @@ impl FormatWriter for IniWriter {
         if nodes.first().and_then(|n| n.kind()) != Some(NodeKind::Object) {
             return Err(WriteError::UnsupportedValue("INI root must be an object"));
         }
-        let dropped = present_facts(tape, facts) - FormatId::Ini.caps().native_facts;
+        let dropped = present_facts(tape, facts) - FactMask::STYLE;
         let (mut sc, mut scalars, mut secs, end, mut ki) = (
             Vec::new(),
             Vec::new(),
@@ -276,7 +240,7 @@ impl FormatWriter for IniWriter {
         emit_doc(
             scalars,
             secs,
-            self.opts.sort_keys,
+            &self.opts,
             out,
             &mut self.bytes_written,
             dropped,
@@ -324,7 +288,7 @@ impl FormatWriter for IniWriter {
         emit_doc(
             scalars,
             secs,
-            self.opts.sort_keys,
+            &self.opts,
             out,
             &mut self.bytes_written,
             FactMask::NONE,

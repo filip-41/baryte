@@ -706,10 +706,15 @@ impl QueryEngine {
                 .bytecode
                 .as_ref()
                 .and_then(|p| p.sq_specs.static_root_sets.as_deref())
-                && let Some(commit) =
-                    try_apply_static_root_json_sets(src, sets, encoding, edit_opts)?
             {
-                return Ok(commit);
+                if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(QueryError::SqRuntime(String::from("cancelled")));
+                }
+                if let Some(commit) =
+                    try_apply_static_root_json_sets(src, sets, encoding, edit_opts)?
+                {
+                    return Ok(commit);
+                }
             }
             let tape = crate::formats::json::build(src)
                 .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;

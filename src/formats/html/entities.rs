@@ -113,6 +113,17 @@ pub(crate) struct DecodedRef {
     pub(crate) consumed: usize,
 }
 
+impl DecodedRef {
+    #[inline]
+    const fn literal(consumed: usize) -> Self {
+        Self {
+            buf: [0; 8],
+            len: 0,
+            consumed,
+        }
+    }
+}
+
 /// Decodes a character reference whose `&` sits at `input[0]`.
 /// When `in_attr` is `true`, enforces the WHATWG §13.2.5.79 ambiguous-ampersand rule for legacy
 /// semicolon-less references followed by `=` or an ASCII alphanumeric.
@@ -120,36 +131,23 @@ pub(crate) fn decode_char_ref(input: &[u8], in_attr: bool) -> DecodedRef {
     debug_assert_eq!(input.first(), Some(&b'&'));
     let rest = &input[1..];
     let Some(&first) = rest.first() else {
-        return DecodedRef {
-            buf: [0; 8],
-            len: 0,
-            consumed: 1,
-        };
+        return DecodedRef::literal(1);
     };
-
     if first == b'#' {
         return decode_numeric_ref(rest);
     }
     if !first.is_ascii_alphanumeric() {
-        return DecodedRef {
-            buf: [0; 8],
-            len: 0,
-            consumed: 1,
-        };
+        return DecodedRef::literal(1);
     }
-
     if let Some((text, n)) = match_named_entity(rest) {
         let ended_semi = rest[n - 1] == b';';
         if !ended_semi
             && in_attr
-            && let Some(&next) = rest.get(n)
-            && (next == b'=' || next.is_ascii_alphanumeric())
+            && rest
+                .get(n)
+                .is_some_and(|&next| next == b'=' || next.is_ascii_alphanumeric())
         {
-            return DecodedRef {
-                buf: [0; 8],
-                len: 0,
-                consumed: 1 + n,
-            };
+            return DecodedRef::literal(1 + n);
         }
         let mut buf = [0u8; 8];
         buf[..text.len()].copy_from_slice(text);
@@ -159,26 +157,17 @@ pub(crate) fn decode_char_ref(input: &[u8], in_attr: bool) -> DecodedRef {
             consumed: 1 + n,
         };
     }
-
-    DecodedRef {
-        buf: [0; 8],
-        len: 0,
-        consumed: 1,
-    }
+    DecodedRef::literal(1)
 }
 
 fn decode_numeric_ref(rest_after_amp: &[u8]) -> DecodedRef {
-    let mut i = 1usize; // skip '#'
     let hex = rest_after_amp
-        .get(i)
+        .get(1)
         .is_some_and(|&b| b == b'x' || b == b'X');
-    if hex {
-        i += 1;
-    }
+    let mut i = 1 + usize::from(hex);
     let digit_start = i;
     let mut code: u32 = 0;
-    while i < rest_after_amp.len() {
-        let b = rest_after_amp[i];
+    while let Some(&b) = rest_after_amp.get(i) {
         let d = match b {
             b'0'..=b'9' => (b - b'0') as u32,
             b'a'..=b'f' if hex => (b - b'a' + 10) as u32,
@@ -192,15 +181,9 @@ fn decode_numeric_ref(rest_after_amp: &[u8]) -> DecodedRef {
         i += 1;
     }
     if i == digit_start {
-        return DecodedRef {
-            buf: [0; 8],
-            len: 0,
-            consumed: 1 + i,
-        };
+        return DecodedRef::literal(1 + i);
     }
-    if rest_after_amp.get(i) == Some(&b';') {
-        i += 1;
-    }
+    i += usize::from(rest_after_amp.get(i) == Some(&b';'));
     let mapped = match code {
         0 | 0xD800..=0xDFFF | 0x11_0000.. => 0xFFFD,
         0x80..=0x9F => {
@@ -209,9 +192,11 @@ fn decode_numeric_ref(rest_after_amp: &[u8]) -> DecodedRef {
         }
         c => c,
     };
-    let ch = char::from_u32(mapped).unwrap_or('\u{FFFD}');
     let mut buf = [0u8; 8];
-    let len = ch.encode_utf8(&mut buf).len();
+    let len = char::from_u32(mapped)
+        .unwrap_or('\u{FFFD}')
+        .encode_utf8(&mut buf)
+        .len();
     DecodedRef {
         buf,
         len,

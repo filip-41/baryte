@@ -964,6 +964,19 @@ fn parse_strptime(input: &str, fmt: &str) -> Option<i64> {
 /// `quarter`, `week`, `epoch`, `decade`, `century`, `millennium`) from Unix epoch microseconds.
 pub(crate) fn extract_date_part(us: i64, unit: &str) -> Option<i64> {
     let (days, h, mi, s, micro) = split_us(us);
+    extract_date_part_from_parts(days, h, mi, s, micro, unit)
+}
+
+/// Extracts a calendar or epoch component from pre-split Unix days and time-of-day parts without
+/// multiplying days into microseconds (avoiding overflow across the full `Date32` range).
+pub(crate) fn extract_date_part_from_parts(
+    days: i32,
+    h: u32,
+    mi: u32,
+    s: u32,
+    micro: u32,
+    unit: &str,
+) -> Option<i64> {
     let (dow, (y, mo, d)) = (weekday_from_days(days), civil_from_days(days));
     Some(match unit.to_ascii_lowercase().as_str() {
         "year" | "years" => y,
@@ -979,7 +992,9 @@ pub(crate) fn extract_date_part(us: i64, unit: &str) -> Option<i64> {
         "doy" | "dayofyear" => i64::from(day_of_year(y, mo, d)),
         "quarter" => i64::from((mo - 1) / 3 + 1),
         "week" => i64::from(iso_week(days)),
-        "epoch" => us.div_euclid(MICROS_PER_SEC),
+        "epoch" => {
+            i64::from(days) * 86_400 + i64::from(h) * 3_600 + i64::from(mi) * 60 + i64::from(s)
+        }
         "decade" => y / 10,
         "century" => (y - 1).div_euclid(100) + 1,
         "millennium" => (y - 1).div_euclid(1000) + 1,

@@ -839,3 +839,877 @@ fn html_rewriter_chunked_streaming_equivalence_and_limits() {
         Err(RewriterError::InvalidSelector(_))
     ));
 }
+
+#[test]
+fn html_rewriter_chunked_script_double_escaped_state_consistency() {
+    let input = b"<script><!-- 1234567890123<script>a</script><p class=\"x\">INSIDE</p> --></script><p class=\"x\">OUTSIDE</p>";
+    let run = |src: &[u8], chunk_sz: usize| -> String {
+        let mut rw = HtmlRewriter::new(RewriterConfig::default(), Vec::new());
+        rw.on_element("p.x", |el| {
+            el.set_attribute("data-hit", "1");
+            Ok(())
+        })
+        .unwrap();
+        for c in src.chunks(chunk_sz) {
+            rw.write(c).unwrap();
+        }
+        String::from_utf8(rw.end().unwrap()).unwrap()
+    };
+    let expected = "<script><!-- 1234567890123<script>a</script><p class=\"x\">INSIDE</p> --></script><p class=\"x\" data-hit=\"1\">OUTSIDE</p>";
+    for sz in [1, 2, 3, 5, 7, 13, 17, input.len()] {
+        assert_eq!(run(input, sz), expected, "chunk size {sz}");
+    }
+
+    // Script comment dash-dash close (`<!-->`, `<!--->`, `<!---->`) exits comment state immediately.
+    for prefix in [
+        &b"<script><!--><script></script><p class=\"x\">real</p>"[..],
+        b"<script><!---><script></script><p class=\"x\">real</p>",
+        b"<script><!----><script></script><p class=\"x\">real</p>",
+    ] {
+        let (tape, _) = parse_html(prefix).expect("parse script dash-dash");
+        let ser = serialize_compact(&tape);
+        assert!(
+            ser.ends_with("<p class=\"x\">real</p></body></html>"),
+            "parsed {ser}"
+        );
+        let want_rw = String::from_utf8_lossy(prefix)
+            .replace("<p class=\"x\">", "<p class=\"x\" data-hit=\"1\">");
+        for sz in [1, 2, 3, 5, prefix.len()] {
+            assert_eq!(run(prefix, sz), want_rw, "dash-dash chunk size {sz}");
+        }
+    }
+}
+
+#[test]
+fn html_rewriter_unquoted_attribute_and_end_tag_quote_boundaries() {
+    let run = |src: &[u8], chunk_sz: usize| -> String {
+        let mut rw = HtmlRewriter::new(RewriterConfig::default(), Vec::new());
+        rw.on_element("p.x", |el| {
+            el.set_attribute("data-ok", "1");
+            Ok(())
+        })
+        .unwrap();
+        for c in src.chunks(chunk_sz) {
+            rw.write(c).unwrap();
+        }
+        String::from_utf8(rw.end().unwrap()).unwrap()
+    };
+
+    // Quotes inside unquoted attribute values or attribute names must remain literal.
+    let unquoted =
+        b"<a data-x=it's data-y=a\"b data-z'w=1 href=\"/home\"><p class=\"x\">Secret</p></a>";
+    assert_eq!(
+        run(unquoted, unquoted.len()),
+        "<a data-x=it's data-y=a\"b data-z'w=1 href=\"/home\"><p class=\"x\" data-ok=\"1\">Secret</p></a>"
+    );
+    assert_eq!(run(unquoted, 1), run(unquoted, unquoted.len()));
+
+    // Quoted `>` inside end tag attributes must not prematurely close the end tag.
+    let end_q = b"<div><p class=\"x\">in</p></div data-a=\"1>2\"><p class=\"x\">out</p>";
+    assert_eq!(
+        run(end_q, end_q.len()),
+        "<div><p class=\"x\" data-ok=\"1\">in</p></div data-a=\"1>2\"><p class=\"x\" data-ok=\"1\">out</p>"
+    );
+
+    let script_end_q = b"<script>var a=1;</script data-a=\"1>2\"><p class=\"x\">out</p>";
+    let want_sq = "<script>var a=1;</script data-a=\"1>2\"><p class=\"x\" data-ok=\"1\">out</p>";
+    for sz in [1, 3, 7, script_end_q.len()] {
+        assert_eq!(run(script_end_q, sz), want_sq, "script end quote sz {sz}");
+    }
+}
+
+#[test]
+fn html5_foster_parented_text_and_repeated_root_attr_merge_linear_scaling() {
+    // Interleaved foster-parented text + CR-normalized comments must coalesce in linear time.
+    let n = 2_000usize;
+    let mut foster = String::with_capacity(n * 270 + 32);
+    foster.push_str("<table>");
+    let chunk = "a".repeat(256);
+    for _ in 0..n {
+        foster.push_str(&chunk);
+        foster.push_str("<!--\r-->");
+    }
+    foster.push_str("</table>");
+    let (ftape, _) = parse_html(foster.as_bytes()).expect("foster text");
+    let text_len: usize = ftape
+        .nodes()
+        .iter()
+        .filter(|node| node.kind() == Some(NodeKind::Text))
+        .filter_map(|&node| ftape.raw_bytes(node))
+        .map(<[u8]>::len)
+        .sum();
+    assert_eq!(text_len, n * 256);
+
+    // Repeated `<html>` and `<body>` attribute merging must scale linearly with first-attr-wins.
+    let k_html = 4_000usize;
+    let mut merge_doc = String::with_capacity(k_html * 24 + 40_000);
+    merge_doc.push_str("<!DOCTYPE html><html a0=\"first\"><body>");
+    for i in 0..k_html {
+        use std::fmt::Write as _;
+        let _ = write!(merge_doc, "<html a{i}=\"v{i}\">");
+    }
+    for i in 0..2_000usize {
+        use std::fmt::Write as _;
+        let _ = write!(merge_doc, "<body b{i}=\"w{i}\">");
+    }
+    merge_doc.push_str("<body b0=\"override\"></body></html>");
+    let (mtape, _) = parse_html(merge_doc.as_bytes()).expect("repeated attr merge");
+    let mser = serialize_compact(&mtape);
+    assert!(mser.contains("<html a0=\"first\" a1=\"v1\""));
+    assert!(mser.contains("a3999=\"v3999\""));
+    assert!(mser.contains("<body b0=\"w0\" b1=\"w1\""));
+    assert!(!mser.contains("override"));
+
+    // Large attribute list on a single tag must scale linearly in both parser and rewriter.
+    let mut wide = String::from("<div a0=\"first\"");
+    for i in 0..4_000usize {
+        use std::fmt::Write as _;
+        let _ = write!(wide, " a{i}=\"{i}\"");
+    }
+    wide.push_str("></div>");
+    let (wtape, _) = parse_html(wide.as_bytes()).expect("wide attrs parse");
+    let wser = serialize_compact(&wtape);
+    assert!(wser.contains("<div a0=\"first\" a1=\"1\""));
+    assert!(wser.contains("a3999=\"3999\""));
+
+    let mut attr_count = 0usize;
+    {
+        let mut rw = HtmlRewriter::new(RewriterConfig::default(), Vec::new());
+        rw.on_element("div", |el| {
+            attr_count = el.attributes().len();
+            assert_eq!(el.get_attribute("a0"), Some("first"));
+            assert_eq!(el.get_attribute("a3999"), Some("3999"));
+            Ok(())
+        })
+        .unwrap();
+        rw.write(wide.as_bytes()).unwrap();
+        let _ = rw.end().unwrap();
+    }
+    assert_eq!(attr_count, 4_000);
+}
+
+#[test]
+fn html_rewriter_deep_descendant_selector_linear_matching() {
+    let deep = format!("{}<a></a>", "<div>".repeat(40));
+    let mut sel = String::from("span");
+    for _ in 0..19 {
+        sel.push_str(" div");
+    }
+    sel.push_str(" a");
+    let mut hits = 0usize;
+    let out = {
+        let mut rw = HtmlRewriter::new(RewriterConfig::default(), Vec::new());
+        rw.on_element(&sel, |_| {
+            hits += 1;
+            Ok(())
+        })
+        .unwrap();
+        rw.write(deep.as_bytes()).unwrap();
+        rw.end().unwrap()
+    };
+    assert_eq!(hits, 0);
+    assert_eq!(out, deep.as_bytes());
+
+    // Mixed child `>` and descendant ` ` chains match accurately.
+    let doc = b"<div><section><article><div><ul><li><a id=\"y\">ok</a></li></ul></div></article></section></div>";
+    let out_mixed = rewrite_html(doc, RewriterConfig::default(), |rw| {
+        rw.on_element("div > section div > ul > li a", |el| {
+            el.set_attribute("data-match", "yes");
+            Ok(())
+        })?;
+        rw.on_element("div > article a", |el| {
+            el.set_attribute("data-wrong", "1");
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("mixed combinators");
+    let mixed_str = String::from_utf8(out_mixed).unwrap();
+    assert!(mixed_str.contains("data-match=\"yes\""), "{mixed_str}");
+    assert!(!mixed_str.contains("data-wrong"), "{mixed_str}");
+}
+
+#[test]
+fn html5_adoption_agency_inner_limit_and_anchor_scope() {
+    // AAA `inner > 3` must still remove skipped formatting elements (`<i>`) from the open-element
+    // stack so `z` lands in `<body>` after `</u>` rather than teleporting inside `<i>`.
+    let (t1, _) = parse_html(b"<!DOCTYPE html><b><i><u><s><em><div>x</b>y</div></em></s></u>z")
+        .expect("aaa inner limit");
+    assert_eq!(
+        serialize_compact(&t1),
+        "<!DOCTYPE html><html><head></head><body><b><i><u><s><em></em></s></u></i></b><u><s><em><div><b>x</b>y</div></em></s></u>z</body></html>"
+    );
+
+    // Formatting element behind a default-scope barrier (`<object>`) must not be adopted across it.
+    let (t2, _) =
+        parse_html(b"<!DOCTYPE html><b><object><b>x</b></object>y</b>").expect("aaa barrier");
+    assert_eq!(
+        serialize_compact(&t2),
+        "<!DOCTYPE html><html><head></head><body><b><object><b>x</b></object>y</b></body></html>"
+    );
+
+    // Nested `<a>` inside `<template>` or `<object>` must only close the inner `<a>` after the
+    // marker, leaving the outer `<a href="1">` open for trailing text `z`.
+    for container in ["template", "object"] {
+        let src = format!(
+            "<!DOCTYPE html><a href=1><{container}><a href=2>x<a href=3>y</{container}>z</a>"
+        );
+        let (tape, _) = parse_html(src.as_bytes()).expect("nested anchor barrier");
+        let out = serialize_compact(&tape);
+        assert!(
+            out.contains(&format!("</{container}>z</a>")),
+            "outer <a> must still wrap z for <{container}>, got: {out}"
+        );
+    }
+}
+
+#[test]
+fn html5_living2026_select_option_optgroup_nesting() {
+    let cases = [
+        (
+            "<!DOCTYPE html><select><div><option>1</option></select><p>after</p>",
+            "<!DOCTYPE html><html><head></head><body><select><div><option>1</option></div></select><p>after</p></body></html>",
+        ),
+        (
+            "<!DOCTYPE html><select><option>a<select><option>b</select>",
+            "<!DOCTYPE html><html><head></head><body><select><option>a</option></select><option>b</option></body></html>",
+        ),
+        (
+            "<!DOCTYPE html><select><option><span>1<option>2</select>",
+            "<!DOCTYPE html><html><head></head><body><select><option><span>1</span></option><option>2</option></select></body></html>",
+        ),
+        (
+            "<!DOCTYPE html><select><option><div>1</option></select>",
+            "<!DOCTYPE html><html><head></head><body><select><option><div>1</div></option></select></body></html>",
+        ),
+        (
+            "<!DOCTYPE html><select><optgroup label=a><div><option>1</optgroup><option>2</select>",
+            "<!DOCTYPE html><html><head></head><body><select><optgroup label=\"a\"><div><option>1</option></div></optgroup><option>2</option></select></body></html>",
+        ),
+    ];
+    for (input, expected) in cases {
+        let (tape, _) = parse_html(input.as_bytes()).expect("select living2026");
+        assert_eq!(serialize_compact(&tape), expected, "input: {input}");
+    }
+}
+
+#[test]
+fn html5_foreign_namespace_scopes_and_container_len_consistency() {
+    // `container_len` for the same HTML subtree must be identical regardless of whether foreign
+    // `<svg>` namespace scopes exist elsewhere in the document.
+    let (plain, _) = parse_html(b"<!DOCTYPE html><div a=1 b=2><p>x</p></div>").expect("plain");
+    let (with_svg, _) =
+        parse_html(b"<!DOCTYPE html><div a=1 b=2><p>x</p></div><svg></svg>").expect("with_svg");
+    let div_len = |tape: &TreeTape<'_>| -> Option<u32> {
+        tape.nodes().iter().enumerate().find_map(|(i, &n)| {
+            (n.kind() == Some(NodeKind::Element)
+                && tape.raw_bytes(tape.nodes()[i + 1]) == Some(b"div".as_slice()))
+            .then(|| tape.container_len(i as u32))
+            .flatten()
+        })
+    };
+    assert_eq!(div_len(&plain), div_len(&with_svg));
+
+    #[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-xml"))]
+    {
+        use stury::engine::nav::{NavOptions, NavValue, eval_plan};
+        use stury::lang::xpath;
+
+        let src = b"<!DOCTYPE html><svg><foreignObject><p>hi</p></foreignObject><a xlink:href=\"#top\">link</a></svg><math><annotation-xml encoding=\"text/html\"><span>ok</span></annotation-xml></math>";
+        let (tape, _) = parse_html(src).expect("foreign ns");
+        let eval_str = |expr: &str| {
+            eval_plan(
+                &tape,
+                &xpath::compile(expr).unwrap(),
+                &NavOptions::default(),
+            )
+            .unwrap()
+            .value
+        };
+        assert_eq!(eval_str("count(//p)"), NavValue::Number(1.0));
+        assert_eq!(
+            eval_str("namespace-uri(//*[local-name()='p'])"),
+            NavValue::String(String::new())
+        );
+        assert_eq!(
+            eval_str("namespace-uri(//*[local-name()='span'])"),
+            NavValue::String(String::new())
+        );
+        assert_eq!(
+            eval_str("namespace-uri(//*[local-name()='svg'])"),
+            NavValue::String(String::from("http://www.w3.org/2000/svg"))
+        );
+        assert_eq!(
+            eval_str("namespace-uri(//*[local-name()='math'])"),
+            NavValue::String(String::from("http://www.w3.org/1998/Math/MathML"))
+        );
+        assert_eq!(
+            eval_str("namespace-uri(//@*[local-name()='href'])"),
+            NavValue::String(String::from("http://www.w3.org/1999/xlink"))
+        );
+    }
+}
+
+#[test]
+fn html5_sibling_folded_depth_limit_preserves_ancestors() {
+    let opts = HtmlParseOptions {
+        max_depth: 4,
+        strict_depth: false,
+        ..Default::default()
+    };
+    let doc = parse_html_with_options(
+        b"<!DOCTYPE html><div><div><script>alert(1)</script>after</div></div>",
+        &opts,
+    )
+    .expect("folded script");
+    assert_eq!(
+        serialize_compact(&doc.tape),
+        "<!DOCTYPE html><html><head></head><body><div><div><script>alert(1)</script>after</div></div></body></html>"
+    );
+
+    // Folded formatting elements at depth limit must not enter AFE or clone on later text tokens.
+    let fmt_doc = parse_html_with_options(
+        b"<!DOCTYPE html><div><div><b>a</b><i>b</i><span>c</span></div></div>",
+        &opts,
+    )
+    .expect("folded formatting");
+    assert_eq!(
+        serialize_compact(&fmt_doc.tape),
+        "<!DOCTYPE html><html><head></head><body><div><div><b></b>a<i></i>b<span></span>c</div></div></body></html>"
+    );
+}
+
+#[test]
+fn html_rewriter_html5_semantics_and_mutation_combinations() {
+    // 1. HTML elements ignore `/>` self-closing slash; foreign SVG elements honor `/>` and camelCase.
+    let self_close = b"<script/><p class=\"x\">in script</p></script><div class=\"a\"/>secret</div><svg viewBox=\"0 0 10 10\"><rect width=\"10\"/><p class=\"x\">after rect</p></svg>";
+    let out1 = rewrite_html(self_close, RewriterConfig::default(), |rw| {
+        rw.on_element("p.x", |el| {
+            el.set_attribute("data-hit", "1");
+            Ok(())
+        })?;
+        rw.on_element("div.a", |el| {
+            el.remove();
+            Ok(())
+        })?;
+        rw.on_element("svg", |el| {
+            el.set_attribute("viewBox", "0 0 20 20");
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("self-closing semantics");
+    assert_eq!(
+        String::from_utf8(out1).unwrap(),
+        "<script/><p class=\"x\">in script</p></script><svg viewBox=\"0 0 20 20\"><rect width=\"10\"/><p class=\"x\" data-hit=\"1\">after rect</p></svg>"
+    );
+
+    // 2. `<plaintext>` consumes the rest of the stream verbatim.
+    let plain = b"<p class=\"x\">before</p><plaintext><p class=\"x\">plain</p></plaintext><p class=\"x\">still plain</p>";
+    let out2 = rewrite_html(plain, RewriterConfig::default(), |rw| {
+        rw.on_element("p.x", |el| {
+            el.set_attribute("data-hit", "1");
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("plaintext");
+    assert_eq!(
+        String::from_utf8(out2).unwrap(),
+        "<p class=\"x\" data-hit=\"1\">before</p><plaintext><p class=\"x\">plain</p></plaintext><p class=\"x\">still plain</p>"
+    );
+
+    // 3. `<![CDATA[` is bogus comment in HTML context, but true CDATA inside foreign SVG context.
+    let cdata = b"<![CDATA[ > <p class=\"x\">html</p> ]]><svg><g><![CDATA[ > <p class=\"x\">svg</p> ]]></g></svg>";
+    let out3 = rewrite_html(cdata, RewriterConfig::default(), |rw| {
+        rw.on_element("p.x", |el| {
+            el.set_attribute("data-hit", "1");
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("cdata gating");
+    assert_eq!(
+        String::from_utf8(out3).unwrap(),
+        "<![CDATA[ > <p class=\"x\" data-hit=\"1\">html</p> ]]><svg><g><![CDATA[ > <p class=\"x\">svg</p> ]]></g></svg>"
+    );
+
+    // 4. Implicit closing for `<li>` and `<p>` (including while suppressing removed `<p>`).
+    let implicit = b"<ul><li>a<li>b</ul><p class=\"rm\">one<p class=\"keep\">two</p><p>rest</p>";
+    let out4 = rewrite_html(implicit, RewriterConfig::default(), |rw| {
+        rw.on_element("ul > li", |el| {
+            el.set_attribute("data-li", "1");
+            Ok(())
+        })?;
+        rw.on_element("p.rm", |el| {
+            el.remove();
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("implicit closing");
+    assert_eq!(
+        String::from_utf8(out4).unwrap(),
+        "<ul><li data-li=\"1\">a<li data-li=\"1\">b</ul><p class=\"keep\">two</p><p>rest</p>"
+    );
+
+    // 5. `remove_and_keep_content` combined with `replace` vs `prepend`/`append`.
+    let combo = b"<div class=\"a\">OLD</div><div class=\"b\">MID</div>";
+    let out5 = rewrite_html(combo, RewriterConfig::default(), |rw| {
+        rw.on_element("div.a", |el| {
+            el.remove_and_keep_content();
+            el.replace("<span>NEW</span>", ContentType::Html);
+            Ok(())
+        })?;
+        rw.on_element("div.b", |el| {
+            el.remove_and_keep_content();
+            el.prepend("[", ContentType::Text);
+            el.append("]", ContentType::Text);
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("mutation combos");
+    assert_eq!(String::from_utf8(out5).unwrap(), "<span>NEW</span>[MID]");
+}
+
+#[test]
+fn html5_tokenizer_serializer_and_roundtrip_edge_cases() {
+    // 1. EOF in comment end-dash state strips single trailing `-`.
+    let (c1, _) = parse_html(b"<!--foo-").expect("comment end-dash");
+    assert_eq!(
+        serialize_compact(&c1),
+        "<!--foo--><html><head></head><body></body></html>"
+    );
+    let (c2, _) = parse_html(b"<!---").expect("comment triple-dash eof");
+    assert_eq!(
+        serialize_compact(&c2),
+        "<!----><html><head></head><body></body></html>"
+    );
+
+    // 2. `Living2026` PI without `?>` before `>` falls back to bogus comment without swallowing HTML.
+    let (pi_doc, _) = parse_html(b"<!DOCTYPE html><?foo><p>hi</p><?bar?>").expect("pi fallback");
+    assert_eq!(
+        serialize_compact(&pi_doc),
+        "<!DOCTYPE html><!--?foo--><html><head></head><body><p>hi</p><?bar?></body></html>"
+    );
+
+    // 3. Malformed DOCTYPE junk / `>` inside quotes forces quirks; CR/NUL in raw DOCTYPE normalized.
+    let dq1 = parse_html_with_options(
+        b"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" bogus>",
+        &HtmlParseOptions::default(),
+    )
+    .expect("doctype junk");
+    assert_eq!(dq1.quirks_mode, QuirksMode::Quirks);
+    let dq2 = parse_html_with_options(
+        b"<!DOCTYPE html PUBLIC \"foo>bar\">",
+        &HtmlParseOptions::default(),
+    )
+    .expect("doctype gt in quote");
+    assert_eq!(dq2.quirks_mode, QuirksMode::Quirks);
+    let dq3 = parse_html_with_options(b"<!DOCTYPE html\r\n><p>a</p>", &HtmlParseOptions::default())
+        .expect("doctype crlf");
+    assert!(!serialize_compact(&dq3.tape).contains('\r'));
+
+    // 4. All-NUL text after closed `<p>` does not reconstruct active formatting elements.
+    let (nul_doc, _) = parse_html(b"<!DOCTYPE html><p><b>a</p>\0").expect("nul no afe");
+    assert_eq!(
+        serialize_compact(&nul_doc),
+        "<!DOCTYPE html><html><head></head><body><p><b>a</b></p></body></html>"
+    );
+
+    // 5. Obsolete void elements serialize without closing tags per WHATWG §13.3.
+    let (ov_doc, _) = parse_html(b"<!DOCTYPE html><object><param name=x value=1></object><keygen>")
+        .expect("obsolete void");
+    let ov_ser = serialize_compact(&ov_doc);
+    assert!(
+        ov_ser.contains("<param name=\"x\" value=\"1\">"),
+        "{ov_ser}"
+    );
+    assert!(!ov_ser.contains("</param>"), "{ov_ser}");
+    assert!(!ov_ser.contains("</keygen>"), "{ov_ser}");
+
+    // 6. Pretty-printing preserves inline sibling elements on a single line (no added whitespace).
+    let (inl_doc, _) =
+        parse_html(b"<!DOCTYPE html><p><span>a</span><span>b</span></p>").expect("inline");
+    let pretty = String::from_utf8(
+        write_html(
+            &inl_doc,
+            None,
+            &WriteOptions {
+                compact: false,
+                indent: 2,
+                ..Default::default()
+            },
+        )
+        .expect("pretty inline"),
+    )
+    .unwrap();
+    assert!(
+        pretty.contains("<p><span>a</span><span>b</span></p>"),
+        "{pretty}"
+    );
+
+    // 7. Leading newline inside `<pre>`/`<textarea>` round-trips losslessly.
+    for tag in ["pre", "textarea"] {
+        let src = format!("<!DOCTYPE html><{tag}>\n\nhello</{tag}>");
+        let (t1, _) = parse_html(src.as_bytes()).expect("roundtrip 1");
+        let s1 = serialize_compact(&t1);
+        assert!(
+            s1.contains(&format!("<{tag}>\n\nhello</{tag}>")),
+            "s1: {s1}"
+        );
+        let (t2, _) = parse_html(s1.as_bytes()).expect("roundtrip 2");
+        assert_eq!(serialize_compact(&t2), s1);
+    }
+}
+
+#[test]
+fn html5_noahs_ark_exact_16_attrs_deduplication() {
+    for attr_count in [15usize, 16, 17] {
+        let mut tag = String::from("<b");
+        for i in 0..attr_count {
+            use std::fmt::Write as _;
+            let _ = write!(tag, " a{i}=\"{i}\"");
+        }
+        tag.push('>');
+        let mut src = String::from("<!DOCTYPE html><p>");
+        for _ in 0..20 {
+            src.push_str(&tag);
+        }
+        src.push_str("first</p><p>second</p>");
+        let (tape, _) = parse_html(src.as_bytes()).expect("parse noah attrs");
+        let ser = serialize_compact(&tape);
+        let second_p = ser.rsplit("<p>").next().expect("second <p>");
+        let reconstructed = second_p.matches("<b ").count();
+        assert_eq!(
+            reconstructed, 3,
+            "attr_count={attr_count}: expected 3 reconstructed <b> in second <p>, got {reconstructed} in {ser}"
+        );
+    }
+}
+
+#[test]
+fn html_rewriter_foreign_breakout_autoclose_inner_keep_and_long_script_dashes() {
+    // 1. WHATWG FOREIGN_BREAKOUT (`<div>`, `<font color=...>` inside `<svg>`/`<math>`) pops back
+    //    to the nearest HTML/integration frame so `<script>` enters ScriptData and ignores JS HTML.
+    let breakout_cases = [
+        "<svg><div><script>var s = \"<p class='x'>XSS</p>\";</script></div></svg>",
+        "<math><font color=\"red\"><script>var s = \"<p class='x'>XSS</p>\";</script></font></math>",
+        "<svg><foreignObject><svg><div><script>var s = \"<p class='x'>XSS</p>\";</script></div></svg></foreignObject></svg>",
+    ];
+    for src in breakout_cases {
+        let out = rewrite_html(src.as_bytes(), RewriterConfig::default(), |rw| {
+            rw.on_element("p.x", |el| {
+                el.set_attribute("data-pwn", "1");
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("foreign breakout");
+        assert_eq!(String::from_utf8(out).unwrap(), src, "case: {src}");
+    }
+    // `<foreignObject>` ancestor remains on stack after inner `<svg>` breakout.
+    let fo_src = b"<svg><foreignObject><svg><div class=\"in\">ok</div></svg></foreignObject></svg>";
+    let fo_out = rewrite_html(fo_src, RewriterConfig::default(), |rw| {
+        rw.on_element("svg > foreignObject > div.in", |el| {
+            el.set_attribute("data-ok", "1");
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("foreignObject integration");
+    assert_eq!(
+        String::from_utf8(fo_out).unwrap(),
+        "<svg><foreignObject><svg><div class=\"in\" data-ok=\"1\">ok</div></svg></foreignObject></svg>"
+    );
+
+    // 2. Implicit closing for `<caption>`, `<form>`/`<xmp>` closing `<p>`, and `<select>` closing `<select>`.
+    let c1 = rewrite_html(
+        b"<table><caption class=\"rm\">Cap<tr><td>Keep</td></tr></table>",
+        RewriterConfig::default(),
+        |rw| {
+            rw.on_element("caption.rm", |el| {
+                el.remove();
+                Ok(())
+            })?;
+            Ok(())
+        },
+    )
+    .expect("caption autoclose");
+    assert_eq!(
+        String::from_utf8(c1).unwrap(),
+        "<table><tr><td>Keep</td></tr></table>"
+    );
+
+    let c2 = rewrite_html(
+        b"<p class=\"rm\">one<form><p class=\"keep\">two</p></form><p>after</p>",
+        RewriterConfig::default(),
+        |rw| {
+            rw.on_element("p.rm", |el| {
+                el.remove();
+                Ok(())
+            })?;
+            Ok(())
+        },
+    )
+    .expect("form closes p");
+    assert_eq!(
+        String::from_utf8(c2).unwrap(),
+        "<form><p class=\"keep\">two</p></form><p>after</p>"
+    );
+
+    let c3 = rewrite_html(
+        b"<p class=\"rm\">one<xmp><p>raw</p></xmp><p>after</p>",
+        RewriterConfig::default(),
+        |rw| {
+            rw.on_element("p.rm", |el| {
+                el.remove();
+                Ok(())
+            })?;
+            Ok(())
+        },
+    )
+    .expect("xmp closes p");
+    assert_eq!(
+        String::from_utf8(c3).unwrap(),
+        "<xmp><p>raw</p></xmp><p>after</p>"
+    );
+
+    let c4 = rewrite_html(
+        b"<select><option class=\"rm\">1<select><option class=\"keep\">2</select>",
+        RewriterConfig::default(),
+        |rw| {
+            rw.on_element("option.rm", |el| {
+                el.remove();
+                Ok(())
+            })?;
+            Ok(())
+        },
+    )
+    .expect("select closes select");
+    assert_eq!(
+        String::from_utf8(c4).unwrap(),
+        "<select><select><option class=\"keep\">2</select>"
+    );
+
+    // 3. `set_inner_content` + `remove_and_keep_content` emits inner override in either order.
+    let inner_keep = rewrite_html(
+        b"<div class=\"a\">OLD</div><div class=\"b\">OLD</div>",
+        RewriterConfig::default(),
+        |rw| {
+            rw.on_element("div.a", |el| {
+                el.set_inner_content("NEW1", ContentType::Text);
+                el.remove_and_keep_content();
+                Ok(())
+            })?;
+            rw.on_element("div.b", |el| {
+                el.remove_and_keep_content();
+                el.set_inner_content("NEW2", ContentType::Text);
+                Ok(())
+            })?;
+            Ok(())
+        },
+    )
+    .expect("inner + remove_and_keep_content");
+    assert_eq!(String::from_utf8(inner_keep).unwrap(), "NEW1NEW2");
+
+    // 4. Long `-` runs after `<!--` inside `<script>` stream in bounded carry buffer.
+    let dashes = "-".repeat(128);
+    let long_dash_open = format!(
+        "<script><!--{dashes}a<script></script><p class=\"x\">in</p>--></script><p class=\"x\">out</p>"
+    );
+    let long_dash_close = format!("<script><!--{dashes}><script></script><p class=\"x\">out</p>");
+    let cfg = RewriterConfig {
+        max_buffer_bytes: 32,
+        ..Default::default()
+    };
+    for (src, want) in [
+        (
+            long_dash_open.as_bytes(),
+            format!(
+                "<script><!--{dashes}a<script></script><p class=\"x\">in</p>--></script><p class=\"x\" data-ok=\"1\">out</p>"
+            ),
+        ),
+        (
+            long_dash_close.as_bytes(),
+            format!("<script><!--{dashes}><script></script><p class=\"x\" data-ok=\"1\">out</p>"),
+        ),
+    ] {
+        for sz in [1, 2, 3, 5, 7, src.len()] {
+            let mut rw = HtmlRewriter::new(cfg, Vec::new());
+            rw.on_element("p.x", |el| {
+                el.set_attribute("data-ok", "1");
+                Ok(())
+            })
+            .unwrap();
+            for c in src.chunks(sz) {
+                rw.write(c).unwrap();
+            }
+            let got = String::from_utf8(rw.end().unwrap()).unwrap();
+            assert_eq!(got, want, "long dash chunk sz {sz}");
+        }
+    }
+}
+
+#[test]
+fn html_rewriter_foreign_namespace_integration_points_and_end_tag_breakouts() {
+    // 1. SVG-only integration points (`title`, `desc`, `foreignObject`) are NOT HTML integration
+    //    points inside `<math>`, and `annotation-xml` is NOT an HTML integration point inside
+    //    `<svg>` or without `encoding="text/html"` / `"application/xhtml+xml"`.
+    //    In all these cases `<style>` stays foreign (non-RAWTEXT), so `<img>` breaks out to HTML
+    //    and MUST be caught/removed by a sanitizer handler.
+    for (src, want) in [
+        (
+            "<math><title><style><img src=x onerror=alert(1)></style></title></math>",
+            "<math><title><style></style></title></math>",
+        ),
+        (
+            "<math><desc><style><img src=x onerror=alert(1)></style></desc></math>",
+            "<math><desc><style></style></desc></math>",
+        ),
+        (
+            "<math><foreignObject><style><img src=x onerror=alert(1)></style></foreignObject></math>",
+            "<math><foreignObject><style></style></foreignObject></math>",
+        ),
+        (
+            "<svg><annotation-xml encoding=\"text/html\"><style><img src=x onerror=alert(1)></style></annotation-xml></svg>",
+            "<svg><annotation-xml encoding=\"text/html\"><style></style></annotation-xml></svg>",
+        ),
+        (
+            "<math><annotation-xml encoding=\"text/plain\"><style><img src=x onerror=alert(1)></style></annotation-xml></math>",
+            "<math><annotation-xml encoding=\"text/plain\"><style></style></annotation-xml></math>",
+        ),
+        (
+            "<math><svg><title><style><img src=x onerror=alert(1)></style></title></svg></math>",
+            "<math><svg><title><style></style></title></svg></math>",
+        ),
+        // Inside MathML text integration point, ONLY `mglyph` and `malignmark` stay foreign.
+        (
+            "<math><mtext><mglyph><style><img src=x onerror=alert(1)></style></mglyph></mtext></math>",
+            "<math><mtext><mglyph><style></style></mglyph></mtext></math>",
+        ),
+        (
+            "<math><mtext><malignmark><style><img src=x onerror=alert(1)></style></malignmark></mtext></math>",
+            "<math><mtext><malignmark><style></style></malignmark></mtext></math>",
+        ),
+    ] {
+        let out = rewrite_html(src.as_bytes(), RewriterConfig::default(), |rw| {
+            rw.on_element("img", |el| {
+                el.remove();
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("foreign sanitizer");
+        assert_eq!(String::from_utf8(out).unwrap(), want, "case: {src}");
+    }
+
+    // True HTML integration points DO put `<style>` into HTML RAWTEXT, so `<img>` inside `<style>`
+    // is inert text and stays untouched (matching `parse_html`).
+    for src in [
+        "<svg><title><style><img src=x onerror=alert(1)></style></title></svg>",
+        "<svg><desc><style><img src=x onerror=alert(1)></style></desc></svg>",
+        "<svg><foreignObject><style><img src=x onerror=alert(1)></style></foreignObject></svg>",
+        "<math><annotation-xml encoding=\"text/html\"><style><img src=x onerror=alert(1)></style></annotation-xml></math>",
+        "<math><annotation-xml encoding=\"APPLICATION/XHTML+XML\"><style><img src=x onerror=alert(1)></style></annotation-xml></math>",
+        "<math><annotation-xml><svg><title><style><img src=x onerror=alert(1)></style></title></svg></annotation-xml></math>",
+    ] {
+        let out = rewrite_html(src.as_bytes(), RewriterConfig::default(), |rw| {
+            rw.on_element("img", |el| {
+                el.remove();
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("true html integration");
+        assert_eq!(String::from_utf8(out).unwrap(), src, "case: {src}");
+    }
+
+    // 2. MathML text integration points (`mi`, `mo`, `mn`, `ms`, `mtext`) switch all non-mglyph /
+    //    non-malignmark start tags (including `<script>`) to HTML mode (`ScriptData`), so JS
+    //    string literals are never mutated.
+    for tag in ["mi", "mo", "mn", "ms", "mtext"] {
+        let src = format!(
+            "<math><{tag}><script>var s = \"<p class='x'>XSS</p>\";</script></{tag}></math>"
+        );
+        let out = rewrite_html(src.as_bytes(), RewriterConfig::default(), |rw| {
+            rw.on_element("p.x", |el| {
+                el.set_attribute("data-pwn", "1");
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("mathml text integration");
+        assert_eq!(String::from_utf8(out).unwrap(), src, "tag: {tag}");
+    }
+
+    // 3. Foreign breakout end tags `</br>` and `</p>` pop foreign frames back to the nearest HTML
+    //    or integration frame so a subsequent `<script>` enters HTML `ScriptData`.
+    for src in [
+        "<svg></br><script>var s = \"<p class='x'>XSS</p>\";</script></svg>",
+        "<svg></p><script>var s = \"<p class='x'>XSS</p>\";</script></svg>",
+        "<math></br><script>var s = \"<p class='x'>XSS</p>\";</script></math>",
+        "<math></p><script>var s = \"<p class='x'>XSS</p>\";</script></math>",
+        "<svg><foreignObject><svg></br><script>var s = \"<p class='x'>XSS</p>\";</script></svg></foreignObject></svg>",
+        "<math><mtext><mglyph></p><script>var s = \"<p class='x'>XSS</p>\";</script></mglyph></mtext></math>",
+    ] {
+        let out = rewrite_html(src.as_bytes(), RewriterConfig::default(), |rw| {
+            rw.on_element("p.x", |el| {
+                el.set_attribute("data-pwn", "1");
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("foreign end tag breakout");
+        assert_eq!(String::from_utf8(out).unwrap(), src, "case: {src}");
+    }
+
+    // `</p>` inside `<svg><foreignObject>` must NOT pop `<foreignObject>` or close an outer `<p>`.
+    let fo_end_p =
+        b"<p><svg><foreignObject></p><div class=\"in\">ok</div></foreignObject></svg></p>";
+    let fo_end_p_out = rewrite_html(fo_end_p, RewriterConfig::default(), |rw| {
+        rw.on_element("svg > foreignObject > div.in", |el| {
+            el.set_attribute("data-ok", "1");
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("foreignObject barrier on </p>");
+    assert_eq!(
+        String::from_utf8(fo_end_p_out).unwrap(),
+        "<p><svg><foreignObject></p><div class=\"in\" data-ok=\"1\">ok</div></foreignObject></svg></p>"
+    );
+
+    // 4. CDATA inside SVG integration point (`<desc>`) stays true CDATA (ns != Html).
+    let desc_cdata = b"<svg><desc><![CDATA[ > <p class=\"x\">in</p> ]]></desc></svg>";
+    let desc_out = rewrite_html(desc_cdata, RewriterConfig::default(), |rw| {
+        rw.on_element("p.x", |el| {
+            el.set_attribute("data-pwn", "1");
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("svg desc cdata");
+    assert_eq!(
+        String::from_utf8(desc_out).unwrap(),
+        "<svg><desc><![CDATA[ > <p class=\"x\">in</p> ]]></desc></svg>"
+    );
+
+    // 5. P2: `<li>`, `<dt>`, and `<dd>` implicitly close an open `<p>` in button scope.
+    for (src, want) in [
+        ("<p class=\"rm\">one<li>two</li>", "<li>two</li>"),
+        ("<p class=\"rm\">one<dt>k<dd>v", "<dt>k<dd>v"),
+        ("<p class=\"rm\">one<dd>v", "<dd>v"),
+    ] {
+        let out = rewrite_html(src.as_bytes(), RewriterConfig::default(), |rw| {
+            rw.on_element("p.rm", |el| {
+                el.remove();
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("li/dt/dd closes p");
+        assert_eq!(String::from_utf8(out).unwrap(), want, "case: {src}");
+    }
+}

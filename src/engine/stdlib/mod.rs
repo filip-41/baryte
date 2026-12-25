@@ -46,7 +46,7 @@ use super::row_store::{append_arena_view, flush_arena_chunk};
 
 pub(crate) use datetime::{
     CivilTm, days_from_civil_i64, days_in_month, epoch_secs_to_tm, extract_date_part,
-    format_strftime_tm, parse_digits_i64, parse_strptime_tm,
+    extract_date_part_from_parts, format_strftime_tm, parse_digits_i64, parse_strptime_tm,
 };
 pub use datetime::{
     add_interval_timestamp_us, civil_from_days, day_of_year, days_from_civil, iso_week,

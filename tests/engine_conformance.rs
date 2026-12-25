@@ -1956,3 +1956,685 @@ fn high_card_string_view_radix_hash_agg_widths_and_spill_parity() {
     assert!(spilled > 0, "expected tight budget spill");
     assert_eq!(r1, rs, "4t spilled parity");
 }
+
+#[test]
+fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
+    use stury::engine::{EngineError, eval_expr};
+    use stury::ir::{BinaryOp, EvalDialect, Expr, UnaryOp};
+    use stury::model::columnar::{
+        BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
+        StringView, TimeUnit, VariantColumn, VectorBatch, variant_enc,
+    };
+
+    // 1. Scaled Decimal32 / Decimal64 / Decimal128 Mul / Div / Mod + div-by-zero + overflow.
+    let dec5_2 = LogicalType::Decimal {
+        precision: 5,
+        scale: 2,
+    };
+    let dec10_1 = LogicalType::Decimal {
+        precision: 10,
+        scale: 1,
+    };
+    let dec38_20 = LogicalType::Decimal {
+        precision: 38,
+        scale: 20,
+    };
+    let mk_batch = |columns: Vec<ColumnVector<'static>>, raw_len: usize| VectorBatch {
+        columns,
+        sel: None,
+        raw_len,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let batch = mk_batch(
+        vec![
+            ColumnVector::new(dec5_2, ColumnData::FlatI32(vec![125, -550, 500])),
+            ColumnVector::new(dec10_1, ColumnData::FlatI64(vec![25, 20, 0])),
+            ColumnVector::new(dec38_20, ColumnData::FlatI128(vec![1, 1, 1])),
+        ],
+        3,
+    );
+
+    let mul = eval_expr(
+        &batch,
+        &Expr::binary(BinaryOp::Mul, Expr::col(0), Expr::col(1)),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(
+        mul.slice_row_typed_scalar(0),
+        ScalarValue::Decimal128 {
+            value: 3125,
+            precision: 15,
+            scale: 3,
+        }
+    );
+    assert_eq!(
+        mul.slice_row_typed_scalar(1),
+        ScalarValue::Decimal128 {
+            value: -11_000,
+            precision: 15,
+            scale: 3,
+        }
+    );
+
+    // Overflow when sum of scales > 38 (20 + 20 = 40).
+    assert_eq!(
+        eval_expr(
+            &batch,
+            &Expr::binary(BinaryOp::Mul, Expr::col(2), Expr::col(2)),
+            EvalDialect::Sql3vl,
+        )
+        .unwrap_err(),
+        EngineError::Overflow
+    );
+
+    // Div by zero in Sql3vl fails; SqSafeDiv yields NULL on row 2.
+    assert_eq!(
+        eval_expr(
+            &batch,
+            &Expr::binary(BinaryOp::Div, Expr::col(0), Expr::col(1)),
+            EvalDialect::Sql3vl,
+        )
+        .unwrap_err(),
+        EngineError::DivisionByZero
+    );
+    let sq_div = eval_expr(
+        &batch,
+        &Expr::binary(BinaryOp::Div, Expr::col(0), Expr::col(1)),
+        EvalDialect::Sq,
+    )
+    .unwrap();
+    assert_eq!(
+        sq_div.slice_row_typed_scalar(0),
+        ScalarValue::Decimal128 {
+            value: 500_000,
+            precision: 10,
+            scale: 6,
+        }
+    );
+    assert_eq!(
+        sq_div.slice_row_typed_scalar(1),
+        ScalarValue::Decimal128 {
+            value: -2_750_000,
+            precision: 10,
+            scale: 6,
+        }
+    );
+    assert_eq!(sq_div.slice_row_typed_scalar(2), ScalarValue::Null);
+
+    // Mod aligns scales (Decimal(5,2) % Decimal(10,1) -> scale 2): -5.50 % 2.0 = -1.50.
+    let sq_mod = eval_expr(
+        &batch,
+        &Expr::binary(BinaryOp::Mod, Expr::col(0), Expr::col(1)),
+        EvalDialect::Sq,
+    )
+    .unwrap();
+    assert_eq!(
+        sq_mod.slice_row_typed_scalar(1),
+        ScalarValue::Decimal128 {
+            value: -150,
+            precision: 11,
+            scale: 2,
+        }
+    );
+    assert_eq!(sq_mod.slice_row_typed_scalar(2), ScalarValue::Null);
+
+    // 2. CAST(Binary AS VARCHAR) rejects invalid UTF-8; preserves TZ on Timestamp64; Variant CAST & unary neg.
+    let mut bin_arena = Vec::new();
+    let ok_b = b"valid_utf8";
+    let bad_b: &[u8] = &[0xff, 0xfe, 0x80];
+    let ok_sv = StringView::try_new_inline(ok_b).unwrap();
+    let bad_sv = StringView::try_new_inline(bad_b).unwrap();
+    let bin_col = ColumnVector::new(
+        LogicalType::Binary,
+        ColumnData::StringView {
+            views: vec![ok_sv, bad_sv],
+            buffers: BufferBackingList::Empty,
+        },
+    );
+    let ts_utc_col = ColumnVector::new(
+        LogicalType::Timestamp64 {
+            unit: TimeUnit::Second,
+            tz_id: 1,
+        },
+        ColumnData::FlatI64(vec![1_704_067_200, 0]),
+    );
+    let mut vc = VariantColumn::with_capacity(2);
+    let mut raw = Vec::new();
+    for val in [ScalarValue::Int64(5), ScalarValue::Null] {
+        raw.clear();
+        variant_enc::encode_scalar(&mut raw, &val);
+        vc.metadata.push_row_meta(
+            vc.values.len(),
+            &stury::model::columnar::VARIANT_EMPTY_METADATA,
+        );
+        let off = bin_arena.len() as u32;
+        bin_arena.extend_from_slice(&raw);
+        let sv = StringView::try_new_inline(&raw)
+            .unwrap_or_else(|| StringView::new_outline(&raw, 0, off));
+        vc.values.push(sv);
+    }
+    vc.buffers = BufferBackingList::One(BufferBacking::from_vec(bin_arena));
+    let var_col = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)));
+
+    let mut vc2 = VariantColumn::with_capacity(2);
+    raw.clear();
+    variant_enc::encode_i64(&mut raw, 2);
+    for idx in 0..2 {
+        vc2.metadata
+            .push_row_meta(idx, &stury::model::columnar::VARIANT_EMPTY_METADATA);
+        vc2.values.push(StringView::try_new_inline(&raw).unwrap());
+    }
+    let var_two = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc2)));
+
+    let cast_batch = mk_batch(vec![bin_col, ts_utc_col, var_col, var_two], 2);
+
+    // Invalid UTF-8 Binary -> Utf8 errors in strict CAST, yields NULL in TRY_CAST.
+    assert!(
+        eval_expr(
+            &cast_batch,
+            &Expr::cast(Expr::col(0), LogicalType::Utf8),
+            EvalDialect::Sql3vl,
+        )
+        .is_err()
+    );
+    let try_bin = eval_expr(
+        &cast_batch,
+        &Expr::try_catch(
+            Expr::cast(Expr::col(0), LogicalType::Utf8),
+            Expr::lit(ScalarValue::Null),
+        ),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(
+        try_bin.slice_row_typed_scalar(0),
+        ScalarValue::Utf8("valid_utf8".into())
+    );
+    assert_eq!(try_bin.slice_row_typed_scalar(1), ScalarValue::Null);
+
+    // TZ preserved on CAST(Timestamp64 { tz_id: 1 } AS VARCHAR).
+    let ts_str = eval_expr(
+        &cast_batch,
+        &Expr::cast(Expr::col(1), LogicalType::Utf8),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(
+        ts_str.slice_row_typed_scalar(0),
+        ScalarValue::Utf8("2024-01-01 00:00:00Z".into())
+    );
+
+    // Variant CAST & unary negation preserve values and NULLs cleanly.
+    let v_i64 = eval_expr(
+        &cast_batch,
+        &Expr::cast(Expr::col(2), LogicalType::Int64),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(v_i64.slice_row_typed_scalar(0), ScalarValue::Int64(5));
+    assert_eq!(v_i64.slice_row_typed_scalar(1), ScalarValue::Null);
+
+    let v_f64 = eval_expr(
+        &cast_batch,
+        &Expr::cast(Expr::col(2), LogicalType::Float64),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(v_f64.slice_row_typed_scalar(0), ScalarValue::Float64(5.0));
+
+    let v_bool = eval_expr(
+        &cast_batch,
+        &Expr::cast(Expr::col(2), LogicalType::Bool),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(v_bool.slice_row_typed_scalar(0), ScalarValue::Bool(true));
+
+    let v_str = eval_expr(
+        &cast_batch,
+        &Expr::cast(Expr::col(2), LogicalType::Utf8),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(
+        v_str.slice_row_typed_scalar(0),
+        ScalarValue::Utf8("5".into())
+    );
+
+    let v_neg = eval_expr(
+        &cast_batch,
+        &Expr::unary(UnaryOp::Neg, Expr::col(2)),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    let v_neg_i64 = eval_expr(
+        &mk_batch(vec![v_neg], 2),
+        &Expr::cast(Expr::col(0), LogicalType::Int64),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(v_neg_i64.slice_row_typed_scalar(0), ScalarValue::Int64(-5));
+    assert_eq!(v_neg_i64.slice_row_typed_scalar(1), ScalarValue::Null);
+
+    // 3. Variant Int / Int in Jq2vl produces floating-point 2.5 (5 / 2 = 2.5), while Sql3vl stays int 2.
+    let jq_div = eval_expr(
+        &cast_batch,
+        &Expr::binary(BinaryOp::Div, Expr::col(2), Expr::col(3)),
+        EvalDialect::Jq2vl,
+    )
+    .unwrap();
+    let jq_div_f64 = eval_expr(
+        &mk_batch(vec![jq_div], 2),
+        &Expr::cast(Expr::col(0), LogicalType::Float64),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert_eq!(
+        jq_div_f64.slice_row_typed_scalar(0),
+        ScalarValue::Float64(2.5)
+    );
+
+    // 4. Static PIVOT with ApproxCountDistinct & ApproxQuantile lowers to CASE + sketch aggs, not COUNT(*).
+    {
+        use stury::engine::BatchSliceSource;
+        use stury::engine::opt::{OptimizerConfig, optimize_plan};
+        use stury::ir::{PlanArena, PlanOp, ScanSourceId};
+
+        let mut plan = PlanArena::new();
+        let scan = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named("t".into()),
+                projection: None,
+                pushed_predicates: Vec::new(),
+            },
+            vec![LogicalType::Utf8, LogicalType::Utf8, LogicalType::Int64],
+            vec!["grp".into(), "cat".into(), "val".into()],
+        );
+        let pivot = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Pivot {
+                input: scan,
+                on_col: 1,
+                in_values: vec![ScalarValue::Utf8("a".into()), ScalarValue::Utf8("b".into())],
+                aggs: vec![
+                    (AggOp::ApproxCountDistinct(2), "acd".into()),
+                    (AggOp::ApproxQuantile { col: 2, q: 0.5 }, "aq".into()),
+                ],
+                group_by: vec![0],
+                dynamic: false,
+            },
+            vec![
+                LogicalType::Utf8,
+                LogicalType::Int64,
+                LogicalType::Float64,
+                LogicalType::Int64,
+                LogicalType::Float64,
+            ],
+            vec![
+                "grp".into(),
+                "a_acd".into(),
+                "a_aq".into(),
+                "b_acd".into(),
+                "b_aq".into(),
+            ],
+        );
+        plan.set_root(pivot);
+        let plan = optimize_plan(plan, &OptimizerConfig::default())
+            .unwrap()
+            .plan;
+        let root = plan.node(plan.root().unwrap()).unwrap();
+        let PlanOp::HashAggregate {
+            input: proj_id,
+            spec,
+        } = &root.op
+        else {
+            panic!(
+                "expected static pivot lowered to HashAggregate, got {:?}",
+                root.op
+            );
+        };
+        assert!(matches!(spec.aggs[0], AggOp::ApproxCountDistinct(_)));
+        assert!(matches!(spec.aggs[1], AggOp::ApproxQuantile { .. }));
+        assert!(matches!(spec.aggs[2], AggOp::ApproxCountDistinct(_)));
+        assert!(matches!(spec.aggs[3], AggOp::ApproxQuantile { .. }));
+        let PlanOp::Project { exprs, .. } = &plan.node(*proj_id).unwrap().op else {
+            panic!("expected Project beneath HashAggregate");
+        };
+
+        // Execute the lowered Project -> HashAggregate pipeline on 7 rows:
+        // 'a' has 4 rows with only 2 distinct values (10, 10, 10, 20) — COUNT(*) would wrongly return 4!
+        let schema = vec![LogicalType::Utf8, LogicalType::Utf8, LogicalType::Int64];
+        let mut batch = VectorBatch::new_with_schema(&schema, 7);
+        for (g, c, v) in [
+            ("g1", "a", 10),
+            ("g1", "a", 10),
+            ("g1", "a", 10),
+            ("g1", "a", 20),
+            ("g1", "b", 100),
+            ("g1", "b", 200),
+            ("g1", "b", 300),
+        ] {
+            if let ColumnData::StringView { views, .. } = &mut batch.columns[0].data {
+                views.push(StringView::try_new_inline(g.as_bytes()).unwrap());
+            }
+            if let ColumnData::StringView { views, .. } = &mut batch.columns[1].data {
+                views.push(StringView::try_new_inline(c.as_bytes()).unwrap());
+            }
+            if let ColumnData::FlatI64(vals) = &mut batch.columns[2].data {
+                vals.push(v);
+            }
+        }
+        batch.raw_len = 7;
+
+        let mut proj_cols = Vec::with_capacity(exprs.len());
+        for &eid in exprs {
+            proj_cols.push(
+                stury::engine::eval_expr_arena(&batch, plan.exprs(), eid, EvalDialect::Sql3vl)
+                    .unwrap(),
+            );
+        }
+        let proj_schema: Vec<LogicalType> =
+            proj_cols.iter().map(|c| c.logical_type.clone()).collect();
+        let proj_batch = mk_batch(proj_cols, 7);
+        let pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(spec.clone()));
+        let src = BatchSliceSource::new(proj_schema, core::slice::from_ref(&proj_batch));
+        let (out_batches, _) = pipe
+            .execute(&src, &InlineExecutor, &NeverCancel, &MonotonicClock::new())
+            .unwrap();
+        let rows: Vec<Vec<ScalarValue>> = out_batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| {
+                    let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                    b.columns
+                        .iter()
+                        .map(|c| c.slice_row_typed_scalar(p))
+                        .collect()
+                })
+            })
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], ScalarValue::Utf8("g1".into()));
+        assert_eq!(rows[0][1], ScalarValue::Int64(2));
+        assert_eq!(rows[0][3], ScalarValue::Int64(3));
+        assert!(
+            matches!(rows[0][2], ScalarValue::Int64(10 | 20)),
+            "expected Int64 quantile in 10..=20 for 'a', got {:?}",
+            rows[0][2]
+        );
+        assert!(
+            matches!(rows[0][4], ScalarValue::Int64(100..=300)),
+            "expected Int64 quantile in 100..=300 for 'b', got {:?}",
+            rows[0][4]
+        );
+    }
+}
+
+#[test]
+fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
+    use stury::engine::eval_expr;
+    use stury::ir::EvalDialect;
+    use stury::model::columnar::{
+        BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView,
+        ValidityBitmap, VariantColumn, VariantRef, VariantSubtreeEncoder, VectorBatch, variant_enc,
+    };
+
+    let mk_batch = |columns: Vec<ColumnVector<'static>>, raw_len: usize| VectorBatch {
+        columns,
+        sel: None,
+        raw_len,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    // 1. Struct column (row 0 valid with all fields, row 1 null struct, row 2 valid with null field).
+    let id_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30]));
+    let mut name_bm = ValidityBitmap::all_valid(3);
+    name_bm.set_null(2);
+    let name_col = ColumnVector::with_validity(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views: vec![
+                StringView::try_new_inline(b"alice").unwrap(),
+                StringView::try_new_inline(b"bob").unwrap(),
+                StringView::EMPTY,
+            ],
+            buffers: BufferBackingList::Empty,
+        },
+        Some(name_bm),
+    );
+    let mut struct_bm = ValidityBitmap::all_valid(3);
+    struct_bm.set_null(1);
+    let struct_ty = LogicalType::Struct(
+        vec![
+            ("id".into(), LogicalType::Int64),
+            ("name".into(), LogicalType::Utf8),
+        ]
+        .into(),
+    );
+    let struct_col = ColumnVector::with_validity(
+        struct_ty.clone(),
+        ColumnData::Struct {
+            fields: vec![("id".into(), id_col), ("name".into(), name_col)],
+            len: 3,
+        },
+        Some(struct_bm),
+    );
+
+    // 2. List<Struct> column: row 0 = [{k: 1}, {k: 2}], row 1 = [], row 2 = [{k: 3}].
+    let elem_struct = ColumnVector::new(
+        LogicalType::Struct(vec![("k".into(), LogicalType::Int64)].into()),
+        ColumnData::Struct {
+            fields: vec![(
+                "k".into(),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3])),
+            )],
+            len: 3,
+        },
+    );
+    let list_struct_col = ColumnVector::new(
+        LogicalType::List(Box::new(elem_struct.logical_type.clone())),
+        ColumnData::List {
+            offsets: vec![0, 2, 2, 3],
+            values: Box::new(elem_struct),
+        },
+    );
+
+    // 3. List<Variant(Object)> column where each element has its own metadata dictionary.
+    let mut elem_vc = VariantColumn::with_capacity(2);
+    let mut arena = Vec::new();
+    for (key, val) in [("alpha", 11i64), ("beta", 22i64)] {
+        let mut enc = VariantSubtreeEncoder::new();
+        assert!(enc.open_container(true));
+        enc.push_key(key.as_bytes());
+        enc.push_scalar_with(|o| variant_enc::encode_i64(o, val));
+        enc.close_container();
+        let (mut meta, mut raw) = (Vec::new(), Vec::new());
+        assert!(enc.finish_into(&mut meta, &mut raw));
+        elem_vc.metadata.push_row_meta(elem_vc.values.len(), &meta);
+        let sv = StringView::try_new_inline(&raw).unwrap_or_else(|| {
+            let off = arena.len() as u32;
+            arena.extend_from_slice(&raw);
+            StringView::new_outline(&raw, 0, off)
+        });
+        elem_vc.values.push(sv);
+    }
+    if !arena.is_empty() {
+        elem_vc.buffers = BufferBackingList::One(BufferBacking::from_vec(arena));
+    }
+    let elem_var_col =
+        ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(elem_vc)));
+    let list_var_col = ColumnVector::new(
+        LogicalType::List(Box::new(LogicalType::Variant)),
+        ColumnData::List {
+            offsets: vec![0, 2, 2, 2],
+            values: Box::new(elem_var_col),
+        },
+    );
+
+    fn variant_at<'a>(col: &'a ColumnVector<'a>, row: usize) -> Option<VariantRef<'a>> {
+        match &col.data {
+            ColumnData::Variant(vc) => vc.value_ref(row),
+            other => panic!("expected ColumnData::Variant, got {other:?}"),
+        }
+    }
+    fn as_i64(v: Option<VariantRef<'_>>) -> Option<i64> {
+        match v {
+            Some(VariantRef::Int8(x)) => Some(i64::from(x)),
+            Some(VariantRef::Int16(x)) => Some(i64::from(x)),
+            Some(VariantRef::Int32(x)) => Some(i64::from(x)),
+            Some(VariantRef::Int64(x)) => Some(x),
+            _ => None,
+        }
+    }
+    fn as_str<'a>(v: Option<VariantRef<'a>>) -> Option<&'a [u8]> {
+        match v {
+            Some(VariantRef::Str(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    let batch = mk_batch(vec![struct_col, list_struct_col, list_var_col], 3);
+
+    // CAST(Struct AS VARIANT) preserves fields and nulls (never turns Struct into VariantRef::Null).
+    let cast_struct = eval_expr(
+        &batch,
+        &Expr::cast(Expr::col(0), LogicalType::Variant),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    assert!(cast_struct.is_valid(0));
+    let Some(VariantRef::Object(obj0)) = variant_at(&cast_struct, 0) else {
+        panic!(
+            "expected VariantRef::Object at row 0, got {:?}",
+            variant_at(&cast_struct, 0)
+        );
+    };
+    assert_eq!(as_i64(obj0.get(b"id")), Some(10));
+    assert_eq!(as_str(obj0.get(b"name")), Some(b"alice".as_slice()));
+    assert!(!cast_struct.is_valid(1));
+    assert!(cast_struct.is_valid(2));
+    let Some(VariantRef::Object(obj2)) = variant_at(&cast_struct, 2) else {
+        panic!(
+            "expected VariantRef::Object at row 2, got {:?}",
+            variant_at(&cast_struct, 2)
+        );
+    };
+    assert_eq!(as_i64(obj2.get(b"id")), Some(30));
+    assert!(matches!(obj2.get(b"name"), Some(VariantRef::Null)));
+
+    // CAST(List<Struct> AS VARIANT) preserves array elements and nested object keys.
+    let cast_list_struct = eval_expr(
+        &batch,
+        &Expr::cast(Expr::col(1), LogicalType::Variant),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    let Some(VariantRef::Array(arr0)) = variant_at(&cast_list_struct, 0) else {
+        panic!("expected VariantRef::Array at row 0");
+    };
+    assert_eq!(arr0.len(), 2);
+    let Some(VariantRef::Object(e0)) = arr0.get(0) else {
+        panic!("expected VariantRef::Object for elem 0");
+    };
+    let Some(VariantRef::Object(e1)) = arr0.get(1) else {
+        panic!("expected VariantRef::Object for elem 1");
+    };
+    assert_eq!(as_i64(e0.get(b"k")), Some(1));
+    assert_eq!(as_i64(e1.get(b"k")), Some(2));
+
+    // CAST(List<Variant(Object)> AS VARIANT) re-interns per-element object metadata properly.
+    let cast_list_var = eval_expr(
+        &batch,
+        &Expr::cast(Expr::col(2), LogicalType::Variant),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    let Some(VariantRef::Array(varr0)) = variant_at(&cast_list_var, 0) else {
+        panic!("expected VariantRef::Array for List<Variant(Object)>");
+    };
+    assert_eq!(varr0.len(), 2);
+    let Some(VariantRef::Object(vo0)) = varr0.get(0) else {
+        panic!("expected VariantRef::Object for varr0[0]");
+    };
+    let Some(VariantRef::Object(vo1)) = varr0.get(1) else {
+        panic!("expected VariantRef::Object for varr0[1]");
+    };
+    assert_eq!(as_i64(vo0.get(b"alpha")), Some(11));
+    assert_eq!(as_i64(vo1.get(b"beta")), Some(22));
+
+    // CAST(Constant(Struct) AS VARIANT) also preserves object keys and values.
+    let const_struct = ScalarValue::Struct(vec![
+        ("x".into(), ScalarValue::Int64(99)),
+        ("y".into(), ScalarValue::Utf8("ok".into())),
+    ]);
+    let cast_const = eval_expr(
+        &batch,
+        &Expr::cast(Expr::lit(const_struct), LogicalType::Variant),
+        EvalDialect::Sql3vl,
+    )
+    .unwrap();
+    let Some(VariantRef::Object(cobj)) = variant_at(&cast_const, 0) else {
+        panic!("expected VariantRef::Object for constant struct cast");
+    };
+    assert_eq!(as_i64(cobj.get(b"x")), Some(99));
+    assert_eq!(as_str(cobj.get(b"y")), Some(b"ok".as_slice()));
+}
+
+#[test]
+fn unary_neg_constant_variant_null_yields_null() {
+    use stury::engine::eval_expr;
+    use stury::ir::EvalDialect;
+    use stury::model::columnar::{
+        ColumnData, ColumnVector, LogicalType, VARIANT_EMPTY_METADATA, VectorBatch,
+    };
+
+    let batch = VectorBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![1, 2, 3]),
+        )],
+        sel: None,
+        raw_len: 3,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let framed_null = ScalarValue::variant(&VARIANT_EMPTY_METADATA, &[0x00]);
+    let neg_expr = Expr::unary(UnaryOp::Neg, Expr::lit(framed_null.clone()));
+    let is_null_expr = Expr::unary(UnaryOp::IsNull, Expr::lit(framed_null.clone()));
+    let is_not_null_expr = Expr::unary(UnaryOp::IsNotNull, Expr::lit(framed_null.clone()));
+    let add_expr = Expr::binary(BinaryOp::Add, Expr::lit(framed_null), Expr::col(0));
+
+    for dialect in [EvalDialect::Sql3vl, EvalDialect::Jq2vl, EvalDialect::Sq] {
+        let neg = eval_expr(&batch, &neg_expr, dialect)
+            .unwrap_or_else(|e| panic!("-variant(NULL) must not fail under {dialect:?}: {e:?}"));
+        assert_eq!(neg.logical_type, LogicalType::Variant);
+        for r in 0..3 {
+            assert!(!neg.is_valid(r), "row {r} must be NULL under {dialect:?}");
+            assert_eq!(neg.slice_row_typed_scalar(r), ScalarValue::Null);
+        }
+
+        let isn = eval_expr(&batch, &is_null_expr, dialect).unwrap();
+        let isnn = eval_expr(&batch, &is_not_null_expr, dialect).unwrap();
+        for r in 0..3 {
+            assert_eq!(isn.slice_row_typed_scalar(r), ScalarValue::Bool(true));
+            assert_eq!(isnn.slice_row_typed_scalar(r), ScalarValue::Bool(false));
+        }
+    }
+
+    // Binary arithmetic with constant Variant NULL yields NULL in Sql3vl (not TypeMismatch).
+    let added = eval_expr(&batch, &add_expr, EvalDialect::Sql3vl).unwrap();
+    for r in 0..3 {
+        assert!(!added.is_valid(r));
+        assert_eq!(added.slice_row_typed_scalar(r), ScalarValue::Null);
+    }
+}

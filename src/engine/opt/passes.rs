@@ -128,14 +128,7 @@ fn lower_static_pivots(
                     };
                     let idx = proj_exprs.len();
                     let (src_e, src_ty, mapped_op) = match agg_op_col(*op) {
-                        Some(c)
-                            if !matches!(
-                                *op,
-                                AggOp::ApproxCountDistinct(_)
-                                    | AggOp::ApproxQuantile { .. }
-                                    | AggOp::ApproxQuantileRel { .. }
-                            ) =>
-                        {
+                        Some(c) => {
                             let ty = in_n
                                 .output_schema
                                 .get(c)
@@ -147,7 +140,7 @@ fn lower_static_pivots(
                                 replace_agg_col(*op, idx),
                             )
                         }
-                        _ => (
+                        None => (
                             plan.exprs_mut().lit_expr(ScalarValue::Int64(1)),
                             LogicalType::Int64,
                             AggOp::Count(idx),
@@ -240,11 +233,11 @@ fn eliminate_top_n_windows(
             }
             Ok(id)
         }
-        PlanOp::Sort { input, keys } => {
+        PlanOp::Sort { input, .. } | PlanOp::TopK { input, .. } | PlanOp::Limit { input, .. } => {
             let child_need = needed.map(|s| {
                 let mut cn = s.clone();
-                for k in &keys {
-                    cn.insert(k.col);
+                if let PlanOp::Sort { keys, .. } | PlanOp::TopK { keys, .. } = &node.op {
+                    cn.extend(keys.iter().map(|k| k.col));
                 }
                 cn
             });
@@ -252,43 +245,19 @@ fn eliminate_top_n_windows(
             if ni != input
                 && let Some(n) = plan.node_mut(id)
             {
-                n.op = PlanOp::Sort { input: ni, keys };
-            }
-            Ok(id)
-        }
-        PlanOp::TopK { input, keys, limit } => {
-            let child_need = needed.map(|s| {
-                let mut cn = s.clone();
-                for k in &keys {
-                    cn.insert(k.col);
-                }
-                cn
-            });
-            let ni = eliminate_top_n_windows(plan, input, child_need.as_ref(), stats)?;
-            if ni != input
-                && let Some(n) = plan.node_mut(id)
-            {
-                n.op = PlanOp::TopK {
-                    input: ni,
-                    keys,
-                    limit,
-                };
-            }
-            Ok(id)
-        }
-        PlanOp::Limit {
-            input,
-            limit,
-            offset,
-        } => {
-            let ni = eliminate_top_n_windows(plan, input, needed, stats)?;
-            if ni != input
-                && let Some(n) = plan.node_mut(id)
-            {
-                n.op = PlanOp::Limit {
-                    input: ni,
-                    limit,
-                    offset,
+                n.op = match node.op {
+                    PlanOp::Sort { keys, .. } => PlanOp::Sort { input: ni, keys },
+                    PlanOp::TopK { keys, limit, .. } => PlanOp::TopK {
+                        input: ni,
+                        keys,
+                        limit,
+                    },
+                    PlanOp::Limit { limit, offset, .. } => PlanOp::Limit {
+                        input: ni,
+                        limit,
+                        offset,
+                    },
+                    _ => unreachable!(),
                 };
             }
             Ok(id)

@@ -1,0 +1,1668 @@
+//! Comprehensive conformance, round-trip, zero-copy, parallel SQL `TableSource`, differential
+//! Odin `stury`, and adversarial DoS tests for M3 Binary Formats (`cbor`, `msgpack`), Zero-Dep
+//! Arrow IPC (`arrow`), and Non-Draining Format Sniffer (`detect`).
+
+#![cfg(all(
+    feature = "std",
+    feature = "fmt-cbor",
+    feature = "fmt-msgpack",
+    feature = "fmt-arrow"
+))]
+
+use std::error::Error;
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use stury::engine::{EngineError, MorselSource, PipelineGraph};
+use stury::formats::arrow::{
+    ArrowBatchWriter, ArrowCompression, ArrowDictEncoding, ArrowError, ArrowField, ArrowFileSource,
+    ArrowFormat, ArrowReadOptions, ArrowSchema, ArrowStreamReader, ArrowType, ArrowWriteOptions,
+    read_arrow_file, read_arrow_stream, write_arrow_file, write_arrow_stream,
+};
+use stury::formats::cbor::{
+    self, CborError, CborOptions, CborWriteOptions, CborWriter, encode_cbor_float_deterministic,
+    f16_to_f64_bits, f64_to_f16_rne,
+};
+use stury::formats::detect::{
+    CompressionKind, PeekReader, SniffConfidence, TextEncoding, sniff_bytes, sniff_bytes_with_eof,
+};
+use stury::formats::make_batch_writer;
+use stury::formats::msgpack::{
+    self, MsgPackError, MsgPackOptions, MsgPackWriteOptions, MsgPackWriter,
+};
+use stury::host::{
+    CancelToken, Executor, InlineExecutor, IoError, NeverCancel, NoopClock, OwnedReadAt, ReadAt,
+    ThreadPoolExecutor,
+};
+use stury::lang::sql::TableSchema;
+use stury::model::columnar::{
+    BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType, OwnedBatch,
+    ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap, VectorBatch,
+    eval_column_predicate,
+};
+use stury::model::facts::{FactKind, TreeFacts};
+use stury::model::format::FormatId;
+use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
+use stury::model::{NodeKind, NodeRole, TreeTape};
+use stury::ops::query::{QueryEngine, TableSource};
+
+const ODIN_STURY: &str = "/Users/filip/Projects/stury/build/stury";
+
+fn run_odin_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+    if !Path::new(ODIN_STURY).exists() {
+        return None;
+    }
+    let mut child = Command::new(ODIN_STURY)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn odin stury");
+    child.stdin.as_mut().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "odin stury {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(out.stdout)
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(clean.len() % 2, 0);
+    (0..clean.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn node_str<'a>(tape: &'a TreeTape<'a>, idx: usize) -> &'a str {
+    std::str::from_utf8(tape.raw_bytes(tape.nodes()[idx]).unwrap()).unwrap()
+}
+
+fn node_bytes<'a>(tape: &'a TreeTape<'a>, idx: usize) -> &'a [u8] {
+    tape.raw_bytes(tape.nodes()[idx]).unwrap()
+}
+
+fn cbor_tags(facts: &TreeFacts, idx: u32) -> Vec<u64> {
+    facts
+        .facts_for(idx)
+        .iter()
+        .filter_map(|e| match e.kind {
+            FactKind::CborTag(t) => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn make_sv_col(vals: &[Option<&str>]) -> ColumnVector<'static> {
+    let mut views = Vec::with_capacity(vals.len());
+    let mut outline = Vec::new();
+    let mut bm = ValidityBitmap::with_capacity(vals.len());
+    let mut has_null = false;
+    for v in vals {
+        match v {
+            None => {
+                has_null = true;
+                bm.push(false);
+                views.push(StringView::new_inline(&[]));
+            }
+            Some(s) => {
+                bm.push(true);
+                let b = s.as_bytes();
+                if b.len() <= 12 {
+                    views.push(StringView::new_inline(b));
+                } else {
+                    let off = outline.len() as u32;
+                    outline.extend_from_slice(b);
+                    views.push(StringView::new_outline(b, 0, off));
+                }
+            }
+        }
+    }
+    let mut buffers = BufferBackingList::new();
+    if !outline.is_empty() {
+        let _ = buffers.push(BufferBacking::from_vec(outline));
+    }
+    ColumnVector::with_validity(
+        LogicalType::Utf8,
+        ColumnData::StringView { views, buffers },
+        has_null.then_some(bm),
+    )
+}
+
+fn make_bin_col(vals: &[Option<&[u8]>]) -> ColumnVector<'static> {
+    let mut views = Vec::with_capacity(vals.len());
+    let mut outline = Vec::new();
+    let mut bm = ValidityBitmap::with_capacity(vals.len());
+    let mut has_null = false;
+    for v in vals {
+        match v {
+            None => {
+                has_null = true;
+                bm.push(false);
+                views.push(StringView::new_inline(&[]));
+            }
+            Some(b) => {
+                bm.push(true);
+                if b.len() <= 12 {
+                    views.push(StringView::new_inline(b));
+                } else {
+                    let off = outline.len() as u32;
+                    outline.extend_from_slice(b);
+                    views.push(StringView::new_outline(b, 0, off));
+                }
+            }
+        }
+    }
+    let mut buffers = BufferBackingList::new();
+    if !outline.is_empty() {
+        let _ = buffers.push(BufferBacking::from_vec(outline));
+    }
+    ColumnVector::with_validity(
+        LogicalType::Binary,
+        ColumnData::StringView { views, buffers },
+        has_null.then_some(bm),
+    )
+}
+
+fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
+    let mut out = Vec::new();
+    for b in batches {
+        for r in 0..b.len() {
+            out.push(b.columns.iter().map(|c| c.slice_row_scalar(r)).collect());
+        }
+    }
+    out
+}
+
+// =================================================================================================
+// 1. CBOR (RFC 8949) CONFORMANCE, EDGE VECTORS, F16, TAGS, DETERMINISTIC WRITER, DOS, ODIN DIFF
+// =================================================================================================
+
+#[test]
+fn cbor_rfc8949_appendix_a_vectors_and_f16() {
+    let int_cases: &[(&str, i64)] = &[
+        ("00", 0),
+        ("01", 1),
+        ("0a", 10),
+        ("17", 23),
+        ("18 18", 24),
+        ("18 19", 25),
+        ("18 64", 100),
+        ("19 03 e8", 1000),
+        ("1a 00 0f 42 40", 1_000_000),
+        ("1b 00 00 00 e8 d4 a5 10 00", 1_000_000_000_000),
+        ("20", -1),
+        ("29", -10),
+        ("38 63", -100),
+        ("39 03 e7", -1000),
+        ("3b 7f ff ff ff ff ff ff ff", i64::MIN),
+    ];
+    for &(h, expected) in int_cases {
+        let raw = hex(h);
+        let doc = cbor::parse(&raw).unwrap_or_else(|e| panic!("failed {h}: {e}"));
+        let n = doc.tape.nodes()[0];
+        assert_eq!(n.kind(), Some(NodeKind::Int), "case {h}");
+        assert_eq!(n.lo() as i64, expected, "case {h}");
+        let re = cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
+        assert_eq!(re, raw, "deterministic round-trip mismatch on {h}");
+    }
+
+    // u64::MAX and -2^64 (below i64::MIN).
+    let umax_raw = hex("1b ff ff ff ff ff ff ff ff");
+    let umax = cbor::parse(&umax_raw).unwrap();
+    assert_eq!(umax.tape.nodes()[0].kind(), Some(NodeKind::Uint));
+    assert_eq!(umax.tape.nodes()[0].lo(), u64::MAX);
+    assert_eq!(
+        cbor::to_bytes(&umax.tape, Some(&umax.facts), true).unwrap(),
+        umax_raw
+    );
+
+    let nmin_raw = hex("3b ff ff ff ff ff ff ff ff");
+    let nmin = cbor::parse(&nmin_raw).unwrap();
+    assert_eq!(nmin.tape.nodes()[0].kind(), Some(NodeKind::Number));
+    assert_eq!(node_str(&nmin.tape, 0), "-18446744073709551616");
+
+    // IEEE-754 f16 edge cases (RFC 8949 Appendix A).
+    let f16_cases: &[(u16, f64)] = &[
+        (0x0000, 0.0),
+        (0x8000, -0.0),
+        (0x0001, 5.960_464_477_539_063e-8), // min positive subnormal 2^-24
+        (0x03FF, 6.097_555_160_522_461e-5), // max subnormal
+        (0x0400, 6.103_515_625e-5),         // min normal 2^-14
+        (0x3C00, 1.0),
+        (0x3E00, 1.5),
+        (0x7BFF, 65504.0),
+        (0xC400, -4.0),
+        (0x7C00, f64::INFINITY),
+        (0xFC00, f64::NEG_INFINITY),
+    ];
+    for &(bits, val) in f16_cases {
+        let decoded = f64::from_bits(f16_to_f64_bits(bits));
+        assert_eq!(decoded.to_bits(), val.to_bits(), "f16 decode {bits:#06x}");
+        assert_eq!(f64_to_f16_rne(val.to_bits()), bits, "f16 encode {val}");
+        let wire = [0xF9, (bits >> 8) as u8, bits as u8];
+        let doc = cbor::parse(&wire).unwrap();
+        assert_eq!(doc.tape.nodes()[0].lo(), val.to_bits());
+        assert_eq!(
+            cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap(),
+            wire
+        );
+    }
+    // f16 NaN canonicalizes to 0x7E00 in deterministic encoding; 1.1 uses f64 (9 bytes).
+    let nan_raw = hex("f9 7e 01");
+    let nan_doc = cbor::parse(&nan_raw).unwrap();
+    assert!(f64::from_bits(nan_doc.tape.nodes()[0].lo()).is_nan());
+    assert_eq!(
+        cbor::to_bytes(&nan_doc.tape, Some(&nan_doc.facts), true).unwrap(),
+        hex("f9 7e 00")
+    );
+    let mut enc = Vec::new();
+    encode_cbor_float_deterministic(1.1, &mut enc);
+    assert_eq!(enc[0], 0xFB);
+    assert_eq!(enc.len(), 9);
+    // RNE tie-to-even: 1.0 + 2^-11 (exact halfway between 0x3C00 and 0x3C01) rounds to even 0x3C00.
+    assert_eq!(f64_to_f16_rne((1.0 + 2.0f64.powi(-11)).to_bits()), 0x3C00);
+    // 1.0 + 3*2^-11 (exact halfway between 0x3C01 and 0x3C02) rounds to even 0x3C02.
+    assert_eq!(
+        f64_to_f16_rne((1.0 + 3.0 * 2.0f64.powi(-11)).to_bits()),
+        0x3C02
+    );
+}
+
+#[test]
+fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
+    // Tag 0: RFC 3339 date-time (incl. leap second :60).
+    let t0 = hex("c0 74 32 30 31 33 2d 30 33 2d 32 31 54 32 30 3a 30 34 3a 30 30 5a");
+    let d0 = cbor::parse(&t0).unwrap();
+    assert_eq!(d0.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
+    assert_eq!(cbor_tags(&d0.facts, 0), vec![0]);
+
+    let leap = hex("c0 74 32 30 31 36 2d 31 32 2d 33 31 54 32 33 3a 35 39 3a 36 30 5a");
+    let dl = cbor::parse(&leap).unwrap();
+    assert_eq!(dl.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
+
+    // Tag 1: epoch integer + fractional float.
+    let t1_int = hex("c1 1a 51 4b 67 b0");
+    let d1 = cbor::parse(&t1_int).unwrap();
+    assert_eq!(d1.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
+    assert_eq!(
+        d1.tape.nodes()[0].lo() as i64,
+        1_363_896_240i64 * 1_000_000_000
+    );
+
+    let t1_flt = hex("c1 fb 41 d4 52 d9 ec 20 00 00");
+    let d1f = cbor::parse(&t1_flt).unwrap();
+    assert_eq!(d1f.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
+
+    // Tag 2/3: bignums (including empty h'' -> -1 and > u64::MAX).
+    let t2 = hex("c2 49 01 00 00 00 00 00 00 00 00");
+    let d2 = cbor::parse(&t2).unwrap();
+    assert_eq!(node_str(&d2.tape, 0), "18446744073709551616");
+    assert!(
+        d2.facts
+            .facts_for(0)
+            .iter()
+            .any(|e| matches!(e.kind, FactKind::RawBigInt(_)))
+    );
+    assert_eq!(cbor::to_bytes(&d2.tape, Some(&d2.facts), true).unwrap(), t2);
+
+    let t3_empty = hex("c3 40");
+    let d3e = cbor::parse(&t3_empty).unwrap();
+    assert_eq!(node_str(&d3e.tape, 0), "-1");
+
+    // Tag 4: decimal fraction [exp=-2, mant=27315] -> 273.15.
+    let t4 = hex("c4 82 21 19 6a b3");
+    let d4 = cbor::parse(&t4).unwrap();
+    assert_eq!(d4.tape.nodes()[0].kind(), Some(NodeKind::Decimal64));
+    assert!(
+        d4.facts
+            .facts_for(0)
+            .iter()
+            .any(|e| matches!(e.kind, FactKind::RawDecimal(_)))
+    );
+    assert_eq!(cbor::to_bytes(&d4.tape, Some(&d4.facts), true).unwrap(), t4);
+
+    // Tag 24: embedded CBOR (valid passes, invalid inner CBOR fails).
+    let t24_ok = hex("d8 18 43 82 01 02");
+    let d24 = cbor::parse(&t24_ok).unwrap();
+    assert_eq!(d24.tape.nodes()[0].kind(), Some(NodeKind::Bytes));
+    assert_eq!(node_bytes(&d24.tape, 0), &[0x82, 0x01, 0x02]);
+    assert_eq!(cbor_tags(&d24.facts, 0), vec![24]);
+
+    let t24_bad = hex("d8 18 42 82 01");
+    assert!(matches!(
+        cbor::parse(&t24_bad),
+        Err(CborError::InvalidTagContent(_, _))
+    ));
+
+    // Nested tag chain: Tag 55799 wrapping Tag 0.
+    let mut t55799 = hex("d9 d9 f7");
+    t55799.extend_from_slice(&t0);
+    let d55 = cbor::parse(&t55799).unwrap();
+    assert_eq!(cbor_tags(&d55.facts, 0), vec![55799, 0]);
+
+    // Indefinite byte string, UTF-8 string, array, map.
+    let indef_bytes = hex("5f 42 01 02 43 03 04 05 ff");
+    let dib = cbor::parse(&indef_bytes).unwrap();
+    assert_eq!(node_bytes(&dib.tape, 0), &[1, 2, 3, 4, 5]);
+
+    let indef_str = hex("7f 65 73 74 72 65 61 64 6d 69 6e 67 ff");
+    let dis = cbor::parse(&indef_str).unwrap();
+    assert_eq!(node_str(&dis.tape, 0), "streaming");
+
+    // UTF-8 split across indefinite text chunks MUST be rejected per RFC 8949 §3.2.3.
+    let bad_utf8_chunk = hex("7f 61 c3 61 bc ff");
+    assert!(matches!(
+        cbor::parse(&bad_utf8_chunk),
+        Err(CborError::InvalidUtf8(_))
+    ));
+
+    // Non-string map keys: integer key & array key (containers use NodeRole::Value per TapeSink).
+    let non_str_map = hex("a2 01 61 61 82 02 03 61 62");
+    let dmap = cbor::parse(&non_str_map).unwrap();
+    assert_eq!(dmap.tape.nodes()[0].kind(), Some(NodeKind::Object));
+    assert_eq!(dmap.tape.nodes()[1].role(), Some(NodeRole::Key));
+    assert_eq!(dmap.tape.nodes()[3].kind(), Some(NodeKind::Array));
+    assert_eq!(dmap.tape.nodes()[3].role(), Some(NodeRole::Value));
+    assert_eq!(
+        cbor::to_bytes(&dmap.tape, Some(&dmap.facts), true).unwrap(),
+        non_str_map
+    );
+
+    // Multi-document stream (RFC 8742).
+    let seq = hex("01 62 68 69 81 02");
+    let docs = cbor::parse_stream(&seq).unwrap();
+    assert_eq!(docs.len(), 3);
+    assert_eq!(docs[0].tape.nodes()[0].lo() as i64, 1);
+    assert_eq!(node_str(&docs[1].tape, 0), "hi");
+    assert_eq!(docs[2].tape.nodes()[1].lo() as i64, 2);
+
+    // Deterministic §4.2.1 sorting + duplicate-key rejection via FormatWriter::write_tree.
+    let unsorted = hex("a3 62 7a 7a 01 61 61 02 62 61 61 03"); // {"zz":1,"a":2,"aa":3}
+    let du = cbor::parse(&unsorted).unwrap();
+    let mut out = Vec::new();
+    let mut w = CborWriter::new(CborWriteOptions {
+        deterministic: true,
+        ..CborWriteOptions::default()
+    });
+    w.write_tree(&du.tape, Some(&du.facts), &mut out).unwrap();
+    w.finish(&mut out).unwrap();
+    // Bytewise lexicographical order of encoded keys: 0x61 "a" < 0x62 "aa" < 0x62 "zz".
+    assert_eq!(out, hex("a3 61 61 02 62 61 61 03 62 7a 7a 01"));
+
+    // Duplicate key rejected in deterministic mode.
+    let dup = hex("a2 61 6b 01 61 6b 02"); // {"k":1,"k":2}
+    let ddup = cbor::parse(&dup).unwrap();
+    let mut dup_out = Vec::new();
+    let mut wd = CborWriter::new(CborWriteOptions {
+        deterministic: true,
+        ..CborWriteOptions::default()
+    });
+    assert!(
+        wd.write_tree(&ddup.tape, Some(&ddup.facts), &mut dup_out)
+            .is_err()
+    );
+
+    // Non-deterministic writer preserves original key order and tag facts.
+    let mut nd_out = Vec::new();
+    let mut wnd = CborWriter::new(CborWriteOptions::default());
+    wnd.write_tree(&du.tape, Some(&du.facts), &mut nd_out)
+        .unwrap();
+    wnd.finish(&mut nd_out).unwrap();
+    assert_eq!(nd_out, unsorted);
+}
+
+#[test]
+fn cbor_adversarial_dos_and_malformed() {
+    assert!(matches!(cbor::parse(&[]), Err(CborError::Empty)));
+    for bad in [&[0x1Cu8][..], &[0x1D], &[0x1E], &[0xF8, 0x1F], &[0xFF]] {
+        assert!(cbor::parse(bad).is_err(), "expected error for {bad:02x?}");
+    }
+    // Length bombs MUST fail immediately with zero OOM.
+    assert!(cbor::parse(&hex("5b ff ff ff ff ff ff ff ff")).is_err());
+    assert!(cbor::parse(&hex("9b ff ff ff ff ff ff ff ff")).is_err());
+    assert!(cbor::parse(&hex("bb ff ff ff ff ff ff ff ff")).is_err());
+    // Depth limit.
+    let deep = vec![0x81u8; 300];
+    assert!(matches!(
+        cbor::parse(&deep),
+        Err(CborError::DepthExceeded(_))
+    ));
+    // Tag chain limit.
+    let mut tags = vec![0xC6u8; 32];
+    tags.push(0x00);
+    assert!(matches!(
+        cbor::parse(&tags),
+        Err(CborError::TagChainExceeded(_))
+    ));
+    // Excessive empty chunks limit in indefinite string.
+    let mut chunks = vec![0x5Fu8];
+    chunks.extend(std::iter::repeat_n(0x40u8, 32));
+    chunks.push(0xFF);
+    let opts = CborOptions {
+        max_empty_chunks: 8,
+        ..CborOptions::default()
+    };
+    assert!(matches!(
+        cbor::parse_with_options(&chunks, opts),
+        Err(CborError::ExcessiveEmptyChunks(_))
+    ));
+    // Deeply nested Tag 24 inside Tag 24 MUST hit DepthExceeded (not stack overflow!).
+    let mut nested = vec![0x00u8];
+    for _ in 0..80 {
+        let mut wrap = vec![0xD8, 0x18];
+        if nested.len() < 24 {
+            wrap.push(0x40 | nested.len() as u8);
+        } else if nested.len() < 256 {
+            wrap.push(0x58);
+            wrap.push(nested.len() as u8);
+        } else {
+            wrap.push(0x59);
+            wrap.extend_from_slice(&(nested.len() as u16).to_be_bytes());
+        }
+        wrap.extend_from_slice(&nested);
+        nested = wrap;
+    }
+    assert!(cbor::parse(&nested).is_err());
+    // Tag 1 rejects NaN/Inf.
+    assert!(matches!(
+        cbor::parse(&hex("c1 f9 7e 00")),
+        Err(CborError::InvalidTagContent(_, _))
+    ));
+    assert!(matches!(
+        cbor::parse(&hex("c1 f9 7c 00")),
+        Err(CborError::InvalidTagContent(_, _))
+    ));
+}
+
+#[test]
+fn cbor_differential_against_odin_stury() {
+    let json = br#"{"int":42,"neg":-999,"flt":3.5,"ok":true,"nil":null,"arr":[1,"hello",[false]]}"#;
+    let Some(odin_cbor) = run_odin_stury(&["--to", "cbor"], json) else {
+        return;
+    };
+    let doc = cbor::parse(&odin_cbor).expect("Rust CBOR failed to parse Odin CBOR output");
+    let rust_cbor = cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
+    let odin_back = run_odin_stury(&["--from", "cbor", "-S", "-c", "."], &rust_cbor).unwrap();
+    let odin_orig = run_odin_stury(&["--from", "cbor", "-S", "-c", "."], &odin_cbor).unwrap();
+    assert_eq!(
+        String::from_utf8(odin_back).unwrap(),
+        String::from_utf8(odin_orig).unwrap()
+    );
+}
+
+// =================================================================================================
+// 2. MESSAGEPACK CONFORMANCE, EXT -1 TIMESTAMPS, BIN/STR, MULTIDOC, DOS, ODIN DIFF
+// =================================================================================================
+
+#[test]
+fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
+    // 32-bit, 64-bit, and 96-bit ext -1 timestamps.
+    let ts32 = hex("d6 ff 51 4b 67 b0");
+    let d32 = msgpack::parse(&ts32).unwrap();
+    assert_eq!(d32.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
+    assert_eq!(
+        d32.tape.nodes()[0].lo() as i64,
+        1_363_896_240i64 * 1_000_000_000
+    );
+    assert_eq!(
+        msgpack::to_bytes(&d32.tape, Some(&d32.facts)).unwrap(),
+        ts32
+    );
+
+    // 64-bit timestamp: sec = 1_700_000_000, nsec = 123_456_789.
+    let packed64: u64 = (123_456_789u64 << 34) | 1_700_000_000u64;
+    let mut ts64 = vec![0xD7, 0xFF];
+    ts64.extend_from_slice(&packed64.to_be_bytes());
+    let d64 = msgpack::parse(&ts64).unwrap();
+    assert_eq!(d64.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
+    assert_eq!(
+        d64.tape.nodes()[0].lo() as i64,
+        1_700_000_000i64 * 1_000_000_000 + 123_456_789
+    );
+    assert_eq!(
+        msgpack::to_bytes(&d64.tape, Some(&d64.facts)).unwrap(),
+        ts64
+    );
+
+    // 96-bit timestamp: negative epoch sec = -10, nsec = 500_000_000.
+    let mut ts96 = vec![0xC7, 12, 0xFF];
+    ts96.extend_from_slice(&500_000_000u32.to_be_bytes());
+    ts96.extend_from_slice(&(-10i64).to_be_bytes());
+    let d96 = msgpack::parse(&ts96).unwrap();
+    assert_eq!(d96.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
+    assert_eq!(
+        d96.tape.nodes()[0].lo() as i64,
+        -10i64 * 1_000_000_000 + 500_000_000
+    );
+    assert_eq!(
+        msgpack::to_bytes(&d96.tape, Some(&d96.facts)).unwrap(),
+        ts96
+    );
+
+    // Arbitrary application ext (type 7, payload 3 bytes) preserved via TreeFacts.
+    let app_ext = hex("c7 03 07 aa bb cc");
+    let dext = msgpack::parse(&app_ext).unwrap();
+    assert_eq!(dext.tape.nodes()[0].kind(), Some(NodeKind::Bytes));
+    assert!(
+        dext.facts
+            .facts_for(0)
+            .iter()
+            .any(|e| matches!(e.kind, FactKind::MsgPackExt { ext_type: 7, .. }))
+    );
+    assert_eq!(
+        msgpack::to_bytes(&dext.tape, Some(&dext.facts)).unwrap(),
+        app_ext
+    );
+
+    // bin vs str distinction + FormatWriter::write_tree round-trip.
+    // {"str":"hello", "bin":bin([0x00,0xFF,0x80]), "u64":u64::MAX, "neg":i64::MIN}
+    let raw_map = hex("84 a3 73 74 72 a5 68 65 6c 6c 6f \
+         a3 62 69 6e c4 03 00 ff 80 \
+         a3 75 36 34 cf ff ff ff ff ff ff ff ff \
+         a3 6e 65 67 d3 80 00 00 00 00 00 00 00");
+    let doc0 = msgpack::parse(&raw_map).unwrap();
+    let mut out = Vec::new();
+    let mut w = MsgPackWriter::new(MsgPackWriteOptions::default());
+    w.write_tree(&doc0.tape, Some(&doc0.facts), &mut out)
+        .unwrap();
+    w.finish(&mut out).unwrap();
+    assert_eq!(out, raw_map);
+
+    let doc = msgpack::parse(&out).unwrap();
+    assert_eq!(doc.tape.nodes()[2].kind(), Some(NodeKind::String));
+    assert_eq!(node_str(&doc.tape, 2), "hello");
+    assert_eq!(doc.tape.nodes()[4].kind(), Some(NodeKind::Bytes));
+    assert_eq!(node_bytes(&doc.tape, 4), &[0x00, 0xFF, 0x80]);
+    assert_eq!(doc.tape.nodes()[6].kind(), Some(NodeKind::Uint));
+    assert_eq!(doc.tape.nodes()[6].lo(), u64::MAX);
+    assert_eq!(doc.tape.nodes()[8].kind(), Some(NodeKind::Int));
+    assert_eq!(doc.tape.nodes()[8].lo() as i64, i64::MIN);
+
+    // Non-string array key parses and round-trips cleanly (containers use NodeRole::Value per TapeSink).
+    let arr_key_map = hex("81 92 01 02 a1 76");
+    let dak = msgpack::parse(&arr_key_map).unwrap();
+    assert_eq!(dak.tape.nodes()[1].kind(), Some(NodeKind::Array));
+    assert_eq!(dak.tape.nodes()[1].role(), Some(NodeRole::Value));
+    assert_eq!(
+        msgpack::to_bytes(&dak.tape, Some(&dak.facts)).unwrap(),
+        arr_key_map
+    );
+
+    // Multi-document stream.
+    let stream = hex("01 a2 6f 6b c3");
+    let docs = msgpack::parse_stream(&stream).unwrap();
+    assert_eq!(docs.len(), 3);
+    assert_eq!(docs[0].tape.nodes()[0].lo() as i64, 1);
+    assert_eq!(node_str(&docs[1].tape, 0), "ok");
+    assert_eq!(docs[2].tape.nodes()[0].kind(), Some(NodeKind::True));
+}
+
+#[test]
+fn msgpack_adversarial_and_odin_diff() {
+    assert!(matches!(msgpack::parse(&[]), Err(MsgPackError::Empty)));
+    assert!(matches!(
+        msgpack::parse(&[0xC1]),
+        Err(MsgPackError::ReservedByte(0))
+    ));
+    // Invalid timestamp ext -1 lengths and nsec >= 1e9.
+    assert!(matches!(
+        msgpack::parse(&hex("d4 ff 00")),
+        Err(MsgPackError::InvalidTimestamp(0))
+    ));
+    let mut bad_ns = vec![0xD7, 0xFF];
+    bad_ns.extend_from_slice(&(1_000_000_000u64 << 34).to_be_bytes());
+    assert!(matches!(
+        msgpack::parse(&bad_ns),
+        Err(MsgPackError::InvalidTimestamp(0))
+    ));
+    // DoS length/count bombs & depth limit.
+    assert!(msgpack::parse(&hex("dd ff ff ff ff")).is_err());
+    assert!(msgpack::parse(&hex("df ff ff ff ff")).is_err());
+    assert!(msgpack::parse(&hex("db ff ff ff ff")).is_err());
+    assert!(msgpack::parse(&hex("c6 ff ff ff ff")).is_err());
+    let deep = vec![0x91u8; 300];
+    assert!(matches!(
+        msgpack::parse_with_options(&deep, MsgPackOptions::default()),
+        Err(MsgPackError::DepthExceeded(_))
+    ));
+    // Invalid UTF-8 in str.
+    assert!(matches!(
+        msgpack::parse(&hex("a2 ff fe")),
+        Err(MsgPackError::InvalidUtf8(_))
+    ));
+
+    // Differential check against Odin stury.
+    let json = br#"{"k":"val","nums":[-1,0,127,128,65535,-32768],"f":1.25,"b":false}"#;
+    let Some(odin_mp) = run_odin_stury(&["--to", "msgpack"], json) else {
+        return;
+    };
+    let doc = msgpack::parse(&odin_mp).expect("Rust MsgPack failed to parse Odin output");
+    let rust_mp = msgpack::to_bytes(&doc.tape, Some(&doc.facts)).unwrap();
+    let odin_back = run_odin_stury(&["--from", "msgpack", "-c", "."], &rust_mp).unwrap();
+    let odin_orig = run_odin_stury(&["--from", "msgpack", "-c", "."], &odin_mp).unwrap();
+    assert_eq!(
+        String::from_utf8(odin_back).unwrap(),
+        String::from_utf8(odin_orig).unwrap()
+    );
+}
+
+// =================================================================================================
+// 3. ZERO-DEP ARROW IPC (FILE & STREAM, ALL TYPES, COMPRESSION, DICT DELTA, ZERO-COPY, SQL, ODIN)
+// =================================================================================================
+
+fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
+    let schema = ArrowSchema {
+        big_endian: false,
+        fields: vec![
+            ArrowField {
+                name: "c_null".into(),
+                data_type: ArrowType::Null,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_bool".into(),
+                data_type: ArrowType::Bool,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_i8".into(),
+                data_type: ArrowType::Int8,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_i16".into(),
+                data_type: ArrowType::Int16,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_i32".into(),
+                data_type: ArrowType::Int32,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_i64".into(),
+                data_type: ArrowType::Int64,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_u8".into(),
+                data_type: ArrowType::UInt8,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_u16".into(),
+                data_type: ArrowType::UInt16,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_u32".into(),
+                data_type: ArrowType::UInt32,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_u64".into(),
+                data_type: ArrowType::UInt64,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_f32".into(),
+                data_type: ArrowType::Float32,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_f64".into(),
+                data_type: ArrowType::Float64,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_utf8".into(),
+                data_type: ArrowType::Utf8,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_lutf8".into(),
+                data_type: ArrowType::LargeUtf8,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_uview".into(),
+                data_type: ArrowType::Utf8View,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_bin".into(),
+                data_type: ArrowType::Binary,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_lbin".into(),
+                data_type: ArrowType::LargeBinary,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_date".into(),
+                data_type: ArrowType::Date32,
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_ts".into(),
+                data_type: ArrowType::Timestamp {
+                    unit: TimeUnit::Microsecond,
+                    timezone: Some("UTC".into()),
+                },
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_dec".into(),
+                data_type: ArrowType::Decimal128 {
+                    precision: 18,
+                    scale: 2,
+                },
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_list".into(),
+                data_type: ArrowType::List(Box::new(ArrowField {
+                    name: "item".into(),
+                    data_type: ArrowType::Int32,
+                    nullable: true,
+                    dictionary: None,
+                })),
+                nullable: true,
+                dictionary: None,
+            },
+            ArrowField {
+                name: "c_struct".into(),
+                data_type: ArrowType::Struct(vec![
+                    ArrowField {
+                        name: "a".into(),
+                        data_type: ArrowType::Int64,
+                        nullable: true,
+                        dictionary: None,
+                    },
+                    ArrowField {
+                        name: "b".into(),
+                        data_type: ArrowType::Utf8,
+                        nullable: true,
+                        dictionary: None,
+                    },
+                ]),
+                nullable: true,
+                dictionary: None,
+            },
+        ],
+    };
+
+    let mut null_mid = ValidityBitmap::with_capacity(3);
+    null_mid.push(true);
+    null_mid.push(false);
+    null_mid.push(true);
+
+    let list_col = ColumnVector::with_validity(
+        LogicalType::List(Box::new(LogicalType::Int32)),
+        ColumnData::List {
+            offsets: vec![0, 2, 2, 3],
+            values: Box::new(ColumnVector::new(
+                LogicalType::Int32,
+                ColumnData::FlatI32(vec![10, 20, 30]),
+            )),
+        },
+        Some(null_mid.clone()),
+    );
+    let struct_col = ColumnVector::with_validity(
+        LogicalType::Struct(Arc::from([
+            (Box::from("a"), LogicalType::Int64),
+            (Box::from("b"), LogicalType::Utf8),
+        ])),
+        ColumnData::Struct {
+            fields: vec![
+                (
+                    Box::from("a"),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 0, 300])),
+                ),
+                (
+                    Box::from("b"),
+                    make_sv_col(&[Some("x"), None, Some("long-struct-string-val")]),
+                ),
+            ],
+            len: 3,
+        },
+        Some(null_mid.clone()),
+    );
+
+    let batch = VectorBatch {
+        columns: vec![
+            ColumnVector::new(
+                LogicalType::Null,
+                ColumnData::Constant {
+                    value: ScalarValue::Null,
+                    len: 3,
+                },
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Bool,
+                ColumnData::FlatBool(vec![1, 0, 0]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Int32,
+                ColumnData::FlatI32(vec![-128, 0, 127]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Int32,
+                ColumnData::FlatI32(vec![-32768, 0, 32767]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Int32,
+                ColumnData::FlatI32(vec![-1_000_000, 0, 1_000_000]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vec![i64::MIN, 0, i64::MAX]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::UInt64,
+                ColumnData::FlatU64(vec![0, 0, 255]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::UInt64,
+                ColumnData::FlatU64(vec![1, 0, 65535]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::UInt64,
+                ColumnData::FlatU64(vec![2, 0, u64::from(u32::MAX)]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::UInt64,
+                ColumnData::FlatU64(vec![3, 0, u64::MAX]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(vec![1.5, 0.0, -2.25]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(vec![core::f64::consts::PI, 0.0, -0.125]),
+                Some(null_mid.clone()),
+            ),
+            make_sv_col(&[
+                Some("short"),
+                None,
+                Some("a string longer than twelve bytes"),
+            ]),
+            make_sv_col(&[
+                Some("large-1"),
+                None,
+                Some("another string exceeding twelve bytes"),
+            ]),
+            make_sv_col(&[
+                Some("view-inline"),
+                None,
+                Some("outline utf8 view buffer slice!"),
+            ]),
+            make_bin_col(&[
+                Some(b"\x00\x01\x02"),
+                None,
+                Some(b"0123456789abcdef_binary"),
+            ]),
+            make_bin_col(&[Some(b"\xFE\xFF"), None, Some(b"large_binary_payload_12345")]),
+            ColumnVector::with_validity(
+                LogicalType::Date32,
+                ColumnData::FlatI32(vec![19_723, 0, -10]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Timestamp64 {
+                    unit: TimeUnit::Microsecond,
+                    tz_id: 1,
+                },
+                ColumnData::FlatI64(vec![1_700_000_000_123_456, 0, -500]),
+                Some(null_mid.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Decimal {
+                    precision: 18,
+                    scale: 2,
+                },
+                ColumnData::FlatI128(vec![123_456_789_012, 0, -99_999]),
+                Some(null_mid.clone()),
+            ),
+            list_col,
+            struct_col,
+        ],
+        sel: None,
+        raw_len: 3,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    (schema, batch)
+}
+
+#[test]
+fn arrow_all_types_file_and_stream_roundtrip() {
+    let (schema, batch) = build_all_types_batch();
+    for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
+        let mut bytes = Vec::new();
+        let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
+            format: fmt,
+            ..ArrowWriteOptions::default()
+        });
+        w.begin_arrow_schema(schema.clone(), &mut bytes).unwrap();
+        w.write_batch(&batch, &mut bytes).unwrap();
+        let rep = w.finish(&mut bytes).unwrap();
+        assert_eq!(rep.bytes_written as usize, bytes.len());
+
+        let (dec_schema, batches) = match fmt {
+            ArrowFormat::File => read_arrow_file(
+                Arc::new(OwnedReadAt::new(Arc::from(bytes))),
+                ArrowReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap(),
+            ArrowFormat::Stream => {
+                read_arrow_stream(bytes.as_slice(), ArrowReadOptions::default()).unwrap()
+            }
+        };
+        assert_eq!(dec_schema, schema);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 3);
+        let expected_rows = collect_rows(std::slice::from_ref(&batch));
+        let got_rows = collect_rows(&batches);
+        assert_eq!(got_rows, expected_rows, "mismatch in format {fmt:?}");
+    }
+}
+
+#[test]
+fn arrow_compression_lz4_and_zstd_plus_dictionary_delta_and_factory() {
+    let n = 512usize;
+    let rep_strings: Vec<Option<&str>> = (0..n)
+        .map(|i| {
+            if i % 16 == 0 {
+                None
+            } else if i % 2 == 0 {
+                Some("repetitive_payload_string_0000000000000000")
+            } else {
+                Some("another_repetitive_string_1111111111111111")
+            }
+        })
+        .collect();
+    let batch = VectorBatch {
+        columns: vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![42; n])),
+            make_sv_col(&rep_strings),
+        ],
+        sel: None,
+        raw_len: n,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let names = ["id", "msg"];
+    let ltypes = [LogicalType::Int64, LogicalType::Utf8];
+
+    let raw_file = write_arrow_file(
+        &names,
+        &ltypes,
+        std::slice::from_ref(&batch),
+        ArrowWriteOptions::default(),
+    )
+    .unwrap();
+    for comp in [ArrowCompression::Lz4Frame, ArrowCompression::Zstd] {
+        let f_bytes = write_arrow_file(
+            &names,
+            &ltypes,
+            std::slice::from_ref(&batch),
+            ArrowWriteOptions {
+                compression: comp,
+                ..ArrowWriteOptions::default()
+            },
+        )
+        .unwrap();
+        let s_bytes = write_arrow_stream(
+            &names,
+            &ltypes,
+            std::slice::from_ref(&batch),
+            ArrowWriteOptions {
+                compression: comp,
+                ..ArrowWriteOptions::default()
+            },
+        )
+        .unwrap();
+        if comp == ArrowCompression::Lz4Frame {
+            assert!(
+                f_bytes.len() < raw_file.len(),
+                "LZ4 should compress repetitive batch"
+            );
+        }
+        let (_, fb) = read_arrow_file(
+            Arc::new(OwnedReadAt::new(Arc::from(f_bytes))),
+            ArrowReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let (_, sb) = read_arrow_stream(s_bytes.as_slice(), ArrowReadOptions::default()).unwrap();
+        assert_eq!(
+            collect_rows(&fb),
+            collect_rows(std::slice::from_ref(&batch))
+        );
+        assert_eq!(
+            collect_rows(&sb),
+            collect_rows(std::slice::from_ref(&batch))
+        );
+    }
+
+    // Dictionary batches with growing delta (`isDelta = true`) across 2 batches.
+    let dict_schema = ArrowSchema {
+        big_endian: false,
+        fields: vec![ArrowField {
+            name: "cat".into(),
+            data_type: ArrowType::Utf8,
+            nullable: true,
+            dictionary: Some(ArrowDictEncoding {
+                id: 7,
+                index_bit_width: 32,
+                index_signed: true,
+                is_ordered: false,
+            }),
+        }],
+    };
+    let d1 = Arc::new(make_sv_col(&[
+        Some("alpha"),
+        Some("beta_long_string_value"),
+    ]));
+    let d2 = Arc::new(make_sv_col(&[
+        Some("alpha"),
+        Some("beta_long_string_value"),
+        Some("gamma_delta_entry_value"),
+    ]));
+    let lt_dict = LogicalType::Dict {
+        key_bits: 32,
+        value_type: Box::new(LogicalType::Utf8),
+    };
+    let b1 = VectorBatch {
+        columns: vec![ColumnVector::new(
+            lt_dict.clone(),
+            ColumnData::Dictionary {
+                keys: DictKeys::from_u32_vec(vec![0, 1, 0], 2),
+                values: d1,
+            },
+        )],
+        sel: None,
+        raw_len: 3,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let b2 = VectorBatch {
+        columns: vec![ColumnVector::new(
+            lt_dict,
+            ColumnData::Dictionary {
+                keys: DictKeys::from_u32_vec(vec![2, 1, 2], 3),
+                values: d2,
+            },
+        )],
+        sel: None,
+        raw_len: 3,
+        batch_seq: 1,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
+        let mut buf = Vec::new();
+        let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
+            format: fmt,
+            ..ArrowWriteOptions::default()
+        });
+        w.begin_arrow_schema(dict_schema.clone(), &mut buf).unwrap();
+        w.write_batch(&b1, &mut buf).unwrap();
+        w.write_batch(&b2, &mut buf).unwrap();
+        w.finish(&mut buf).unwrap();
+
+        let (_, got) = match fmt {
+            ArrowFormat::File => read_arrow_file(
+                Arc::new(OwnedReadAt::new(Arc::from(buf))),
+                ArrowReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap(),
+            ArrowFormat::Stream => {
+                read_arrow_stream(buf.as_slice(), ArrowReadOptions::default()).unwrap()
+            }
+        };
+        let rows: Vec<ScalarValue> = collect_rows(&got)
+            .into_iter()
+            .map(|mut r| r.remove(0))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ScalarValue::Utf8("alpha".into()),
+                ScalarValue::Utf8("beta_long_string_value".into()),
+                ScalarValue::Utf8("alpha".into()),
+                ScalarValue::Utf8("gamma_delta_entry_value".into()),
+                ScalarValue::Utf8("beta_long_string_value".into()),
+                ScalarValue::Utf8("gamma_delta_entry_value".into()),
+            ]
+        );
+    }
+
+    // Factory dispatch check (`make_batch_writer(FormatId::ArrowIpc, ...)`).
+    let mut bw = make_batch_writer(FormatId::ArrowIpc, WriteOptions::default()).unwrap();
+    let mut fac_out = Vec::new();
+    bw.begin(&names, &ltypes, &mut fac_out).unwrap();
+    bw.write_batch(&batch, &mut fac_out).unwrap();
+    bw.finish(&mut fac_out).unwrap();
+    assert!(fac_out.starts_with(b"ARROW1\0\0"));
+}
+
+#[test]
+fn arrow_zero_copy_tracked_buf_parallel_projection_and_sql_table_source() {
+    let names = ["grp", "val", "note"];
+    let ltypes = [LogicalType::Utf8, LogicalType::Int64, LogicalType::Utf8];
+    let mut batches = Vec::new();
+    for bi in 0..4usize {
+        let gs: Vec<Option<&str>> = (0..10)
+            .map(|r| {
+                Some(if (bi + r) % 2 == 0 {
+                    "even_group_name"
+                } else {
+                    "odd_group_name!"
+                })
+            })
+            .collect();
+        let vs: Vec<i64> = (0..10).map(|r| (bi * 10 + r + 1) as i64).collect();
+        let ns: Vec<Option<&str>> = (0..10)
+            .map(|r| {
+                Some(if r % 2 == 0 {
+                    "zero_copy_outline_string_payload_alpha"
+                } else {
+                    "short"
+                })
+            })
+            .collect();
+        batches.push(VectorBatch {
+            columns: vec![
+                make_sv_col(&gs),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vs)),
+                make_sv_col(&ns),
+            ],
+            sel: None,
+            raw_len: 10,
+            batch_seq: bi as u64,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        });
+    }
+    let file_bytes: Arc<[u8]> = Arc::from(
+        write_arrow_file(&names, &ltypes, &batches, ArrowWriteOptions::default()).unwrap(),
+    );
+    let base_addr = file_bytes.as_ptr() as usize;
+    let end_addr = base_addr + file_bytes.len();
+
+    // 1. Verify ZERO-COPY TrackedBuf::from_shared slicing!
+    let zc_src =
+        ArrowFileSource::from_shared(Arc::clone(&file_bytes), ArrowReadOptions::default()).unwrap();
+    let mut m = zc_src.claim_morsel().unwrap();
+    let mut st = zc_src.new_worker_state();
+    let mut out = VectorBatch::new_with_schema(&ltypes, 0);
+    assert!(zc_src.read_morsel(&mut m, &mut st, &mut out).unwrap());
+    match &out.columns[2].data {
+        ColumnData::StringView { buffers, .. } => {
+            assert!(!buffers.is_empty());
+            let ptr = buffers.as_slice()[0].as_slice().as_ptr() as usize;
+            assert!(
+                ptr >= base_addr && ptr < end_addr,
+                "expected zero-copy backing slice inside Arc<[u8]> [{base_addr:#x}..{end_addr:#x}), got {ptr:#x}"
+            );
+        }
+        other => panic!("expected StringView, got {other:?}"),
+    }
+
+    // 2. Parallel ThreadPoolExecutor vs InlineExecutor + column projection [2, 1].
+    let proj_opts = ArrowReadOptions {
+        projection: Some(vec![2, 1]),
+        ..ArrowReadOptions::default()
+    };
+    let rd: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::clone(&file_bytes)));
+    let (_, par) = read_arrow_file(
+        Arc::clone(&rd),
+        proj_opts.clone(),
+        &ThreadPoolExecutor::new(4),
+        &NeverCancel,
+    )
+    .unwrap();
+    let (_, seq) = read_arrow_file(rd, proj_opts, &InlineExecutor, &NeverCancel).unwrap();
+    assert_eq!(collect_rows(&par), collect_rows(&seq));
+    assert_eq!(collect_rows(&par).len(), 40);
+
+    // 3. TableSource wrapper over ArrowFileSource running SQL via QueryEngine!
+    struct ArrowTableSource {
+        bytes: Arc<[u8]>,
+        schema: TableSchema,
+    }
+    impl TableSource for ArrowTableSource {
+        fn table_schema(&self) -> TableSchema {
+            self.schema.clone()
+        }
+        fn scan(
+            &self,
+            projection: Option<&[usize]>,
+            predicates: &[ScanPredicate],
+            exec: &dyn Executor,
+            cancel: &dyn CancelToken,
+        ) -> Result<Vec<OwnedBatch>, EngineError> {
+            let rd: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::clone(&self.bytes)));
+            let (_, mut batches) = read_arrow_file(
+                rd,
+                ArrowReadOptions {
+                    projection: projection.map(|p| p.to_vec()),
+                    ..ArrowReadOptions::default()
+                },
+                exec,
+                cancel,
+            )
+            .map_err(|e| EngineError::Source(e.into()))?;
+            if !predicates.is_empty() {
+                let mut sel = Vec::new();
+                for b in &mut batches {
+                    for pred in predicates {
+                        if let Some(col) = b.columns.get(pred.col) {
+                            eval_column_predicate(
+                                col,
+                                &pred.op,
+                                b.sel.as_deref(),
+                                b.raw_len,
+                                &mut sel,
+                            );
+                            b.apply_selection(sel.clone());
+                            if b.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                batches.retain(|b| !b.is_empty());
+            }
+            Ok(batches)
+        }
+    }
+    let tbl_schema = TableSchema::from_pairs(
+        names
+            .iter()
+            .zip(ltypes.iter())
+            .map(|(&n, t)| (n, t.clone())),
+    );
+    let ts = Arc::new(ArrowTableSource {
+        bytes: Arc::clone(&file_bytes),
+        schema: tbl_schema,
+    });
+    let engine = QueryEngine::new().with_primary(ts);
+    let res = engine
+        .query_sql_serial(
+            "SELECT grp, COUNT(*), SUM(val) FROM _ WHERE val > 10 GROUP BY grp ORDER BY grp",
+        )
+        .unwrap();
+    let sql_rows = res.rows();
+    // Rows 11..=40: 15 even_group_name, 15 odd_group_name!. Total sum 11..=40 = 765.
+    assert_eq!(sql_rows.len(), 2);
+    assert_eq!(sql_rows[0][0], ScalarValue::Utf8("even_group_name".into()));
+    assert_eq!(sql_rows[1][0], ScalarValue::Utf8("odd_group_name!".into()));
+    let as_i128 = |v: &ScalarValue| match *v {
+        ScalarValue::Int64(x) => i128::from(x),
+        ScalarValue::Int128(x) => x,
+        ScalarValue::UInt64(x) => i128::from(x),
+        ScalarValue::Decimal128 {
+            value, scale: 0, ..
+        } => value,
+        ref other => panic!("unexpected numeric scalar: {other:?}"),
+    };
+    assert_eq!(as_i128(&sql_rows[0][1]) + as_i128(&sql_rows[1][1]), 30);
+    assert_eq!(as_i128(&sql_rows[0][2]) + as_i128(&sql_rows[1][2]), 765);
+
+    // Direct PipelineGraph execution over ArrowFileSource.
+    let src =
+        ArrowFileSource::from_shared(Arc::clone(&file_bytes), ArrowReadOptions::default()).unwrap();
+    let (dag_out, _, _) = PipelineGraph::new()
+        .execute_dag(&[&src], &InlineExecutor, &NeverCancel, &NoopClock)
+        .unwrap();
+    assert_eq!(collect_rows(&dag_out).len(), 40);
+}
+
+#[test]
+fn arrow_differential_against_odin_stury_and_malformed() {
+    // Adversarial / malformed Arrow inputs.
+    let rd_empty: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(&b"ARROW1"[..])));
+    assert!(matches!(
+        ArrowFileSource::new(rd_empty, ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+    let rd_bad_magic: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(&[0u8; 32][..])));
+    assert!(matches!(
+        ArrowFileSource::new(rd_bad_magic, ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+    assert!(ArrowStreamReader::try_new(&b""[..], ArrowReadOptions::default()).is_err());
+    // Stream with bogus 2 GiB metadata length rejected by max_buffer_bytes without OOM!
+    let mut bomb = vec![0xFF, 0xFF, 0xFF, 0xFF];
+    bomb.extend_from_slice(&(i32::MAX).to_le_bytes());
+    assert!(matches!(
+        ArrowStreamReader::try_new(
+            bomb.as_slice(),
+            ArrowReadOptions {
+                max_buffer_bytes: 1024,
+                ..ArrowReadOptions::default()
+            }
+        ),
+        Err(ArrowError::OutOfMemory)
+    ));
+
+    // Differential check against Odin stury --to arrow / --from arrow.
+    let json = br#"[{"id":1,"name":"alice"},{"id":2,"name":"bob_long_name_123"}]"#;
+    let Some(odin_arrow) = run_odin_stury(&["--to", "arrow"], json) else {
+        return;
+    };
+    let (sch, bs) = if odin_arrow.starts_with(b"ARROW1\0\0") {
+        read_arrow_file(
+            Arc::new(OwnedReadAt::new(Arc::from(odin_arrow.clone()))),
+            ArrowReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .expect("Rust Arrow File failed on Odin Arrow output")
+    } else {
+        read_arrow_stream(odin_arrow.as_slice(), ArrowReadOptions::default())
+            .expect("Rust Arrow Stream failed on Odin Arrow output")
+    };
+    let rows = collect_rows(&bs);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(sch.fields.len(), 2);
+
+    // Write with classic Utf8 (for widest tool compatibility) and feed back to Odin stury!
+    let mut rust_arrow = Vec::new();
+    let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
+        format: if odin_arrow.starts_with(b"ARROW1\0\0") {
+            ArrowFormat::File
+        } else {
+            ArrowFormat::Stream
+        },
+        use_string_view: false,
+        ..ArrowWriteOptions::default()
+    });
+    w.begin(
+        &["id", "name"],
+        &[LogicalType::Int64, LogicalType::Utf8],
+        &mut rust_arrow,
+    )
+    .unwrap();
+    w.write_batch(&bs[0], &mut rust_arrow).unwrap();
+    w.finish(&mut rust_arrow).unwrap();
+    let odin_back = run_odin_stury(&["--from", "arrow", "-c", "."], &rust_arrow).unwrap();
+    let odin_orig = run_odin_stury(&["--from", "arrow", "-c", "."], &odin_arrow).unwrap();
+    assert_eq!(
+        String::from_utf8(odin_back).unwrap(),
+        String::from_utf8(odin_orig).unwrap()
+    );
+}
+
+// =================================================================================================
+// 4. NON-DRAINING FORMAT SNIFFER (MAGIC, COMPRESSION, BOM, BINARY, 15 TEXT FORMATS, PEEKREADER)
+// =================================================================================================
+
+#[test]
+fn detect_magic_compression_archive_bom_and_text_formats() {
+    // Magic formats + PAR1 CSV collision avoidance.
+    assert_eq!(
+        sniff_bytes(b"PAR1\x15\x00\x15\x00").format,
+        Some(FormatId::Parquet)
+    );
+    assert_eq!(
+        sniff_bytes(b"PAR1,100\nPAR2,200\n").format,
+        Some(FormatId::Csv)
+    );
+    assert_eq!(
+        sniff_bytes(b"ARROW1\0\0rest").format,
+        Some(FormatId::ArrowIpc)
+    );
+    let mut ipc_stream = vec![0xFF, 0xFF, 0xFF, 0xFF];
+    ipc_stream.extend_from_slice(&40i32.to_le_bytes());
+    ipc_stream.extend_from_slice(&16u32.to_le_bytes());
+    ipc_stream.resize(48, 0);
+    assert_eq!(sniff_bytes(&ipc_stream).format, Some(FormatId::ArrowIpc));
+
+    // Compression wrappers.
+    assert_eq!(
+        sniff_bytes(&[0x1F, 0x8B, 0x08, 0, 0, 0, 0, 0, 0, 3]).compression,
+        CompressionKind::Gzip
+    );
+    assert_eq!(
+        sniff_bytes(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x58]).compression,
+        CompressionKind::Zstd
+    );
+    assert_eq!(
+        sniff_bytes(&[0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82]).compression,
+        CompressionKind::Lz4
+    );
+    assert_eq!(
+        sniff_bytes(&[0x02, 0x21, 0x4C, 0x18, 0x00]).compression,
+        CompressionKind::Lz4
+    );
+
+    // ZIP vs XLSX vs ODS.
+    let mut zip_generic = b"PK\x03\x04".to_vec();
+    zip_generic.resize(30, 0);
+    zip_generic[26] = 5;
+    zip_generic.extend_from_slice(b"a.txt");
+    let rz = sniff_bytes(&zip_generic);
+    assert!(rz.is_zip && rz.format.is_none());
+
+    let mut xlsx = b"PK\x03\x04".to_vec();
+    xlsx.resize(30, 0);
+    xlsx[26] = 15;
+    xlsx.extend_from_slice(b"xl/workbook.xml");
+    assert_eq!(sniff_bytes(&xlsx).format, Some(FormatId::Xlsx));
+
+    let mut ods = b"PK\x03\x04".to_vec();
+    ods.resize(30, 0);
+    ods[26] = 8;
+    ods.extend_from_slice(b"mimetypeapplication/vnd.oasis.opendocument.spreadsheet");
+    assert_eq!(sniff_bytes(&ods).format, Some(FormatId::Ods));
+
+    // UTF-8 / UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE BOMs.
+    let utf8_bom = b"\xEF\xBB\xBF{\"k\":1}";
+    let r8 = sniff_bytes(utf8_bom);
+    assert_eq!(
+        (r8.format, r8.encoding),
+        (Some(FormatId::Json), TextEncoding::Utf8Bom)
+    );
+
+    let mut u16le = vec![0xFF, 0xFE];
+    for ch in "{\"k\":1}".encode_utf16() {
+        u16le.extend_from_slice(&ch.to_le_bytes());
+    }
+    assert_eq!(sniff_bytes(&u16le).encoding, TextEncoding::Utf16Le);
+    assert_eq!(sniff_bytes(&u16le).format, Some(FormatId::Json));
+
+    let mut u32be = vec![0x00, 0x00, 0xFE, 0xFF];
+    for ch in "{\"k\":1}".chars() {
+        u32be.extend_from_slice(&(ch as u32).to_be_bytes());
+    }
+    assert_eq!(sniff_bytes(&u32be).encoding, TextEncoding::Utf32Be);
+    assert_eq!(sniff_bytes(&u32be).format, Some(FormatId::Json));
+
+    // CBOR Tag 55799 definite & MessagePack ext.
+    assert_eq!(
+        sniff_bytes(&hex("d9 d9 f7 a1 61 61 01")).format,
+        Some(FormatId::Cbor)
+    );
+    assert_eq!(
+        sniff_bytes(&hex("d6 ff 51 4b 67 b0")).format,
+        Some(FormatId::MsgPack)
+    );
+
+    // All 15 text formats.
+    let cases: &[(&[u8], FormatId)] = &[
+        (b"\x1E{\"a\":1}\n\x1E{\"a\":2}\n", FormatId::Rfc7464),
+        (b"{\"a\":1}\n{\"a\":2}\n", FormatId::Ndjson),
+        (b"{\"a\": [1, 2, true]}", FormatId::Json),
+        (b"// comment\n{\"a\": 1}", FormatId::Jsonc),
+        (b"{a: 1, b: 'hi',}", FormatId::Json5),
+        (
+            b"<?xml version=\"1.0\"?><root><x>1</x></root>",
+            FormatId::Xml,
+        ),
+        (
+            b"<!DOCTYPE html><html><body>hi</body></html>",
+            FormatId::Html,
+        ),
+        (
+            b"---\nname: alice\nitems:\n  - one\n  - two\n",
+            FormatId::Yaml,
+        ),
+        (
+            b"[server]\nhost = \"localhost\"\nport = 8080\n",
+            FormatId::Toml,
+        ),
+        (
+            b"resource \"aws_s3\" \"b\" {\n  acl = \"private\"\n}\n",
+            FormatId::Hcl,
+        ),
+        (b"; comment\n[section]\nkey = value\n", FormatId::Ini),
+        (
+            b"export DB_HOST=localhost\nDB_PORT=5432\n",
+            FormatId::Dotenv,
+        ),
+        (
+            b"! props\napp.name = stury\napp.port = 80\n",
+            FormatId::Properties,
+        ),
+        (b"return { a = 1, b = 2 }", FormatId::Lua),
+        (b"a,b,c\n1,2,3\n4,5,6\n", FormatId::Csv),
+        (b"a\tb\tc\n1\t2\t3\n4\t5\t6\n", FormatId::Tsv),
+    ];
+    for &(sample, expected) in cases {
+        let r = sniff_bytes(sample);
+        assert_eq!(
+            r.format,
+            Some(expected),
+            "sample {:?} misclassified as {:?} (alts={:?})",
+            String::from_utf8_lossy(sample),
+            r.format,
+            r.alternatives
+        );
+        assert!(r.confidence >= SniffConfidence::Medium);
+    }
+
+    // Partial non-EOF JSON prefix still classifies as JSON.
+    let partial = sniff_bytes_with_eof(b"{\"big\": [1, 2, \"unterminated", false);
+    assert_eq!(partial.format, Some(FormatId::Json));
+}
+
+#[test]
+fn detect_peek_reader_does_not_drain_and_replays_verbatim() {
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: Arc<AtomicUsize>,
+    }
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    let mut payload = b"{\"items\":[".to_vec();
+    for i in 0..4000u32 {
+        if i > 0 {
+            payload.push(b',');
+        }
+        payload.extend_from_slice(i.to_string().as_bytes());
+    }
+    payload.extend_from_slice(b"]}");
+    assert!(payload.len() > 16 * 1024);
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let cr = CountingReader {
+        inner: Cursor::new(payload.clone()),
+        bytes_read: Arc::clone(&counter),
+    };
+    let mut pr = PeekReader::with_limit(cr, 4096);
+    let res = pr.sniff().unwrap();
+    assert_eq!(res.format, Some(FormatId::Json));
+    assert!(
+        counter.load(Ordering::Relaxed) <= 4096,
+        "PeekReader drained past 4096 limit: read {}",
+        counter.load(Ordering::Relaxed)
+    );
+
+    // Replay entire stream verbatim through Read.
+    let mut replayed = Vec::new();
+    pr.read_to_end(&mut replayed).unwrap();
+    assert_eq!(replayed, payload);
+}
+
+// =================================================================================================
+// 5. ERROR::SOURCE() VERIFICATION
+// =================================================================================================
+
+#[test]
+fn error_source_chains() {
+    let ce = CborError::Io(IoError::UnexpectedEof);
+    assert!(ce.source().is_some());
+    assert!(CborError::Empty.source().is_none());
+
+    let me = MsgPackError::Io(IoError::BrokenPipe);
+    assert!(me.source().is_some());
+    assert!(MsgPackError::Empty.source().is_none());
+
+    let ae = ArrowError::Io(IoError::UnexpectedEof);
+    assert!(ae.source().is_some());
+    assert!(ArrowError::OutOfMemory.source().is_none());
+}

@@ -95,13 +95,41 @@ impl From<IoError> for TranscodeError {
     }
 }
 
-#[inline]
 fn push_char(ch: char, out: &mut Vec<u8>) {
     let mut buf = [0u8; 4];
     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
 }
 
-#[inline]
+const fn u16_endian(b: [u8; 2], be: bool) -> u16 {
+    if be {
+        u16::from_be_bytes(b)
+    } else {
+        u16::from_le_bytes(b)
+    }
+}
+
+const fn u32_endian(b: [u8; 4], be: bool) -> u32 {
+    if be {
+        u32::from_be_bytes(b)
+    } else {
+        u32::from_le_bytes(b)
+    }
+}
+
+const fn utf8_valid_cont(lead: u8, pos: usize, b: u8) -> bool {
+    if pos == 1 {
+        match lead {
+            0xE0 => matches!(b, 0xA0..=0xBF),
+            0xED => matches!(b, 0x80..=0x9F),
+            0xF0 => matches!(b, 0x90..=0xBF),
+            0xF4 => matches!(b, 0x80..=0x8F),
+            _ => matches!(b, 0x80..=0xBF),
+        }
+    } else {
+        matches!(b, 0x80..=0xBF)
+    }
+}
+
 const fn utf8_seq_len(first: u8) -> usize {
     match first {
         0x00..=0x7F => 1,
@@ -160,8 +188,11 @@ impl ChunkTranscoder {
     #[must_use]
     pub const fn with_strip_bom(mut self, strip_bom: bool) -> Self {
         self.strip_bom = strip_bom;
-        if !strip_bom && !matches!(self.requested, TextEncoding::Auto) {
-            self.bom_done = true;
+        if !matches!(
+            self.requested,
+            TextEncoding::Auto | TextEncoding::Windows1252
+        ) {
+            self.bom_done = !strip_bom;
         }
         self
     }
@@ -189,7 +220,7 @@ impl ChunkTranscoder {
         out: &mut Vec<u8>,
     ) -> Result<usize, TranscodeError> {
         let before = out.len();
-        if input.is_empty() {
+        if self.finished || input.is_empty() {
             return Ok(0);
         }
         if !self.bom_done {
@@ -200,6 +231,17 @@ impl ChunkTranscoder {
         }
         self.transcode_resolved(input, out)?;
         Ok(out.len() - before)
+    }
+
+    #[inline]
+    fn on_invalid(&self, err: TranscodeError, out: &mut Vec<u8>) -> Result<(), TranscodeError> {
+        match self.policy {
+            TranscodePolicy::Strict => Err(err),
+            TranscodePolicy::Lossy => {
+                push_char('\u{FFFD}', out);
+                Ok(())
+            }
+        }
     }
 
     /// Finalizes the stream at EOF, flushing any buffered BOM probe bytes and checking for
@@ -213,20 +255,24 @@ impl ChunkTranscoder {
         if !self.bom_done {
             self.finalize_bom_probe(out)?;
         }
-        if let Some(_hi) = self.high_surrogate.take() {
-            match self.policy {
-                TranscodePolicy::Strict => return Err(TranscodeError::UnpairedSurrogate),
-                TranscodePolicy::Lossy => push_char('\u{FFFD}', out),
-            }
+        if self.high_surrogate.take().is_some() {
+            self.on_invalid(TranscodeError::UnpairedSurrogate, out)?;
         }
         if self.pending_len > 0 {
             self.pending_len = 0;
-            match self.policy {
-                TranscodePolicy::Strict => return Err(TranscodeError::TruncatedSequence),
-                TranscodePolicy::Lossy => push_char('\u{FFFD}', out),
-            }
+            self.on_invalid(TranscodeError::TruncatedSequence, out)?;
         }
         Ok(out.len() - before)
+    }
+
+    fn flush_bom_buf(&mut self, out: &mut Vec<u8>) -> Result<(), TranscodeError> {
+        self.bom_done = true;
+        let (n, saved) = (self.bom_len as usize, self.bom_buf);
+        self.bom_len = 0;
+        if n > 0 {
+            self.transcode_resolved(&saved[..n], out)?;
+        }
+        Ok(())
     }
 
     fn feed_bom_probe<'a>(
@@ -259,12 +305,7 @@ impl ChunkTranscoder {
                     return Ok(&input[idx..]);
                 }
             } else {
-                // Mismatch: replay buffered prefix bytes and continue with remaining input.
-                self.bom_done = true;
-                let n = self.bom_len as usize;
-                let saved = self.bom_buf;
-                self.bom_len = 0;
-                self.transcode_resolved(&saved[..n], out)?;
+                self.flush_bom_buf(out)?;
                 return Ok(&input[idx..]);
             }
         }
@@ -278,12 +319,10 @@ impl ChunkTranscoder {
     ) -> Result<&'a [u8], TranscodeError> {
         let mut idx = 0usize;
         while idx < input.len() && (self.bom_len as usize) < 4 {
-            let pos = self.bom_len as usize;
-            self.bom_buf[pos] = input[idx];
+            self.bom_buf[self.bom_len as usize] = input[idx];
             self.bom_len += 1;
             idx += 1;
-            let buf = &self.bom_buf[..self.bom_len as usize];
-            if !could_be_longer_bom(buf) {
+            if !could_be_longer_bom(&self.bom_buf[..self.bom_len as usize]) {
                 self.resolve_auto_buf(out)?;
                 return Ok(&input[idx..]);
             }
@@ -295,37 +334,25 @@ impl ChunkTranscoder {
     }
 
     fn finalize_bom_probe(&mut self, out: &mut Vec<u8>) -> Result<(), TranscodeError> {
-        self.bom_done = true;
         if self.requested == TextEncoding::Auto {
-            return self.resolve_auto_buf(out);
+            self.resolve_auto_buf(out)
+        } else {
+            self.flush_bom_buf(out)
         }
-        let n = self.bom_len as usize;
-        self.bom_len = 0;
-        if n > 0 {
-            let saved = self.bom_buf;
-            self.transcode_resolved(&saved[..n], out)?;
-        }
-        Ok(())
     }
 
     fn resolve_auto_buf(&mut self, out: &mut Vec<u8>) -> Result<(), TranscodeError> {
         self.bom_done = true;
-        let n = self.bom_len as usize;
-        let saved = self.bom_buf;
+        let (n, saved) = (self.bom_len as usize, self.bom_buf);
         self.bom_len = 0;
         let slice = &saved[..n];
-        let (enc, bom_bytes) = if slice == [0x00, 0x00, 0xFE, 0xFF] {
-            (TextEncoding::Utf32Be, 4)
-        } else if slice == [0xFF, 0xFE, 0x00, 0x00] {
-            (TextEncoding::Utf32Le, 4)
-        } else if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            (TextEncoding::Utf8, 3)
-        } else if slice.starts_with(&[0xFF, 0xFE]) {
-            (TextEncoding::Utf16Le, 2)
-        } else if slice.starts_with(&[0xFE, 0xFF]) {
-            (TextEncoding::Utf16Be, 2)
-        } else {
-            (TextEncoding::Utf8, 0)
+        let (enc, bom_bytes) = match slice {
+            [0x00, 0x00, 0xFE, 0xFF] => (TextEncoding::Utf32Be, 4),
+            [0xFF, 0xFE, 0x00, 0x00] => (TextEncoding::Utf32Le, 4),
+            [0xEF, 0xBB, 0xBF, ..] => (TextEncoding::Utf8, 3),
+            [0xFF, 0xFE, ..] => (TextEncoding::Utf16Le, 2),
+            [0xFE, 0xFF, ..] => (TextEncoding::Utf16Be, 2),
+            _ => (TextEncoding::Utf8, 0),
         };
         self.resolved = Some(enc);
         let start = if self.strip_bom { bom_bytes } else { 0 };
@@ -362,32 +389,17 @@ impl ChunkTranscoder {
         if self.pending_len > 0 {
             let expected = utf8_seq_len(self.pending[0]);
             while (self.pending_len as usize) < expected && !input.is_empty() {
-                if (input[0] & 0xC0) != 0x80 {
-                    // Invalid continuation byte: flush pending as invalid and resume at input[0].
+                if !utf8_valid_cont(self.pending[0], self.pending_len as usize, input[0]) {
                     self.pending_len = 0;
-                    match self.policy {
-                        TranscodePolicy::Strict => return Err(TranscodeError::InvalidUtf8),
-                        TranscodePolicy::Lossy => push_char('\u{FFFD}', out),
-                    }
+                    self.on_invalid(TranscodeError::InvalidUtf8, out)?;
                     break;
                 }
                 self.pending[self.pending_len as usize] = input[0];
                 self.pending_len += 1;
                 input = &input[1..];
             }
-            if self.pending_len > 0 && (self.pending_len as usize) == expected {
-                let seq = &self.pending[..expected];
-                if core::str::from_utf8(seq).is_ok() {
-                    out.extend_from_slice(seq);
-                } else {
-                    match self.policy {
-                        TranscodePolicy::Strict => {
-                            self.pending_len = 0;
-                            return Err(TranscodeError::InvalidUtf8);
-                        }
-                        TranscodePolicy::Lossy => push_char('\u{FFFD}', out),
-                    }
-                }
+            if (self.pending_len as usize) == expected {
+                out.extend_from_slice(&self.pending[..expected]);
                 self.pending_len = 0;
             }
             if input.is_empty() {
@@ -397,33 +409,22 @@ impl ChunkTranscoder {
 
         // Fast path over contiguous valid UTF-8 runs.
         while !input.is_empty() {
-            match core::str::from_utf8(input) {
-                Ok(valid) => {
-                    out.extend_from_slice(valid.as_bytes());
+            let Err(err) = core::str::from_utf8(input) else {
+                out.extend_from_slice(input);
+                return Ok(());
+            };
+            let valid_len = err.valid_up_to();
+            out.extend_from_slice(&input[..valid_len]);
+            let rest = &input[valid_len..];
+            match err.error_len() {
+                None => {
+                    self.pending[..rest.len()].copy_from_slice(rest);
+                    self.pending_len = rest.len() as u8;
                     return Ok(());
                 }
-                Err(err) => {
-                    let valid_len = err.valid_up_to();
-                    if valid_len > 0 {
-                        out.extend_from_slice(&input[..valid_len]);
-                    }
-                    let rest = &input[valid_len..];
-                    match err.error_len() {
-                        None => {
-                            // Valid incomplete UTF-8 prefix at end of chunk (`1..=3` bytes).
-                            let n = rest.len();
-                            self.pending[..n].copy_from_slice(rest);
-                            self.pending_len = n as u8;
-                            return Ok(());
-                        }
-                        Some(bad_len) => match self.policy {
-                            TranscodePolicy::Strict => return Err(TranscodeError::InvalidUtf8),
-                            TranscodePolicy::Lossy => {
-                                push_char('\u{FFFD}', out);
-                                input = &rest[bad_len..];
-                            }
-                        },
-                    }
+                Some(bad_len) => {
+                    self.on_invalid(TranscodeError::InvalidUtf8, out)?;
+                    input = &rest[bad_len..];
                 }
             }
         }
@@ -438,11 +439,7 @@ impl ChunkTranscoder {
     ) -> Result<(), TranscodeError> {
         out.reserve(input.len());
         if self.pending_len == 1 {
-            let unit = if be {
-                u16::from_be_bytes([self.pending[0], input[0]])
-            } else {
-                u16::from_le_bytes([self.pending[0], input[0]])
-            };
+            let unit = u16_endian([self.pending[0], input[0]], be);
             self.pending_len = 0;
             input = &input[1..];
             self.emit_utf16_unit(unit, out)?;
@@ -450,12 +447,7 @@ impl ChunkTranscoder {
         let chunks = input.chunks_exact(2);
         let rem = chunks.remainder();
         for pair in chunks {
-            let unit = if be {
-                u16::from_be_bytes([pair[0], pair[1]])
-            } else {
-                u16::from_le_bytes([pair[0], pair[1]])
-            };
-            self.emit_utf16_unit(unit, out)?;
+            self.emit_utf16_unit(u16_endian([pair[0], pair[1]], be), out)?;
         }
         if let Some(&b) = rem.first() {
             self.pending[0] = b;
@@ -474,23 +466,13 @@ impl ChunkTranscoder {
                     return Ok(());
                 }
             }
-            match self.policy {
-                TranscodePolicy::Strict => return Err(TranscodeError::UnpairedSurrogate),
-                TranscodePolicy::Lossy => push_char('\u{FFFD}', out),
-            }
-            // Fall through to process `unit` normally in lossy mode.
+            self.on_invalid(TranscodeError::UnpairedSurrogate, out)?;
         }
         if (0xD800..=0xDBFF).contains(&unit) {
             self.high_surrogate = Some(unit);
             Ok(())
         } else if (0xDC00..=0xDFFF).contains(&unit) {
-            match self.policy {
-                TranscodePolicy::Strict => Err(TranscodeError::UnpairedSurrogate),
-                TranscodePolicy::Lossy => {
-                    push_char('\u{FFFD}', out);
-                    Ok(())
-                }
-            }
+            self.on_invalid(TranscodeError::UnpairedSurrogate, out)
         } else if unit < 0x80 {
             out.push(unit as u8);
             Ok(())
@@ -509,8 +491,7 @@ impl ChunkTranscoder {
         out: &mut Vec<u8>,
     ) -> Result<(), TranscodeError> {
         if self.pending_len > 0 {
-            let need = 4 - self.pending_len as usize;
-            let take = need.min(input.len());
+            let take = (4 - self.pending_len as usize).min(input.len());
             self.pending[self.pending_len as usize..self.pending_len as usize + take]
                 .copy_from_slice(&input[..take]);
             self.pending_len += take as u8;
@@ -518,24 +499,13 @@ impl ChunkTranscoder {
             if self.pending_len < 4 {
                 return Ok(());
             }
-            let cp = if be {
-                u32::from_be_bytes(self.pending)
-            } else {
-                u32::from_le_bytes(self.pending)
-            };
             self.pending_len = 0;
-            self.emit_utf32_scalar(cp, out)?;
+            self.emit_utf32_scalar(u32_endian(self.pending, be), out)?;
         }
         let chunks = input.chunks_exact(4);
         let rem = chunks.remainder();
         for quad in chunks {
-            let b: [u8; 4] = [quad[0], quad[1], quad[2], quad[3]];
-            let cp = if be {
-                u32::from_be_bytes(b)
-            } else {
-                u32::from_le_bytes(b)
-            };
-            self.emit_utf32_scalar(cp, out)?;
+            self.emit_utf32_scalar(u32_endian([quad[0], quad[1], quad[2], quad[3]], be), out)?;
         }
         if !rem.is_empty() {
             self.pending[..rem.len()].copy_from_slice(rem);
@@ -553,13 +523,7 @@ impl ChunkTranscoder {
             push_char(ch, out);
             Ok(())
         } else {
-            match self.policy {
-                TranscodePolicy::Strict => Err(TranscodeError::InvalidCodePoint),
-                TranscodePolicy::Lossy => {
-                    push_char('\u{FFFD}', out);
-                    Ok(())
-                }
-            }
+            self.on_invalid(TranscodeError::InvalidCodePoint, out)
         }
     }
 }
@@ -683,15 +647,17 @@ impl<R: ByteRead> ByteRead for TranscodingReader<R> {
             self.out_buf.clear();
             self.out_pos = 0;
             let n = self.inner.read(&mut self.in_buf)?;
-            if n == 0 {
+            let res = if n == 0 {
                 self.eof = true;
-                self.transcoder
-                    .finish(&mut self.out_buf)
-                    .map_err(|_| IoError::Corrupt)?;
+                self.transcoder.finish(&mut self.out_buf)
             } else {
                 self.transcoder
                     .push_chunk(&self.in_buf[..n], &mut self.out_buf)
-                    .map_err(|_| IoError::Corrupt)?;
+            };
+            if res.is_err() {
+                self.out_buf.clear();
+                self.out_pos = 0;
+                return Err(IoError::Corrupt);
             }
         }
     }

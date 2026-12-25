@@ -1,19 +1,5 @@
 //! Guarded semistructured 3-way `(base, ours, theirs)` CST merge (`no_std + alloc`,
 //! `#![forbid(unsafe_code)]`).
-//!
-//! Merges concurrent revisions over JSON / JSONC / JSON5, YAML, and XML while preserving comments,
-//! indentation, key order, and untouched bytes from `ours` via
-//! [`EditSession`](crate::ops::edit::EditSession). Enforces
-//! conservative safety guards against silent merge corruption:
-//! - **Duplicate-key guard:** refuses silent corruption when any input (or merged output) contains
-//!   duplicate normalized object/mapping keys.
-//! - **YAML anchor / alias / merge-key guard:** refuses mutations that would silently unshare or
-//!   corrupt `&anchor`, `*alias`, or `<<` merge-key regions while allowing unrelated sibling edits
-//!   to preserve anchors intact.
-//! - **Non-commutative ordered-array guard:** detects concurrent edits to ordered arrays as
-//!   conflicts unless an explicit `array_key` enables primary-key object-array merging.
-//! - **Type-change & delete/modify guards:** surfaces structural type changes, add/add collisions,
-//!   and delete/modify hazards as structured [`MergeConflict`] records.
 
 #![forbid(unsafe_code)]
 
@@ -22,31 +8,32 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::cst::{SyntaxKind, TokenKind};
 use crate::model::{NodeKind, TreeTape};
-use crate::ops::diff::patch::{apply_patch_to_session, apply_patch_value};
+use crate::ops::diff::patch::{apply_patch_to_session, apply_patch_value, resolve_cst_steps};
 use crate::ops::diff::{
-    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, MergeError, decode_pointer, decode_tape_key,
-    encode_pointer, join_pointer,
+    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, IndexTable, KeyedIndex, MergeError, decode_pointer,
+    encode_pointer, from_tape_depth, join_pointer, parse_rfc6901_index,
 };
-use crate::ops::edit::{EditOptions, EditSession, EditStep, EditTarget, FormatId};
+use crate::ops::edit::{EditOptions, EditSession, FormatId};
+
+const KEYED_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Strategy controlling how detected 3-way merge conflicts are resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConflictStrategy {
-    /// Leave conflicts unresolved, returning [`MergeResult::Conflicts`] whose `output` holds
-    /// `ours` with all non-conflicting `theirs` edits applied.
+    /// Leave conflicts unresolved, returning [`MergeResult::Conflicts`].
     #[default]
     Fail,
     /// Resolve every conflict in favor of `ours`, returning [`MergeResult::Clean`].
     Ours,
     /// Resolve every conflict in favor of `theirs`, returning [`MergeResult::Clean`].
     Theirs,
-    /// Render git-style conflict markers (`<<<<<<< ours` / `=======` / `>>>>>>> theirs`) into
-    /// [`MergeResult::Conflicts::output`].
+    /// Render git-style conflict markers into [`MergeResult::Conflicts::output`].
     Markers,
 }
 
@@ -59,14 +46,10 @@ pub enum ConflictKind {
     DeleteModify,
     /// Both sides added the same key or keyed item with different values.
     AddAdd,
-    /// One or both sides changed the node's structural kind incompatibly (e.g. object vs scalar).
+    /// One or both sides changed the node's structural kind incompatibly.
     TypeChange,
-    /// Both sides concurrently modified a non-commutative ordered array (no `array_key`).
+    /// Both sides concurrently modified an unkeyed ordered array.
     ArrayConcurrentEdit,
-    /// Duplicate object/mapping key encountered.
-    DuplicateKey,
-    /// YAML anchor, alias, or merge-key safety guard triggered.
-    YamlAnchorGuard,
 }
 
 /// Detailed description of one 3-way merge conflict at an exact RFC 6901 JSON Pointer path.
@@ -91,18 +74,15 @@ pub struct MergeConflict {
 pub struct MergeOptions<'a> {
     /// Conflict resolution strategy (default: [`ConflictStrategy::Fail`]).
     pub strategy: ConflictStrategy,
-    /// Optional primary-key field name enabling `O(N)` keyed object-array 3-way merging
-    /// (e.g. `Some("id")`).
+    /// Optional primary-key field name enabling `O(N)` keyed object-array 3-way merging.
     pub array_key: Option<&'a str>,
-    /// Refuse merge when any input or merged output contains duplicate object/mapping keys
-    /// (default: `true`).
+    /// Refuse merge when any input or merged output contains duplicate object/mapping keys.
     pub guard_duplicate_keys: bool,
-    /// Refuse silent unsharing or mutation across YAML anchors, aliases, or `<<` merge keys
-    /// (default: `true`).
+    /// Refuse silent unsharing or mutation across YAML anchors, aliases, or `<<` merge keys.
     pub guard_yaml_anchors: bool,
-    /// Commit options passed to [`EditSession::commit`] when rendering the merged CST.
+    /// Commit options passed to [`EditSession::commit`].
     pub edit_options: EditOptions,
-    /// Maximum container nesting depth (default: [`DEFAULT_MAX_DEPTH`]).
+    /// Maximum container nesting depth.
     pub max_depth: usize,
 }
 
@@ -127,16 +107,14 @@ pub enum MergeResult {
     Clean(Vec<u8>),
     /// One or more conflicts were detected.
     Conflicts {
-        /// Best-effort merged bytes (preserving comments & non-conflicting edits from `ours`, or
-        /// containing git-style conflict markers under [`ConflictStrategy::Markers`]).
+        /// Best-effort merged bytes (or bytes containing git-style conflict markers).
         output: Vec<u8>,
         /// Ordered list of all detected conflicts.
         conflicts: Vec<MergeConflict>,
     },
 }
 
-/// Performs a semantic 3-way merge over `(base, ours, theirs)` [`DiffValue`]s, returning the
-/// merged value and any detected [`MergeConflict`]s (resolved according to `opts.strategy`).
+/// Performs a semantic 3-way merge over `(base, ours, theirs)` [`DiffValue`]s.
 pub fn merge_values(
     base: &DiffValue,
     ours: &DiffValue,
@@ -145,33 +123,11 @@ pub fn merge_values(
 ) -> Result<(DiffValue, Vec<MergeConflict>), MergeError> {
     let mut plan = MergePlan::new(opts);
     plan.merge_node("", Some(base), Some(ours), Some(theirs), 0)?;
-
-    let mut ops = plan.clean_ops;
-    let mut unresolved = Vec::new();
-    for item in plan.conflicts {
-        match opts.strategy {
-            ConflictStrategy::Ours => {}
-            ConflictStrategy::Theirs => {
-                if let Some(op) = item.theirs_op {
-                    ops.push(op);
-                }
-            }
-            ConflictStrategy::Fail | ConflictStrategy::Markers => {
-                unresolved.push(item.conflict);
-            }
-        }
-    }
-
-    let merged = apply_patch_value(ours, &ops)?;
-    Ok((merged, unresolved))
+    let (ops, unresolved, _) = plan.finalize(opts.strategy);
+    Ok((apply_patch_value(ours, &ops)?, unresolved))
 }
 
-/// Performs a guarded, lossless semistructured 3-way CST merge of `(base, ours, theirs)` in
-/// `format` (JSON, JSONC, JSON5, YAML, or XML).
-///
-/// Commutative non-overlapping object/attribute edits merge cleanly onto `ours`'s [`EditSession`],
-/// preserving comments, indentation, key order, and untargeted bytes verbatim while bringing in
-/// new entries from `theirs`. Identical concurrent edits (`ours == theirs`) auto-resolve cleanly.
+/// Performs a guarded, lossless semistructured 3-way CST merge of `(base, ours, theirs)`.
 pub fn merge_cst(
     base: &[u8],
     ours: &[u8],
@@ -183,14 +139,15 @@ pub fn merge_cst(
     let mut ours_session = EditSession::parse(ours, format)?;
     let theirs_session = EditSession::parse(theirs, format)?;
 
-    // 1. Pre-merge duplicate-key safety guard on all three revisions.
     if opts.guard_duplicate_keys {
-        check_session_duplicate_keys(&base_session, format, "base")?;
-        check_session_duplicate_keys(&ours_session, format, "ours")?;
-        check_session_duplicate_keys(&theirs_session, format, "theirs")?;
+        for (sess, rev) in [
+            (&base_session, "base"),
+            (&ours_session, "ours"),
+            (&theirs_session, "theirs"),
+        ] {
+            check_session_duplicate_keys(sess, format, rev, opts.max_depth)?;
+        }
     }
-
-    // 2. Identity fast paths (after duplicate-key validation).
     if ours == theirs || base == theirs {
         return Ok(MergeResult::Clean(ours.to_vec()));
     }
@@ -198,121 +155,80 @@ pub fn merge_cst(
         return Ok(MergeResult::Clean(theirs.to_vec()));
     }
 
-    // 3. Project semantic values & provenance from all three CSTs.
-    let (base_val, base_guard_paths) =
-        project_value_and_yaml_guards(&base_session, format, opts.guard_yaml_anchors)?;
-    let (ours_val, ours_guard_paths) =
-        project_value_and_yaml_guards(&ours_session, format, opts.guard_yaml_anchors)?;
-    let (theirs_val, theirs_guard_paths) =
-        project_value_and_yaml_guards(&theirs_session, format, opts.guard_yaml_anchors)?;
+    let collect_yaml = format == FormatId::Yaml && opts.guard_yaml_anchors;
+    let (base_val, base_g) = project_value_and_guards(&base_session, collect_yaml, opts.max_depth)?;
+    let (ours_val, ours_g) = project_value_and_guards(&ours_session, collect_yaml, opts.max_depth)?;
+    let (theirs_val, theirs_g) =
+        project_value_and_guards(&theirs_session, collect_yaml, opts.max_depth)?;
 
-    // 4. Plan 3-way structural merge edits relative to `ours`.
     let mut plan = MergePlan::new(opts);
     plan.merge_node("", Some(&base_val), Some(&ours_val), Some(&theirs_val), 0)?;
+    let (ops, unresolved, touched_paths) = plan.finalize(opts.strategy);
 
-    // 5. Collect final edits and unresolved conflicts according to strategy.
-    let mut ops_to_apply = plan.clean_ops;
-    let mut unresolved: Vec<MergeConflict> = Vec::new();
-    let mut all_touched_paths: Vec<String> = Vec::new();
-
-    for op in &ops_to_apply {
-        all_touched_paths.push(op_primary_path(op));
-    }
-    for item in plan.conflicts {
-        all_touched_paths.push(item.conflict.path.clone());
-        match opts.strategy {
-            ConflictStrategy::Ours => {}
-            ConflictStrategy::Theirs => {
-                if let Some(op) = item.theirs_op {
-                    ops_to_apply.push(op);
-                }
-            }
-            ConflictStrategy::Fail | ConflictStrategy::Markers => {
-                unresolved.push(item.conflict);
+    if collect_yaml {
+        let guards: BTreeSet<String> = base_g.into_iter().chain(ours_g).chain(theirs_g).collect();
+        for touched in &touched_paths {
+            if let Some(g) = guards.iter().find(|g| pointer_overlaps(g, touched)) {
+                return Err(MergeError::YamlAnchorGuard {
+                    path: if touched.is_empty() {
+                        g.clone()
+                    } else {
+                        touched.clone()
+                    },
+                    reason: "concurrent edit touches a YAML anchor, alias, or merge-key subtree",
+                });
             }
         }
     }
 
-    // 6. YAML alias/anchor/merge-key safety guard on all mutated/conflicting paths.
-    if format == FormatId::Yaml && opts.guard_yaml_anchors {
-        let mut combined_guards = BTreeSet::new();
-        combined_guards.extend(base_guard_paths);
-        combined_guards.extend(ours_guard_paths);
-        combined_guards.extend(theirs_guard_paths);
-
-        if !combined_guards.is_empty() {
-            for touched in &all_touched_paths {
-                if let Some(guarded) = find_overlapping_guard(&combined_guards, touched) {
-                    return Err(MergeError::YamlAnchorGuard {
-                        path: if touched.is_empty() {
-                            guarded
-                        } else {
-                            touched.clone()
-                        },
-                        reason: "concurrent edit touches a YAML anchor, alias, or merge-key subtree",
-                    });
-                }
-            }
-        }
-    }
-
-    // 7. Apply merged edits onto `ours`'s lossless CST session.
     ours_session.set_comment_policy(opts.edit_options.comment_policy);
-    ours_session.set_edit_anchors(if format == FormatId::Yaml && opts.guard_yaml_anchors {
-        false
-    } else {
-        opts.edit_options.edit_anchors
-    });
-
-    apply_patch_to_session(&mut ours_session, &ops_to_apply)?;
+    ours_session.set_edit_anchors(!collect_yaml && opts.edit_options.edit_anchors);
+    apply_patch_to_session(&mut ours_session, &ops)?;
 
     let mut commit_opts = opts.edit_options;
-    if format == FormatId::Yaml && opts.guard_yaml_anchors {
+    if collect_yaml {
         commit_opts.edit_anchors = false;
     }
     let committed = ours_session.commit(commit_opts)?;
 
-    // 8. Post-merge duplicate-key verification on clean output (per paper Stage 4!).
     if opts.guard_duplicate_keys && unresolved.is_empty() {
-        let verify_session = EditSession::parse(&committed.bytes, format)?;
-        check_session_duplicate_keys(&verify_session, format, "merged")?;
+        let verify = EditSession::parse(&committed.bytes, format)?;
+        check_session_duplicate_keys(&verify, format, "merged", opts.max_depth)?;
     }
 
     if unresolved.is_empty() {
         Ok(MergeResult::Clean(committed.bytes))
-    } else if opts.strategy == ConflictStrategy::Markers {
-        let marked = render_conflict_markers(&committed.bytes, format, &unresolved);
-        Ok(MergeResult::Conflicts {
-            output: marked,
-            conflicts: unresolved,
-        })
     } else {
+        let output = if opts.strategy == ConflictStrategy::Markers {
+            render_conflict_markers(&committed.bytes, format, &unresolved)
+        } else {
+            committed.bytes
+        };
         Ok(MergeResult::Conflicts {
-            output: committed.bytes,
+            output,
             conflicts: unresolved,
         })
     }
 }
 
-fn op_primary_path(op: &DiffOp) -> String {
+fn op_primary_path(op: &DiffOp) -> &str {
     match op {
         DiffOp::Add { path, .. }
         | DiffOp::Remove { path }
         | DiffOp::Replace { path, .. }
         | DiffOp::Move { path, .. }
         | DiffOp::Copy { path, .. }
-        | DiffOp::Test { path, .. } => path.clone(),
+        | DiffOp::Test { path, .. } => path,
     }
 }
 
-// ============================================================================
-// Duplicate-Key Safety Guard (Pre- & Post-Merge)
-// ============================================================================
+// Unified TreeTape Guard Walker (Duplicate-Key & YAML Anchor/Alias/Merge-Key)
 
 fn check_session_duplicate_keys(
     session: &EditSession,
     format: FormatId,
     revision: &'static str,
+    max_depth: usize,
 ) -> Result<(), MergeError> {
     #[cfg(feature = "fmt-yaml")]
     if format == FormatId::Yaml {
@@ -320,69 +236,123 @@ fn check_session_duplicate_keys(
             session.tree(),
             crate::formats::yaml::cst::DuplicateKeyPolicy::All,
         )?;
-        return check_tape_duplicate_keys(&tape, revision);
+        return walk_tape_guards(&tape, None, Some(revision), max_depth, &mut Vec::new());
     }
     let _ = format;
     let (tape, _, _) = session.project_tape()?;
-    check_tape_duplicate_keys(&tape, revision)
+    walk_tape_guards(&tape, None, Some(revision), max_depth, &mut Vec::new())
 }
 
-fn check_tape_duplicate_keys(
+fn project_value_and_guards(
+    session: &EditSession,
+    collect_yaml: bool,
+    max_depth: usize,
+) -> Result<(DiffValue, Vec<String>), MergeError> {
+    let (tape, _, prov) = session.project_tape()?;
+    let val = if tape.nodes().is_empty() {
+        DiffValue::Null
+    } else {
+        from_tape_depth(&tape, 0, 0, max_depth).map_err(|()| MergeError::DepthExceeded)?
+    };
+    let mut guards = Vec::new();
+    if collect_yaml && !tape.nodes().is_empty() {
+        walk_tape_guards(
+            &tape,
+            Some((session.tree(), &prov)),
+            None,
+            max_depth,
+            &mut guards,
+        )?;
+    }
+    Ok((val, guards))
+}
+
+fn walk_tape_guards(
     tape: &TreeTape<'_>,
-    revision: &'static str,
+    yaml_ctx: Option<(&CstTree, &[TapeProvenance])>,
+    dup_revision: Option<&'static str>,
+    max_depth: usize,
+    guards_out: &mut Vec<String>,
 ) -> Result<(), MergeError> {
     if tape.nodes().is_empty() {
         return Ok(());
     }
-    let mut stack: Vec<(usize, String)> = vec![(0, String::new())];
-    let mut buf = Vec::new();
+    let mut stack = vec![(0usize, String::new())];
     while let Some((idx, path)) = stack.pop() {
         let Some(&node) = tape.nodes().get(idx) else {
             continue;
         };
+        if let Some((tree, prov)) = yaml_ctx
+            && prov
+                .get(idx)
+                .is_some_and(|&p| prov_is_yaml_guarded(tree, p))
+        {
+            guards_out.push(path.clone());
+        }
+        let end = idx
+            .saturating_add(node.n() as usize)
+            .min(tape.nodes().len());
         match node.kind() {
             Some(NodeKind::Object) => {
-                let end = idx
-                    .saturating_add(node.n() as usize)
-                    .min(tape.nodes().len());
-                let mut seen: BTreeSet<String> = BTreeSet::new();
-                let mut ki = idx + 1;
-                let mut children = Vec::new();
+                let mut seen_keys: Vec<DiffValue> = Vec::new();
+                let mut seen_strs: BTreeSet<String> = BTreeSet::new();
+                let mut seen_tbl =
+                    dup_revision.map(|_| IndexTable::new(((end - idx) / 2).max(8), 0));
+                let (mut ki, mut children) = (idx + 1, Vec::new());
                 while ki < end {
-                    let key = decode_tape_key(tape, ki, &mut buf);
-                    if !seen.insert(key.clone()) {
-                        return Err(MergeError::DuplicateKey {
-                            revision,
-                            path,
-                            key,
-                        });
+                    let kv = from_tape_depth(tape, ki, 0, max_depth)
+                        .map_err(|()| MergeError::DepthExceeded)?;
+                    let key_str = kv.to_key_string();
+                    let child_path = join_pointer(&path, &key_str);
+                    if let Some(revision) = dup_revision {
+                        let h = kv.content_hash(KEYED_SEED);
+                        let is_dup = !seen_strs.insert(key_str.clone())
+                            || !seen_tbl
+                                .as_mut()
+                                .unwrap()
+                                .insert_unique(seen_keys.len(), h, |j| {
+                                    seen_keys[j].semantically_eq(&kv)
+                                });
+                        if is_dup {
+                            return Err(MergeError::DuplicateKey {
+                                revision,
+                                path,
+                                key: key_str,
+                            });
+                        }
+                        seen_keys.push(kv);
                     }
                     let vi = tape.next_sibling(ki);
+                    if let Some((tree, prov)) = yaml_ctx
+                        && prov.get(ki).is_some_and(|&p| {
+                            prov_is_yaml_guarded(tree, p)
+                                || matches!(p, TapeProvenance::Direct(cid)
+                                if cid.as_node().is_some_and(|n| {
+                                    matches!(
+                                        tree.kind_of(n),
+                                        Some(SyntaxKind::SEQUENCE | SyntaxKind::MAPPING)
+                                    ) && cst_subtree_has_yaml_guard(tree, n)
+                                }))
+                        })
+                    {
+                        guards_out.push(child_path.clone());
+                    }
                     if vi >= end {
                         break;
                     }
-                    children.push((vi, join_pointer(&path, &key)));
+                    children.push((vi, child_path));
                     ki = tape.next_sibling(vi);
                 }
-                for child in children.into_iter().rev() {
-                    stack.push(child);
-                }
+                stack.extend(children.into_iter().rev());
             }
             Some(NodeKind::Array) => {
-                let end = idx
-                    .saturating_add(node.n() as usize)
-                    .min(tape.nodes().len());
-                let mut ci = idx + 1;
-                let mut elem_idx = 0usize;
-                let mut children = Vec::new();
+                let (mut ci, mut i, mut children) = (idx + 1, 0usize, Vec::new());
                 while ci < end {
-                    children.push((ci, join_pointer(&path, &format!("{elem_idx}"))));
+                    children.push((ci, join_pointer(&path, &format!("{i}"))));
                     ci = tape.next_sibling(ci);
-                    elem_idx += 1;
+                    i += 1;
                 }
-                for child in children.into_iter().rev() {
-                    stack.push(child);
-                }
+                stack.extend(children.into_iter().rev());
             }
             _ => {}
         }
@@ -390,156 +360,65 @@ fn check_tape_duplicate_keys(
     Ok(())
 }
 
-// ============================================================================
-// YAML Anchor / Alias / Merge-Key Safety Guard
-// ============================================================================
-
-fn project_value_and_yaml_guards(
-    session: &EditSession,
-    format: FormatId,
-    collect_yaml_guards: bool,
-) -> Result<(DiffValue, Vec<String>), MergeError> {
-    let (tape, _, prov) = session.project_tape()?;
-    let val = if tape.nodes().is_empty() {
-        DiffValue::Null
-    } else {
-        DiffValue::from_tape(&tape, 0)
-    };
-    let mut guards = Vec::new();
-    if format == FormatId::Yaml && collect_yaml_guards && !tape.nodes().is_empty() {
-        collect_yaml_guarded_paths(session.tree(), &tape, &prov, &mut guards);
-    }
-    Ok((val, guards))
+fn cst_node_has_yaml_guard(tree: &CstTree, n: NodeId) -> bool {
+    let is_y = |k| matches!(k, Some(SyntaxKind::YAML_ALIAS | SyntaxKind::YAML_MERGE_KEY));
+    is_y(tree.kind_of(n))
+        || tree.children_of(n).iter().any(|&c| {
+            c.as_token().is_some_and(|t| {
+                tree.token(t).is_some_and(|tk| {
+                    matches!(tk.token_kind(), TokenKind::ANCHOR | TokenKind::ALIAS)
+                })
+            }) || c.as_node().is_some_and(|cn| is_y(tree.kind_of(cn)))
+        })
 }
 
-fn collect_yaml_guarded_paths(
-    tree: &CstTree,
-    tape: &TreeTape<'_>,
-    prov: &[TapeProvenance],
-    out: &mut Vec<String>,
-) {
-    let mut stack: Vec<(usize, String)> = vec![(0, String::new())];
-    let mut buf = Vec::new();
-
-    while let Some((idx, path)) = stack.pop() {
-        let Some(&node) = tape.nodes().get(idx) else {
-            continue;
-        };
-        if let Some(&p) = prov.get(idx) {
-            match p {
-                TapeProvenance::YamlAlias { .. } | TapeProvenance::YamlInherited { .. } => {
-                    out.push(path.clone());
-                }
-                TapeProvenance::Direct(cid) => {
-                    if let Some(nid) = cid.as_node()
-                        && cst_node_has_yaml_anchor_or_alias_or_merge(tree, nid)
-                    {
-                        out.push(path.clone());
-                    }
-                }
-            }
-        }
-        match node.kind() {
-            Some(NodeKind::Object) => {
-                let end = idx
-                    .saturating_add(node.n() as usize)
-                    .min(tape.nodes().len());
-                let mut ki = idx + 1;
-                let mut children = Vec::new();
-                while ki < end {
-                    let key = decode_tape_key(tape, ki, &mut buf);
-                    let vi = tape.next_sibling(ki);
-                    if vi >= end {
-                        break;
-                    }
-                    children.push((vi, join_pointer(&path, &key)));
-                    ki = tape.next_sibling(vi);
-                }
-                for child in children.into_iter().rev() {
-                    stack.push(child);
-                }
-            }
-            Some(NodeKind::Array) => {
-                let end = idx
-                    .saturating_add(node.n() as usize)
-                    .min(tape.nodes().len());
-                let mut ci = idx + 1;
-                let mut elem_idx = 0usize;
-                let mut children = Vec::new();
-                while ci < end {
-                    children.push((ci, join_pointer(&path, &format!("{elem_idx}"))));
-                    ci = tape.next_sibling(ci);
-                    elem_idx += 1;
-                }
-                for child in children.into_iter().rev() {
-                    stack.push(child);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn cst_node_has_yaml_anchor_or_alias_or_merge(tree: &CstTree, nid: NodeId) -> bool {
-    if matches!(
-        tree.kind_of(nid),
-        Some(SyntaxKind::YAML_ALIAS | SyntaxKind::YAML_MERGE_KEY)
-    ) {
-        return true;
-    }
-    // Check direct child tokens on `nid` (and on its parent `ENTRY` if `nid` is a value).
-    for &c in tree.children_of(nid) {
-        if let Some(tid) = c.as_token()
-            && tree
-                .token(tid)
-                .is_some_and(|t| matches!(t.token_kind(), TokenKind::ANCHOR | TokenKind::ALIAS))
-        {
+fn cst_subtree_has_yaml_guard(tree: &CstTree, root: NodeId) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if cst_node_has_yaml_guard(tree, n) {
             return true;
         }
-        if let Some(cn) = c.as_node()
-            && matches!(
-                tree.kind_of(cn),
-                Some(SyntaxKind::YAML_ALIAS | SyntaxKind::YAML_MERGE_KEY)
-            )
-        {
-            return true;
-        }
+        stack.extend(tree.children_of(n).iter().filter_map(|c| c.as_node()));
     }
     false
 }
 
+fn prov_is_yaml_guarded(tree: &CstTree, p: TapeProvenance) -> bool {
+    match p {
+        TapeProvenance::YamlAlias { .. } | TapeProvenance::YamlInherited { .. } => true,
+        TapeProvenance::Direct(cid) => cid.as_node().is_some_and(|nid| {
+            let p = tree.parent_of(nid);
+            cst_node_has_yaml_guard(tree, nid)
+                || (!p.is_none()
+                    && matches!(
+                        tree.kind_of(p),
+                        Some(SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY)
+                    )
+                    && cst_node_has_yaml_guard(tree, p))
+        }),
+    }
+}
+
 fn pointer_overlaps(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    if a.is_empty() || b.is_empty() {
-        return true;
-    }
-    (a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/')
+    a == b
+        || a.is_empty()
+        || b.is_empty()
+        || (a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/')
         || (b.len() > a.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'/')
 }
 
-fn find_overlapping_guard(guards: &BTreeSet<String>, touched: &str) -> Option<String> {
-    for g in guards {
-        if pointer_overlaps(g, touched) {
-            return Some(g.clone());
-        }
-    }
-    None
-}
-
-// ============================================================================
 // Recursive 3-Way Structural Merge Planner
-// ============================================================================
 
 struct PlannedConflict {
     conflict: MergeConflict,
     theirs_op: Option<DiffOp>,
+    theirs_array_remove: Option<(Vec<String>, usize)>,
 }
 
 struct MergePlan<'a> {
     opts: &'a MergeOptions<'a>,
     clean_ops: Vec<DiffOp>,
+    clean_array_removes: Vec<(Vec<String>, usize)>,
     conflicts: Vec<PlannedConflict>,
 }
 
@@ -548,34 +427,87 @@ impl<'a> MergePlan<'a> {
         Self {
             opts,
             clean_ops: Vec::new(),
+            clean_array_removes: Vec::new(),
             conflicts: Vec::new(),
         }
+    }
+
+    fn finalize(
+        self,
+        strategy: ConflictStrategy,
+    ) -> (Vec<DiffOp>, Vec<MergeConflict>, Vec<String>) {
+        let mut all_touched: Vec<String> = self
+            .clean_ops
+            .iter()
+            .map(|op| String::from(op_primary_path(op)))
+            .collect();
+        all_touched.extend(
+            self.clean_array_removes
+                .iter()
+                .map(|(p, i)| join_pointer(&encode_pointer(p), &format!("{i}"))),
+        );
+        all_touched.extend(self.conflicts.iter().map(|c| c.conflict.path.clone()));
+
+        let (mut ops, mut removes, mut unresolved) =
+            (self.clean_ops, self.clean_array_removes, Vec::new());
+        for item in self.conflicts {
+            match strategy {
+                ConflictStrategy::Ours => {}
+                ConflictStrategy::Theirs => {
+                    if let Some(op) = item.theirs_op {
+                        ops.push(op);
+                    }
+                    if let Some(rem) = item.theirs_array_remove {
+                        removes.push(rem);
+                    }
+                }
+                ConflictStrategy::Fail | ConflictStrategy::Markers => {
+                    unresolved.push(item.conflict)
+                }
+            }
+        }
+        removes.sort_by(|a, b| {
+            Reverse(a.0.len())
+                .cmp(&Reverse(b.0.len()))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        for (parent, idx) in &removes {
+            ops.push(DiffOp::Remove {
+                path: join_pointer(&encode_pointer(parent), &format!("{idx}")),
+            });
+        }
+        if !unresolved.is_empty() && !removes.is_empty() {
+            for c in &mut unresolved {
+                if let Ok(mut segs) = decode_pointer(&c.path) {
+                    for (parent, r_idx) in &removes {
+                        if segs.len() > parent.len()
+                            && segs[..parent.len()] == parent[..]
+                            && let Some(idx) = parse_rfc6901_index(&segs[parent.len()])
+                            && idx > *r_idx
+                        {
+                            segs[parent.len()] = format!("{}", idx - 1);
+                        }
+                    }
+                    c.path = encode_pointer(&segs);
+                }
+            }
+        }
+        (ops, unresolved, all_touched)
     }
 
     fn push_conflict(
         &mut self,
         path: &str,
         kind: ConflictKind,
-        base: Option<&DiffValue>,
-        ours: Option<&DiffValue>,
-        theirs: Option<&DiffValue>,
+        [base, ours, theirs]: [Option<&DiffValue>; 3],
         message: String,
+        theirs_array_remove: Option<(Vec<String>, usize)>,
     ) {
-        let theirs_op = match (ours, theirs) {
-            (Some(_), Some(tv)) => Some(DiffOp::Replace {
-                path: String::from(path),
-                old_value: ours.cloned(),
-                value: tv.clone(),
-            }),
-            (None, Some(tv)) => Some(DiffOp::Add {
-                path: String::from(path),
-                value: tv.clone(),
-            }),
-            (Some(_), None) => Some(DiffOp::Remove {
-                path: String::from(path),
-            }),
-            (None, None) => None,
-        };
+        let theirs_op = theirs_array_remove
+            .is_none()
+            .then(|| make_transition_op(path, ours, theirs))
+            .flatten();
         self.conflicts.push(PlannedConflict {
             conflict: MergeConflict {
                 path: String::from(path),
@@ -586,6 +518,7 @@ impl<'a> MergePlan<'a> {
                 message,
             },
             theirs_op,
+            theirs_array_remove,
         });
     }
 
@@ -600,152 +533,77 @@ impl<'a> MergePlan<'a> {
         if depth > self.opts.max_depth {
             return Err(MergeError::DepthExceeded);
         }
-
-        // Case 0: `ours == theirs` (identical concurrent edits or both absent) -> auto-resolve!
-        if opt_semantically_eq(ours, theirs) {
+        if opt_eq(ours, theirs) || opt_eq(theirs, base) {
             return Ok(());
         }
-
-        // Case 1: `theirs == base` (only `ours` changed) -> keep `ours` untouched!
-        if opt_semantically_eq(theirs, base) {
-            return Ok(());
-        }
-
-        // Case 2: `ours == base` (only `theirs` changed) -> apply minimal edits from `theirs`!
-        if opt_semantically_eq(ours, base) {
-            match (ours, theirs) {
-                (Some(DiffValue::Object(oo)), Some(DiffValue::Object(to))) => {
-                    // Recurse into objects so untouched keys keep `ours`'s exact comments & bytes!
-                    return self.apply_object_theirs_only(path, oo, to, depth);
-                }
-                (Some(ov), Some(tv)) => {
-                    self.clean_ops.push(DiffOp::Replace {
-                        path: String::from(path),
-                        old_value: Some(ov.clone()),
-                        value: tv.clone(),
-                    });
-                }
-                (None, Some(tv)) => {
-                    self.clean_ops.push(DiffOp::Add {
-                        path: String::from(path),
-                        value: tv.clone(),
-                    });
-                }
-                (Some(_), None) => {
-                    self.clean_ops.push(DiffOp::Remove {
-                        path: String::from(path),
-                    });
-                }
-                (None, None) => {}
+        if opt_eq(ours, base) {
+            if let (Some(DiffValue::Object(oo)), Some(DiffValue::Object(to))) = (ours, theirs) {
+                return self.merge_objects(path, oo, oo, to, depth);
+            }
+            if let (Some(DiffValue::Array(oa)), Some(DiffValue::Array(ta)), Some(k)) =
+                (ours, theirs, self.opts.array_key)
+                && let (Some(om), Some(tm)) = (
+                    KeyedIndex::build(oa, k, KEYED_SEED),
+                    KeyedIndex::build(ta, k, KEYED_SEED),
+                )
+            {
+                return self.merge_keyed_arrays(path, (oa, &om), (oa, &om), (ta, &tm), depth);
+            }
+            if let Some(op) = make_transition_op(path, ours, theirs) {
+                self.clean_ops.push(op);
             }
             return Ok(());
         }
-
-        // Case 3: Both `ours != base` and `theirs != base` and `ours != theirs`.
         match (base, ours, theirs) {
-            // Delete / Modify conflict (either side deleted while the other modified).
-            (Some(bv), None, Some(tv)) => {
-                self.push_conflict(
-                    path,
-                    ConflictKind::DeleteModify,
-                    Some(bv),
-                    None,
-                    Some(tv),
-                    format!("ours deleted {path:?} while theirs modified it"),
-                );
-                Ok(())
-            }
-            (Some(bv), Some(ov), None) => {
-                self.push_conflict(
-                    path,
-                    ConflictKind::DeleteModify,
-                    Some(bv),
-                    Some(ov),
-                    None,
-                    format!("ours modified {path:?} while theirs deleted it"),
-                );
-                Ok(())
-            }
-            // Add / Add conflict (absent in base, added differently on both sides).
-            (None, Some(ov), Some(tv)) => {
-                self.push_conflict(
-                    path,
-                    ConflictKind::AddAdd,
-                    None,
-                    Some(ov),
-                    Some(tv),
-                    format!("both ours and theirs added {path:?} with different values"),
-                );
-                Ok(())
-            }
-            // All three present: inspect structural kinds.
+            (Some(bv), None, Some(tv)) => self.push_conflict(
+                path,
+                ConflictKind::DeleteModify,
+                [Some(bv), None, Some(tv)],
+                format!("ours deleted {path:?} while theirs modified it"),
+                None,
+            ),
+            (Some(bv), Some(ov), None) => self.push_conflict(
+                path,
+                ConflictKind::DeleteModify,
+                [Some(bv), Some(ov), None],
+                format!("ours modified {path:?} while theirs deleted it"),
+                None,
+            ),
+            (None, Some(ov), Some(tv)) => self.push_conflict(
+                path,
+                ConflictKind::AddAdd,
+                [None, Some(ov), Some(tv)],
+                format!("both ours and theirs added {path:?} with different values"),
+                None,
+            ),
             (
                 Some(DiffValue::Object(bo)),
                 Some(DiffValue::Object(oo)),
                 Some(DiffValue::Object(to)),
-            ) => self.merge_objects(path, bo, oo, to, depth),
+            ) => return self.merge_objects(path, bo, oo, to, depth),
             (
                 Some(DiffValue::Array(ba)),
                 Some(DiffValue::Array(oa)),
                 Some(DiffValue::Array(ta)),
-            ) => self.merge_arrays(path, ba, oa, ta, depth),
+            ) => return self.merge_arrays(path, ba, oa, ta, depth),
             (Some(bv), Some(ov), Some(tv)) => {
-                let kind = if bv.kind_tag() != ov.kind_tag()
+                let (kind, msg) = if bv.kind_tag() != ov.kind_tag()
                     || bv.kind_tag() != tv.kind_tag()
                     || ov.kind_tag() != tv.kind_tag()
                 {
-                    ConflictKind::TypeChange
+                    (
+                        ConflictKind::TypeChange,
+                        format!("conflicting structural type change at {path:?}"),
+                    )
                 } else {
-                    ConflictKind::ModifyModify
+                    (
+                        ConflictKind::ModifyModify,
+                        format!("both ours and theirs modified {path:?} to different values"),
+                    )
                 };
-                let msg = if kind == ConflictKind::TypeChange {
-                    format!("conflicting structural type change at {path:?}")
-                } else {
-                    format!("both ours and theirs modified {path:?} to different values")
-                };
-                self.push_conflict(path, kind, Some(bv), Some(ov), Some(tv), msg);
-                Ok(())
+                self.push_conflict(path, kind, [Some(bv), Some(ov), Some(tv)], msg, None);
             }
-            _ => Ok(()),
-        }
-    }
-
-    fn apply_object_theirs_only(
-        &mut self,
-        path: &str,
-        ours: &[(String, DiffValue)],
-        theirs: &[(String, DiffValue)],
-        depth: usize,
-    ) -> Result<(), MergeError> {
-        let map_o = entries_map(ours);
-        let map_t = entries_map(theirs);
-        let mut seen = BTreeSet::new();
-
-        for (k, _) in ours {
-            if !seen.insert(k.as_str()) {
-                continue;
-            }
-            let child_path = join_pointer(path, k);
-            let ov = map_o[k.as_str()];
-            match map_t.get(k.as_str()) {
-                Some(&tv) => {
-                    self.merge_node(&child_path, Some(ov), Some(ov), Some(tv), depth + 1)?;
-                }
-                None => {
-                    self.clean_ops.push(DiffOp::Remove { path: child_path });
-                }
-            }
-        }
-        for (k, _) in theirs {
-            if !seen.insert(k.as_str()) {
-                continue;
-            }
-            let child_path = join_pointer(path, k);
-            let tv = map_t[k.as_str()];
-            self.clean_ops.push(DiffOp::Add {
-                path: child_path,
-                value: tv.clone(),
-            });
+            _ => {}
         }
         Ok(())
     }
@@ -758,28 +616,20 @@ impl<'a> MergePlan<'a> {
         theirs: &[(String, DiffValue)],
         depth: usize,
     ) -> Result<(), MergeError> {
-        let map_b = entries_map(base);
-        let map_o = entries_map(ours);
-        let map_t = entries_map(theirs);
-
-        // Deterministic key order: `ours` keys first, then `base`-only, then `theirs`-only.
-        let mut keys: Vec<&str> = Vec::with_capacity(ours.len() + theirs.len());
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mb: BTreeMap<&str, &DiffValue> = base.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let mo: BTreeMap<&str, &DiffValue> = ours.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let mt: BTreeMap<&str, &DiffValue> = theirs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let mut seen = BTreeSet::new();
         for (k, _) in ours.iter().chain(base.iter()).chain(theirs.iter()) {
             if seen.insert(k.as_str()) {
-                keys.push(k.as_str());
+                self.merge_node(
+                    &join_pointer(path, k),
+                    mb.get(k.as_str()).copied(),
+                    mo.get(k.as_str()).copied(),
+                    mt.get(k.as_str()).copied(),
+                    depth + 1,
+                )?;
             }
-        }
-
-        for k in keys {
-            let child_path = join_pointer(path, k);
-            self.merge_node(
-                &child_path,
-                map_b.get(k).copied(),
-                map_o.get(k).copied(),
-                map_t.get(k).copied(),
-                depth + 1,
-            )?;
         }
         Ok(())
     }
@@ -792,181 +642,120 @@ impl<'a> MergePlan<'a> {
         theirs: &[DiffValue],
         depth: usize,
     ) -> Result<(), MergeError> {
-        // Attempt primary-key keyed-array 3-way merge when `array_key` is configured and valid.
-        if let Some(key_name) = self.opts.array_key
+        if let Some(k) = self.opts.array_key
             && let (Some(bm), Some(om), Some(tm)) = (
-                index_keyed_array(base, key_name),
-                index_keyed_array(ours, key_name),
-                index_keyed_array(theirs, key_name),
+                KeyedIndex::build(base, k, KEYED_SEED),
+                KeyedIndex::build(ours, k, KEYED_SEED),
+                KeyedIndex::build(theirs, k, KEYED_SEED),
             )
         {
-            return self.merge_keyed_arrays(path, base, ours, theirs, &bm, &om, &tm, depth);
+            return self.merge_keyed_arrays(path, (base, &bm), (ours, &om), (theirs, &tm), depth);
         }
-
-        // Unkeyed ordered array: non-commutative guard! Both sides modified the sequence differently.
+        let (bv, ov, tv) = (
+            DiffValue::Array(base.to_vec()),
+            DiffValue::Array(ours.to_vec()),
+            DiffValue::Array(theirs.to_vec()),
+        );
         self.push_conflict(
             path,
             ConflictKind::ArrayConcurrentEdit,
-            Some(&DiffValue::Array(base.to_vec())),
-            Some(&DiffValue::Array(ours.to_vec())),
-            Some(&DiffValue::Array(theirs.to_vec())),
+            [Some(&bv), Some(&ov), Some(&tv)],
             format!("concurrent edits to ordered array at {path:?} (configure array_key for keyed merge)"),
+            None,
         );
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn merge_keyed_arrays(
         &mut self,
         path: &str,
-        base: &[DiffValue],
-        ours: &[DiffValue],
-        theirs: &[DiffValue],
-        bm: &[KeyedEntry],
-        om: &[KeyedEntry],
-        tm: &[KeyedEntry],
+        (base, bm): (&[DiffValue], &KeyedIndex<'_>),
+        (ours, om): (&[DiffValue], &KeyedIndex<'_>),
+        (theirs, tm): (&[DiffValue], &KeyedIndex<'_>),
         depth: usize,
     ) -> Result<(), MergeError> {
-        let mut to_remove_ours: Vec<usize> = Vec::new();
-        let mut to_add_theirs: Vec<&DiffValue> = Vec::new();
-
-        // Phase 1: Inspect every row in `ours` (in-place field merges while indices are stable).
-        for oe in om {
-            let b_opt = find_keyed(bm, &oe.key).map(|e| &base[e.idx]);
-            let t_opt = find_keyed(tm, &oe.key).map(|e| &theirs[e.idx]);
-            let o_val = &ours[oe.idx];
-            let elem_path = join_pointer(path, &format!("{}", oe.idx));
-
-            match (b_opt, t_opt) {
+        let arr_segs = decode_pointer(path)?;
+        for (o_idx, &(ok, oh)) in om.keys.iter().enumerate() {
+            let (b, t, ov) = (
+                bm.find(ok, oh).map(|i| &base[i]),
+                tm.find(ok, oh).map(|i| &theirs[i]),
+                &ours[o_idx],
+            );
+            let ep = join_pointer(path, &format!("{o_idx}"));
+            match (b, t) {
                 (Some(bv), Some(tv)) => {
-                    self.merge_node(&elem_path, Some(bv), Some(o_val), Some(tv), depth + 1)?;
+                    self.merge_node(&ep, Some(bv), Some(ov), Some(tv), depth + 1)?
                 }
-                (Some(bv), None) => {
-                    if o_val.semantically_eq(bv) {
-                        to_remove_ours.push(oe.idx);
-                    } else {
-                        self.push_conflict(
-                            &elem_path,
-                            ConflictKind::DeleteModify,
-                            Some(bv),
-                            Some(o_val),
-                            None,
-                            format!(
-                                "ours modified keyed item at {elem_path:?} while theirs deleted it"
-                            ),
-                        );
-                    }
+                (Some(bv), None) if ov.semantically_eq(bv) => {
+                    self.clean_array_removes.push((arr_segs.clone(), o_idx))
                 }
-                (None, None) => {}
-                (None, Some(tv)) => {
-                    if !o_val.semantically_eq(tv) {
-                        self.push_conflict(
-                            &elem_path,
-                            ConflictKind::AddAdd,
-                            None,
-                            Some(o_val),
-                            Some(tv),
-                            format!(
-                                "both sides added keyed item at {elem_path:?} with different values"
-                            ),
-                        );
-                    }
-                }
+                (Some(bv), None) => self.push_conflict(
+                    &ep,
+                    ConflictKind::DeleteModify,
+                    [Some(bv), Some(ov), None],
+                    format!("ours modified keyed item at {ep:?} while theirs deleted it"),
+                    Some((arr_segs.clone(), o_idx)),
+                ),
+                (None, Some(tv)) if !ov.semantically_eq(tv) => self.push_conflict(
+                    &ep,
+                    ConflictKind::AddAdd,
+                    [None, Some(ov), Some(tv)],
+                    format!("both sides added keyed item at {ep:?} with different values"),
+                    None,
+                ),
+                _ => {}
             }
         }
-
-        // Phase 2: Inspect rows present in `theirs` but absent in `ours`.
-        for te in tm {
-            if find_keyed(om, &te.key).is_some() {
+        for (t_idx, &(tk, th)) in tm.keys.iter().enumerate() {
+            if om.find(tk, th).is_some() {
                 continue;
             }
-            let t_val = &theirs[te.idx];
-            if let Some(be) = find_keyed(bm, &te.key) {
-                let b_val = &base[be.idx];
-                if !t_val.semantically_eq(b_val) {
-                    let conflict_path = join_pointer(path, "-");
+            let tv = &theirs[t_idx];
+            if let Some(bi) = bm.find(tk, th) {
+                if !tv.semantically_eq(&base[bi]) {
                     self.push_conflict(
-                        &conflict_path,
+                        &join_pointer(path, "-"),
                         ConflictKind::DeleteModify,
-                        Some(b_val),
-                        None,
-                        Some(t_val),
+                        [Some(&base[bi]), None, Some(tv)],
                         format!("ours deleted keyed item in {path:?} while theirs modified it"),
+                        None,
                     );
                 }
             } else {
-                to_add_theirs.push(t_val);
+                self.clean_ops.push(DiffOp::Add {
+                    path: join_pointer(path, "-"),
+                    value: tv.clone(),
+                });
             }
         }
-
-        // Phase 3: Delete removed `ours` rows in descending index order so indices never shift.
-        to_remove_ours.sort_unstable_by(|a, b| b.cmp(a));
-        for idx in to_remove_ours {
-            self.clean_ops.push(DiffOp::Remove {
-                path: join_pointer(path, &format!("{idx}")),
-            });
-        }
-
-        // Phase 4: Append brand-new `theirs` rows at `-`.
-        for tv in to_add_theirs {
-            self.clean_ops.push(DiffOp::Add {
-                path: join_pointer(path, "-"),
-                value: tv.clone(),
-            });
-        }
-
         Ok(())
     }
 }
 
-struct KeyedEntry {
-    key: DiffValue,
-    hash: u64,
-    idx: usize,
-}
-
-fn index_keyed_array(items: &[DiffValue], key_name: &str) -> Option<Vec<KeyedEntry>> {
-    const SEED: u64 = 0x517c_c1b7_2722_0a95;
-    let mut out = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        let kv = item.get_field(key_name)?;
-        if !kv.is_scalar() {
-            return None;
-        }
-        let hash = kv.content_hash(SEED);
-        if out
-            .iter()
-            .any(|e: &KeyedEntry| e.hash == hash && e.key.semantically_eq(kv))
-        {
-            return None; // duplicate key in array
-        }
-        out.push(KeyedEntry {
-            key: kv.clone(),
-            hash,
-            idx,
-        });
+fn make_transition_op(
+    path: &str,
+    ours: Option<&DiffValue>,
+    theirs: Option<&DiffValue>,
+) -> Option<DiffOp> {
+    match (ours, theirs) {
+        (Some(ov), Some(tv)) => Some(DiffOp::Replace {
+            path: String::from(path),
+            old_value: Some(ov.clone()),
+            value: tv.clone(),
+        }),
+        (None, Some(tv)) => Some(DiffOp::Add {
+            path: String::from(path),
+            value: tv.clone(),
+        }),
+        (Some(_), None) => Some(DiffOp::Remove {
+            path: String::from(path),
+        }),
+        (None, None) => None,
     }
-    Some(out)
-}
-
-fn find_keyed<'a>(entries: &'a [KeyedEntry], key: &DiffValue) -> Option<&'a KeyedEntry> {
-    const SEED: u64 = 0x517c_c1b7_2722_0a95;
-    let h = key.content_hash(SEED);
-    entries
-        .iter()
-        .find(|e| e.hash == h && e.key.semantically_eq(key))
-}
-
-fn entries_map(entries: &[(String, DiffValue)]) -> BTreeMap<&str, &DiffValue> {
-    let mut map = BTreeMap::new();
-    for (k, v) in entries {
-        map.insert(k.as_str(), v);
-    }
-    map
 }
 
 #[inline]
-fn opt_semantically_eq(a: Option<&DiffValue>, b: Option<&DiffValue>) -> bool {
+fn opt_eq(a: Option<&DiffValue>, b: Option<&DiffValue>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => x.semantically_eq(y),
@@ -974,52 +763,31 @@ fn opt_semantically_eq(a: Option<&DiffValue>, b: Option<&DiffValue>) -> bool {
     }
 }
 
-// ============================================================================
 // Git-Style Conflict Marker Rendering
-// ============================================================================
 
-fn render_conflict_markers(
-    ours_merged_bytes: &[u8],
-    format: FormatId,
-    conflicts: &[MergeConflict],
-) -> Vec<u8> {
-    let Ok(mut session) = EditSession::parse(ours_merged_bytes, format) else {
-        return append_fallback_markers(ours_merged_bytes, conflicts);
-    };
-
-    // Map each conflict to a byte-line range in `ours_merged_bytes` when resolvable.
-    let mut replacements: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    let mut unplaced: Vec<&MergeConflict> = Vec::new();
-
-    for c in conflicts {
-        if let Some((start, end)) =
-            locate_conflict_line_range(&mut session, ours_merged_bytes, &c.path)
-        {
-            let ours_slice = &ours_merged_bytes[start..end];
-            let block = format_marker_block(c, ours_slice);
-            replacements.push((start, end, block));
-        } else {
-            unplaced.push(c);
+fn render_conflict_markers(src: &[u8], format: FormatId, conflicts: &[MergeConflict]) -> Vec<u8> {
+    let (mut repls, mut unplaced) = (Vec::new(), Vec::new());
+    if let Ok(mut session) = EditSession::parse(src, format) {
+        for c in conflicts {
+            if let Some((s, e)) = locate_conflict_line_range(&mut session, src, &c.path) {
+                repls.push((s, e, format_marker_block(c, &src[s..e])));
+            } else {
+                unplaced.push(c);
+            }
         }
+    } else {
+        unplaced.extend(conflicts.iter());
     }
-
-    // Sort non-overlapping replacements; coalesce any overlapping line ranges safely.
-    replacements.sort_by_key(|&(s, e, _)| (s, e));
-    let mut out = Vec::with_capacity(ours_merged_bytes.len() + conflicts.len() * 96);
-    let mut cursor = 0usize;
-    for (start, end, block) in replacements {
-        if start < cursor {
-            // Overlapping line range already emitted; append marker block right after.
-            out.extend_from_slice(&block);
-            continue;
+    repls.sort_by_key(|&(s, e, _)| (s, e));
+    let (mut out, mut cursor) = (Vec::with_capacity(src.len() + conflicts.len() * 96), 0usize);
+    for (s, e, block) in repls {
+        if s >= cursor {
+            out.extend_from_slice(&src[cursor..s]);
+            cursor = e;
         }
-        out.extend_from_slice(&ours_merged_bytes[cursor..start]);
         out.extend_from_slice(&block);
-        cursor = end;
     }
-    if cursor < ours_merged_bytes.len() {
-        out.extend_from_slice(&ours_merged_bytes[cursor..]);
-    }
+    out.extend_from_slice(&src[cursor..]);
     if !unplaced.is_empty() {
         if !out.is_empty() && !out.ends_with(b"\n") {
             out.push(b'\n');
@@ -1037,111 +805,64 @@ fn locate_conflict_line_range(
     pointer: &str,
 ) -> Option<(usize, usize)> {
     let segs = decode_pointer(pointer).ok()?;
-    let mut owned_steps: Vec<String> = Vec::with_capacity(segs.len());
-    let mut is_index: Vec<bool> = Vec::with_capacity(segs.len());
-    let mut cur = session.resolve(EditTarget::Path(&[])).ok()?.as_node()?;
-
-    for seg in &segs {
-        let kind = session.tree().kind_of(cur);
-        let as_idx = matches!(kind, Some(SyntaxKind::ARRAY | SyntaxKind::SEQUENCE));
-        owned_steps.push(seg.clone());
-        is_index.push(as_idx);
-        let steps: Vec<EditStep<'_>> = owned_steps
-            .iter()
-            .zip(&is_index)
-            .map(|(s, &idx)| {
-                if idx {
-                    EditStep::Index(s.parse::<usize>().unwrap_or(0))
-                } else if let Some(attr) = s.strip_prefix('@') {
-                    EditStep::Attr(attr)
-                } else {
-                    EditStep::Key(s.as_str())
-                }
-            })
-            .collect();
-        cur = session.resolve(EditTarget::Path(&steps)).ok()?.as_node()?;
-    }
-
-    // Walk up to enclosing MEMBER / ENTRY / ITEM so markers frame the full line cleanly.
-    let target = {
-        let parent = session.tree().parent_of(cur);
-        if !parent.is_none()
-            && session
-                .tree()
-                .kind_of(parent)
-                .is_some_and(SyntaxKind::is_entry_or_item)
-        {
-            parent
-        } else {
-            cur
-        }
+    let (_, cur) = resolve_cst_steps(session, &segs, pointer).ok()?;
+    let t = session.tree();
+    let p = t.parent_of(cur);
+    let target = if !p.is_none() && t.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
+        p
+    } else {
+        cur
     };
-
-    let first_tok = session.tree().first_token(target)?;
-    let last_tok = session.tree().last_token(target)?;
-    let lo_span = session.tree().token(first_tok)?.span;
-    let hi_span = session.tree().token(last_tok)?.span;
-    if lo_span.is_synth() || hi_span.is_synth() {
+    let (lo, hi) = (
+        t.token(t.first_token(target)?)?.span,
+        t.token(t.last_token(target)?)?.span,
+    );
+    if lo.is_synth() || hi.is_synth() {
         return None;
     }
-    let raw_start = (lo_span.offset() as usize).min(src.len());
-    let raw_end =
-        ((hi_span.offset() as usize).saturating_add(hi_span.len() as usize)).min(src.len());
-
-    // Expand to full enclosing line boundaries.
-    let line_start = src[..raw_start]
+    let s = (lo.offset() as usize).min(src.len());
+    let e = (hi.offset() as usize)
+        .saturating_add(hi.len() as usize)
+        .min(src.len());
+    let ls = src[..s]
         .iter()
         .rposition(|&b| b == b'\n')
-        .map_or(0, |p| p + 1);
-    let line_end = src[raw_end..]
+        .map_or(0, |i| i + 1);
+    let le = src[e..]
         .iter()
         .position(|&b| b == b'\n')
-        .map_or(src.len(), |rel| raw_end + rel + 1);
-    Some((line_start, line_end))
+        .map_or(src.len(), |r| e + r + 1);
+    Some((ls, le))
 }
 
 fn format_marker_block(c: &MergeConflict, ours_slice: &[u8]) -> Vec<u8> {
-    let mut block = Vec::new();
-    let header = if c.path.is_empty() {
+    let mut b = Vec::new();
+    let push_val = |out: &mut Vec<u8>, v: &DiffValue| {
+        out.extend_from_slice(v.to_display_json().as_bytes());
+        out.push(b'\n');
+    };
+    let hdr = if c.path.is_empty() {
         String::from("<<<<<<< ours\n")
     } else {
         format!("<<<<<<< ours ({})\n", c.path)
     };
-    block.extend_from_slice(header.as_bytes());
+    b.extend_from_slice(hdr.as_bytes());
     if !ours_slice.is_empty() {
-        block.extend_from_slice(ours_slice);
+        b.extend_from_slice(ours_slice);
         if !ours_slice.ends_with(b"\n") {
-            block.push(b'\n');
+            b.push(b'\n');
         }
     } else if let Some(ref ov) = c.ours {
-        let s = ov.to_display_json();
-        block.extend_from_slice(s.as_bytes());
-        block.push(b'\n');
+        push_val(&mut b, ov);
     }
     if let Some(ref bv) = c.base {
-        block.extend_from_slice(b"||||||| base\n");
-        let s = bv.to_display_json();
-        block.extend_from_slice(s.as_bytes());
-        block.push(b'\n');
+        b.extend_from_slice(b"||||||| base\n");
+        push_val(&mut b, bv);
     }
-    block.extend_from_slice(b"=======\n");
+    b.extend_from_slice(b"=======\n");
     if let Some(ref tv) = c.theirs {
-        let s = tv.to_display_json();
-        block.extend_from_slice(s.as_bytes());
-        block.push(b'\n');
+        push_val(&mut b, tv);
     }
-    block.extend_from_slice(b">>>>>>> theirs\n");
-    let _ = encode_pointer(&[] as &[&str]);
-    block
-}
-
-fn append_fallback_markers(src: &[u8], conflicts: &[MergeConflict]) -> Vec<u8> {
-    let mut out = src.to_vec();
-    if !out.is_empty() && !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    for c in conflicts {
-        out.extend_from_slice(&format_marker_block(c, b""));
-    }
-    out
+    b.extend_from_slice(b">>>>>>> theirs\n");
+    b
 }

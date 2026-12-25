@@ -3,8 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 use super::parse::{is_hws, is_valid_key};
 use crate::host::ByteWrite;
@@ -19,42 +18,15 @@ use crate::model::{NodeKind, TreeTape, node_flags};
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::ScalarValue;
 
-/// Reports whether `s` can be written bare in Dotenv without changing its parsed value.
-pub(crate) fn is_safe_bare_value(s: &str, ascii: bool) -> bool {
-    let b = s.as_bytes();
-    b.is_empty()
-        || (!is_hws(b[0])
-            && !is_hws(b[b.len() - 1])
-            && !matches!(b[0], b'"' | b'\'' | b'`' | b'#')
-            && !b.iter().enumerate().any(|(i, &c)| {
-                c < 0x20
-                    || c == 0x7F
-                    || (ascii && c >= 0x80)
-                    || (c == b'#' && i > 0 && is_hws(b[i - 1]))
-            }))
+macro_rules! env_w_helpers {
+    ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) $(-> $r:ty)? = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) $(-> $r)? { $b } )*};
 }
-
-/// Reports whether `s` can be wrapped literally in `quote` (`b'\''` or `b'`'`).
-pub(crate) fn can_literal_quote(s: &str, quote: u8, ascii: bool) -> bool {
-    s.bytes()
-        .all(|ch| ch != quote && ch != 0x7F && !(ascii && ch >= 0x80))
-}
-
-fn fmt_str(s: &str, st: Option<FactStyle>, ascii: bool, out: &mut Vec<u8>) {
-    if st == Some(FactStyle::Single) && can_literal_quote(s, b'\'', ascii) {
-        out.push(b'\'');
-        out.extend_from_slice(s.as_bytes());
-        out.push(b'\'');
-    } else if st == Some(FactStyle::Literal) && can_literal_quote(s, b'`', ascii) {
-        out.push(b'`');
-        out.extend_from_slice(s.as_bytes());
-        out.push(b'`');
-    } else if st != Some(FactStyle::Double) && is_safe_bare_value(s, ascii) {
-        out.extend_from_slice(s.as_bytes());
-    } else {
-        write_quoted_escaped_str(s.as_bytes(), b'"', ascii, out);
-    }
-}
+env_w_helpers!(
+    pub(crate) fn is_safe_bare_value(s: &str, ascii: bool) -> bool = { let b = s.as_bytes(); b.is_empty() || (!is_hws(b[0]) && !is_hws(b[b.len() - 1]) && !matches!(b[0], b'"' | b'\'' | b'`' | b'#') && !b.iter().enumerate().any(|(i, &c)| c < 0x20 || c == 0x7F || (ascii && c >= 0x80) || (c == b'#' && i > 0 && is_hws(b[i - 1])))) };
+    pub(crate) fn can_literal_quote(s: &str, quote: u8, ascii: bool) -> bool = s.bytes().all(|ch| ch != quote && ch != 0x7F && !(ascii && ch >= 0x80));
+    fn fmt_str(s: &str, st: Option<FactStyle>, ascii: bool, out: &mut Vec<u8>) = if st == Some(FactStyle::Single) && can_literal_quote(s, b'\'', ascii) { out.push(b'\''); out.extend_from_slice(s.as_bytes()); out.push(b'\''); } else if st == Some(FactStyle::Literal) && can_literal_quote(s, b'`', ascii) { out.push(b'`'); out.extend_from_slice(s.as_bytes()); out.push(b'`'); } else if st != Some(FactStyle::Double) && is_safe_bare_value(s, ascii) { out.extend_from_slice(s.as_bytes()); } else { write_quoted_escaped_str(s.as_bytes(), b'"', ascii, out); };
+    fn dec_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> = { let n = *tape.nodes().get(idx).filter(|n| n.kind() == Some(NodeKind::String)).ok_or(WriteError::UnsupportedValue("expected string"))?; let b = if (n.flags() & node_flags::NEEDS_DECODE) == 0 { tape.raw_bytes(n).unwrap_or(&[]) } else if matches!(tape.decode_string(n, buf), Some(Ok(()))) { buf.as_slice() } else { return Err(WriteError::UnsupportedValue("decode failed")); }; core::str::from_utf8(b).map(String::from).map_err(|_| WriteError::UnsupportedValue("invalid UTF-8")) };
+);
 
 fn emit_dotenv(
     mut entries: Vec<(String, Vec<u8>)>,
@@ -82,26 +54,6 @@ fn emit_dotenv(
         bytes_written: buf.len() as u64,
         dropped_facts: dropped,
     })
-}
-
-fn dec_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> {
-    let n = *tape
-        .nodes()
-        .get(idx)
-        .ok_or(WriteError::UnsupportedValue("invalid node"))?;
-    if n.kind() != Some(NodeKind::String) {
-        return Err(WriteError::UnsupportedValue("expected string"));
-    }
-    let b = if (n.flags() & node_flags::NEEDS_DECODE) == 0 {
-        tape.raw_bytes(n).unwrap_or(&[])
-    } else if matches!(tape.decode_string(n, buf), Some(Ok(()))) {
-        buf.as_slice()
-    } else {
-        return Err(WriteError::UnsupportedValue("decode failed"));
-    };
-    core::str::from_utf8(b)
-        .map(String::from)
-        .map_err(|_| WriteError::UnsupportedValue("invalid UTF-8"))
 }
 
 /// Streaming Dotenv document writer implementing [`FormatWriter`].
@@ -139,7 +91,7 @@ impl FormatWriter for DotenvWriter {
                 "Dotenv root must be an object",
             ));
         }
-        let dropped = present_facts(tape, facts) - FormatId::Dotenv.caps().native_facts;
+        let dropped = present_facts(tape, facts) - FactMask::STYLE;
         let (mut sc, mut entries, end, mut ki) = (
             Vec::new(),
             Vec::new(),
@@ -151,8 +103,7 @@ impl FormatWriter for DotenvWriter {
             if vi >= end {
                 break;
             }
-            let k = dec_str(tape, ki, &mut sc)?;
-            let (vn, mut v) = (nodes[vi], Vec::new());
+            let (k, vn, mut v) = (dec_str(tape, ki, &mut sc)?, nodes[vi], Vec::new());
             match vn.kind() {
                 Some(NodeKind::Null) => {}
                 Some(NodeKind::True) => v.extend_from_slice(b"true"),

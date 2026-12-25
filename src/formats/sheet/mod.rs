@@ -42,8 +42,8 @@ use crate::host::{CancelToken, IoError};
 use crate::io::compress::CompressError;
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
-    MorselSource, OwnedBatch, ScanPredicate, StringView, TimeUnit, ValidityBitmap, VectorBatch,
-    eval_column_predicate,
+    MorselSource, OwnedBatch, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap,
+    VectorBatch, eval_column_predicate,
 };
 use crate::model::{
     DemandSink, NodeKind, NodeRole, ParseError, SinkAction, SourceError, SourceErrorKind, TapeSink,
@@ -76,6 +76,8 @@ pub const DEFAULT_MAX_COLS: usize = 16_384;
 pub const DEFAULT_MAX_REPEAT_CELLS: usize = 65_536;
 /// Default maximum formula expression nesting depth (`64`).
 pub const DEFAULT_MAX_FORMULA_DEPTH: usize = 64;
+/// Default maximum dense cells materialized during batch / tree-tape projection (`16_777_216`).
+pub const DEFAULT_MAX_DENSE_CELLS: usize = 16_777_216;
 
 /// Error returned while reading, evaluating, patching, or writing `.xlsx`/`.xlsm`/`.ods` files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,13 +115,13 @@ impl fmt::Display for SheetError {
             Self::Io(e) => write!(f, "spreadsheet I/O error: {e}"),
             Self::Compress(e) => write!(f, "spreadsheet compression error: {e}"),
             Self::Parse(e) => write!(f, "spreadsheet tape build error: {e}"),
-            Self::InvalidZip(msg) => write!(f, "invalid spreadsheet ZIP archive: {msg}"),
-            Self::InvalidXml(msg) => write!(f, "invalid spreadsheet XML: {msg}"),
-            Self::InvalidFormat(msg) => write!(f, "invalid spreadsheet format: {msg}"),
-            Self::Formula(msg) => write!(f, "spreadsheet formula error: {msg}"),
-            Self::SheetNotFound(name) => write!(f, "worksheet not found: {name}"),
-            Self::LimitExceeded(msg) => write!(f, "spreadsheet safety limit exceeded: {msg}"),
-            Self::Unsupported(msg) => write!(f, "unsupported spreadsheet feature: {msg}"),
+            Self::InvalidZip(m) => write!(f, "invalid spreadsheet ZIP archive: {m}"),
+            Self::InvalidXml(m) => write!(f, "invalid spreadsheet XML: {m}"),
+            Self::InvalidFormat(m) => write!(f, "invalid spreadsheet format: {m}"),
+            Self::Formula(m) => write!(f, "spreadsheet formula error: {m}"),
+            Self::SheetNotFound(n) => write!(f, "worksheet not found: {n}"),
+            Self::LimitExceeded(m) => write!(f, "spreadsheet safety limit exceeded: {m}"),
+            Self::Unsupported(m) => write!(f, "unsupported spreadsheet feature: {m}"),
             Self::OutOfMemory => f.write_str("spreadsheet allocation failed"),
             Self::Cancelled => f.write_str("spreadsheet scan cancelled"),
         }
@@ -209,6 +211,8 @@ pub struct SheetLimits {
     pub max_repeat_cells: usize,
     /// Maximum formula AST recursion depth.
     pub max_formula_depth: usize,
+    /// Maximum dense grid cells (`rows * cols`) materialized by batch or tree-tape projection.
+    pub max_dense_cells: usize,
 }
 
 impl Default for SheetLimits {
@@ -221,6 +225,7 @@ impl Default for SheetLimits {
             max_cols: DEFAULT_MAX_COLS,
             max_repeat_cells: DEFAULT_MAX_REPEAT_CELLS,
             max_formula_depth: DEFAULT_MAX_FORMULA_DEPTH,
+            max_dense_cells: DEFAULT_MAX_DENSE_CELLS,
         }
     }
 }
@@ -321,35 +326,14 @@ pub fn letters_to_col(letters: &str) -> Option<u32> {
 /// Parses an Excel A1 reference (`"A1"`, `"$B$12"`, `"XFD1048576"`) into a zero-based [`CellCoord`].
 #[must_use]
 pub fn parse_a1(s: &str) -> Option<CellCoord> {
-    let b = s.as_bytes();
-    let mut i = 0usize;
-    if i < b.len() && b[i] == b'$' {
-        i += 1;
-    }
-    let col_start = i;
-    while i < b.len() && b[i].is_ascii_alphabetic() {
-        i += 1;
-    }
-    let col = letters_to_col(&s[col_start..i])?;
-    if i < b.len() && b[i] == b'$' {
-        i += 1;
-    }
-    let row_start = i;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == row_start || i != b.len() {
-        return None;
-    }
-    let row_1: u32 = s[row_start..].parse().ok()?;
-    row_1.checked_sub(1).map(|row| CellCoord { row, col })
+    formula::parse_cell_ref_token(s, None).map(|c| CellCoord::new(c.row, c.col))
 }
 
 /// Formats a zero-based [`CellCoord`] as an Excel A1 reference (`(0, 0)` -> `"A1"`).
 #[must_use]
 pub fn format_a1(coord: CellCoord) -> String {
     let mut out = col_to_letters(coord.col);
-    out.push_str(&(coord.row + 1).to_string());
+    out.push_str(&(u64::from(coord.row) + 1).to_string());
     out
 }
 
@@ -463,8 +447,8 @@ impl SheetData {
 
     /// Inserts or replaces a cell at `(row, col)`, updating `num_rows` and `num_cols`.
     pub fn set(&mut self, row: u32, col: u32, cell: CellData) {
-        self.num_rows = self.num_rows.max(row + 1);
-        self.num_cols = self.num_cols.max(col + 1);
+        self.num_rows = self.num_rows.max(row.saturating_add(1));
+        self.num_cols = self.num_cols.max(col.saturating_add(1));
         self.cells.insert(CellCoord { row, col }, cell);
     }
 }
@@ -607,20 +591,12 @@ impl<'a> SheetReader<'a> {
     /// Resolves a [`SheetSelector`] to its zero-based worksheet index.
     pub fn resolve_sheet(&self, sel: &SheetSelector) -> Result<usize, SheetError> {
         match sel {
-            SheetSelector::First => {
-                if self.sheets.is_empty() {
-                    Err(SheetError::SheetNotFound(String::from("first sheet")))
-                } else {
-                    Ok(0)
-                }
-            }
-            SheetSelector::Index(i) => {
-                if *i < self.sheets.len() {
-                    Ok(*i)
-                } else {
-                    Err(SheetError::SheetNotFound(format!("index {i}")))
-                }
-            }
+            SheetSelector::First => (!self.sheets.is_empty())
+                .then_some(0)
+                .ok_or_else(|| SheetError::SheetNotFound(String::from("first sheet"))),
+            SheetSelector::Index(i) => (*i < self.sheets.len())
+                .then_some(*i)
+                .ok_or_else(|| SheetError::SheetNotFound(format!("index {i}"))),
             SheetSelector::Name(name) => self
                 .sheets
                 .iter()
@@ -670,7 +646,7 @@ impl<'a> SheetReader<'a> {
         opts: &SheetReadOptions,
     ) -> Result<(SheetSchema, Vec<OwnedBatch>), SheetError> {
         let sheet = self.read_sheet(opts)?;
-        Ok(sheet_to_batches(&sheet, opts.has_header))
+        sheet_to_batches(&sheet, opts.has_header, &opts.limits)
     }
 
     /// Builds a [`SheetTableSource`] (implementing [`MorselSource`] / `DynMorselSource`) over the
@@ -688,7 +664,7 @@ impl<'a> SheetReader<'a> {
     /// `String`).
     pub fn to_tree_tape(&self, opts: &SheetReadOptions) -> Result<TreeTape<'static>, SheetError> {
         let wb = self.read_workbook(opts)?;
-        workbook_to_tree_tape(&wb, opts.has_header)
+        workbook_to_tree_tape(&wb, opts.has_header, &opts.limits)
     }
 
     /// Returns the active [`SheetLimits`] attached to this reader.
@@ -764,39 +740,31 @@ impl SheetTableSource {
 
     /// Returns a projected [`SheetTableSource`] retaining only the requested zero-based columns.
     pub fn project(&self, projection: &[usize]) -> Result<Self, SheetError> {
-        let ncols = self.schema.columns.len();
-        let mut cols = Vec::with_capacity(projection.len());
-        for &idx in projection {
-            let col = self
-                .schema
-                .columns
-                .get(idx)
-                .ok_or(SheetError::InvalidFormat(
-                    "projection column index out of bounds",
-                ))?;
-            cols.push(col.clone());
-        }
-        let mut proj_batches = Vec::with_capacity(self.batches.len());
-        for b in self.batches.iter() {
-            let mut pcols = Vec::with_capacity(projection.len());
-            for &idx in projection {
-                if idx >= ncols {
-                    return Err(SheetError::InvalidFormat(
+        let cols: Vec<_> = projection
+            .iter()
+            .map(|&idx| {
+                self.schema
+                    .columns
+                    .get(idx)
+                    .cloned()
+                    .ok_or(SheetError::InvalidFormat(
                         "projection column index out of bounds",
-                    ));
-                }
-                pcols.push(b.columns[idx].clone());
-            }
-            proj_batches.push(VectorBatch {
-                columns: pcols,
+                    ))
+            })
+            .collect::<Result<_, _>>()?;
+        let proj_batches = self
+            .batches
+            .iter()
+            .map(|b| VectorBatch {
+                columns: projection.iter().map(|&i| b.columns[i].clone()).collect(),
                 sel: b.sel.clone(),
                 raw_len: b.raw_len,
                 batch_seq: b.batch_seq,
                 batch_sub_seq: b.batch_sub_seq,
                 outlier_mask: None,
                 outlier_rows: None,
-            });
-        }
+            })
+            .collect();
         Ok(Self::new(
             SheetSchema {
                 sheet_name: self.schema.sheet_name.clone(),
@@ -869,41 +837,47 @@ impl MorselSource<'static> for SheetTableSource {
     }
 }
 
-/// Converts a [`SheetData`] into an inferred [`SheetSchema`] and chunked Arrow [`OwnedBatch`]es.
-#[must_use]
-pub fn sheet_to_batches(sheet: &SheetData, has_header: bool) -> (SheetSchema, Vec<OwnedBatch>) {
+/// Converts a [`SheetData`] into an inferred [`SheetSchema`] and chunked Arrow [`OwnedBatch`]es,
+/// enforcing `limits.max_dense_cells` against sparse-to-dense OOM bombs.
+pub fn sheet_to_batches(
+    sheet: &SheetData,
+    has_header: bool,
+    limits: &SheetLimits,
+) -> Result<(SheetSchema, Vec<OwnedBatch>), SheetError> {
     let ncols = sheet.num_cols as usize;
     let data_start_row = u32::from(has_header && sheet.num_rows > 0);
     let data_rows = sheet.num_rows.saturating_sub(data_start_row) as usize;
+    let dense_cells = (data_rows as u64).saturating_mul(ncols as u64);
+    if dense_cells > limits.max_dense_cells as u64 {
+        return Err(SheetError::LimitExceeded(
+            "dense worksheet grid exceeds max_dense_cells budget",
+        ));
+    }
 
-    let mut col_names = Vec::with_capacity(ncols);
-    for c in 0..ncols {
-        let name = if has_header && sheet.num_rows > 0 {
-            let s = cell_value_as_header(sheet.value_at(0, c as u32));
+    let col_names: Vec<String> = (0..ncols)
+        .map(|c| {
+            let s = if has_header && sheet.num_rows > 0 {
+                cell_value_as_header(sheet.value_at(0, c as u32))
+            } else {
+                String::new()
+            };
             if s.is_empty() {
                 col_to_letters(c as u32)
             } else {
                 s
             }
-        } else {
-            col_to_letters(c as u32)
-        };
-        col_names.push(name);
-    }
+        })
+        .collect();
 
-    // Infer column LogicalTypes across data rows.
     let mut col_types = vec![LogicalType::Null; ncols];
     for (&coord, cd) in &sheet.cells {
-        if coord.row < data_start_row {
-            continue;
-        }
-        let ci = coord.col as usize;
-        if ci < ncols {
-            col_types[ci] = merge_logical_type(&col_types[ci], &cd.value);
+        if coord.row >= data_start_row && (coord.col as usize) < ncols {
+            col_types[coord.col as usize] =
+                merge_logical_type(&col_types[coord.col as usize], &cd.value);
         }
     }
 
-    let columns: Vec<SheetColumn> = col_names
+    let columns = col_names
         .into_iter()
         .zip(col_types.iter().cloned())
         .map(|(name, logical_type)| SheetColumn { name, logical_type })
@@ -915,7 +889,7 @@ pub fn sheet_to_batches(sheet: &SheetData, has_header: bool) -> (SheetSchema, Ve
     };
 
     if data_rows == 0 || ncols == 0 {
-        return (schema, Vec::new());
+        return Ok((schema, Vec::new()));
     }
 
     let mut batches = Vec::new();
@@ -923,16 +897,19 @@ pub fn sheet_to_batches(sheet: &SheetData, has_header: bool) -> (SheetSchema, Ve
     let mut row_off = 0usize;
     while row_off < data_rows {
         let chunk_len = (data_rows - row_off).min(BATCH_SIZE);
-        let mut vecs = Vec::with_capacity(ncols);
-        for (ci, ty) in col_types.iter().enumerate() {
-            vecs.push(build_column_vector(
-                sheet,
-                data_start_row + row_off as u32,
-                chunk_len,
-                ci as u32,
-                ty,
-            ));
-        }
+        let vecs = col_types
+            .iter()
+            .enumerate()
+            .map(|(ci, ty)| {
+                build_column_vector(
+                    sheet,
+                    data_start_row + row_off as u32,
+                    chunk_len,
+                    ci as u32,
+                    ty,
+                )
+            })
+            .collect();
         batches.push(VectorBatch {
             columns: vecs,
             sel: None,
@@ -946,7 +923,7 @@ pub fn sheet_to_batches(sheet: &SheetData, has_header: bool) -> (SheetSchema, Ve
         row_off += chunk_len;
     }
 
-    (schema, batches)
+    Ok((schema, batches))
 }
 
 fn cell_value_as_header(v: &CellValue) -> String {
@@ -994,6 +971,28 @@ fn merge_logical_type(cur: &LogicalType, val: &CellValue) -> LogicalType {
     }
 }
 
+fn build_flat_vec<T: Copy>(
+    s: (&SheetData, u32, usize, u32),
+    default: T,
+    ty: LogicalType,
+    wrap: fn(Vec<T>) -> ColumnData<'static>,
+    extract: impl Fn(&CellValue) -> Option<T>,
+) -> ColumnVector<'static> {
+    let (sheet, start_row, len, col) = s;
+    let (mut data, mut validity) = (Vec::with_capacity(len), None);
+    for i in 0..len {
+        if let Some(v) = extract(sheet.value_at(start_row + i as u32, col)) {
+            data.push(v);
+        } else {
+            data.push(default);
+            validity
+                .get_or_insert_with(|| ValidityBitmap::all_valid(len))
+                .set_null(i);
+        }
+    }
+    ColumnVector::with_validity(ty, wrap(data), validity)
+}
+
 fn build_column_vector(
     sheet: &SheetData,
     start_row: u32,
@@ -1001,122 +1000,77 @@ fn build_column_vector(
     col: u32,
     ty: &LogicalType,
 ) -> ColumnVector<'static> {
-    let mut validity = ValidityBitmap::all_valid(len);
-    let mut any_null = false;
-
+    let s = (sheet, start_row, len, col);
     match ty {
-        LogicalType::Null => ColumnVector::with_validity(
+        LogicalType::Null => ColumnVector::new(
             LogicalType::Null,
             ColumnData::Constant {
-                value: crate::model::columnar::ScalarValue::Null,
+                value: ScalarValue::Null,
                 len,
             },
-            Some(ValidityBitmap::all_null(len)),
         ),
         LogicalType::Bool => {
-            let mut data = Vec::with_capacity(len);
-            for i in 0..len {
-                match sheet.value_at(start_row + i as u32, col) {
-                    CellValue::Bool(b) => data.push(u8::from(*b)),
-                    _ => {
-                        data.push(0);
-                        validity.set_null(i);
-                        any_null = true;
-                    }
-                }
-            }
-            ColumnVector::with_validity(
+            build_flat_vec(
+                s,
+                0u8,
                 LogicalType::Bool,
-                ColumnData::FlatBool(data),
-                any_null.then_some(validity),
+                ColumnData::FlatBool,
+                |c| match c {
+                    CellValue::Bool(b) => Some(u8::from(*b)),
+                    _ => None,
+                },
             )
         }
-        LogicalType::Int64 => {
-            let mut data = Vec::with_capacity(len);
-            for i in 0..len {
-                match sheet.value_at(start_row + i as u32, col) {
-                    CellValue::Int(v) => data.push(*v),
-                    _ => {
-                        data.push(0);
-                        validity.set_null(i);
-                        any_null = true;
-                    }
-                }
-            }
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(data),
-                any_null.then_some(validity),
-            )
-        }
-        LogicalType::Float64 => {
-            let mut data = Vec::with_capacity(len);
-            for i in 0..len {
-                match sheet.value_at(start_row + i as u32, col) {
-                    CellValue::Float(v) => data.push(*v),
-                    CellValue::Int(v) => data.push(*v as f64),
-                    _ => {
-                        data.push(0.0);
-                        validity.set_null(i);
-                        any_null = true;
-                    }
-                }
-            }
-            ColumnVector::with_validity(
-                LogicalType::Float64,
-                ColumnData::FlatF64(data),
-                any_null.then_some(validity),
-            )
-        }
-        LogicalType::Date32 => {
-            let mut data = Vec::with_capacity(len);
-            for i in 0..len {
-                match sheet.value_at(start_row + i as u32, col) {
-                    CellValue::Date(d) => data.push(*d),
-                    _ => {
-                        data.push(0);
-                        validity.set_null(i);
-                        any_null = true;
-                    }
-                }
-            }
-            ColumnVector::with_validity(
-                LogicalType::Date32,
-                ColumnData::FlatI32(data),
-                any_null.then_some(validity),
-            )
-        }
+        LogicalType::Int64 => build_flat_vec(
+            s,
+            0i64,
+            LogicalType::Int64,
+            ColumnData::FlatI64,
+            |c| match c {
+                CellValue::Int(x) => Some(*x),
+                _ => None,
+            },
+        ),
+        LogicalType::Float64 => build_flat_vec(
+            s,
+            0.0,
+            LogicalType::Float64,
+            ColumnData::FlatF64,
+            |c| match c {
+                CellValue::Float(x) => Some(*x),
+                CellValue::Int(x) => Some(*x as f64),
+                _ => None,
+            },
+        ),
+        LogicalType::Date32 => build_flat_vec(
+            s,
+            0i32,
+            LogicalType::Date32,
+            ColumnData::FlatI32,
+            |c| match c {
+                CellValue::Date(x) => Some(*x),
+                _ => None,
+            },
+        ),
         LogicalType::Timestamp64 { .. } => {
-            let mut data = Vec::with_capacity(len);
-            for i in 0..len {
-                match sheet.value_at(start_row + i as u32, col) {
-                    CellValue::Timestamp(us) => data.push(*us),
-                    CellValue::Date(d) => data.push(i64::from(*d) * MICROS_PER_DAY),
-                    _ => {
-                        data.push(0);
-                        validity.set_null(i);
-                        any_null = true;
-                    }
-                }
-            }
-            ColumnVector::with_validity(
-                ty.clone(),
-                ColumnData::FlatI64(data),
-                any_null.then_some(validity),
-            )
+            build_flat_vec(s, 0i64, ty.clone(), ColumnData::FlatI64, |c| match c {
+                CellValue::Timestamp(us) => Some(*us),
+                CellValue::Date(d) => Some(i64::from(*d) * MICROS_PER_DAY),
+                _ => None,
+            })
         }
         _ => {
-            let mut views = Vec::with_capacity(len);
-            let mut slab = Vec::new();
+            let (mut views, mut slab, mut validity) = (Vec::with_capacity(len), Vec::new(), None);
             for i in 0..len {
                 let v = sheet.value_at(start_row + i as u32, col);
                 if matches!(v, CellValue::Empty) {
                     views.push(StringView::EMPTY);
-                    validity.set_null(i);
-                    any_null = true;
+                    validity
+                        .get_or_insert_with(|| ValidityBitmap::all_valid(len))
+                        .set_null(i);
                 } else {
-                    let s = cell_value_as_header(v);
-                    let bytes = s.as_bytes();
+                    let text = cell_value_as_header(v);
+                    let bytes = text.as_bytes();
                     if let Some(inline) = StringView::try_new_inline(bytes) {
                         views.push(inline);
                     } else {
@@ -1133,39 +1087,115 @@ fn build_column_vector(
             ColumnVector::with_validity(
                 LogicalType::Utf8,
                 ColumnData::StringView { views, buffers },
-                any_null.then_some(validity),
+                validity,
             )
         }
     }
 }
 
-/// Projects a [`WorkbookData`] into a flat preorder [`TreeTape`] (`{ "<sheet>": [ <rows...> ] }`).
+struct TapeEmitter<'a> {
+    sink: TapeSink<'a>,
+    regs: <TapeSink<'a> as DemandSink>::Regs,
+}
+
+impl<'a> TapeEmitter<'a> {
+    fn new() -> Self {
+        let mut sink = TapeSink::new(&[]);
+        let regs = sink.init_regs();
+        Self { sink, regs }
+    }
+
+    #[inline]
+    fn step(
+        &mut self,
+        res: (<TapeSink<'a> as DemandSink>::Regs, SinkAction),
+    ) -> Result<(), SheetError> {
+        self.regs = res.0;
+        if res.1 == SinkAction::Continue {
+            Ok(())
+        } else {
+            self.sink.finish_regs(self.regs);
+            Err(SheetError::OutOfMemory)
+        }
+    }
+
+    fn open(&mut self, kind: NodeKind) -> Result<(), SheetError> {
+        let r = self.sink.on_open(self.regs, 0, kind, NodeRole::Value);
+        self.step(r)
+    }
+
+    fn close(&mut self, kind: NodeKind) -> Result<(), SheetError> {
+        let r = self.sink.on_close(self.regs, 0, kind);
+        self.step(r)
+    }
+
+    fn bytes(&mut self, s: &str, role: NodeRole) -> Result<(), SheetError> {
+        let r = self
+            .sink
+            .on_scalar_bytes(self.regs, s.as_bytes(), NodeKind::String, role, 0);
+        self.step(r)
+    }
+
+    fn key(&mut self, name: &str) -> Result<(), SheetError> {
+        self.bytes(name, NodeRole::Key)
+    }
+
+    fn scalar(&mut self, data: u64, aux: u32, kind: NodeKind) -> Result<(), SheetError> {
+        let r = self
+            .sink
+            .on_typed_scalar(self.regs, data, aux, kind, NodeRole::Value, 0);
+        self.step(r)
+    }
+
+    fn cell(&mut self, val: &CellValue) -> Result<(), SheetError> {
+        match val {
+            CellValue::Empty => self.scalar(0, 0, NodeKind::Null),
+            CellValue::Bool(b) => {
+                self.scalar(0, 0, if *b { NodeKind::True } else { NodeKind::False })
+            }
+            CellValue::Int(i) => self.scalar(*i as u64, 0, NodeKind::Int),
+            CellValue::Float(f) => self.scalar(f.to_bits(), 0, NodeKind::Float),
+            CellValue::Date(d) => self.scalar(i64::from(*d) as u64, 0, NodeKind::Date32),
+            CellValue::Timestamp(us) => self.scalar(
+                *us as u64,
+                (TimeUnit::Microsecond as u32) << 16,
+                NodeKind::Timestamp64,
+            ),
+            CellValue::Str(s) | CellValue::Error(s) => self.bytes(s, NodeRole::Value),
+        }
+    }
+
+    fn finish(mut self) -> Result<TreeTape<'a>, SheetError> {
+        self.sink.finish_regs(self.regs);
+        Ok(self.sink.finish(0)?)
+    }
+}
+
+/// Projects a [`WorkbookData`] into a flat preorder [`TreeTape`] (`{ "<sheet>": [ <rows...> ] }`),
+/// enforcing `limits.max_dense_cells` against sparse-to-dense OOM/CPU bombs.
 pub fn workbook_to_tree_tape(
     wb: &WorkbookData,
     has_header: bool,
+    limits: &SheetLimits,
 ) -> Result<TreeTape<'static>, SheetError> {
-    let mut sink = TapeSink::new(&[]);
-    let mut regs = sink.init_regs();
-    let mut act;
-    (regs, act) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-    if act != SinkAction::Continue {
-        sink.finish_regs(regs);
-        return Err(SheetError::OutOfMemory);
+    let mut total_cells = 0u64;
+    for sh in &wb.sheets {
+        let data_start = u32::from(has_header && sh.num_rows > 0);
+        let sheet_cells = u64::from(sh.num_rows.saturating_sub(data_start))
+            .saturating_mul(u64::from(sh.num_cols));
+        total_cells = total_cells.saturating_add(sheet_cells);
+        if total_cells > limits.max_dense_cells as u64 {
+            return Err(SheetError::LimitExceeded(
+                "workbook dense grid exceeds max_dense_cells budget",
+            ));
+        }
     }
 
+    let mut em = TapeEmitter::new();
+    em.open(NodeKind::Object)?;
     for sh in &wb.sheets {
-        (regs, act) =
-            sink.on_scalar_bytes(regs, sh.name.as_bytes(), NodeKind::String, NodeRole::Key, 0);
-        if act != SinkAction::Continue {
-            sink.finish_regs(regs);
-            return Err(SheetError::OutOfMemory);
-        }
-        (regs, act) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
-        if act != SinkAction::Continue {
-            sink.finish_regs(regs);
-            return Err(SheetError::OutOfMemory);
-        }
-
+        em.key(&sh.name)?;
+        em.open(NodeKind::Array)?;
         let ncols = sh.num_cols;
         let data_start = u32::from(has_header && sh.num_rows > 0);
         let headers: Vec<String> = if has_header && sh.num_rows > 0 {
@@ -1178,107 +1208,23 @@ pub fn workbook_to_tree_tape(
         } else {
             Vec::new()
         };
-
         for r in data_start..sh.num_rows {
-            if has_header {
-                (regs, act) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-                if act != SinkAction::Continue {
-                    sink.finish_regs(regs);
-                    return Err(SheetError::OutOfMemory);
-                }
-                for c in 0..ncols {
-                    let h = &headers[c as usize];
-                    (regs, act) = sink.on_scalar_bytes(
-                        regs,
-                        h.as_bytes(),
-                        NodeKind::String,
-                        NodeRole::Key,
-                        0,
-                    );
-                    if act != SinkAction::Continue {
-                        sink.finish_regs(regs);
-                        return Err(SheetError::OutOfMemory);
-                    }
-                    (regs, act) = emit_cell_to_tape(&mut sink, regs, sh.value_at(r, c));
-                    if act != SinkAction::Continue {
-                        sink.finish_regs(regs);
-                        return Err(SheetError::OutOfMemory);
-                    }
-                }
-                (regs, act) = sink.on_close(regs, 0, NodeKind::Object);
+            let kind = if has_header {
+                NodeKind::Object
             } else {
-                (regs, act) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
-                if act != SinkAction::Continue {
-                    sink.finish_regs(regs);
-                    return Err(SheetError::OutOfMemory);
+                NodeKind::Array
+            };
+            em.open(kind)?;
+            for c in 0..ncols {
+                if has_header {
+                    em.key(&headers[c as usize])?;
                 }
-                for c in 0..ncols {
-                    (regs, act) = emit_cell_to_tape(&mut sink, regs, sh.value_at(r, c));
-                    if act != SinkAction::Continue {
-                        sink.finish_regs(regs);
-                        return Err(SheetError::OutOfMemory);
-                    }
-                }
-                (regs, act) = sink.on_close(regs, 0, NodeKind::Array);
+                em.cell(sh.value_at(r, c))?;
             }
-            if act != SinkAction::Continue {
-                sink.finish_regs(regs);
-                return Err(SheetError::OutOfMemory);
-            }
+            em.close(kind)?;
         }
-
-        (regs, act) = sink.on_close(regs, 0, NodeKind::Array);
-        if act != SinkAction::Continue {
-            sink.finish_regs(regs);
-            return Err(SheetError::OutOfMemory);
-        }
+        em.close(NodeKind::Array)?;
     }
-
-    (regs, act) = sink.on_close(regs, 0, NodeKind::Object);
-    sink.finish_regs(regs);
-    if act != SinkAction::Continue {
-        return Err(SheetError::OutOfMemory);
-    }
-    Ok(sink.finish(0)?)
-}
-
-fn emit_cell_to_tape<'a>(
-    sink: &mut TapeSink<'a>,
-    regs: <TapeSink<'a> as DemandSink>::Regs,
-    val: &CellValue,
-) -> (<TapeSink<'a> as DemandSink>::Regs, SinkAction) {
-    match val {
-        CellValue::Empty => sink.on_typed_scalar(regs, 0, 0, NodeKind::Null, NodeRole::Value, 0),
-        CellValue::Bool(true) => {
-            sink.on_typed_scalar(regs, 0, 0, NodeKind::True, NodeRole::Value, 0)
-        }
-        CellValue::Bool(false) => {
-            sink.on_typed_scalar(regs, 0, 0, NodeKind::False, NodeRole::Value, 0)
-        }
-        CellValue::Int(i) => {
-            sink.on_typed_scalar(regs, *i as u64, 0, NodeKind::Int, NodeRole::Value, 0)
-        }
-        CellValue::Float(f) => {
-            sink.on_typed_scalar(regs, f.to_bits(), 0, NodeKind::Float, NodeRole::Value, 0)
-        }
-        CellValue::Date(d) => sink.on_typed_scalar(
-            regs,
-            i64::from(*d) as u64,
-            0,
-            NodeKind::Date32,
-            NodeRole::Value,
-            0,
-        ),
-        CellValue::Timestamp(us) => sink.on_typed_scalar(
-            regs,
-            *us as u64,
-            (TimeUnit::Microsecond as u32) << 16,
-            NodeKind::Timestamp64,
-            NodeRole::Value,
-            0,
-        ),
-        CellValue::Str(s) | CellValue::Error(s) => {
-            sink.on_scalar_bytes(regs, s.as_bytes(), NodeKind::String, NodeRole::Value, 0)
-        }
-    }
+    em.close(NodeKind::Object)?;
+    em.finish()
 }

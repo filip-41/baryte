@@ -11,8 +11,8 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use super::dates::{
     date32_to_excel_serial, f64_ceil, f64_floor, f64_round, f64_trunc, format_date32_iso,
@@ -22,6 +22,12 @@ use super::{
     CellCoord, CellData, CellValue, SheetError, SheetLimits, WorkbookData, col_to_letters,
     letters_to_col,
 };
+
+const MAX_FORMULA_NODES: usize = 4096;
+const MAX_EVAL_CALL_DEPTH: usize = 128;
+const MAX_LOOKUP_SCAN: usize = 1_048_576;
+const MAX_DAG_EDGES: usize = 2_000_000;
+const MAX_FORMULA_STR_BYTES: usize = 65_536;
 
 /// Single cell reference inside a parsed formula AST.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +131,30 @@ pub enum Expr {
     },
 }
 
+fn drain_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
+    match expr {
+        Expr::Unary { expr: inner, .. } => {
+            stack.push(core::mem::replace(inner.as_mut(), Expr::Number(0.0)));
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            stack.push(core::mem::replace(lhs.as_mut(), Expr::Number(0.0)));
+            stack.push(core::mem::replace(rhs.as_mut(), Expr::Number(0.0)));
+        }
+        Expr::Call { args, .. } => stack.extend(core::mem::take(args)),
+        _ => {}
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_expr_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_expr_children(&mut node, &mut stack);
+        }
+    }
+}
+
 /// Summary returned by [`recalculate_workbook`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecalcReport {
@@ -163,6 +193,55 @@ enum Token {
     Eof,
 }
 
+#[inline]
+fn take_while(b: &[u8], i: &mut usize, pred: fn(u8) -> bool) {
+    while *i < b.len() && pred(b[*i]) {
+        *i += 1;
+    }
+}
+
+fn scan_number_literal(bytes: &[u8], i: &mut usize) {
+    take_while(bytes, i, |c| c.is_ascii_digit());
+    if bytes.get(*i) == Some(&b'.') {
+        *i += 1;
+        take_while(bytes, i, |c| c.is_ascii_digit());
+    }
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+        let save = *i;
+        *i += 1;
+        *i += usize::from(matches!(bytes.get(*i), Some(b'+' | b'-')));
+        let ds = *i;
+        take_while(bytes, i, |c| c.is_ascii_digit());
+        if *i == ds {
+            *i = save;
+        }
+    }
+}
+
+fn scan_quoted(s: &str, i: &mut usize, q: u8, mut unescaped: Option<&mut String>) -> bool {
+    let b = s.as_bytes();
+    *i += 1;
+    while *i < b.len() {
+        if b[*i] == q {
+            if b.get(*i + 1) == Some(&q) {
+                if let Some(ref mut out) = unescaped {
+                    out.push(q as char);
+                }
+                *i += 2;
+                continue;
+            }
+            *i += 1;
+            return true;
+        }
+        let ch = s[*i..].chars().next().unwrap();
+        if let Some(ref mut out) = unescaped {
+            out.push(ch);
+        }
+        *i += ch.len_utf8();
+    }
+    false
+}
+
 /// Normalizes an ODS OpenFormula (`of:=...` / `oooc:=...` with `[.A1:.B5]` / `[$Sheet2.A1]`) or
 /// Excel formula string into canonical Excel formula syntax (without leading `=`).
 #[must_use]
@@ -171,52 +250,33 @@ pub fn normalize_formula(raw: &str) -> String {
     if let Some(rest) = s.strip_prefix("of:").or_else(|| s.strip_prefix("oooc:")) {
         s = rest.trim_start();
     }
-    if let Some(rest) = s.strip_prefix('=') {
-        s = rest.trim_start();
-    }
-    if !s.contains('[') {
+    s = s.strip_prefix('=').map_or(s, str::trim_start);
+    if !s.contains('[') && !s.contains(';') {
         return s.to_string();
     }
-    // Translate ODS bracketed references: `[.A1]` -> `A1`, `[.A1:.B2]` -> `A1:B2`,
-    // `[$Sheet2.A1]` -> `Sheet2!A1`, `['My Sheet'.A1:.'B2']` -> `'My Sheet'!A1:B2`, `;` -> `,`.
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    let mut in_str = false;
+    let (bytes, mut out, mut i) = (s.as_bytes(), String::with_capacity(s.len()), 0usize);
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            out.push(b as char);
-            if b == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    out.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
+        match bytes[i] {
             b'"' => {
-                in_str = true;
-                out.push('"');
-                i += 1;
+                let start = i;
+                let _ = scan_quoted(s, &mut i, b'"', None);
+                out.push_str(&s[start..i]);
             }
             b';' => {
                 out.push(',');
                 i += 1;
             }
-            b'[' => {
-                if let Some(rel) = s[i + 1..].find(']') {
-                    let inner = &s[i + 1..i + 1 + rel];
-                    translate_ods_ref(inner, &mut out);
-                    i += rel + 2;
+            b'[' if s[i + 1..].contains(']') => {
+                let rel = s[i + 1..].find(']').unwrap();
+                let inner = &s[i + 1..i + 1 + rel];
+                if let Some((l, r)) = inner.split_once(':') {
+                    translate_ods_part(l, &mut out, true);
+                    out.push(':');
+                    translate_ods_part(r, &mut out, false);
                 } else {
-                    out.push('[');
-                    i += 1;
+                    translate_ods_part(inner, &mut out, true);
                 }
+                i += rel + 2;
             }
             _ => {
                 let ch = s[i..].chars().next().unwrap();
@@ -228,195 +288,208 @@ pub fn normalize_formula(raw: &str) -> String {
     out
 }
 
-fn translate_ods_ref(inner: &str, out: &mut String) {
-    if let Some((left, right)) = inner.split_once(':') {
-        translate_ods_single_ref(left, out, true);
-        out.push(':');
-        translate_ods_single_ref(right, out, false);
-    } else {
-        translate_ods_single_ref(inner, out, true);
-    }
-}
-
-fn translate_ods_single_ref(part: &str, out: &mut String, emit_sheet: bool) {
+fn translate_ods_part(part: &str, out: &mut String, emit_sheet: bool) {
     let p = part.trim();
     if let Some(rest) = p.strip_prefix('.') {
         out.push_str(rest);
         return;
     }
-    if let Some(dot) = find_ods_sheet_dot(p) {
-        let sheet = p[..dot].trim().trim_start_matches('$');
-        let cell = &p[dot + 1..];
+    let (b, mut i, mut dot) = (p.as_bytes(), 0usize, None);
+    while i < b.len() {
+        if b[i] == b'\'' {
+            let _ = scan_quoted(p, &mut i, b'\'', None);
+        } else if b[i] == b'.' {
+            dot = Some(i);
+            break;
+        } else {
+            i += p[i..].chars().next().unwrap().len_utf8();
+        }
+    }
+    if let Some(d) = dot {
+        let sheet = p[..d].trim().trim_start_matches('$');
         if emit_sheet && !sheet.is_empty() {
             out.push_str(sheet);
             out.push('!');
         }
-        out.push_str(cell);
+        out.push_str(&p[d + 1..]);
     } else {
         out.push_str(p);
     }
 }
 
-fn find_ods_sheet_dot(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    let mut in_q = false;
-    let mut i = 0usize;
+/// Serializes a canonical Excel formula body (without leading `=`) into ODF 1.2 OpenFormula
+/// syntax (without `of:=` prefix).
+#[must_use]
+pub(crate) fn excel_to_openformula(formula: &str) -> String {
+    let (b, mut out, mut i) = (
+        formula.as_bytes(),
+        String::with_capacity(formula.len() + 16),
+        0,
+    );
     while i < b.len() {
-        if in_q {
-            if b[i] == b'\'' {
-                if i + 1 < b.len() && b[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_q = false;
+        match b[i] {
+            b'"' => {
+                let start = i;
+                let _ = scan_quoted(formula, &mut i, b'"', None);
+                out.push_str(&formula[start..i]);
             }
-        } else if b[i] == b'\'' {
-            in_q = true;
-        } else if b[i] == b'.' {
-            return Some(i);
+            b',' => {
+                out.push(';');
+                i += 1;
+            }
+            b'\'' => {
+                let start = i;
+                let _ = scan_quoted(formula, &mut i, b'\'', None);
+                let qsh = &formula[start..i];
+                if b.get(i) == Some(&b'!') {
+                    i += 1;
+                    emit_ods_ref_from(formula, &mut i, Some(qsh), None, &mut out);
+                } else {
+                    out.push_str(qsh);
+                }
+            }
+            c if c.is_ascii_digit()
+                || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) =>
+            {
+                let start = i;
+                scan_number_literal(b, &mut i);
+                out.push_str(&formula[start..i]);
+            }
+            c if c.is_ascii_alphabetic() || c == b'$' || c == b'_' => {
+                let start = i;
+                take_while(b, &mut i, |x| {
+                    x.is_ascii_alphanumeric() || matches!(x, b'$' | b'_')
+                });
+                let tok = &formula[start..i];
+                if b.get(i) == Some(&b'!') {
+                    i += 1;
+                    emit_ods_ref_from(formula, &mut i, Some(tok), None, &mut out);
+                } else if b.get(i) != Some(&b'(') && parse_cell_ref_token(tok, None).is_some() {
+                    emit_ods_ref_from(formula, &mut i, None, Some(tok), &mut out);
+                } else {
+                    out.push_str(tok);
+                }
+            }
+            _ => {
+                let ch = formula[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
         }
-        i += 1;
     }
-    None
+    out
+}
+
+fn emit_ods_ref_from(
+    formula: &str,
+    i: &mut usize,
+    sheet: Option<&str>,
+    pre_c1: Option<&str>,
+    out: &mut String,
+) {
+    let b = formula.as_bytes();
+    let is_ref_ch = |x: u8| x.is_ascii_alphanumeric() || x == b'$';
+    let c1 = pre_c1.unwrap_or_else(|| {
+        let s = *i;
+        take_while(b, i, is_ref_ch);
+        &formula[s..*i]
+    });
+    if parse_cell_ref_token(c1, None).is_none() {
+        if let Some(sh) = sheet {
+            out.push_str(sh);
+            out.push('!');
+        }
+        out.push_str(c1);
+        return;
+    }
+    let mut c2 = None;
+    if b.get(*i) == Some(&b':') {
+        let save = *i;
+        *i += 1;
+        if b.get(*i) == Some(&b'\'') {
+            let _ = scan_quoted(formula, i, b'\'', None);
+            *i += usize::from(b.get(*i) == Some(&b'!'));
+        }
+        let mut s2 = *i;
+        take_while(b, i, |x| {
+            x.is_ascii_alphanumeric() || matches!(x, b'$' | b'_')
+        });
+        if b.get(*i) == Some(&b'!') {
+            *i += 1;
+            s2 = *i;
+            take_while(b, i, is_ref_ch);
+        }
+        if parse_cell_ref_token(&formula[s2..*i], None).is_some() {
+            c2 = Some(&formula[s2..*i]);
+        } else {
+            *i = save;
+        }
+    }
+    out.push('[');
+    if let Some(sh) = sheet {
+        out.push_str(sh);
+    }
+    out.push('.');
+    out.push_str(c1);
+    if let Some(e) = c2 {
+        out.push_str(":.");
+        out.push_str(e);
+    }
+    out.push(']');
 }
 
 fn lex_formula(src: &str) -> Result<Vec<Token>, SheetError> {
-    let bytes = src.as_bytes();
-    let mut tokens = Vec::new();
-    let mut i = 0usize;
+    let (bytes, mut tokens, mut i) = (src.as_bytes(), Vec::new(), 0usize);
     while i < bytes.len() {
+        if tokens.len() >= MAX_FORMULA_NODES * 2 {
+            return Err(SheetError::LimitExceeded(
+                "formula exceeds maximum allowed token count",
+            ));
+        }
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        match b {
-            b'(' => {
-                tokens.push(Token::LParen);
-                i += 1;
+        let tok = match b {
+            b'(' => Token::LParen,
+            b')' => Token::RParen,
+            b',' => Token::Comma,
+            b':' => Token::Colon,
+            b'!' => Token::Bang,
+            b'+' => Token::Plus,
+            b'-' => Token::Minus,
+            b'*' => Token::Star,
+            b'/' => Token::Slash,
+            b'^' => Token::Caret,
+            b'&' => Token::Amp,
+            b'%' => Token::Percent,
+            b'=' => Token::Eq,
+            b'<' | b'>' => {
+                let (tok, step) = match (b, bytes.get(i + 1)) {
+                    (b'<', Some(b'>')) => (Token::Ne, 2),
+                    (b'<', Some(b'=')) => (Token::Le, 2),
+                    (b'<', _) => (Token::Lt, 1),
+                    (b'>', Some(b'=')) => (Token::Ge, 2),
+                    _ => (Token::Gt, 1),
+                };
+                tokens.push(tok);
+                i += step;
+                continue;
             }
-            b')' => {
-                tokens.push(Token::RParen);
-                i += 1;
-            }
-            b',' => {
-                tokens.push(Token::Comma);
-                i += 1;
-            }
-            b':' => {
-                tokens.push(Token::Colon);
-                i += 1;
-            }
-            b'!' => {
-                tokens.push(Token::Bang);
-                i += 1;
-            }
-            b'+' => {
-                tokens.push(Token::Plus);
-                i += 1;
-            }
-            b'-' => {
-                tokens.push(Token::Minus);
-                i += 1;
-            }
-            b'*' => {
-                tokens.push(Token::Star);
-                i += 1;
-            }
-            b'/' => {
-                tokens.push(Token::Slash);
-                i += 1;
-            }
-            b'^' => {
-                tokens.push(Token::Caret);
-                i += 1;
-            }
-            b'&' => {
-                tokens.push(Token::Amp);
-                i += 1;
-            }
-            b'%' => {
-                tokens.push(Token::Percent);
-                i += 1;
-            }
-            b'=' => {
-                tokens.push(Token::Eq);
-                i += 1;
-            }
-            b'<' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-                    tokens.push(Token::Ne);
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    tokens.push(Token::Le);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Lt);
-                    i += 1;
-                }
-            }
-            b'>' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    tokens.push(Token::Ge);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Gt);
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
+            b'"' | b'\'' => {
                 let mut s = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                            s.push('"');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = src[i..].chars().next().unwrap();
-                        s.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
+                if !scan_quoted(src, &mut i, b, Some(&mut s)) {
                     return Err(SheetError::Formula(
-                        "unterminated string literal in formula",
+                        "unterminated quoted literal in formula",
                     ));
                 }
-                tokens.push(Token::Str(s));
-            }
-            b'\'' => {
-                i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                            s.push('\'');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = src[i..].chars().next().unwrap();
-                        s.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return Err(SheetError::Formula(
-                        "unterminated quoted sheet name in formula",
-                    ));
-                }
-                tokens.push(Token::QuotedSheet(s));
+                tokens.push(if b == b'"' {
+                    Token::Str(s)
+                } else {
+                    Token::QuotedSheet(s)
+                });
+                continue;
             }
             b'#' => {
                 let start = i;
@@ -432,57 +505,36 @@ fn lex_formula(src: &str) -> Result<Vec<Token>, SheetError> {
                     }
                 }
                 tokens.push(Token::Error(src[start..i].to_ascii_uppercase()));
+                continue;
             }
             b'0'..=b'9' | b'.' => {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'.' {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-                    let save = i;
-                    i += 1;
-                    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-                        i += 1;
-                    }
-                    let dstart = i;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if i == dstart {
-                        i = save;
-                    }
-                }
-                let num: f64 = src[start..i]
-                    .parse()
+                scan_number_literal(bytes, &mut i);
+                let num = src[start..i]
+                    .parse::<f64>()
                     .map_err(|_| SheetError::Formula("invalid numeric literal in formula"))?;
                 tokens.push(Token::Number(num));
+                continue;
             }
             _ if b.is_ascii_alphabetic() || b == b'$' || b == b'_' => {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'$' | b'_' | b'.'))
-                {
-                    i += 1;
-                }
-                let ident = &src[start..i];
-                if ident.eq_ignore_ascii_case("TRUE") {
-                    tokens.push(Token::Bool(true));
-                } else if ident.eq_ignore_ascii_case("FALSE") {
-                    tokens.push(Token::Bool(false));
+                take_while(bytes, &mut i, |c| {
+                    c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_' | b'.')
+                });
+                let id = &src[start..i];
+                tokens.push(if id.eq_ignore_ascii_case("TRUE") {
+                    Token::Bool(true)
+                } else if id.eq_ignore_ascii_case("FALSE") {
+                    Token::Bool(false)
                 } else {
-                    tokens.push(Token::Ident(ident.to_string()));
-                }
+                    Token::Ident(id.to_string())
+                });
+                continue;
             }
-            _ => {
-                return Err(SheetError::Formula("unexpected character in formula"));
-            }
-        }
+            _ => return Err(SheetError::Formula("unexpected character in formula")),
+        };
+        tokens.push(tok);
+        i += 1;
     }
     tokens.push(Token::Eof);
     Ok(tokens)
@@ -490,40 +542,27 @@ fn lex_formula(src: &str) -> Result<Vec<Token>, SheetError> {
 
 /// Parses a single A1 reference token (`A1`, `$A$1`, `$A1`, `A$1`) into a [`CellRef`].
 pub(crate) fn parse_cell_ref_token(s: &str, sheet: Option<String>) -> Option<CellRef> {
-    let b = s.as_bytes();
-    if b.is_empty() {
+    let (b, mut i) = (s.as_bytes(), 0usize);
+    let abs_col = b.get(i) == Some(&b'$');
+    i += usize::from(abs_col);
+    let cs = i;
+    take_while(b, &mut i, |c| c.is_ascii_alphabetic());
+    if i == cs || i - cs > 3 {
         return None;
     }
-    let mut i = 0usize;
-    let abs_col = if b[i] == b'$' {
-        i += 1;
-        true
-    } else {
-        false
-    };
-    let col_start = i;
-    while i < b.len() && b[i].is_ascii_alphabetic() {
-        i += 1;
-    }
-    if i == col_start || i - col_start > 3 {
+    let col = letters_to_col(&s[cs..i])?;
+    if col >= super::DEFAULT_MAX_COLS as u32 {
         return None;
     }
-    let col = letters_to_col(&s[col_start..i])?;
-    let abs_row = if i < b.len() && b[i] == b'$' {
-        i += 1;
-        true
-    } else {
-        false
-    };
-    let row_start = i;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == row_start || i != b.len() {
+    let abs_row = b.get(i) == Some(&b'$');
+    i += usize::from(abs_row);
+    let rs = i;
+    take_while(b, &mut i, |c| c.is_ascii_digit());
+    if i == rs || i != b.len() {
         return None;
     }
-    let row_1: u32 = s[row_start..].parse().ok()?;
-    if row_1 == 0 {
+    let row_1 = s[rs..].parse::<u32>().ok()?;
+    if row_1 == 0 || row_1 > super::DEFAULT_MAX_ROWS as u32 {
         return None;
     }
     Some(CellRef {
@@ -535,11 +574,30 @@ pub(crate) fn parse_cell_ref_token(s: &str, sheet: Option<String>) -> Option<Cel
     })
 }
 
+fn binop_prec(tok: &Token) -> Option<(BinaryOp, u8)> {
+    Some(match tok {
+        Token::Eq => (BinaryOp::Eq, 1),
+        Token::Ne => (BinaryOp::Ne, 1),
+        Token::Lt => (BinaryOp::Lt, 1),
+        Token::Le => (BinaryOp::Le, 1),
+        Token::Gt => (BinaryOp::Gt, 1),
+        Token::Ge => (BinaryOp::Ge, 1),
+        Token::Amp => (BinaryOp::Concat, 2),
+        Token::Plus => (BinaryOp::Add, 3),
+        Token::Minus => (BinaryOp::Sub, 3),
+        Token::Star => (BinaryOp::Mul, 4),
+        Token::Slash => (BinaryOp::Div, 4),
+        Token::Caret => (BinaryOp::Pow, 5),
+        _ => return None,
+    })
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
     max_depth: usize,
+    nodes: usize,
 }
 
 impl Parser {
@@ -555,6 +613,17 @@ impl Parser {
         t
     }
 
+    fn bump(&mut self) -> Result<(), SheetError> {
+        self.nodes += 1;
+        if self.nodes > MAX_FORMULA_NODES {
+            Err(SheetError::LimitExceeded(
+                "formula exceeds maximum allowed AST node count",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn parse_expr(&mut self) -> Result<Expr, SheetError> {
         self.depth += 1;
         if self.depth > self.max_depth {
@@ -562,128 +631,59 @@ impl Parser {
                 "formula expression nesting depth exceeded",
             ));
         }
-        let res = self.parse_cmp();
+        let res = self.parse_binop(1);
         self.depth -= 1;
         res
     }
 
-    fn parse_cmp(&mut self) -> Result<Expr, SheetError> {
-        let mut lhs = self.parse_concat()?;
-        loop {
-            let op = match self.peek() {
-                Token::Eq => BinaryOp::Eq,
-                Token::Ne => BinaryOp::Ne,
-                Token::Lt => BinaryOp::Lt,
-                Token::Le => BinaryOp::Le,
-                Token::Gt => BinaryOp::Gt,
-                Token::Ge => BinaryOp::Ge,
-                _ => break,
-            };
+    fn parse_binop(&mut self, min_prec: u8) -> Result<Expr, SheetError> {
+        let mut lhs = self.parse_unary()?;
+        while let Some((op, prec)) = binop_prec(self.peek())
+            && prec >= min_prec
+        {
             self.next_tok();
-            let rhs = self.parse_concat()?;
+            self.bump()?;
+            let rhs = self.parse_binop(prec + 1)?;
             lhs = Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_concat(&mut self) -> Result<Expr, SheetError> {
-        let mut lhs = self.parse_add()?;
-        while matches!(self.peek(), Token::Amp) {
-            self.next_tok();
-            let rhs = self.parse_add()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::Concat,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_add(&mut self) -> Result<Expr, SheetError> {
-        let mut lhs = self.parse_mul()?;
-        loop {
-            let op = match self.peek() {
-                Token::Plus => BinaryOp::Add,
-                Token::Minus => BinaryOp::Sub,
-                _ => break,
-            };
-            self.next_tok();
-            let rhs = self.parse_mul()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_mul(&mut self) -> Result<Expr, SheetError> {
-        let mut lhs = self.parse_pow()?;
-        loop {
-            let op = match self.peek() {
-                Token::Star => BinaryOp::Mul,
-                Token::Slash => BinaryOp::Div,
-                _ => break,
-            };
-            self.next_tok();
-            let rhs = self.parse_pow()?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_pow(&mut self) -> Result<Expr, SheetError> {
-        let lhs = self.parse_unary()?;
-        if matches!(self.peek(), Token::Caret) {
-            self.next_tok();
-            let rhs = self.parse_pow()?; // right-associative
-            return Ok(Expr::Binary {
-                op: BinaryOp::Pow,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            });
         }
         Ok(lhs)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, SheetError> {
-        match self.peek() {
-            Token::Plus => {
-                self.next_tok();
-                let inner = self.parse_unary()?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Pos,
-                    expr: Box::new(inner),
-                })
+        let mut ops = Vec::new();
+        while let Some(op) = match self.peek() {
+            Token::Plus => Some(UnaryOp::Pos),
+            Token::Minus => Some(UnaryOp::Neg),
+            _ => None,
+        } {
+            self.next_tok();
+            ops.push(op);
+            if self.depth + ops.len() > self.max_depth {
+                return Err(SheetError::LimitExceeded("formula nesting depth exceeded"));
             }
-            Token::Minus => {
-                self.next_tok();
-                let inner = self.parse_unary()?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Box::new(inner),
-                })
-            }
-            _ => self.parse_postfix(),
+            self.bump()?;
         }
-    }
-
-    fn parse_postfix(&mut self) -> Result<Expr, SheetError> {
         let mut expr = self.parse_primary()?;
+        let mut post = 0usize;
         while matches!(self.peek(), Token::Percent) {
             self.next_tok();
+            post += 1;
+            if self.depth + post > self.max_depth {
+                return Err(SheetError::LimitExceeded("formula nesting depth exceeded"));
+            }
+            self.bump()?;
             expr = Expr::Unary {
                 op: UnaryOp::Percent,
+                expr: Box::new(expr),
+            };
+        }
+        for op in ops.into_iter().rev() {
+            expr = Expr::Unary {
+                op,
                 expr: Box::new(expr),
             };
         }
@@ -691,25 +691,13 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, SheetError> {
-        match self.peek().clone() {
-            Token::Number(n) => {
-                self.next_tok();
-                Ok(Expr::Number(n))
-            }
-            Token::Str(s) => {
-                self.next_tok();
-                Ok(Expr::Str(s))
-            }
-            Token::Bool(b) => {
-                self.next_tok();
-                Ok(Expr::Bool(b))
-            }
-            Token::Error(e) => {
-                self.next_tok();
-                Ok(Expr::Error(e))
-            }
+        self.bump()?;
+        match self.next_tok() {
+            Token::Number(n) => Ok(Expr::Number(n)),
+            Token::Str(s) => Ok(Expr::Str(s)),
+            Token::Bool(b) => Ok(Expr::Bool(b)),
+            Token::Error(e) => Ok(Expr::Error(e)),
             Token::LParen => {
-                self.next_tok();
                 let inner = self.parse_expr()?;
                 if !matches!(self.next_tok(), Token::RParen) {
                     return Err(SheetError::Formula("expected ')' in formula"));
@@ -717,16 +705,12 @@ impl Parser {
                 Ok(inner)
             }
             Token::QuotedSheet(sheet) => {
-                self.next_tok();
                 if !matches!(self.next_tok(), Token::Bang) {
-                    return Err(SheetError::Formula(
-                        "expected '!' after quoted sheet name in formula",
-                    ));
+                    return Err(SheetError::Formula("expected '!' after quoted sheet name"));
                 }
                 self.parse_ref_after_sheet(Some(sheet))
             }
             Token::Ident(ident) => {
-                self.next_tok();
                 if matches!(self.peek(), Token::Bang) {
                     self.next_tok();
                     return self.parse_ref_after_sheet(Some(ident));
@@ -752,78 +736,59 @@ impl Parser {
                         args,
                     });
                 }
-                if let Some(cref) = parse_cell_ref_token(&ident, None) {
-                    return self.maybe_range(cref);
+                match parse_cell_ref_token(&ident, None) {
+                    Some(cref) => self.maybe_range(cref),
+                    None => Ok(Expr::Error(String::from("#NAME?"))),
                 }
-                // Unknown bare identifier => Excel `#NAME?` error literal
-                Ok(Expr::Error(String::from("#NAME?")))
             }
             _ => Err(SheetError::Formula("unexpected token in formula")),
         }
     }
 
     fn parse_ref_after_sheet(&mut self, sheet: Option<String>) -> Result<Expr, SheetError> {
-        let tok = self.next_tok();
-        let ident = match tok {
+        let ident = match self.next_tok() {
             Token::Ident(s) => s,
             Token::Error(e) => return Ok(Expr::Error(e)),
-            _ => {
-                return Err(SheetError::Formula(
-                    "expected cell reference after sheet qualifier '!'",
-                ));
-            }
+            _ => return Err(SheetError::Formula("expected cell reference after '!'")),
         };
-        let Some(start) = parse_cell_ref_token(&ident, sheet) else {
-            return Ok(Expr::Error(String::from("#REF!")));
-        };
-        self.maybe_range(start)
+        match parse_cell_ref_token(&ident, sheet) {
+            Some(start) => self.maybe_range(start),
+            None => Ok(Expr::Error(String::from("#REF!"))),
+        }
     }
 
     fn maybe_range(&mut self, start: CellRef) -> Result<Expr, SheetError> {
-        if matches!(self.peek(), Token::Colon) {
-            self.next_tok();
-            let end_ident = match self.next_tok() {
-                Token::Ident(s) => s,
-                Token::QuotedSheet(sh) if matches!(self.peek(), Token::Bang) => {
-                    self.next_tok();
-                    let _ = sh;
-                    match self.next_tok() {
-                        Token::Ident(s) => s,
-                        _ => return Ok(Expr::Error(String::from("#REF!"))),
-                    }
-                }
-                _ => return Err(SheetError::Formula("expected cell reference after ':'")),
-            };
-            // Optional repeated `Sheet!` before range end.
-            let final_ident = if matches!(self.peek(), Token::Bang) {
-                self.next_tok();
-                match self.next_tok() {
-                    Token::Ident(s) => s,
-                    _ => return Ok(Expr::Error(String::from("#REF!"))),
-                }
-            } else {
-                end_ident
-            };
-            let Some(end) = parse_cell_ref_token(&final_ident, start.sheet.clone()) else {
-                return Ok(Expr::Error(String::from("#REF!")));
-            };
-            let sheet = start.sheet.clone();
-            Ok(Expr::Range { sheet, start, end })
-        } else {
-            Ok(Expr::Cell(start))
+        if !matches!(self.peek(), Token::Colon) {
+            return Ok(Expr::Cell(start));
         }
+        self.next_tok();
+        let mut end_tok = self.next_tok();
+        if matches!(end_tok, Token::QuotedSheet(_) | Token::Ident(_))
+            && matches!(self.peek(), Token::Bang)
+        {
+            self.next_tok();
+            end_tok = self.next_tok();
+        }
+        let Token::Ident(id) = end_tok else {
+            return Ok(Expr::Error(String::from("#REF!")));
+        };
+        let Some(end) = parse_cell_ref_token(&id, start.sheet.clone()) else {
+            return Ok(Expr::Error(String::from("#REF!")));
+        };
+        let sheet = start.sheet.clone();
+        Ok(Expr::Range { sheet, start, end })
     }
 }
 
 /// Parses an Excel or ODS formula string into an [`Expr`] AST.
 pub fn parse_formula(raw: &str, max_depth: usize) -> Result<Expr, SheetError> {
-    let norm = normalize_formula(raw);
-    let tokens = lex_formula(&norm)?;
+    let tokens = lex_formula(&normalize_formula(raw))?;
     let mut parser = Parser {
         tokens,
         pos: 0,
         depth: 0,
         max_depth: max_depth.max(4),
+        nodes: 0,
     };
     let expr = parser.parse_expr()?;
     if !matches!(parser.peek(), Token::Eof) {
@@ -832,67 +797,43 @@ pub fn parse_formula(raw: &str, max_depth: usize) -> Result<Expr, SheetError> {
     Ok(expr)
 }
 
-/// Shifts relative cell references inside an Excel formula by `(drow, dcol)` (used to materialize
-/// XLSX shared formulas `<f t="shared" si="...">`).
+/// Shifts relative cell references inside an Excel formula by `(drow, dcol)`.
 #[must_use]
 pub(crate) fn shift_formula_refs(formula: &str, drow: i64, dcol: i64) -> String {
     if drow == 0 && dcol == 0 {
         return formula.to_string();
     }
-    let bytes = formula.as_bytes();
-    let mut out = String::with_capacity(formula.len() + 8);
-    let mut i = 0usize;
-    let mut in_str = false;
-    let mut in_quote = false;
+    let (bytes, mut out, mut i) = (
+        formula.as_bytes(),
+        String::with_capacity(formula.len() + 8),
+        0,
+    );
     while i < bytes.len() {
         let b = bytes[i];
-        if in_str {
-            out.push(b as char);
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_quote {
-            out.push(b as char);
-            if b == b'\'' {
-                in_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            in_quote = true;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'$' {
+        if b == b'"' || b == b'\'' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'$') {
-                i += 1;
-            }
+            let _ = scan_quoted(formula, &mut i, b, None);
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            scan_number_literal(bytes, &mut i);
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || matches!(b, b'$' | b'_') {
+            let start = i;
+            take_while(bytes, &mut i, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_')
+            });
             let tok = &formula[start..i];
-            let next_is_paren_or_bang = i < bytes.len() && (bytes[i] == b'(' || bytes[i] == b'!');
-            if !next_is_paren_or_bang && let Some(cref) = parse_cell_ref_token(tok, None) {
-                let nc = if cref.abs_col {
-                    i64::from(cref.col)
-                } else {
-                    i64::from(cref.col) + dcol
-                };
-                let nr = if cref.abs_row {
-                    i64::from(cref.row)
-                } else {
-                    i64::from(cref.row) + drow
-                };
-                if nc < 0 || nr < 0 {
+            if !matches!(bytes.get(i), Some(b'(' | b'!'))
+                && let Some(cref) = parse_cell_ref_token(tok, None)
+            {
+                let nc = i64::from(cref.col) + if cref.abs_col { 0 } else { dcol };
+                let nr = i64::from(cref.row) + if cref.abs_row { 0 } else { drow };
+                if !(0..16_384).contains(&nc) || !(0..1_048_576).contains(&nr) {
                     out.push_str("#REF!");
                 } else {
                     if cref.abs_col {
@@ -916,42 +857,239 @@ pub(crate) fn shift_formula_refs(formula: &str, drow: i64, dcol: i64) -> String 
     out
 }
 
+/// Rectangular sheet range shared across sparse evaluation, lookup, and interval DAG deps.
+#[derive(Clone, Copy)]
+struct Rect {
+    si: usize,
+    r0: u32,
+    r1: u32,
+    c0: u32,
+    c1: u32,
+}
+
+impl Rect {
+    #[inline]
+    const fn contains(self, c: CellCoord) -> bool {
+        c.row >= self.r0 && c.row <= self.r1 && c.col >= self.c0 && c.col <= self.c1
+    }
+
+    #[inline]
+    const fn rows(self) -> u32 {
+        self.r1 - self.r0 + 1
+    }
+
+    #[inline]
+    const fn cols(self) -> u32 {
+        self.c1 - self.c0 + 1
+    }
+
+    fn for_each(
+        self,
+        wb: &WorkbookData,
+        mut f: impl FnMut(CellCoord, &CellValue) -> Result<(), CellValue>,
+    ) -> Result<(), CellValue> {
+        for (&c, cd) in wb.sheets[self.si]
+            .cells
+            .range(CellCoord::new(self.r0, self.c0)..=CellCoord::new(self.r1, self.c1))
+        {
+            if c.col >= self.c0 && c.col <= self.c1 {
+                f(c, &cd.value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lookup_1d(
+        self,
+        wb: &WorkbookData,
+        needle: &CellValue,
+        match_type: i64,
+    ) -> Result<u32, CellValue> {
+        let is_vert = self.c0 == self.c1;
+        let len = if is_vert { self.rows() } else { self.cols() } as usize;
+        if len > MAX_LOOKUP_SCAN {
+            return Err(err("#NUM!"));
+        }
+        let sh = &wb.sheets[self.si];
+        let d1904 = wb.date_1904;
+        let off = |c: CellCoord| {
+            if is_vert {
+                c.row - self.r0
+            } else {
+                c.col - self.c0
+            }
+        };
+        if match_type == 0 {
+            if compare_cell_values(&CellValue::Empty, needle, d1904) != Ordering::Equal {
+                let mut found = None;
+                let _ = self.for_each(wb, |c, v| {
+                    if compare_cell_values(v, needle, d1904) == Ordering::Equal {
+                        found = Some(off(c));
+                        return Err(CellValue::Empty);
+                    }
+                    Ok(())
+                });
+                return found.ok_or_else(|| err("#N/A"));
+            }
+            for i in 0..len as u32 {
+                let (r, c) = if is_vert {
+                    (self.r0 + i, self.c0)
+                } else {
+                    (self.r0, self.c0 + i)
+                };
+                if compare_cell_values(sh.value_at(r, c), needle, d1904) == Ordering::Equal {
+                    return Ok(i);
+                }
+            }
+            return Err(err("#N/A"));
+        }
+        let stop = if match_type > 0 {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+        let mut best = None;
+        let _ = self.for_each(wb, |c, v| {
+            if same_lookup_type(v, needle) {
+                if compare_cell_values(v, needle, d1904) != stop {
+                    best = Some(off(c));
+                } else {
+                    return Err(CellValue::Empty);
+                }
+            }
+            Ok(())
+        });
+        best.ok_or_else(|| err("#N/A"))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EvalCtx<'a> {
+    wb: &'a WorkbookData,
+    sheet: usize,
+    depth: usize,
+}
+
+impl<'a> EvalCtx<'a> {
+    #[inline]
+    const fn d1904(self) -> bool {
+        self.wb.date_1904
+    }
+    fn eval(self, e: &Expr) -> CellValue {
+        eval_expr_ctx(e, self)
+    }
+    fn val(self, e: &Expr) -> Result<CellValue, CellValue> {
+        let v = self.eval(e);
+        if matches!(v, CellValue::Error(_)) {
+            Err(v)
+        } else {
+            Ok(v)
+        }
+    }
+    fn num(self, e: &Expr) -> Result<f64, CellValue> {
+        to_number(&self.val(e)?, self.d1904()).ok_or_else(|| err("#VALUE!"))
+    }
+    fn bool(self, e: &Expr) -> Result<bool, CellValue> {
+        to_bool(&self.val(e)?, self.d1904()).ok_or_else(|| err("#VALUE!"))
+    }
+    fn rect(self, sheet: Option<&str>, s: &CellRef, e: &CellRef) -> Result<Rect, CellValue> {
+        let si = find_sheet_index(self.wb, sheet, self.sheet).ok_or_else(|| err("#REF!"))?;
+        Ok(Rect {
+            si,
+            r0: s.row.min(e.row),
+            r1: s.row.max(e.row),
+            c0: s.col.min(e.col),
+            c1: s.col.max(e.col),
+        })
+    }
+}
+
+#[inline]
+fn err(code: &str) -> CellValue {
+    CellValue::Error(String::from(code))
+}
+
+enum EvalFrame<'a> {
+    Unary(UnaryOp),
+    BinaryRhs { op: BinaryOp, rhs: &'a Expr },
+    BinaryApply { op: BinaryOp, lhs: CellValue },
+}
+
 /// Evaluates a parsed formula [`Expr`] against `wb` in the context of sheet `sheet_idx`.
 #[must_use]
 pub fn eval_expr(expr: &Expr, wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    match expr {
-        Expr::Number(n) => num_to_cell(*n),
-        Expr::Str(s) => CellValue::Str(s.clone()),
-        Expr::Bool(b) => CellValue::Bool(*b),
-        Expr::Error(e) => CellValue::Error(e.clone()),
-        Expr::Cell(cref) => resolve_cell(cref, wb, sheet_idx),
-        Expr::Range { .. } => CellValue::Error(String::from("#VALUE!")),
-        Expr::Unary { op, expr } => {
-            let v = eval_expr(expr, wb, sheet_idx);
-            if let CellValue::Error(_) = v {
-                return v;
+    eval_expr_ctx(
+        expr,
+        EvalCtx {
+            wb,
+            sheet: sheet_idx,
+            depth: 0,
+        },
+    )
+}
+
+fn eval_expr_ctx(expr: &Expr, ctx: EvalCtx<'_>) -> CellValue {
+    if ctx.depth > MAX_EVAL_CALL_DEPTH {
+        return err("#VALUE!");
+    }
+    let (mut frames, mut cur) = (Vec::new(), expr);
+    loop {
+        let mut val = match cur {
+            Expr::Unary { op, expr } => {
+                frames.push(EvalFrame::Unary(*op));
+                cur = expr;
+                continue;
             }
-            let Some(n) = to_number(&v, wb.date_1904) else {
-                return CellValue::Error(String::from("#VALUE!"));
-            };
-            match op {
-                UnaryOp::Pos => num_to_cell(n),
-                UnaryOp::Neg => num_to_cell(-n),
-                UnaryOp::Percent => num_to_cell(n / 100.0),
+            Expr::Binary { op, lhs, rhs } => {
+                frames.push(EvalFrame::BinaryRhs { op: *op, rhs });
+                cur = lhs;
+                continue;
+            }
+            Expr::Number(n) => num_to_cell(*n),
+            Expr::Str(s) => CellValue::Str(s.clone()),
+            Expr::Bool(b) => CellValue::Bool(*b),
+            Expr::Error(e) => CellValue::Error(e.clone()),
+            Expr::Cell(cr) => find_sheet_index(ctx.wb, cr.sheet.as_deref(), ctx.sheet).map_or_else(
+                || err("#REF!"),
+                |si| ctx.wb.sheets[si].value_at(cr.row, cr.col).clone(),
+            ),
+            Expr::Range { .. } => err("#VALUE!"),
+            Expr::Call { name, args } => eval_function(
+                name,
+                args,
+                EvalCtx {
+                    depth: ctx.depth + 1,
+                    ..ctx
+                },
+            )
+            .unwrap_or_else(|e| e),
+        };
+        loop {
+            match frames.pop() {
+                None => return val,
+                Some(EvalFrame::Unary(op)) if !matches!(val, CellValue::Error(_)) => {
+                    val = to_number(&val, ctx.d1904()).map_or_else(
+                        || err("#VALUE!"),
+                        |n| {
+                            num_to_cell(match op {
+                                UnaryOp::Pos => n,
+                                UnaryOp::Neg => -n,
+                                UnaryOp::Percent => n / 100.0,
+                            })
+                        },
+                    );
+                }
+                Some(EvalFrame::BinaryRhs { op, rhs }) if !matches!(val, CellValue::Error(_)) => {
+                    frames.push(EvalFrame::BinaryApply { op, lhs: val });
+                    cur = rhs;
+                    break;
+                }
+                Some(EvalFrame::BinaryApply { op, lhs }) if !matches!(val, CellValue::Error(_)) => {
+                    val = eval_binary(op, &lhs, &val, ctx.d1904());
+                }
+                _ => {}
             }
         }
-        Expr::Binary { op, lhs, rhs } => {
-            let lv = eval_expr(lhs, wb, sheet_idx);
-            if let CellValue::Error(_) = lv {
-                return lv;
-            }
-            let rv = eval_expr(rhs, wb, sheet_idx);
-            if let CellValue::Error(_) = rv {
-                return rv;
-            }
-            eval_binary(*op, &lv, &rv, wb.date_1904)
-        }
-        Expr::Call { name, args } => eval_function(name, args, wb, sheet_idx),
     }
 }
 
@@ -965,22 +1103,9 @@ fn find_sheet_index(wb: &WorkbookData, name: Option<&str>, cur: usize) -> Option
     }
 }
 
-fn resolve_cell(cref: &CellRef, wb: &WorkbookData, cur_sheet: usize) -> CellValue {
-    let Some(si) = find_sheet_index(wb, cref.sheet.as_deref(), cur_sheet) else {
-        return CellValue::Error(String::from("#REF!"));
-    };
-    wb.sheets[si]
-        .cells
-        .get(&CellCoord {
-            row: cref.row,
-            col: cref.col,
-        })
-        .map_or(CellValue::Empty, |c| c.value.clone())
-}
-
 fn num_to_cell(n: f64) -> CellValue {
     if !n.is_finite() {
-        return CellValue::Error(String::from("#NUM!"));
+        return err("#NUM!");
     }
     let clean = if n == 0.0 { 0.0 } else { n };
     if f64_trunc(clean) == clean && clean >= (i64::MIN as f64) && clean < (i64::MAX as f64) {
@@ -992,74 +1117,75 @@ fn num_to_cell(n: f64) -> CellValue {
     CellValue::Float(clean)
 }
 
-fn to_number(v: &CellValue, date_1904: bool) -> Option<f64> {
+fn to_number(v: &CellValue, d1904: bool) -> Option<f64> {
     match v {
         CellValue::Empty => Some(0.0),
-        CellValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        CellValue::Int(i) => Some(*i as f64),
-        CellValue::Float(f) => Some(*f),
-        CellValue::Date(d) => Some(date32_to_excel_serial(*d, date_1904)),
-        CellValue::Timestamp(us) => Some(timestamp_us_to_excel_serial(*us, date_1904)),
-        CellValue::Str(s) => s.trim().parse::<f64>().ok(),
-        CellValue::Error(_) => None,
+        CellValue::Bool(b) => Some(f64::from(u8::from(*b))),
+        CellValue::Str(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        other => to_number_strict(other, d1904),
     }
 }
 
-fn to_number_strict_in_range(v: &CellValue, date_1904: bool) -> Option<f64> {
+fn to_number_strict(v: &CellValue, d1904: bool) -> Option<f64> {
     match v {
         CellValue::Int(i) => Some(*i as f64),
-        CellValue::Float(f) => Some(*f),
-        CellValue::Date(d) => Some(date32_to_excel_serial(*d, date_1904)),
-        CellValue::Timestamp(us) => Some(timestamp_us_to_excel_serial(*us, date_1904)),
+        CellValue::Float(f) => f.is_finite().then_some(*f),
+        CellValue::Date(d) => Some(date32_to_excel_serial(*d, d1904)),
+        CellValue::Timestamp(us) => Some(timestamp_us_to_excel_serial(*us, d1904)),
         _ => None,
     }
 }
 
-fn to_bool(v: &CellValue, date_1904: bool) -> Option<bool> {
+fn to_bool(v: &CellValue, d1904: bool) -> Option<bool> {
     match v {
         CellValue::Empty => Some(false),
         CellValue::Bool(b) => Some(*b),
-        CellValue::Int(i) => Some(*i != 0),
-        CellValue::Float(f) => Some(*f != 0.0),
-        CellValue::Date(d) => Some(date32_to_excel_serial(*d, date_1904) != 0.0),
-        CellValue::Timestamp(us) => Some(timestamp_us_to_excel_serial(*us, date_1904) != 0.0),
-        CellValue::Str(s) => {
-            if s.eq_ignore_ascii_case("TRUE") {
-                Some(true)
-            } else if s.eq_ignore_ascii_case("FALSE") {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        CellValue::Error(_) => None,
+        CellValue::Str(s) if s.eq_ignore_ascii_case("TRUE") => Some(true),
+        CellValue::Str(s) if s.eq_ignore_ascii_case("FALSE") => Some(false),
+        other => to_number_strict(other, d1904).map(|n| n != 0.0),
     }
 }
 
 fn to_text(v: &CellValue) -> String {
     match v {
         CellValue::Empty => String::new(),
-        CellValue::Bool(true) => String::from("TRUE"),
-        CellValue::Bool(false) => String::from("FALSE"),
+        CellValue::Bool(b) => String::from(if *b { "TRUE" } else { "FALSE" }),
         CellValue::Int(i) => format!("{i}"),
         CellValue::Float(f) => format!("{f}"),
-        CellValue::Str(s) => s.clone(),
+        CellValue::Str(s) | CellValue::Error(s) => s.clone(),
         CellValue::Date(d) => format_date32_iso(*d),
         CellValue::Timestamp(us) => format_timestamp_us_iso(*us),
-        CellValue::Error(e) => e.clone(),
     }
 }
 
-fn eval_binary(op: BinaryOp, lv: &CellValue, rv: &CellValue, date_1904: bool) -> CellValue {
+#[inline]
+const fn apply_ord(op: BinaryOp, ord: Ordering) -> bool {
+    match op {
+        BinaryOp::Eq => matches!(ord, Ordering::Equal),
+        BinaryOp::Ne => !matches!(ord, Ordering::Equal),
+        BinaryOp::Lt => matches!(ord, Ordering::Less),
+        BinaryOp::Le => !matches!(ord, Ordering::Greater),
+        BinaryOp::Gt => matches!(ord, Ordering::Greater),
+        BinaryOp::Ge => !matches!(ord, Ordering::Less),
+        _ => false,
+    }
+}
+
+fn eval_binary(op: BinaryOp, lv: &CellValue, rv: &CellValue, d1904: bool) -> CellValue {
     match op {
         BinaryOp::Concat => {
-            let mut s = to_text(lv);
-            s.push_str(&to_text(rv));
-            CellValue::Str(s)
+            let (l, r) = (to_text(lv), to_text(rv));
+            if l.len().saturating_add(r.len()) > MAX_FORMULA_STR_BYTES {
+                return err("#VALUE!");
+            }
+            let mut out = String::with_capacity(l.len() + r.len());
+            out.push_str(&l);
+            out.push_str(&r);
+            CellValue::Str(out)
         }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
-            let (Some(a), Some(b)) = (to_number(lv, date_1904), to_number(rv, date_1904)) else {
-                return CellValue::Error(String::from("#VALUE!"));
+            let (Some(a), Some(b)) = (to_number(lv, d1904), to_number(rv, d1904)) else {
+                return err("#VALUE!");
             };
             match op {
                 BinaryOp::Add => num_to_cell(a + b),
@@ -1067,905 +1193,651 @@ fn eval_binary(op: BinaryOp, lv: &CellValue, rv: &CellValue, date_1904: bool) ->
                 BinaryOp::Mul => num_to_cell(a * b),
                 BinaryOp::Div => {
                     if b == 0.0 {
-                        CellValue::Error(String::from("#DIV/0!"))
+                        err("#DIV/0!")
                     } else {
                         num_to_cell(a / b)
                     }
                 }
-                BinaryOp::Pow => match f64_pow(a, b) {
-                    Some(r) => num_to_cell(r),
-                    None => CellValue::Error(String::from("#NUM!")),
-                },
+                BinaryOp::Pow => f64_pow(a, b)
+                    .map(num_to_cell)
+                    .unwrap_or_else(|| err("#NUM!")),
                 _ => unreachable!(),
             }
         }
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            let ord = compare_cell_values(lv, rv, date_1904);
-            let res = match op {
-                BinaryOp::Eq => ord == core::cmp::Ordering::Equal,
-                BinaryOp::Ne => ord != core::cmp::Ordering::Equal,
-                BinaryOp::Lt => ord == core::cmp::Ordering::Less,
-                BinaryOp::Le => ord != core::cmp::Ordering::Greater,
-                BinaryOp::Gt => ord == core::cmp::Ordering::Greater,
-                BinaryOp::Ge => ord != core::cmp::Ordering::Less,
-                _ => unreachable!(),
-            };
-            CellValue::Bool(res)
-        }
+        _ => CellValue::Bool(apply_ord(op, compare_cell_values(lv, rv, d1904))),
     }
 }
 
-fn compare_cell_values(a: &CellValue, b: &CellValue, date_1904: bool) -> core::cmp::Ordering {
-    use core::cmp::Ordering;
-    // Empty coerces to 0 against numbers, "" against strings, false against bools.
+fn compare_cell_values(a: &CellValue, b: &CellValue, d1904: bool) -> Ordering {
     match (a, b) {
         (CellValue::Empty, CellValue::Empty) => Ordering::Equal,
         (CellValue::Empty, CellValue::Str(s)) => "".cmp(s.as_str()),
         (CellValue::Str(s), CellValue::Empty) => s.as_str().cmp(""),
         (CellValue::Empty, CellValue::Bool(bv)) => false.cmp(bv),
         (CellValue::Bool(av), CellValue::Empty) => av.cmp(&false),
-        (CellValue::Str(sa), CellValue::Str(sb)) => cmp_ascii_case_insensitive(sa, sb),
+        (CellValue::Str(sa), CellValue::Str(sb)) => cmp_ascii_ci(sa, sb),
         (CellValue::Bool(ba), CellValue::Bool(bb)) => ba.cmp(bb),
         _ => {
-            if let (Some(na), Some(nb)) = (
-                to_number_strict_or_empty(a, date_1904),
-                to_number_strict_or_empty(b, date_1904),
-            ) {
+            let num = |v: &CellValue| {
+                if matches!(v, CellValue::Empty) {
+                    Some(0.0)
+                } else {
+                    to_number_strict(v, d1904)
+                }
+            };
+            if let (Some(na), Some(nb)) = (num(a), num(b)) {
                 return na.partial_cmp(&nb).unwrap_or(Ordering::Equal);
             }
-            // Excel cross-type ordering: Number < Text < Bool
             type_rank(a).cmp(&type_rank(b))
         }
     }
 }
 
-fn to_number_strict_or_empty(v: &CellValue, date_1904: bool) -> Option<f64> {
-    match v {
-        CellValue::Empty => Some(0.0),
-        other => to_number_strict_in_range(other, date_1904),
-    }
-}
-
 const fn type_rank(v: &CellValue) -> u8 {
     match v {
-        CellValue::Empty
-        | CellValue::Int(_)
-        | CellValue::Float(_)
-        | CellValue::Date(_)
-        | CellValue::Timestamp(_) => 0,
         CellValue::Str(_) => 1,
         CellValue::Bool(_) => 2,
         CellValue::Error(_) => 3,
+        _ => 0,
     }
 }
 
-fn cmp_ascii_case_insensitive(a: &str, b: &str) -> core::cmp::Ordering {
+fn same_lookup_type(a: &CellValue, b: &CellValue) -> bool {
+    !matches!(a, CellValue::Empty | CellValue::Error(_))
+        && !matches!(b, CellValue::Empty | CellValue::Error(_))
+        && type_rank(a) == type_rank(b)
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
     for (ca, cb) in a.chars().zip(b.chars()) {
-        let la = ca.to_ascii_lowercase();
-        let lb = cb.to_ascii_lowercase();
-        match la.cmp(&lb) {
-            core::cmp::Ordering::Equal => {}
-            ord => return ord,
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
     a.len().cmp(&b.len())
 }
 
-fn expand_range_coords(
-    start: &CellRef,
-    end: &CellRef,
-    max_cells: usize,
-) -> Result<(u32, u32, u32, u32), SheetError> {
-    let r0 = start.row.min(end.row);
-    let r1 = start.row.max(end.row);
-    let c0 = start.col.min(end.col);
-    let c1 = start.col.max(end.col);
-    let cells = u64::from(r1 - r0 + 1).saturating_mul(u64::from(c1 - c0 + 1));
-    if cells > max_cells as u64 {
-        return Err(SheetError::LimitExceeded(
-            "formula range exceeds maximum allowed cell span",
-        ));
-    }
-    Ok((r0, r1, c0, c1))
-}
-
-fn collect_arg_values(
+fn visit_args(
     args: &[Expr],
-    wb: &WorkbookData,
-    sheet_idx: usize,
-) -> Result<Vec<(CellValue, bool)>, CellValue> {
-    let mut vals = Vec::new();
+    ctx: EvalCtx<'_>,
+    prop_err: bool,
+    mut f: impl FnMut(&CellValue, bool) -> Result<(), CellValue>,
+) -> Result<(), CellValue> {
     for arg in args {
         match arg {
             Expr::Range { sheet, start, end } => {
-                let Some(si) = find_sheet_index(wb, sheet.as_deref(), sheet_idx) else {
-                    return Err(CellValue::Error(String::from("#REF!")));
-                };
-                let Ok((r0, r1, c0, c1)) = expand_range_coords(start, end, 1_048_576) else {
-                    return Err(CellValue::Error(String::from("#NUM!")));
-                };
-                let sh = &wb.sheets[si];
-                for r in r0..=r1 {
-                    for c in c0..=c1 {
-                        let cv = sh
-                            .cells
-                            .get(&CellCoord { row: r, col: c })
-                            .map_or(CellValue::Empty, |cd| cd.value.clone());
-                        if let CellValue::Error(_) = cv {
-                            return Err(cv);
+                ctx.rect(sheet.as_deref(), start, end)?
+                    .for_each(ctx.wb, |_, v| {
+                        if prop_err && matches!(v, CellValue::Error(_)) {
+                            return Err(v.clone());
                         }
-                        vals.push((cv, true));
-                    }
-                }
+                        f(v, true)
+                    })?;
             }
             _ => {
-                let cv = eval_expr(arg, wb, sheet_idx);
-                if let CellValue::Error(_) = cv {
-                    return Err(cv);
+                let v = ctx.eval(arg);
+                if prop_err && matches!(v, CellValue::Error(_)) {
+                    return Err(v);
                 }
-                vals.push((cv, false));
+                f(&v, false)?;
             }
         }
     }
-    Ok(vals)
+    Ok(())
 }
 
-fn eval_range_matrix(
-    expr: &Expr,
-    wb: &WorkbookData,
-    sheet_idx: usize,
-) -> Result<(usize, usize, Vec<CellValue>), CellValue> {
-    match expr {
-        Expr::Range { sheet, start, end } => {
-            let Some(si) = find_sheet_index(wb, sheet.as_deref(), sheet_idx) else {
-                return Err(CellValue::Error(String::from("#REF!")));
-            };
-            let Ok((r0, r1, c0, c1)) = expand_range_coords(start, end, 1_048_576) else {
-                return Err(CellValue::Error(String::from("#NUM!")));
-            };
-            let rows = (r1 - r0 + 1) as usize;
-            let cols = (c1 - c0 + 1) as usize;
-            let mut flat = Vec::with_capacity(rows * cols);
-            let sh = &wb.sheets[si];
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    let cv = sh
-                        .cells
-                        .get(&CellCoord { row: r, col: c })
-                        .map_or(CellValue::Empty, |cd| cd.value.clone());
-                    flat.push(cv);
-                }
-            }
-            Ok((rows, cols, flat))
+fn visit_numeric_args(
+    args: &[Expr],
+    ctx: EvalCtx<'_>,
+    mut f: impl FnMut(f64),
+) -> Result<(), CellValue> {
+    visit_args(args, ctx, true, |v, from_range| {
+        let n = if from_range {
+            to_number_strict(v, ctx.d1904())
+        } else {
+            Some(to_number(v, ctx.d1904()).ok_or_else(|| err("#VALUE!"))?)
+        };
+        if let Some(x) = n {
+            f(x);
         }
-        _ => {
-            let v = eval_expr(expr, wb, sheet_idx);
-            Ok((1, 1, vec![v]))
-        }
-    }
+        Ok(())
+    })
 }
 
-fn eval_function(name: &str, args: &[Expr], wb: &WorkbookData, sheet_idx: usize) -> CellValue {
+fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+    let arity = |lo, hi| {
+        if (lo..=hi).contains(&args.len()) {
+            Ok(())
+        } else {
+            Err(err("#VALUE!"))
+        }
+    };
+    let unary = || -> Result<CellValue, CellValue> {
+        arity(1, 1)?;
+        ctx.val(&args[0])
+    };
     match name {
-        "SUM" => {
-            let vals = match collect_arg_values(args, wb, sheet_idx) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let mut acc = 0.0f64;
-            for (v, from_range) in vals {
-                let n = if from_range {
-                    to_number_strict_in_range(&v, wb.date_1904)
-                } else {
-                    match to_number(&v, wb.date_1904) {
-                        Some(x) => Some(x),
-                        None => return CellValue::Error(String::from("#VALUE!")),
-                    }
-                };
-                if let Some(x) = n {
-                    acc += x;
-                }
-            }
-            num_to_cell(acc)
-        }
-        "AVERAGE" | "AVG" => {
-            let vals = match collect_arg_values(args, wb, sheet_idx) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let mut acc = 0.0f64;
-            let mut count = 0u64;
-            for (v, from_range) in vals {
-                let n = if from_range {
-                    to_number_strict_in_range(&v, wb.date_1904)
-                } else {
-                    match to_number(&v, wb.date_1904) {
-                        Some(x) => Some(x),
-                        None => return CellValue::Error(String::from("#VALUE!")),
-                    }
-                };
-                if let Some(x) = n {
-                    acc += x;
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                CellValue::Error(String::from("#DIV/0!"))
-            } else {
-                num_to_cell(acc / (count as f64))
+        "SUM" | "AVERAGE" | "AVG" | "MIN" | "MAX" => {
+            let (mut acc, mut cnt, mut best) = (0.0, 0u64, None::<f64>);
+            let is_min = name == "MIN";
+            visit_numeric_args(args, ctx, |x| {
+                acc += x;
+                cnt += 1;
+                best = Some(best.map_or(x, |b| if is_min { b.min(x) } else { b.max(x) }));
+            })?;
+            match name {
+                "SUM" => Ok(num_to_cell(acc)),
+                "MIN" | "MAX" => Ok(num_to_cell(best.unwrap_or(0.0))),
+                _ if cnt == 0 => Err(err("#DIV/0!")),
+                _ => Ok(num_to_cell(acc / (cnt as f64))),
             }
         }
-        "MIN" => eval_min_max(args, wb, sheet_idx, true),
-        "MAX" => eval_min_max(args, wb, sheet_idx, false),
-        "COUNT" => {
-            let vals = match collect_arg_values(args, wb, sheet_idx) {
-                Ok(v) => v,
-                Err(_) => {
-                    // COUNT ignores errors inside ranges in Excel.
-                    let mut n = 0i64;
-                    for a in args {
-                        if let Ok((_, _, flat)) = eval_range_matrix(a, wb, sheet_idx) {
-                            for v in flat {
-                                if to_number_strict_in_range(&v, wb.date_1904).is_some() {
-                                    n += 1;
-                                }
-                            }
-                        }
-                    }
-                    return CellValue::Int(n);
-                }
-            };
+        "COUNT" | "COUNTA" => {
             let mut cnt = 0i64;
-            for (v, from_range) in vals {
-                let is_num = if from_range {
-                    to_number_strict_in_range(&v, wb.date_1904).is_some()
+            let all = name == "COUNTA";
+            let _ = visit_args(args, ctx, false, |v, from_range| {
+                let ok = if all {
+                    !matches!(v, CellValue::Empty)
+                } else if from_range {
+                    to_number_strict(v, ctx.d1904()).is_some()
                 } else {
-                    !matches!(v, CellValue::Empty) && to_number(&v, wb.date_1904).is_some()
+                    !matches!(v, CellValue::Empty | CellValue::Error(_))
+                        && to_number(v, ctx.d1904()).is_some()
                 };
-                if is_num {
-                    cnt += 1;
-                }
-            }
-            CellValue::Int(cnt)
-        }
-        "COUNTA" => {
-            let mut cnt = 0i64;
-            for a in args {
-                match eval_range_matrix(a, wb, sheet_idx) {
-                    Ok((_, _, flat)) => {
-                        for v in flat {
-                            if !matches!(v, CellValue::Empty) {
-                                cnt += 1;
-                            }
-                        }
-                    }
-                    Err(e) => return e,
-                }
-            }
-            CellValue::Int(cnt)
+                cnt += i64::from(ok);
+                Ok(())
+            });
+            Ok(CellValue::Int(cnt))
         }
         "IF" => {
-            if args.len() < 2 || args.len() > 3 {
-                return CellValue::Error(String::from("#VALUE!"));
-            }
-            let cond = eval_expr(&args[0], wb, sheet_idx);
-            if let CellValue::Error(_) = cond {
-                return cond;
-            }
-            let Some(b) = to_bool(&cond, wb.date_1904) else {
-                return CellValue::Error(String::from("#VALUE!"));
-            };
-            if b {
-                eval_expr(&args[1], wb, sheet_idx)
-            } else if args.len() == 3 {
-                eval_expr(&args[2], wb, sheet_idx)
+            arity(2, 3)?;
+            if ctx.bool(&args[0])? {
+                Ok(ctx.eval(&args[1]))
             } else {
-                CellValue::Bool(false)
+                Ok(args.get(2).map_or(CellValue::Bool(false), |e| ctx.eval(e)))
             }
         }
         "IFS" => {
             if args.is_empty() || !args.len().is_multiple_of(2) {
-                return CellValue::Error(String::from("#VALUE!"));
+                return Err(err("#VALUE!"));
             }
-            for pair in args.chunks_exact(2) {
-                let cond = eval_expr(&pair[0], wb, sheet_idx);
-                if let CellValue::Error(_) = cond {
-                    return cond;
-                }
-                let Some(b) = to_bool(&cond, wb.date_1904) else {
-                    return CellValue::Error(String::from("#VALUE!"));
-                };
-                if b {
-                    return eval_expr(&pair[1], wb, sheet_idx);
+            for p in args.chunks_exact(2) {
+                if ctx.bool(&p[0])? {
+                    return Ok(ctx.eval(&p[1]));
                 }
             }
-            CellValue::Error(String::from("#N/A"))
+            Err(err("#N/A"))
         }
         "IFERROR" => {
-            if args.len() != 2 {
-                return CellValue::Error(String::from("#VALUE!"));
-            }
-            let v = eval_expr(&args[0], wb, sheet_idx);
-            if matches!(v, CellValue::Error(_)) {
-                eval_expr(&args[1], wb, sheet_idx)
+            arity(2, 2)?;
+            let v = ctx.eval(&args[0]);
+            Ok(if matches!(v, CellValue::Error(_)) {
+                ctx.eval(&args[1])
             } else {
                 v
-            }
+            })
         }
-        "AND" => eval_and_or(args, wb, sheet_idx, true),
-        "OR" => eval_and_or(args, wb, sheet_idx, false),
-        "NOT" => {
-            if args.len() != 1 {
-                return CellValue::Error(String::from("#VALUE!"));
-            }
-            let v = eval_expr(&args[0], wb, sheet_idx);
-            if let CellValue::Error(_) = v {
-                return v;
-            }
-            match to_bool(&v, wb.date_1904) {
-                Some(b) => CellValue::Bool(!b),
-                None => CellValue::Error(String::from("#VALUE!")),
-            }
-        }
-        "ABS" => {
-            if args.len() != 1 {
-                return CellValue::Error(String::from("#VALUE!"));
-            }
-            let v = eval_expr(&args[0], wb, sheet_idx);
-            if let CellValue::Error(_) = v {
-                return v;
-            }
-            match to_number(&v, wb.date_1904) {
-                Some(n) => num_to_cell(n.abs()),
-                None => CellValue::Error(String::from("#VALUE!")),
-            }
-        }
-        "ROUND" => eval_round(args, wb, sheet_idx),
-        "FLOOR" => eval_floor_ceil(args, wb, sheet_idx, true),
-        "CEILING" => eval_floor_ceil(args, wb, sheet_idx, false),
-        "LEN" => {
-            if args.len() != 1 {
-                return CellValue::Error(String::from("#VALUE!"));
-            }
-            let v = eval_expr(&args[0], wb, sheet_idx);
-            if let CellValue::Error(_) = v {
-                return v;
-            }
-            CellValue::Int(to_text(&v).chars().count() as i64)
-        }
-        "LEFT" => eval_left_right(args, wb, sheet_idx, true),
-        "RIGHT" => eval_left_right(args, wb, sheet_idx, false),
-        "MID" => eval_mid(args, wb, sheet_idx),
-        "UPPER" => {
-            if args.len() != 1 {
-                return CellValue::Error(String::from("#VALUE!"));
-            }
-            let v = eval_expr(&args[0], wb, sheet_idx);
-            if let CellValue::Error(_) = v {
-                return v;
-            }
-            CellValue::Str(to_text(&v).to_uppercase())
-        }
-        "LOWER" => {
-            if args.len() != 1 {
-                return CellValue::Error(String::from("#VALUE!"));
-            }
-            let v = eval_expr(&args[0], wb, sheet_idx);
-            if let CellValue::Error(_) = v {
-                return v;
-            }
-            CellValue::Str(to_text(&v).to_lowercase())
-        }
-        "TRIM" => {
-            if args.len() != 1 {
-                return CellValue::Error(String::from("#VALUE!"));
-            }
-            let v = eval_expr(&args[0], wb, sheet_idx);
-            if let CellValue::Error(_) = v {
-                return v;
-            }
-            let s = to_text(&v);
-            let mut out = String::new();
-            let mut prev_space = true;
-            for ch in s.chars() {
-                if ch == ' ' {
-                    if !prev_space {
-                        out.push(' ');
-                        prev_space = true;
+        "AND" | "OR" => {
+            let is_and = name == "AND";
+            let (mut saw, mut acc) = (false, is_and);
+            visit_args(args, ctx, true, |v, from_range| {
+                let b = if from_range {
+                    match v {
+                        CellValue::Bool(b) => Some(*b),
+                        CellValue::Int(i) => Some(*i != 0),
+                        CellValue::Float(f) => f.is_finite().then_some(*f != 0.0),
+                        _ => None,
                     }
                 } else {
-                    out.push(ch);
-                    prev_space = false;
+                    Some(to_bool(v, ctx.d1904()).ok_or_else(|| err("#VALUE!"))?)
+                };
+                if let Some(bv) = b {
+                    saw = true;
+                    acc = if is_and { acc && bv } else { acc || bv };
+                }
+                Ok(())
+            })?;
+            if saw {
+                Ok(CellValue::Bool(acc))
+            } else {
+                Err(err("#VALUE!"))
+            }
+        }
+        "NOT" => to_bool(&unary()?, ctx.d1904())
+            .map(|b| CellValue::Bool(!b))
+            .ok_or_else(|| err("#VALUE!")),
+        "ABS" => to_number(&unary()?, ctx.d1904())
+            .map(|n| num_to_cell(n.abs()))
+            .ok_or_else(|| err("#VALUE!")),
+        "LEN" => Ok(CellValue::Int(to_text(&unary()?).chars().count() as i64)),
+        "UPPER" => Ok(CellValue::Str(to_text(&unary()?).to_uppercase())),
+        "LOWER" => Ok(CellValue::Str(to_text(&unary()?).to_lowercase())),
+        "TRIM" => {
+            let mut out = String::new();
+            for word in to_text(&unary()?).split(' ') {
+                if !word.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(word);
                 }
             }
-            if out.ends_with(' ') {
-                out.pop();
+            Ok(CellValue::Str(out))
+        }
+        "ROUND" => {
+            arity(2, 2)?;
+            let (x, dt) = (ctx.num(&args[0])?, f64_trunc(ctx.num(&args[1])?));
+            if dt > 308.0 {
+                return Ok(num_to_cell(x));
             }
-            CellValue::Str(out)
+            if dt < -308.0 {
+                return Ok(CellValue::Int(0));
+            }
+            let d = dt as i32;
+            let f = pow10_f64(d);
+            let out = if d >= 0 {
+                let s = x * f;
+                if s.is_finite() { f64_round(s) / f } else { x }
+            } else {
+                f64_round(x / f) * f
+            };
+            Ok(num_to_cell(out))
+        }
+        "FLOOR" | "CEILING" => {
+            arity(1, 2)?;
+            let is_floor = name == "FLOOR";
+            let x = ctx.num(&args[0])?;
+            let sig = args.get(1).map_or(Ok(1.0), |e| ctx.num(e))?;
+            if sig == 0.0 {
+                return if is_floor {
+                    Err(err("#DIV/0!"))
+                } else {
+                    Ok(CellValue::Int(0))
+                };
+            }
+            if x > 0.0 && sig < 0.0 {
+                return Err(err("#NUM!"));
+            }
+            let q = x / sig;
+            Ok(num_to_cell(
+                (if is_floor { f64_floor(q) } else { f64_ceil(q) }) * sig,
+            ))
+        }
+        "LEFT" | "RIGHT" => {
+            arity(1, 2)?;
+            let s = to_text(&ctx.val(&args[0])?);
+            let nf = args.get(1).map_or(Ok(1.0), |e| ctx.num(e))?;
+            if nf < 0.0 {
+                return Err(err("#VALUE!"));
+            }
+            let n = f64_to_usize_sat(nf);
+            Ok(CellValue::Str(if name == "LEFT" {
+                s.chars().take(n).collect()
+            } else {
+                s.chars()
+                    .skip(s.chars().count().saturating_sub(n))
+                    .collect()
+            }))
+        }
+        "MID" => {
+            arity(3, 3)?;
+            let s = to_text(&ctx.val(&args[0])?);
+            let (st, ln) = (f64_trunc(ctx.num(&args[1])?), f64_trunc(ctx.num(&args[2])?));
+            if st < 1.0 || ln < 0.0 {
+                return Err(err("#VALUE!"));
+            }
+            Ok(CellValue::Str(
+                s.chars()
+                    .skip(f64_to_usize_sat(st - 1.0))
+                    .take(f64_to_usize_sat(ln))
+                    .collect(),
+            ))
         }
         "CONCAT" | "CONCATENATE" => {
-            let vals = match collect_arg_values(args, wb, sheet_idx) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
             let mut out = String::new();
-            for (v, _) in vals {
-                out.push_str(&to_text(&v));
-            }
-            CellValue::Str(out)
-        }
-        "VLOOKUP" => eval_vlookup(args, wb, sheet_idx),
-        "INDEX" => eval_index(args, wb, sheet_idx),
-        "MATCH" => eval_match(args, wb, sheet_idx),
-        "SUMIF" => eval_sumif(args, wb, sheet_idx),
-        "COUNTIF" => eval_countif(args, wb, sheet_idx),
-        _ => CellValue::Error(String::from("#NAME?")),
-    }
-}
-
-fn eval_min_max(args: &[Expr], wb: &WorkbookData, sheet_idx: usize, is_min: bool) -> CellValue {
-    let vals = match collect_arg_values(args, wb, sheet_idx) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let mut best: Option<f64> = None;
-    for (v, from_range) in vals {
-        let n = if from_range {
-            to_number_strict_in_range(&v, wb.date_1904)
-        } else {
-            match to_number(&v, wb.date_1904) {
-                Some(x) => Some(x),
-                None => return CellValue::Error(String::from("#VALUE!")),
-            }
-        };
-        if let Some(x) = n {
-            best = Some(match best {
-                None => x,
-                Some(b) => {
-                    if is_min {
-                        b.min(x)
-                    } else {
-                        b.max(x)
-                    }
+            visit_args(args, ctx, true, |v, _| {
+                let s = to_text(v);
+                if out.len().saturating_add(s.len()) > MAX_FORMULA_STR_BYTES {
+                    return Err(err("#VALUE!"));
                 }
-            });
+                out.push_str(&s);
+                Ok(())
+            })?;
+            Ok(CellValue::Str(out))
         }
+        "VLOOKUP" => eval_vlookup(args, ctx),
+        "INDEX" => eval_index(args, ctx),
+        "MATCH" => eval_match(args, ctx),
+        "SUMIF" => eval_sumif(args, ctx),
+        "COUNTIF" => eval_countif(args, ctx),
+        _ => Err(err("#NAME?")),
     }
-    num_to_cell(best.unwrap_or(0.0))
 }
 
-fn eval_and_or(args: &[Expr], wb: &WorkbookData, sheet_idx: usize, is_and: bool) -> CellValue {
-    let vals = match collect_arg_values(args, wb, sheet_idx) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let mut saw_any = false;
-    let mut acc = is_and;
-    for (v, from_range) in vals {
-        let b = if from_range {
-            match v {
-                CellValue::Bool(b) => Some(b),
-                CellValue::Int(i) => Some(i != 0),
-                CellValue::Float(f) => Some(f != 0.0),
-                _ => None,
-            }
+#[inline]
+fn f64_to_usize_sat(v: f64) -> usize {
+    let t = f64_trunc(v);
+    if t >= (usize::MAX as f64) {
+        usize::MAX
+    } else {
+        t as usize
+    }
+}
+
+fn match_scalar(v: &CellValue, needle: &CellValue, mt: i64, d1904: bool) -> bool {
+    if mt == 0 {
+        compare_cell_values(v, needle, d1904) == Ordering::Equal
+    } else {
+        let stop = if mt > 0 {
+            Ordering::Greater
         } else {
-            match to_bool(&v, wb.date_1904) {
-                Some(b) => Some(b),
-                None => return CellValue::Error(String::from("#VALUE!")),
-            }
+            Ordering::Less
         };
-        if let Some(bv) = b {
-            saw_any = true;
-            acc = if is_and { acc && bv } else { acc || bv };
-        }
-    }
-    if !saw_any {
-        CellValue::Error(String::from("#VALUE!"))
-    } else {
-        CellValue::Bool(acc)
+        same_lookup_type(v, needle) && compare_cell_values(v, needle, d1904) != stop
     }
 }
 
-fn eval_round(args: &[Expr], wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    if args.len() != 2 {
-        return CellValue::Error(String::from("#VALUE!"));
+fn eval_vlookup(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+    if !(3..=4).contains(&args.len()) {
+        return Err(err("#VALUE!"));
     }
-    let v0 = eval_expr(&args[0], wb, sheet_idx);
-    let v1 = eval_expr(&args[1], wb, sheet_idx);
-    if let CellValue::Error(_) = v0 {
-        return v0;
+    let (needle, col_t) = (ctx.val(&args[0])?, f64_trunc(ctx.num(&args[2])?));
+    if !col_t.is_finite() || col_t < 1.0 {
+        return Err(err("#VALUE!"));
     }
-    if let CellValue::Error(_) = v1 {
-        return v1;
-    }
-    let (Some(x), Some(d)) = (to_number(&v0, wb.date_1904), to_number(&v1, wb.date_1904)) else {
-        return CellValue::Error(String::from("#VALUE!"));
-    };
-    let digits = f64_trunc(d) as i32;
-    let factor = pow10_f64(digits.abs());
-    let out = if digits >= 0 {
-        f64_round(x * factor) / factor
-    } else {
-        f64_round(x / factor) * factor
-    };
-    num_to_cell(out)
-}
-
-fn eval_floor_ceil(
-    args: &[Expr],
-    wb: &WorkbookData,
-    sheet_idx: usize,
-    is_floor: bool,
-) -> CellValue {
-    if args.is_empty() || args.len() > 2 {
-        return CellValue::Error(String::from("#VALUE!"));
-    }
-    let v0 = eval_expr(&args[0], wb, sheet_idx);
-    if let CellValue::Error(_) = v0 {
-        return v0;
-    }
-    let Some(x) = to_number(&v0, wb.date_1904) else {
-        return CellValue::Error(String::from("#VALUE!"));
-    };
-    let sig = if args.len() == 2 {
-        let v1 = eval_expr(&args[1], wb, sheet_idx);
-        if let CellValue::Error(_) = v1 {
-            return v1;
+    let mt = i64::from(args.get(3).map_or(Ok(true), |e| ctx.bool(e))?);
+    match &args[1] {
+        Expr::Range { sheet, start, end } => {
+            let r = ctx.rect(sheet.as_deref(), start, end)?;
+            if !(1.0..=f64::from(r.cols())).contains(&col_t) {
+                return Err(err("#REF!"));
+            }
+            let col = (col_t as u32)
+                .checked_sub(1)
+                .and_then(|off| r.c0.checked_add(off))
+                .ok_or_else(|| err("#REF!"))?;
+            let ro = Rect { c1: r.c0, ..r }.lookup_1d(ctx.wb, &needle, mt)?;
+            let row = r.r0.checked_add(ro).ok_or_else(|| err("#REF!"))?;
+            Ok(ctx.wb.sheets[r.si].value_at(row, col).clone())
         }
-        match to_number(&v1, wb.date_1904) {
-            Some(s) => s,
-            None => return CellValue::Error(String::from("#VALUE!")),
+        other => {
+            if !(1.0..=1.0).contains(&col_t) {
+                return Err(err("#REF!"));
+            }
+            let v = ctx.eval(other);
+            match_scalar(&v, &needle, mt, ctx.d1904())
+                .then_some(v)
+                .ok_or_else(|| err("#N/A"))
         }
-    } else {
-        1.0
-    };
-    if sig == 0.0 {
-        return if is_floor {
-            CellValue::Error(String::from("#DIV/0!"))
-        } else {
-            CellValue::Int(0)
-        };
-    }
-    if (x > 0.0 && sig < 0.0) || (x < 0.0 && sig > 0.0 && args.len() == 2) {
-        // Allow negative x with positive significance (Excel CEILING.MATH/FLOOR.MATH)
-        // Only error when positive x with negative significance.
-        if x > 0.0 && sig < 0.0 {
-            return CellValue::Error(String::from("#NUM!"));
-        }
-    }
-    let q = x / sig;
-    let rounded = if is_floor { f64_floor(q) } else { f64_ceil(q) };
-    num_to_cell(rounded * sig)
-}
-
-fn eval_left_right(args: &[Expr], wb: &WorkbookData, sheet_idx: usize, is_left: bool) -> CellValue {
-    if args.is_empty() || args.len() > 2 {
-        return CellValue::Error(String::from("#VALUE!"));
-    }
-    let v0 = eval_expr(&args[0], wb, sheet_idx);
-    if let CellValue::Error(_) = v0 {
-        return v0;
-    }
-    let s = to_text(&v0);
-    let n = if args.len() == 2 {
-        let v1 = eval_expr(&args[1], wb, sheet_idx);
-        if let CellValue::Error(_) = v1 {
-            return v1;
-        }
-        let Some(nf) = to_number(&v1, wb.date_1904) else {
-            return CellValue::Error(String::from("#VALUE!"));
-        };
-        if nf < 0.0 {
-            return CellValue::Error(String::from("#VALUE!"));
-        }
-        f64_trunc(nf) as usize
-    } else {
-        1
-    };
-    if is_left {
-        CellValue::Str(s.chars().take(n).collect())
-    } else {
-        let total = s.chars().count();
-        let skip = total.saturating_sub(n);
-        CellValue::Str(s.chars().skip(skip).collect())
     }
 }
 
-fn eval_mid(args: &[Expr], wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    if args.len() != 3 {
-        return CellValue::Error(String::from("#VALUE!"));
+fn eval_index(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(err("#VALUE!"));
     }
-    let v0 = eval_expr(&args[0], wb, sheet_idx);
-    let v1 = eval_expr(&args[1], wb, sheet_idx);
-    let v2 = eval_expr(&args[2], wb, sheet_idx);
-    for v in [&v0, &v1, &v2] {
-        if let CellValue::Error(_) = v {
-            return v.clone();
+    let row_t = f64_trunc(ctx.num(&args[1])?);
+    let col_t = args.get(2).map(|e| ctx.num(e).map(f64_trunc)).transpose()?;
+    match &args[0] {
+        Expr::Range { sheet, start, end } => {
+            let rect = ctx.rect(sheet.as_deref(), start, end)?;
+            let (r, c) = match col_t {
+                Some(ct) => (row_t, ct),
+                None if rect.r0 == rect.r1 => (1.0, row_t),
+                None => (row_t, 1.0),
+            };
+            if !(1.0..=f64::from(rect.rows())).contains(&r)
+                || !(1.0..=f64::from(rect.cols())).contains(&c)
+            {
+                return Err(err("#REF!"));
+            }
+            let row = (r as u32)
+                .checked_sub(1)
+                .and_then(|off| rect.r0.checked_add(off))
+                .ok_or_else(|| err("#REF!"))?;
+            let col = (c as u32)
+                .checked_sub(1)
+                .and_then(|off| rect.c0.checked_add(off))
+                .ok_or_else(|| err("#REF!"))?;
+            Ok(ctx.wb.sheets[rect.si].value_at(row, col).clone())
+        }
+        other => {
+            let v = ctx.eval(other);
+            (row_t == 1.0 && col_t.unwrap_or(1.0) == 1.0)
+                .then_some(v)
+                .ok_or_else(|| err("#REF!"))
         }
     }
-    let (Some(start_f), Some(len_f)) = (to_number(&v1, wb.date_1904), to_number(&v2, wb.date_1904))
-    else {
-        return CellValue::Error(String::from("#VALUE!"));
-    };
-    let start = f64_trunc(start_f) as i64;
-    let len = f64_trunc(len_f) as i64;
-    if start < 1 || len < 0 {
-        return CellValue::Error(String::from("#VALUE!"));
-    }
-    let s = to_text(&v0);
-    CellValue::Str(
-        s.chars()
-            .skip((start - 1) as usize)
-            .take(len as usize)
-            .collect(),
-    )
 }
 
-fn eval_vlookup(args: &[Expr], wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    if args.len() < 3 || args.len() > 4 {
-        return CellValue::Error(String::from("#VALUE!"));
+fn eval_match(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(err("#VALUE!"));
     }
-    let needle = eval_expr(&args[0], wb, sheet_idx);
-    if let CellValue::Error(_) = needle {
-        return needle;
-    }
-    let (rows, cols, flat) = match eval_range_matrix(&args[1], wb, sheet_idx) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let col_v = eval_expr(&args[2], wb, sheet_idx);
-    if let CellValue::Error(_) = col_v {
-        return col_v;
-    }
-    let Some(col_f) = to_number(&col_v, wb.date_1904) else {
-        return CellValue::Error(String::from("#VALUE!"));
-    };
-    let col_idx = f64_trunc(col_f) as i64;
-    if col_idx < 1 {
-        return CellValue::Error(String::from("#VALUE!"));
-    }
-    if (col_idx as usize) > cols {
-        return CellValue::Error(String::from("#REF!"));
-    }
-    let approx = if args.len() == 4 {
-        let av = eval_expr(&args[3], wb, sheet_idx);
-        if let CellValue::Error(_) = av {
-            return av;
+    let needle = ctx.val(&args[0])?;
+    let mt = args
+        .get(2)
+        .map_or(Ok(1), |e| ctx.num(e).map(|n| f64_trunc(n) as i64))?;
+    match &args[1] {
+        Expr::Range { sheet, start, end } => {
+            let r = ctx.rect(sheet.as_deref(), start, end)?;
+            if r.r1 > r.r0 && r.c1 > r.c0 {
+                return Err(err("#N/A"));
+            }
+            Ok(CellValue::Int(
+                i64::from(r.lookup_1d(ctx.wb, &needle, mt)?) + 1,
+            ))
         }
-        match to_bool(&av, wb.date_1904) {
-            Some(b) => b,
-            None => return CellValue::Error(String::from("#VALUE!")),
+        other => match_scalar(&ctx.eval(other), &needle, mt, ctx.d1904())
+            .then_some(CellValue::Int(1))
+            .ok_or_else(|| err("#N/A")),
+    }
+}
+
+fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let (mut pat, mut chars) = (Vec::<(u8, char)>::new(), pattern.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '~' => pat.push((0, chars.next().unwrap_or('~').to_ascii_lowercase())),
+            '*' if pat.last().map(|t| t.0) != Some(2) => pat.push((2, '*')),
+            '*' => {}
+            '?' => pat.push((1, '?')),
+            _ => pat.push((0, c.to_ascii_lowercase())),
         }
-    } else {
-        true
-    };
-    let target_col = (col_idx - 1) as usize;
-    if !approx {
-        for r in 0..rows {
-            let key = &flat[r * cols];
-            if compare_cell_values(key, &needle, wb.date_1904) == core::cmp::Ordering::Equal {
-                return flat[r * cols + target_col].clone();
+    }
+    let txt: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti, mut star) = (0, 0, None::<(usize, usize)>);
+    while ti < txt.len() {
+        match pat.get(pi) {
+            Some(&(2, _)) => {
+                star = Some((pi, ti));
+                pi += 1;
+            }
+            Some(&(1, _)) => {
+                pi += 1;
+                ti += 1;
+            }
+            Some(&(0, ch)) if ch == txt[ti] => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => {
+                let Some((sp, st)) = star else {
+                    return false;
+                };
+                star = Some((sp, st + 1));
+                ti = st + 1;
+                pi = sp + 1;
             }
         }
-        CellValue::Error(String::from("#N/A"))
-    } else {
-        let mut best: Option<usize> = None;
-        for r in 0..rows {
-            let key = &flat[r * cols];
-            if compare_cell_values(key, &needle, wb.date_1904) != core::cmp::Ordering::Greater {
-                best = Some(r);
-            } else {
-                break;
-            }
-        }
-        match best {
-            Some(r) => flat[r * cols + target_col].clone(),
-            None => CellValue::Error(String::from("#N/A")),
-        }
     }
+    while matches!(pat.get(pi), Some(&(2, _))) {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
-fn eval_index(args: &[Expr], wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    if args.len() < 2 || args.len() > 3 {
-        return CellValue::Error(String::from("#VALUE!"));
-    }
-    let (rows, cols, flat) = match eval_range_matrix(&args[0], wb, sheet_idx) {
-        Ok(m) => m,
-        Err(e) => return e,
+fn matches_criteria(val: &CellValue, crit: &CellValue, d1904: bool) -> bool {
+    let eq_num = |v: &CellValue, n: f64| {
+        to_number_strict(v, d1904) == Some(n)
+            || matches!(v, CellValue::Str(t) if t.trim().parse::<f64>().ok() == Some(n))
     };
-    let rv = eval_expr(&args[1], wb, sheet_idx);
-    if let CellValue::Error(_) = rv {
-        return rv;
-    }
-    let Some(rf) = to_number(&rv, wb.date_1904) else {
-        return CellValue::Error(String::from("#VALUE!"));
-    };
-    let row_1 = f64_trunc(rf) as i64;
-    let col_1 = if args.len() == 3 {
-        let cv = eval_expr(&args[2], wb, sheet_idx);
-        if let CellValue::Error(_) = cv {
-            return cv;
-        }
-        match to_number(&cv, wb.date_1904) {
-            Some(cf) => f64_trunc(cf) as i64,
-            None => return CellValue::Error(String::from("#VALUE!")),
-        }
-    } else if rows == 1 {
-        // 1D horizontal range: INDEX(A1:E1, 3) indexes column 3
-        return if row_1 >= 1 && (row_1 as usize) <= cols {
-            flat[(row_1 - 1) as usize].clone()
-        } else {
-            CellValue::Error(String::from("#REF!"))
-        };
-    } else {
-        1
-    };
-    if row_1 < 1 || col_1 < 1 || (row_1 as usize) > rows || (col_1 as usize) > cols {
-        return CellValue::Error(String::from("#REF!"));
-    }
-    flat[(row_1 - 1) as usize * cols + (col_1 - 1) as usize].clone()
-}
-
-fn eval_match(args: &[Expr], wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    if args.len() < 2 || args.len() > 3 {
-        return CellValue::Error(String::from("#VALUE!"));
-    }
-    let needle = eval_expr(&args[0], wb, sheet_idx);
-    if let CellValue::Error(_) = needle {
-        return needle;
-    }
-    let (rows, cols, flat) = match eval_range_matrix(&args[1], wb, sheet_idx) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    if rows > 1 && cols > 1 {
-        return CellValue::Error(String::from("#N/A"));
-    }
-    let match_type = if args.len() == 3 {
-        let mv = eval_expr(&args[2], wb, sheet_idx);
-        if let CellValue::Error(_) = mv {
-            return mv;
-        }
-        match to_number(&mv, wb.date_1904) {
-            Some(mf) => f64_trunc(mf) as i64,
-            None => return CellValue::Error(String::from("#VALUE!")),
-        }
-    } else {
-        1
-    };
-    match match_type {
-        0 => {
-            for (i, item) in flat.iter().enumerate() {
-                if compare_cell_values(item, &needle, wb.date_1904) == core::cmp::Ordering::Equal {
-                    return CellValue::Int((i + 1) as i64);
-                }
-            }
-            CellValue::Error(String::from("#N/A"))
-        }
-        mt if mt > 0 => {
-            let mut best: Option<usize> = None;
-            for (i, item) in flat.iter().enumerate() {
-                if compare_cell_values(item, &needle, wb.date_1904) != core::cmp::Ordering::Greater
-                {
-                    best = Some(i + 1);
-                } else {
-                    break;
-                }
-            }
-            best.map_or_else(
-                || CellValue::Error(String::from("#N/A")),
-                |i| CellValue::Int(i as i64),
-            )
-        }
-        _ => {
-            let mut best: Option<usize> = None;
-            for (i, item) in flat.iter().enumerate() {
-                if compare_cell_values(item, &needle, wb.date_1904) != core::cmp::Ordering::Less {
-                    best = Some(i + 1);
-                } else {
-                    break;
-                }
-            }
-            best.map_or_else(
-                || CellValue::Error(String::from("#N/A")),
-                |i| CellValue::Int(i as i64),
-            )
-        }
-    }
-}
-
-fn matches_criteria(val: &CellValue, crit: &CellValue, date_1904: bool) -> bool {
-    use core::cmp::Ordering;
     if let CellValue::Str(s) = crit {
-        let (op, rhs_str) = if let Some(r) = s.strip_prefix(">=") {
-            (BinaryOp::Ge, r)
-        } else if let Some(r) = s.strip_prefix("<=") {
-            (BinaryOp::Le, r)
-        } else if let Some(r) = s.strip_prefix("<>") {
-            (BinaryOp::Ne, r)
-        } else if let Some(r) = s.strip_prefix('>') {
-            (BinaryOp::Gt, r)
-        } else if let Some(r) = s.strip_prefix('<') {
-            (BinaryOp::Lt, r)
-        } else if let Some(r) = s.strip_prefix('=') {
-            (BinaryOp::Eq, r)
-        } else {
-            return compare_cell_values(val, crit, date_1904) == Ordering::Equal;
-        };
-        let rhs_val = if let Ok(n) = rhs_str.trim().parse::<f64>() {
-            num_to_cell(n)
-        } else {
-            CellValue::Str(rhs_str.to_string())
-        };
-        let ord = compare_cell_values(val, &rhs_val, date_1904);
-        return match op {
-            BinaryOp::Eq => ord == Ordering::Equal,
-            BinaryOp::Ne => ord != Ordering::Equal,
-            BinaryOp::Lt => ord == Ordering::Less,
-            BinaryOp::Le => ord != Ordering::Greater,
-            BinaryOp::Gt => ord == Ordering::Greater,
-            BinaryOp::Ge => ord != Ordering::Less,
-            _ => false,
-        };
-    }
-    compare_cell_values(val, crit, date_1904) == Ordering::Equal
-}
+        let (op, rhs) = [
+            (">=", BinaryOp::Ge),
+            ("<=", BinaryOp::Le),
+            ("<>", BinaryOp::Ne),
+            (">", BinaryOp::Gt),
+            ("<", BinaryOp::Lt),
+            ("=", BinaryOp::Eq),
+        ]
+        .into_iter()
+        .find_map(|(pfx, o)| s.strip_prefix(pfx).map(|r| (o, r)))
+        .unwrap_or((BinaryOp::Eq, s.as_str()));
 
-fn eval_countif(args: &[Expr], wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    if args.len() != 2 {
-        return CellValue::Error(String::from("#VALUE!"));
-    }
-    let (_, _, flat) = match eval_range_matrix(&args[0], wb, sheet_idx) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let crit = eval_expr(&args[1], wb, sheet_idx);
-    if let CellValue::Error(_) = crit {
-        return crit;
-    }
-    let cnt = flat
-        .iter()
-        .filter(|v| matches_criteria(v, &crit, wb.date_1904))
-        .count();
-    CellValue::Int(cnt as i64)
-}
-
-fn eval_sumif(args: &[Expr], wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    if args.len() < 2 || args.len() > 3 {
-        return CellValue::Error(String::from("#VALUE!"));
-    }
-    let (_, _, crit_flat) = match eval_range_matrix(&args[0], wb, sheet_idx) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let crit = eval_expr(&args[1], wb, sheet_idx);
-    if let CellValue::Error(_) = crit {
-        return crit;
-    }
-    let sum_flat = if args.len() == 3 {
-        match eval_range_matrix(&args[2], wb, sheet_idx) {
-            Ok((_, _, f)) => f,
-            Err(e) => return e,
+        if matches!(
+            op,
+            BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le
+        ) {
+            if let Ok(num) = rhs.trim().parse::<f64>()
+                && num.is_finite()
+            {
+                return to_number_strict(val, d1904)
+                    .and_then(|vn| vn.partial_cmp(&num))
+                    .is_some_and(|o| apply_ord(op, o));
+            }
+            return matches!(val, CellValue::Str(vs) if apply_ord(op, cmp_ascii_ci(vs, rhs)));
         }
-    } else {
-        crit_flat.clone()
-    };
-    let mut acc = 0.0f64;
-    for (cv, sv) in crit_flat.iter().zip(sum_flat.iter()) {
-        if matches_criteria(cv, &crit, wb.date_1904)
-            && let Some(n) = to_number_strict_in_range(sv, wb.date_1904)
+        let eq = if rhs.is_empty() {
+            matches!(val, CellValue::Empty)
+                || (op != BinaryOp::Ne && matches!(val, CellValue::Str(t) if t.is_empty()))
+        } else if !rhs.contains(['*', '?', '~'])
+            && let Ok(n) = rhs.trim().parse::<f64>()
+            && n.is_finite()
         {
-            acc += n;
-        }
+            eq_num(val, n)
+        } else if rhs.eq_ignore_ascii_case("TRUE") || rhs.eq_ignore_ascii_case("FALSE") {
+            let want = rhs.eq_ignore_ascii_case("TRUE");
+            matches!(val, CellValue::Bool(b) if *b == want)
+                || matches!(val, CellValue::Str(t) if t.eq_ignore_ascii_case(rhs))
+        } else {
+            matches!(val, CellValue::Str(vs) if wildcard_match_ci(rhs, vs))
+        };
+        return if op == BinaryOp::Ne { !eq } else { eq };
     }
-    num_to_cell(acc)
+    match crit {
+        CellValue::Empty => {
+            matches!(val, CellValue::Empty) || to_number_strict(val, d1904) == Some(0.0)
+        }
+        CellValue::Bool(cb) => matches!(val, CellValue::Bool(vb) if vb == cb),
+        CellValue::Error(ce) => matches!(val, CellValue::Error(ve) if ve.eq_ignore_ascii_case(ce)),
+        _ => to_number_strict(crit, d1904).is_some_and(|cn| eq_num(val, cn)),
+    }
+}
+
+fn eval_countif(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+    if args.len() != 2 {
+        return Err(err("#VALUE!"));
+    }
+    let crit = ctx.val(&args[1])?;
+    let Expr::Range { sheet, start, end } = &args[0] else {
+        return Ok(CellValue::Int(i64::from(matches_criteria(
+            &ctx.eval(&args[0]),
+            &crit,
+            ctx.d1904(),
+        ))));
+    };
+    let r = ctx.rect(sheet.as_deref(), start, end)?;
+    let empty_hit = matches_criteria(&CellValue::Empty, &crit, ctx.d1904());
+    let mut cnt = 0u64;
+    let _ = r.for_each(ctx.wb, |_, v| {
+        cnt += u64::from(matches_criteria(v, &crit, ctx.d1904()) != empty_hit);
+        Ok(())
+    });
+    let res = if empty_hit {
+        u64::from(r.rows())
+            .saturating_mul(u64::from(r.cols()))
+            .saturating_sub(cnt)
+    } else {
+        cnt
+    };
+    Ok(CellValue::Int(res as i64))
+}
+
+fn eval_sumif(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(err("#VALUE!"));
+    }
+    let crit = ctx.val(&args[1])?;
+    let Expr::Range { sheet, start, end } = &args[0] else {
+        let cv = ctx.eval(&args[0]);
+        let sv = args.get(2).map_or_else(|| cv.clone(), |e| ctx.eval(e));
+        let n = if matches_criteria(&cv, &crit, ctx.d1904()) {
+            to_number_strict(&sv, ctx.d1904()).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        return Ok(num_to_cell(n));
+    };
+    let cr = ctx.rect(sheet.as_deref(), start, end)?;
+    let (ssi, sr0, sc0) = match args.get(2) {
+        None => (cr.si, cr.r0, cr.c0),
+        Some(Expr::Range { sheet, start, end }) => {
+            let sr = ctx.rect(sheet.as_deref(), start, end)?;
+            (sr.si, sr.r0, sr.c0)
+        }
+        Some(Expr::Cell(c)) => (
+            find_sheet_index(ctx.wb, c.sheet.as_deref(), ctx.sheet).ok_or_else(|| err("#REF!"))?,
+            c.row,
+            c.col,
+        ),
+        Some(_) => return Err(err("#VALUE!")),
+    };
+    let mut acc = 0.0;
+    if args.len() == 2 || !matches_criteria(&CellValue::Empty, &crit, ctx.d1904()) {
+        let _ = cr.for_each(ctx.wb, |c, cv| {
+            if matches_criteria(cv, &crit, ctx.d1904()) {
+                let sv = if args.len() == 2 {
+                    cv
+                } else if let (Some(r), Some(col)) = (
+                    sr0.checked_add(c.row - cr.r0),
+                    sc0.checked_add(c.col - cr.c0),
+                ) {
+                    ctx.wb.sheets[ssi].value_at(r, col)
+                } else {
+                    &CellValue::Empty
+                };
+                acc += to_number_strict(sv, ctx.d1904()).unwrap_or(0.0);
+            }
+            Ok(())
+        });
+    } else {
+        let sr = Rect {
+            si: ssi,
+            r0: sr0,
+            r1: sr0.saturating_add(cr.r1 - cr.r0),
+            c0: sc0,
+            c1: sc0.saturating_add(cr.c1 - cr.c0),
+        };
+        let _ = sr.for_each(ctx.wb, |c, sv| {
+            if let Some(n) = to_number_strict(sv, ctx.d1904())
+                && let (Some(r), Some(col)) = (
+                    cr.r0.checked_add(c.row - sr0),
+                    cr.c0.checked_add(c.col - sc0),
+                )
+                && matches_criteria(ctx.wb.sheets[cr.si].value_at(r, col), &crit, ctx.d1904())
+            {
+                acc += n;
+            }
+            Ok(())
+        });
+    }
+    Ok(num_to_cell(acc))
 }
 
 fn pow10_f64(exp: i32) -> f64 {
-    let mut acc = 1.0f64;
-    let mut base = 10.0f64;
-    let mut e = exp.unsigned_abs();
+    let (mut acc, mut base, mut e) = (1.0, 10.0, exp.unsigned_abs());
     while e > 0 {
         if (e & 1) != 0 {
             acc *= base;
@@ -1976,7 +1848,29 @@ fn pow10_f64(exp: i32) -> f64 {
     acc
 }
 
-/// Pure `no_std` IEEE-754 power `base^exp` supporting integer and fractional exponents.
+fn ldexp_f64(val: f64, k: i32) -> f64 {
+    let p2 = |e: i32| f64::from_bits(((1023 + e) as u64) << 52);
+    if k < -1022 {
+        if k < -2044 {
+            0.0
+        } else {
+            (val * p2(k + 1022)) * p2(-1022)
+        }
+    } else if k > 1023 {
+        if k > 2046 {
+            if val < 0.0 {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            (val * p2(k - 1023)) * p2(1023)
+        }
+    } else {
+        val * p2(k)
+    }
+}
+
 fn f64_pow(base: f64, exp: f64) -> Option<f64> {
     if !base.is_finite() || !exp.is_finite() {
         return None;
@@ -1985,12 +1879,11 @@ fn f64_pow(base: f64, exp: f64) -> Option<f64> {
         return Some(1.0);
     }
     if base == 0.0 {
-        return if exp > 0.0 { Some(0.0) } else { None };
+        return (exp > 0.0).then_some(0.0);
     }
     if f64_trunc(exp) == exp && exp.abs() <= 1_000_000.0 {
-        let mut e = exp.abs() as u64;
-        let mut acc = 1.0f64;
-        let mut b = base;
+        let (mut e, mut acc, mut b) = (exp.abs() as u64, 1.0, base);
+        let odd = (e & 1) != 0;
         while e > 0 {
             if (e & 1) != 0 {
                 acc *= b;
@@ -1998,8 +1891,15 @@ fn f64_pow(base: f64, exp: f64) -> Option<f64> {
             b *= b;
             e >>= 1;
         }
-        let res = if exp < 0.0 { 1.0 / acc } else { acc };
-        return res.is_finite().then_some(res);
+        if exp > 0.0 {
+            return acc.is_finite().then_some(acc);
+        }
+        if acc.is_finite() && acc != 0.0 {
+            return (1.0 / acc).is_finite().then_some(1.0 / acc);
+        }
+        let mag = f64_exp(exp * f64_ln(base.abs())?);
+        let signed = if base < 0.0 && odd { -mag } else { mag };
+        return signed.is_finite().then_some(signed);
     }
     if base < 0.0 {
         return None;
@@ -2012,14 +1912,15 @@ fn f64_ln(x: f64) -> Option<f64> {
     if x <= 0.0 || !x.is_finite() {
         return None;
     }
-    let bits = x.to_bits();
-    let exp = (((bits >> 52) & 0x7FF) as i32) - 1023;
+    let (bits, adj) = if ((x.to_bits() >> 52) & 0x7FF) == 0 {
+        ((x * f64::from_bits((1023 + 54) << 52)).to_bits(), 54)
+    } else {
+        (x.to_bits(), 0)
+    };
+    let exp = (((bits >> 52) & 0x7FF) as i32) - 1023 - adj;
     let mant = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | (1023u64 << 52));
-    // atanh series for ln(mant) = 2 * sum_{k=0..} t^(2k+1)/(2k+1), t = (mant - 1)/(mant + 1)
     let t = (mant - 1.0) / (mant + 1.0);
-    let t2 = t * t;
-    let mut term = t;
-    let mut sum = 0.0;
+    let (t2, mut term, mut sum) = (t * t, t, 0.0);
     for k in 0..16u32 {
         sum += term / f64::from(2 * k + 1);
         term *= t2;
@@ -2028,211 +1929,199 @@ fn f64_ln(x: f64) -> Option<f64> {
 }
 
 fn f64_exp(x: f64) -> f64 {
-    if x > 709.78 {
+    if x > 709.782_712_893_384 {
         return f64::INFINITY;
     }
-    if x < -745.0 {
+    if x < -745.133_219_101_941_2 {
         return 0.0;
     }
     let k = f64_round(x / core::f64::consts::LN_2) as i32;
     let r = x - f64::from(k) * core::f64::consts::LN_2;
-    let mut term = 1.0f64;
-    let mut sum = 1.0f64;
+    let (mut term, mut sum) = (1.0, 1.0);
     for n in 1..22u32 {
         term *= r / f64::from(n);
         sum += term;
     }
-    // Scale by 2^k
-    let scale_bits = ((1023i64 + i64::from(k)) as u64) << 52;
-    sum * f64::from_bits(scale_bits)
+    ldexp_f64(sum, k)
 }
 
-/// Collects all cell coordinates referenced by `expr` within `wb`.
 fn collect_expr_deps(
     expr: &Expr,
     wb: &WorkbookData,
     cur_sheet: usize,
-    out: &mut BTreeSet<(usize, CellCoord)>,
+    pts: &mut BTreeSet<(usize, CellCoord)>,
+    rngs: &mut Vec<Rect>,
 ) {
-    match expr {
-        Expr::Cell(cref) => {
-            if let Some(si) = find_sheet_index(wb, cref.sheet.as_deref(), cur_sheet) {
-                out.insert((
-                    si,
-                    CellCoord {
-                        row: cref.row,
-                        col: cref.col,
-                    },
-                ));
-            }
-        }
-        Expr::Range { sheet, start, end } => {
-            if let Some(si) = find_sheet_index(wb, sheet.as_deref(), cur_sheet)
-                && let Ok((r0, r1, c0, c1)) = expand_range_coords(start, end, 65_536)
-            {
-                for r in r0..=r1 {
-                    for c in c0..=c1 {
-                        out.insert((si, CellCoord { row: r, col: c }));
-                    }
+    let mut stack = alloc::vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            Expr::Cell(cr) => {
+                if let Some(si) = find_sheet_index(wb, cr.sheet.as_deref(), cur_sheet) {
+                    pts.insert((si, CellCoord::new(cr.row, cr.col)));
                 }
             }
-        }
-        Expr::Unary { expr, .. } => collect_expr_deps(expr, wb, cur_sheet, out),
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_deps(lhs, wb, cur_sheet, out);
-            collect_expr_deps(rhs, wb, cur_sheet, out);
-        }
-        Expr::Call { args, .. } => {
-            for a in args {
-                collect_expr_deps(a, wb, cur_sheet, out);
+            Expr::Range { sheet, start, end } => {
+                if let Some(si) = find_sheet_index(wb, sheet.as_deref(), cur_sheet) {
+                    rngs.push(Rect {
+                        si,
+                        r0: start.row.min(end.row),
+                        r1: start.row.max(end.row),
+                        c0: start.col.min(end.col),
+                        c1: start.col.max(end.col),
+                    });
+                }
             }
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            Expr::Call { args, .. } => stack.extend(args.iter()),
+            _ => {}
         }
-        Expr::Number(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_) => {}
     }
 }
 
 /// Performs dependency-DAG topological recalculation over all formula cells (when `dirty == None`)
 /// or only over `dirty` cells and their transitive dependents (when `dirty == Some(...)`).
-///
-/// Updates cached [`CellData::value`] fields in-place, detects dependency cycles cleanly (setting
-/// `#CYCLE!` error values), and returns a [`RecalcReport`] listing updated and cyclic cells.
 pub fn recalculate_workbook(
     wb: &mut WorkbookData,
     dirty: Option<&[(usize, CellCoord)]>,
     limits: &SheetLimits,
 ) -> Result<RecalcReport, SheetError> {
     type NodeKey = (usize, CellCoord);
+    type NodeInfo = (Option<Expr>, BTreeSet<NodeKey>, Vec<Rect>);
 
-    // 1. Parse all formula cells across the workbook and build dependency edges.
-    let mut parsed: BTreeMap<NodeKey, Result<Expr, ()>> = BTreeMap::new();
-    let mut deps_of: BTreeMap<NodeKey, BTreeSet<NodeKey>> = BTreeMap::new();
-    let mut rev_adj: BTreeMap<NodeKey, Vec<NodeKey>> = BTreeMap::new();
+    let mut nodes: BTreeMap<NodeKey, NodeInfo> = BTreeMap::new();
+    let mut rev_point: BTreeMap<NodeKey, Vec<NodeKey>> = BTreeMap::new();
+    let mut rev_ranges: BTreeMap<usize, Vec<(Rect, NodeKey)>> = BTreeMap::new();
 
     for (si, sheet) in wb.sheets.iter().enumerate() {
         for (&coord, cell) in &sheet.cells {
-            if let Some(ref ftext) = cell.formula {
-                let key = (si, coord);
-                match parse_formula(ftext, limits.max_formula_depth) {
-                    Ok(ast) => {
-                        let mut deps = BTreeSet::new();
-                        collect_expr_deps(&ast, wb, si, &mut deps);
-                        for &d in &deps {
-                            rev_adj.entry(d).or_default().push(key);
-                        }
-                        deps_of.insert(key, deps);
-                        parsed.insert(key, Ok(ast));
-                    }
-                    Err(_) => {
-                        deps_of.insert(key, BTreeSet::new());
-                        parsed.insert(key, Err(()));
-                    }
+            let Some(ref ftext) = cell.formula else {
+                continue;
+            };
+            let key = (si, coord);
+            let (mut pts, mut rngs) = (BTreeSet::new(), Vec::new());
+            let ast = parse_formula(ftext, limits.max_formula_depth).ok();
+            if let Some(ref expr) = ast {
+                collect_expr_deps(expr, wb, si, &mut pts, &mut rngs);
+                for &d in &pts {
+                    rev_point.entry(d).or_default().push(key);
+                }
+                for &rd in &rngs {
+                    rev_ranges.entry(rd.si).or_default().push((rd, key));
                 }
             }
+            nodes.insert(key, (ast, pts, rngs));
         }
     }
-
-    if parsed.is_empty() {
+    if nodes.is_empty() {
         return Ok(RecalcReport::default());
     }
 
-    // 2. Determine the target set of formula cells to recalculate.
     let target: BTreeSet<NodeKey> = match dirty {
-        None => parsed.keys().copied().collect(),
+        None => nodes.keys().copied().collect(),
         Some(seeds) => {
-            let mut visited: BTreeSet<NodeKey> = BTreeSet::new();
-            let mut queue: VecDeque<NodeKey> = VecDeque::new();
-            for &seed in seeds {
-                if visited.insert(seed) {
-                    queue.push_back(seed);
+            let (mut vis, mut q) = (BTreeSet::new(), VecDeque::new());
+            for &s in seeds {
+                if vis.insert(s) {
+                    q.push_back(s);
                 }
             }
-            while let Some(cur) = queue.pop_front() {
-                if let Some(dependents) = rev_adj.get(&cur) {
-                    for &dep in dependents {
-                        if visited.insert(dep) {
-                            queue.push_back(dep);
-                        }
+            while let Some(cur) = q.pop_front() {
+                for &d in rev_point.get(&cur).into_iter().flatten() {
+                    if vis.insert(d) {
+                        q.push_back(d);
+                    }
+                }
+                for &(rd, d) in rev_ranges.get(&cur.0).into_iter().flatten() {
+                    if rd.contains(cur.1) && vis.insert(d) {
+                        q.push_back(d);
                     }
                 }
             }
-            visited
-                .into_iter()
-                .filter(|k| parsed.contains_key(k))
-                .collect()
+            vis.into_iter().filter(|k| nodes.contains_key(k)).collect()
         }
     };
-
     if target.is_empty() {
         return Ok(RecalcReport::default());
     }
 
-    // 3. Kahn's topological sort over `target`.
-    let mut in_deg: BTreeMap<NodeKey, usize> = BTreeMap::new();
-    let mut sub_rev: BTreeMap<NodeKey, Vec<NodeKey>> = BTreeMap::new();
+    let (mut in_deg, mut sub_rev, mut edges) = (
+        BTreeMap::new(),
+        BTreeMap::<NodeKey, Vec<NodeKey>>::new(),
+        0usize,
+    );
     for &node in &target {
-        let mut deg = 0usize;
-        if let Some(ds) = deps_of.get(&node) {
-            for &d in ds {
-                if target.contains(&d) {
-                    deg += 1;
-                    sub_rev.entry(d).or_default().push(node);
+        let (mut deg, mut seen) = (0usize, BTreeSet::new());
+        let mut add = |d: NodeKey| -> Result<(), SheetError> {
+            if seen.insert(d) {
+                deg += 1;
+                edges += 1;
+                if edges > MAX_DAG_EDGES {
+                    return Err(SheetError::LimitExceeded(
+                        "formula dependency graph edge limit exceeded",
+                    ));
+                }
+                sub_rev.entry(d).or_default().push(node);
+            }
+            Ok(())
+        };
+        let (_, pts, rngs) = &nodes[&node];
+        for &d in pts {
+            if target.contains(&d) {
+                add(d)?;
+            }
+        }
+        for &rd in rngs {
+            for &d in target.range(
+                (rd.si, CellCoord::new(rd.r0, rd.c0))..=(rd.si, CellCoord::new(rd.r1, rd.c1)),
+            ) {
+                if rd.contains(d.1) {
+                    add(d)?;
                 }
             }
         }
         in_deg.insert(node, deg);
     }
 
-    let mut ready: VecDeque<NodeKey> = in_deg
-        .iter()
-        .filter(|&(_, &deg)| deg == 0)
-        .map(|(&k, _)| k)
-        .collect();
-
-    let mut report = RecalcReport::default();
-    let mut evaluated: BTreeSet<NodeKey> = BTreeSet::new();
-
+    let (mut ready, mut report, mut evaluated) = (
+        in_deg
+            .iter()
+            .filter(|&(_, &d)| d == 0)
+            .map(|(&k, _)| k)
+            .collect::<VecDeque<_>>(),
+        RecalcReport::default(),
+        BTreeSet::new(),
+    );
     while let Some(node) = ready.pop_front() {
         evaluated.insert(node);
-        let new_val = match parsed.get(&node) {
-            Some(Ok(ast)) => eval_expr(ast, wb, node.0),
-            _ => CellValue::Error(String::from("#VALUE!")),
-        };
-        if let Some(cell) = wb.sheets[node.0].cells.get_mut(&node.1) {
-            cell.value = new_val;
-        } else {
-            wb.sheets[node.0].cells.insert(
-                node.1,
-                CellData {
-                    value: new_val,
-                    formula: None,
-                    style_id: None,
-                },
-            );
-        }
+        let new_val = nodes[&node]
+            .0
+            .as_ref()
+            .map_or_else(|| err("#VALUE!"), |a| eval_expr(a, wb, node.0));
+        wb.sheets[node.0]
+            .cells
+            .entry(node.1)
+            .and_modify(|c| c.value = new_val.clone())
+            .or_insert_with(|| CellData::value(new_val));
         report.updated.push(node);
-
-        if let Some(nexts) = sub_rev.get(&node) {
-            for &nxt in nexts {
-                if let Some(d) = in_deg.get_mut(&nxt) {
-                    *d = d.saturating_sub(1);
-                    if *d == 0 {
-                        ready.push_back(nxt);
-                    }
+        for &nxt in sub_rev.get(&node).into_iter().flatten() {
+            if let Some(d) = in_deg.get_mut(&nxt) {
+                *d = d.saturating_sub(1);
+                if *d == 0 {
+                    ready.push_back(nxt);
                 }
             }
         }
     }
-
-    // 4. Any node remaining in `target \ evaluated` is involved in or blocked by a cycle.
-    for &node in &target {
-        if !evaluated.contains(&node) {
-            if let Some(cell) = wb.sheets[node.0].cells.get_mut(&node.1) {
-                cell.value = CellValue::Error(String::from("#CYCLE!"));
-            }
-            report.cycles.push(node);
-            report.updated.push(node);
+    for &node in target.difference(&evaluated) {
+        if let Some(cell) = wb.sheets[node.0].cells.get_mut(&node.1) {
+            cell.value = err("#CYCLE!");
         }
+        report.cycles.push(node);
+        report.updated.push(node);
     }
-
     Ok(report)
 }

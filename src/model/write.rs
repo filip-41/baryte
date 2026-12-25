@@ -18,12 +18,10 @@ use crate::model::{NodeKind, TreeTape};
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::{NodeRole, node_flags};
 
-#[cfg(all(feature = "__columnar", any(test, feature = "fmt-json")))]
-use crate::model::columnar::{ColumnData, ColumnVector};
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{
-    LogicalType, ScalarValue, TimeUnit, VariantArrayRef, VariantObjectRef, VariantRef, VectorBatch,
-    decode_variant_framed,
+    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VariantArrayRef,
+    VariantObjectRef, VariantRef, VectorBatch, decode_variant_framed,
 };
 
 /// Default maximum row-group byte budget for columnar streaming writers (`64 MiB`).
@@ -282,6 +280,7 @@ pub(crate) trait AsciiSink {
     fn push_ascii(&mut self, b: u8);
     fn extend_ascii(&mut self, s: &[u8]);
     fn push_zeros(&mut self, n: usize);
+    fn reserve_extra(&mut self, additional: usize);
 }
 
 impl AsciiSink for Vec<u8> {
@@ -296,6 +295,10 @@ impl AsciiSink for Vec<u8> {
     #[inline(always)]
     fn push_zeros(&mut self, n: usize) {
         self.resize(self.len() + n, b'0');
+    }
+    #[inline(always)]
+    fn reserve_extra(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 
@@ -313,6 +316,10 @@ impl AsciiSink for String {
     #[inline(always)]
     fn push_zeros(&mut self, n: usize) {
         self.extend(core::iter::repeat_n('0', n));
+    }
+    #[inline(always)]
+    fn reserve_extra(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 
@@ -613,20 +620,29 @@ pub fn encode_base64_std(input: &[u8], out: &mut String) {
 /// escaping control characters (`< 0x20`, `0x7F`), backslashes, and optionally non-ASCII
 /// code points as `\uXXXX` / UTF-16 surrogate pairs when `ascii` is `true`.
 pub fn write_quoted_escaped_str(s: &[u8], quote: u8, ascii: bool, out: &mut Vec<u8>) {
-    out.push(quote);
+    write_quoted_escaped_str_sink(s, quote, ascii, out);
+}
+
+pub(crate) fn write_quoted_escaped_str_sink<S: AsciiSink>(
+    s: &[u8],
+    quote: u8,
+    ascii: bool,
+    out: &mut S,
+) {
+    out.push_ascii(quote);
     let mut i = crate::kern::write::find_json_escape_ascii(s, quote);
     if i == s.len() {
-        out.extend_from_slice(s);
-        out.push(quote);
+        out.extend_ascii(s);
+        out.push_ascii(quote);
         return;
     }
-    out.reserve(s.len().saturating_add(4));
+    out.reserve_extra(s.len().saturating_add(4));
     let mut start = 0usize;
     while i < s.len() {
         let c = s[i];
         if c < 0x80 {
             if start < i {
-                out.extend_from_slice(&s[start..i]);
+                out.extend_ascii(&s[start..i]);
             }
             write_ctrl_escape(c, quote, out);
             i += 1;
@@ -634,20 +650,20 @@ pub fn write_quoted_escaped_str(s: &[u8], quote: u8, ascii: bool, out: &mut Vec<
             i += crate::kern::write::find_json_escape_ascii(&s[i..], quote);
         } else {
             if start < i {
-                out.extend_from_slice(&s[start..i]);
+                out.extend_ascii(&s[start..i]);
             }
             write_escaped_non_ascii_tail(&s[i..], quote, ascii, out);
-            out.push(quote);
+            out.push_ascii(quote);
             return;
         }
     }
     if start < s.len() {
-        out.extend_from_slice(&s[start..]);
+        out.extend_ascii(&s[start..]);
     }
-    out.push(quote);
+    out.push_ascii(quote);
 }
 
-fn write_escaped_non_ascii_tail(tail: &[u8], quote: u8, ascii: bool, out: &mut Vec<u8>) {
+fn write_escaped_non_ascii_tail<S: AsciiSink>(tail: &[u8], quote: u8, ascii: bool, out: &mut S) {
     let valid_utf8 = !ascii && crate::kern::utf8::validate_utf8(tail);
     let ascii_str = if ascii {
         core::str::from_utf8(tail).ok()
@@ -664,7 +680,7 @@ fn write_escaped_non_ascii_tail(tail: &[u8], quote: u8, ascii: bool, out: &mut V
     let (mut start, mut i) = (0usize, find(tail));
     while i < tail.len() {
         if start < i {
-            out.extend_from_slice(&tail[start..i]);
+            out.extend_ascii(&tail[start..i]);
         }
         let c = tail[i];
         if c < 0x80 {
@@ -684,34 +700,39 @@ fn write_escaped_non_ascii_tail(tail: &[u8], quote: u8, ascii: bool, out: &mut V
         i += find(&tail[i..]);
     }
     if start < tail.len() {
-        out.extend_from_slice(&tail[start..]);
+        out.extend_ascii(&tail[start..]);
     }
 }
 
 /// Writes UTF-8 bytes `s` as a double-quoted RFC 8259 JSON string into `out`.
 #[inline]
 pub fn write_json_escaped_str(s: &[u8], ascii: bool, out: &mut Vec<u8>) {
-    write_quoted_escaped_str(s, b'"', ascii, out);
+    write_quoted_escaped_str_sink(s, b'"', ascii, out);
 }
 
 #[inline]
-fn write_ctrl_escape(c: u8, quote: u8, out: &mut Vec<u8>) {
+pub(crate) fn write_json_escaped_str_sink<S: AsciiSink>(s: &[u8], ascii: bool, out: &mut S) {
+    write_quoted_escaped_str_sink(s, b'"', ascii, out);
+}
+
+#[inline]
+fn write_ctrl_escape<S: AsciiSink>(c: u8, quote: u8, out: &mut S) {
     match c {
-        x if x == quote => out.extend_from_slice(&[b'\\', quote]),
-        b'\\' => out.extend_from_slice(b"\\\\"),
-        0x08 => out.extend_from_slice(b"\\b"),
-        0x0c => out.extend_from_slice(b"\\f"),
-        b'\n' => out.extend_from_slice(b"\\n"),
-        b'\r' => out.extend_from_slice(b"\\r"),
-        b'\t' => out.extend_from_slice(b"\\t"),
+        x if x == quote => out.extend_ascii(&[b'\\', quote]),
+        b'\\' => out.extend_ascii(b"\\\\"),
+        0x08 => out.extend_ascii(b"\\b"),
+        0x0c => out.extend_ascii(b"\\f"),
+        b'\n' => out.extend_ascii(b"\\n"),
+        b'\r' => out.extend_ascii(b"\\r"),
+        b'\t' => out.extend_ascii(b"\\t"),
         _ => write_hex4(u16::from(c), out),
     }
 }
 
 #[inline]
-fn write_hex4(v: u16, out: &mut Vec<u8>) {
+fn write_hex4<S: AsciiSink>(v: u16, out: &mut S) {
     const H: &[u8; 16] = b"0123456789abcdef";
-    out.extend_from_slice(&[
+    out.extend_ascii(&[
         b'\\',
         b'u',
         H[((v >> 12) & 0xF) as usize],
@@ -813,6 +834,12 @@ impl<'a> JsonSink<'a> {
             None,
             spaced,
         )
+    }
+
+    pub(crate) fn compact_direct(out: &'a mut dyn ByteWrite) -> Self {
+        let mut s = Self::compact_to(out, true);
+        s.spaced = false;
+        s
     }
 
     #[inline]
@@ -1013,6 +1040,22 @@ fn emit_checked_str(
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[inline]
+fn decode_tape_str_bytes<'a>(
+    tape: &'a TreeTape<'_>,
+    node: crate::model::Node,
+    buf: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if (node.flags() & node_flags::NEEDS_DECODE) == 0 {
+        tape.raw_bytes(node).unwrap_or(&[])
+    } else {
+        buf.clear();
+        let _ = tape.decode_string(node, buf);
+        buf.as_slice()
+    }
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 fn emit_tape_str(
     tape: &TreeTape<'_>,
     node: crate::model::Node,
@@ -1027,12 +1070,8 @@ fn emit_tape_str(
             return Err(WriteError::BadOption("syntax"));
         }
         emit_checked_str(scratch, slot, true, sink)
-    } else if (node.flags() & node_flags::NEEDS_DECODE) == 0 {
-        sink.push_json_str(tape.raw_bytes(node).unwrap_or(&[]), slot)
     } else {
-        scratch.clear();
-        let _ = tape.decode_string(node, scratch);
-        sink.push_json_str(scratch, slot)
+        sink.push_json_str(decode_tape_str_bytes(tape, node, scratch), slot)
     }
 }
 
@@ -1060,15 +1099,6 @@ fn tape_key_bytes<'a>(
     buf: &'a mut Vec<u8>,
 ) -> &'a [u8] {
     match kn.kind() {
-        Some(NodeKind::String | NodeKind::Number) => {
-            if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-                tape.raw_bytes(kn).unwrap_or(&[])
-            } else {
-                buf.clear();
-                let _ = tape.decode_string(kn, buf);
-                buf.as_slice()
-            }
-        }
         Some(NodeKind::Null) => b"null",
         Some(NodeKind::True) => b"true",
         Some(NodeKind::False) => b"false",
@@ -1124,15 +1154,7 @@ fn tape_key_bytes<'a>(
             );
             buf.as_slice()
         }
-        _ => {
-            if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-                tape.raw_bytes(kn).unwrap_or(&[])
-            } else {
-                buf.clear();
-                let _ = tape.decode_string(kn, buf);
-                buf.as_slice()
-            }
-        }
+        _ => decode_tape_str_bytes(tape, kn, buf),
     }
 }
 
@@ -1449,6 +1471,54 @@ fn push_act_list<'a>(stack: &mut Vec<TapeAct<'a>>, items: Vec<TapeAct<'a>>, dept
     stack.push(TapeAct::Open(C_ARR, b"["));
 }
 
+/// Streams the JSON representation of the [`TreeTape`] subtree rooted at `root_idx` directly
+/// to `out` honoring `opts` (indentation, key sorting, color, ASCII, raw/join/NUL framing)
+/// without cloning into an intermediate `ScalarValue`.
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+pub fn write_tape_json_at(
+    tape: &TreeTape<'_>,
+    root_idx: usize,
+    opts: &WriteOptions,
+    out: &mut dyn ByteWrite,
+) -> Result<WriteReport, WriteError> {
+    if opts.indent > 7 {
+        return Err(WriteError::BadOption("indent must be between 0 and 7"));
+    }
+    let pal = opts
+        .color
+        .then(|| ColorPalette::from_opt(opts.jq_colors.as_deref()));
+    let mut sink = JsonSink::new(out, opts, pal.as_ref(), false);
+    if opts.framing == Some(RecordFraming::RecordSeparator) {
+        sink.push_byte(0x1E)?;
+    }
+    let mut scratch = Vec::new();
+    let raw_out = opts.raw_output || opts.join_output || opts.nul_terminated;
+    if raw_out
+        && let Some(&node) = tape.nodes().get(root_idx)
+        && node.kind() == Some(NodeKind::String)
+    {
+        let raw = decode_tape_str_bytes(tape, node, &mut scratch);
+        if opts.nul_terminated && raw.contains(&0) {
+            return Err(WriteError::UnsupportedValue(
+                "cannot write string containing NUL byte with --raw-output0",
+            ));
+        }
+        sink.push_bytes(raw)?;
+    } else {
+        write_tape_json_at_inner(tape, root_idx, &mut sink, &mut scratch, false)?;
+    }
+    if opts.nul_terminated {
+        sink.push_byte(0)?;
+    } else if !opts.join_output {
+        sink.push_byte(b'\n')?;
+    }
+    sink.flush_buf()?;
+    Ok(WriteReport {
+        bytes_written: sink.written,
+        dropped_facts: FactMask::NONE,
+    })
+}
+
 /// Canonical iterative [`TreeTape`] (JSON, YAML, XML) to JSON serializer shared by
 /// `JsonWriter` (`strict = false`) and CST JSON export (`strict = true`).
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -1458,8 +1528,19 @@ pub(crate) fn write_tape_json(
     scratch: &mut Vec<u8>,
     strict: bool,
 ) -> Result<(), WriteError> {
+    write_tape_json_at_inner(tape, 0, sink, scratch, strict)
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+fn write_tape_json_at_inner(
+    tape: &TreeTape<'_>,
+    root_idx: usize,
+    sink: &mut JsonSink<'_>,
+    scratch: &mut Vec<u8>,
+    strict: bool,
+) -> Result<(), WriteError> {
     let nodes = tape.nodes();
-    let Some(&root) = nodes.first() else {
+    let Some(&root) = nodes.get(root_idx) else {
         return if strict {
             Ok(())
         } else {
@@ -1471,9 +1552,9 @@ pub(crate) fn write_tape_json(
     let mut scratch2: Vec<u8> = Vec::new();
     if strict && matches!(root.kind(), Some(NodeKind::Document | NodeKind::Element)) {
         let root_elem = if root.kind() == Some(NodeKind::Element) {
-            0
+            root_idx
         } else {
-            find_first_elem(tape, 0).ok_or(WriteError::BadOption("target"))?
+            find_first_elem(tape, root_idx).ok_or(WriteError::BadOption("target"))?
         };
         let name = nodes
             .get(root_elem + 1)
@@ -1486,7 +1567,7 @@ pub(crate) fn write_tape_json(
             TapeAct::Key(Cow::Borrowed(name), 1, true),
         ]);
     } else {
-        stack.push(TapeAct::Val(0, 0));
+        stack.push(TapeAct::Val(root_idx, 0));
     }
 
     while let Some(act) = stack.pop() {
@@ -1779,6 +1860,30 @@ pub(crate) fn write_tape_json(
 }
 
 #[cfg(feature = "__columnar")]
+enum VariantObjIter<'a> {
+    Raw(VariantObjectRef<'a>),
+    Sorted(Vec<(&'a [u8], VariantRef<'a>)>),
+}
+
+#[cfg(feature = "__columnar")]
+impl<'a> VariantObjIter<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw(o) => o.len(),
+            Self::Sorted(v) => v.len(),
+        }
+    }
+    #[inline]
+    fn get_at(&self, i: usize) -> Option<(&'a [u8], VariantRef<'a>)> {
+        match self {
+            Self::Raw(o) => o.get_at(i),
+            Self::Sorted(v) => v.get(i).copied(),
+        }
+    }
+}
+
+#[cfg(feature = "__columnar")]
 enum VariantFrame<'a> {
     Array {
         arr: VariantArrayRef<'a>,
@@ -1786,15 +1891,10 @@ enum VariantFrame<'a> {
         depth: usize,
     },
     Object {
-        obj: VariantObjectRef<'a>,
+        iter: VariantObjIter<'a>,
         idx: usize,
         depth: usize,
         first: bool,
-    },
-    SortedObject {
-        pairs: Vec<(&'a [u8], VariantRef<'a>)>,
-        idx: usize,
-        depth: usize,
     },
 }
 
@@ -1840,23 +1940,20 @@ fn open_variant_frame<'a>(
         }
         VariantRef::Object(obj) => {
             sink.push_colored(C_OBJ, b"{")?;
-            if sink.sort_keys {
+            let iter = if sink.sort_keys {
                 let mut pairs: Vec<(&'a [u8], VariantRef<'a>)> =
                     (0..obj.len()).filter_map(|i| obj.get_at(i)).collect();
                 pairs.sort_by(|a, b| a.0.cmp(b.0));
-                stack.push(VariantFrame::SortedObject {
-                    pairs,
-                    idx: 0,
-                    depth,
-                });
+                VariantObjIter::Sorted(pairs)
             } else {
-                stack.push(VariantFrame::Object {
-                    obj,
-                    idx: 0,
-                    depth,
-                    first: true,
-                });
-            }
+                VariantObjIter::Raw(obj)
+            };
+            stack.push(VariantFrame::Object {
+                iter,
+                idx: 0,
+                depth,
+                first: true,
+            });
         }
         _ => unreachable!(),
     }
@@ -1915,15 +2012,16 @@ pub(crate) fn write_variant_ref_json(
                 }
             }
             VariantFrame::Object {
-                obj,
+                iter,
                 idx,
                 depth,
                 first,
             } => {
-                while *idx < obj.len() {
+                let len = iter.len();
+                while *idx < len {
                     let i = *idx;
                     *idx += 1;
-                    let Some((k, v)) = obj.get_at(i) else {
+                    let Some((k, v)) = iter.get_at(i) else {
                         continue;
                     };
                     if !*first {
@@ -1948,32 +2046,6 @@ pub(crate) fn write_variant_ref_json(
                     close = Some((C_OBJ, b"}", (!*first).then_some(*depth)));
                 }
             }
-            VariantFrame::SortedObject { pairs, idx, depth } => {
-                while *idx < pairs.len() {
-                    let i = *idx;
-                    *idx += 1;
-                    let (k, v) = pairs[i];
-                    if i > 0 {
-                        sink.push_colored(C_OBJ, sink.comma())?;
-                    }
-                    sink.push_indent(*depth + 1)?;
-                    sink.push_json_str(k, C_FIELD)?;
-                    sink.push_colored(C_OBJ, colon)?;
-                    let cd = *depth + 1;
-                    if cd > MAX_JSON_WRITE_DEPTH {
-                        return Err(WriteError::UnsupportedValue(
-                            "JSON nesting depth limit exceeded",
-                        ));
-                    }
-                    if !emit_variant_scalar(v, sink)? {
-                        child = Some((v, cd));
-                        break;
-                    }
-                }
-                if child.is_none() {
-                    close = Some((C_OBJ, b"}", (!pairs.is_empty()).then_some(*depth)));
-                }
-            }
         }
         if let Some((cv, cd)) = child {
             open_variant_frame(cv, cd, sink, &mut stack)?;
@@ -1990,7 +2062,7 @@ pub(crate) fn write_variant_ref_json(
 
 /// Writes physical row `row` of `col` directly as JSON into `sink` without allocating a
 /// per-cell [`ScalarValue`].
-#[cfg(all(feature = "__columnar", any(test, feature = "fmt-json")))]
+#[cfg(feature = "__columnar")]
 pub(crate) fn write_col_row_json(
     col: &ColumnVector<'_>,
     row: usize,

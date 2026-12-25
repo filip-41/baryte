@@ -2344,3 +2344,252 @@ fn cli_jq_stream_null_input_and_fused_fromstream() {
         "[[[\"a\"],1],[[\"b\"],2],[[\"b\"]]]\n"
     );
 }
+
+#[test]
+fn cli_streaming_validate_nonroot_tape_pretty_incremental_lines_and_table_jq() {
+    let dir = TempDir::new("m1m2-perf-bugs");
+
+    // 1. Streaming `stury validate` for CSV, TSV, and Parquet (valid + malformed + --max-memory).
+    let csv_ok = dir.write("ok.csv", "id,name,val\n1,alice,10\n2,bob,20\n");
+    let tsv_ok = dir.write("ok.tsv", "id\tname\tval\n1\talice\t10\n2\tbob\t20\n");
+    let csv_bad = dir.write("bad.csv", "id,name\n1,alice\n2,bob,extra\n");
+    let pq_ok = dir.path("ok.parquet");
+    let gen_pq = run_cli(
+        &[
+            "--sql",
+            "--to",
+            "parquet",
+            "SELECT * FROM input",
+            csv_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&gen_pq),
+        0,
+        "failed to synthesize parquet: {}",
+        stderr_str(&gen_pq)
+    );
+    std::fs::write(&pq_ok, &gen_pq.stdout).unwrap();
+
+    for p in [&csv_ok, &tsv_ok, &pq_ok] {
+        let out = run_cli(
+            &["validate", "--max-memory", "67108864", p.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(
+            code_of(&out),
+            0,
+            "validate failed on {p:?}: {}",
+            stderr_str(&out)
+        );
+    }
+    let bad_out = run_cli(&["validate", csv_bad.to_str().unwrap()], None);
+    assert_ne!(code_of(&bad_out), 0, "malformed CSV must fail validation");
+    let pq_jq = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "select(.id == 2) | .name",
+            pq_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&pq_jq), 0, "stderr: {}", stderr_str(&pq_jq));
+    assert_eq!(stdout_str(&pq_jq), "\"bob\"\n");
+
+    // 2. Incremental line counting in `for_each_json_doc` matches exact 1-based line numbers
+    //    across blank lines, multi-line objects, and many concatenated docs.
+    let mut multi = String::from("{\"i\":0}\n\n{\n  \"i\": 1\n}\n");
+    for i in 2..600 {
+        multi.push_str(&format!("{{\"i\":{i}}}\n"));
+    }
+    let ln_out = run_cli(
+        &["--jq", "-c", "[.i, input_line_number]"],
+        Some(multi.as_bytes()),
+    );
+    assert_eq!(code_of(&ln_out), 0, "stderr: {}", stderr_str(&ln_out));
+    let ln_text = stdout_str(&ln_out);
+    let lines: Vec<&str> = ln_text.lines().collect();
+    assert_eq!(lines.len(), 600);
+    assert_eq!(lines[0], "[0,1]");
+    assert_eq!(lines[1], "[1,3]");
+    assert_eq!(lines[2], "[2,6]");
+    assert_eq!(lines[599], "[599,603]");
+
+    // 3. Non-root TreeNode streaming via `write_tape_json_at` under pretty-print, -S, -r, --raw-output0.
+    let nested = br#"{"items":[{"b":1,"a":"hi"},{"b":2,"a":"ok"}]}"#;
+    let pretty = run_cli(&["--jq", "-S", ".items[]"], Some(nested));
+    assert_eq!(code_of(&pretty), 0, "stderr: {}", stderr_str(&pretty));
+    assert_eq!(
+        stdout_str(&pretty),
+        "{\n  \"a\": \"hi\",\n  \"b\": 1\n}\n{\n  \"a\": \"ok\",\n  \"b\": 2\n}\n"
+    );
+    let raw_nonroot = run_cli(&["--jq", "-r", ".items[].a"], Some(nested));
+    assert_eq!(code_of(&raw_nonroot), 0);
+    assert_eq!(stdout_str(&raw_nonroot), "hi\nok\n");
+
+    // 4. CLI `run_jq` on CSV / TSV / Parquet routed through `query_jq_table_into_json` with full parity.
+    let jq_csv = run_cli(
+        &[
+            "--jq",
+            "--explain-analyze",
+            "-c",
+            "select(.id > 1) | {name, doubled: (.val * 2)}",
+            csv_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jq_csv), 0, "stderr: {}", stderr_str(&jq_csv));
+    assert_eq!(stdout_str(&jq_csv), "{\"name\":\"bob\",\"doubled\":40}\n");
+    assert!(
+        stderr_str(&jq_csv).contains("route=hybrid-columnar-prefix"),
+        "expected tabular CSV jq to take hybrid-columnar-prefix route, got stderr:\n{}",
+        stderr_str(&jq_csv)
+    );
+
+    let jq_tsv_nd = run_cli(
+        &[
+            "--jq",
+            "--explain-analyze",
+            "--to",
+            "ndjson",
+            ".name",
+            tsv_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jq_tsv_nd), 0, "stderr: {}", stderr_str(&jq_tsv_nd));
+    assert_eq!(stdout_str(&jq_tsv_nd), "\"alice\"\n\"bob\"\n");
+    assert!(
+        stderr_str(&jq_tsv_nd).contains("route=hybrid-columnar-prefix"),
+        "expected tabular TSV jq to take hybrid-columnar-prefix route, got stderr:\n{}",
+        stderr_str(&jq_tsv_nd)
+    );
+
+    // `-e` exit status on empty filter output over CSV must return exit code 4.
+    let jq_csv_e = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "-e",
+            "select(.id > 99)",
+            csv_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jq_csv_e), 4);
+
+    // Non-compatible CLI hooks (`--argjson`, `$ARGS`, `--with`, `input_line_number`) still fall
+    // back cleanly to jq-vm with exact parity.
+    let jq_csv_arg = run_cli(
+        &[
+            "--jq",
+            "--explain-analyze",
+            "-c",
+            "--argjson",
+            "k",
+            "5",
+            "[input_line_number, .val + $k]",
+            csv_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&jq_csv_arg),
+        0,
+        "stderr: {}",
+        stderr_str(&jq_csv_arg)
+    );
+    assert_eq!(stdout_str(&jq_csv_arg), "[1,15]\n[2,25]\n");
+    assert!(
+        stderr_str(&jq_csv_arg).contains("route=jq-vm"),
+        "expected CLI-hook query to fall back to jq-vm, got stderr:\n{}",
+        stderr_str(&jq_csv_arg)
+    );
+
+    let jq_csv_arg_only = run_cli(
+        &[
+            "--jq",
+            "--explain-analyze",
+            "-c",
+            "--argjson",
+            "k",
+            "5",
+            "{name, shifted: (.val + $k)}",
+            csv_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&jq_csv_arg_only),
+        0,
+        "stderr: {}",
+        stderr_str(&jq_csv_arg_only)
+    );
+    assert_eq!(
+        stdout_str(&jq_csv_arg_only),
+        "{\"name\":\"alice\",\"shifted\":15}\n{\"name\":\"bob\",\"shifted\":25}\n"
+    );
+    assert!(
+        stderr_str(&jq_csv_arg_only).contains("route=jq-vm"),
+        "expected $k LoadGlobal query to fall back to jq-vm, got stderr:\n{}",
+        stderr_str(&jq_csv_arg_only)
+    );
+
+    let jq_csv_with = run_cli(
+        &[
+            "--jq",
+            "--explain-analyze",
+            "-c",
+            "--with",
+            &format!("other={}", csv_ok.to_str().unwrap()),
+            "{name, n: ($other | length)}",
+            csv_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&jq_csv_with),
+        0,
+        "stderr: {}",
+        stderr_str(&jq_csv_with)
+    );
+    assert_eq!(
+        stdout_str(&jq_csv_with),
+        "{\"name\":\"alice\",\"n\":2}\n{\"name\":\"bob\",\"n\":2}\n"
+    );
+    assert!(
+        stderr_str(&jq_csv_with).contains("route=jq-vm"),
+        "expected --with query to fall back to jq-vm, got stderr:\n{}",
+        stderr_str(&jq_csv_with)
+    );
+
+    // Parquet `--jq --explain-analyze -c` routes through hybrid-columnar-prefix and emits compact JSON.
+    let jq_pq_hybrid = run_cli(
+        &[
+            "--jq",
+            "--explain-analyze",
+            "-c",
+            "select(.id > 1) | {name}",
+            pq_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&jq_pq_hybrid),
+        0,
+        "stderr: {}",
+        stderr_str(&jq_pq_hybrid)
+    );
+    assert_eq!(stdout_str(&jq_pq_hybrid), "{\"name\":\"bob\"}\n");
+    assert!(
+        stderr_str(&jq_pq_hybrid).contains("route=hybrid-columnar-prefix"),
+        "expected tabular Parquet jq to take hybrid-columnar-prefix route, got stderr:\n{}",
+        stderr_str(&jq_pq_hybrid)
+    );
+
+    let jq_pq = run_cli(&["--jq", "-c", ".", pq_ok.to_str().unwrap()], None);
+    assert_eq!(code_of(&jq_pq), 0, "stderr: {}", stderr_str(&jq_pq));
+    assert!(!stdout_str(&jq_pq).trim().is_empty());
+}

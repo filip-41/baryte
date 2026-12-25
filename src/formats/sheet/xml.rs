@@ -31,15 +31,10 @@ impl<'a> XmlAttr<'a> {
         xml_local_name(self.name)
     }
 
-    /// Decodes XML entities in this attribute value into `out` (clearing `out` first).
-    pub fn decode_into(&self, out: &mut String) -> Result<(), SheetError> {
-        unescape_xml_into(self.raw_value, out)
-    }
-
     /// Returns the decoded attribute value as an owned `String`.
     pub fn decode(&self) -> Result<String, SheetError> {
         let mut s = String::new();
-        self.decode_into(&mut s)?;
+        unescape_xml_append(self.raw_value, &mut s)?;
         Ok(s)
     }
 }
@@ -74,27 +69,21 @@ pub(crate) enum XmlEvent<'a> {
 
 /// Streaming byte-span-preserving XML pull scanner with strict nesting-depth and DTD protection.
 pub(crate) struct XmlScanner<'a> {
-    src: &'a [u8],
+    src: &'a str,
     pos: usize,
-    depth: usize,
+    open_tags: Vec<&'a str>,
     max_depth: usize,
 }
 
 impl<'a> XmlScanner<'a> {
     /// Creates a new scanner over UTF-8 XML bytes (stripping a leading UTF-8 BOM if present).
-    pub fn new(src: &'a [u8], max_depth: usize) -> Result<Self, SheetError> {
-        let start = if src.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            3
-        } else {
-            0
-        };
-        if core::str::from_utf8(&src[start..]).is_err() {
-            return Err(SheetError::InvalidXml("XML payload is not valid UTF-8"));
-        }
+    pub fn new(raw: &'a [u8], max_depth: usize) -> Result<Self, SheetError> {
+        let src = core::str::from_utf8(raw)
+            .map_err(|_| SheetError::InvalidXml("XML payload is not valid UTF-8"))?;
         Ok(Self {
             src,
-            pos: start,
-            depth: 0,
+            pos: usize::from(src.starts_with('\u{FEFF}')) * 3,
+            open_tags: Vec::new(),
             max_depth: max_depth.max(1),
         })
     }
@@ -102,27 +91,26 @@ impl<'a> XmlScanner<'a> {
     /// Current element nesting depth (incremented on non-self-closing `Start`, decremented on `End`).
     #[inline]
     #[must_use]
-    pub const fn depth(&self) -> usize {
-        self.depth
+    pub fn depth(&self) -> usize {
+        self.open_tags.len()
     }
 
     /// Returns the next [`XmlEvent`].
     pub fn next_event(&mut self) -> Result<XmlEvent<'a>, SheetError> {
+        let bytes = self.src.as_bytes();
         loop {
-            if self.pos >= self.src.len() {
+            if self.pos >= bytes.len() {
+                if !self.open_tags.is_empty() {
+                    return Err(SheetError::InvalidXml("unclosed XML element at EOF"));
+                }
                 return Ok(XmlEvent::Eof);
             }
-            if self.src[self.pos] != b'<' {
+            if bytes[self.pos] != b'<' {
                 let start = self.pos;
-                if let Some(rel) = memchr::memchr(b'<', &self.src[self.pos..]) {
-                    self.pos += rel;
-                } else {
-                    self.pos = self.src.len();
-                }
-                let raw = core::str::from_utf8(&self.src[start..self.pos])
-                    .map_err(|_| SheetError::InvalidXml("invalid UTF-8 in XML text"))?;
+                self.pos =
+                    memchr::memchr(b'<', &bytes[self.pos..]).map_or(bytes.len(), |r| self.pos + r);
                 return Ok(XmlEvent::Text {
-                    raw,
+                    raw: &self.src[start..self.pos],
                     is_cdata: false,
                     start,
                     end: self.pos,
@@ -130,40 +118,33 @@ impl<'a> XmlScanner<'a> {
             }
 
             let tag_start = self.pos;
-            let rest = &self.src[self.pos..];
+            let rest = &bytes[self.pos..];
             if rest.starts_with(b"<!--") {
-                let end_rel = find_bytes(&rest[4..], b"-->")
-                    .ok_or(SheetError::InvalidXml("unterminated XML comment"))?;
-                self.pos += 4 + end_rel + 3;
+                self.skip_delim(4, b"-->", "unterminated XML comment")?;
                 continue;
             }
             if rest.starts_with(b"<![CDATA[") {
+                let text_start = self.pos + 9;
                 let end_rel = find_bytes(&rest[9..], b"]]>")
                     .ok_or(SheetError::InvalidXml("unterminated CDATA section"))?;
-                let text_start = self.pos + 9;
-                let text_end = text_start + end_rel;
-                self.pos = text_end + 3;
-                let raw = core::str::from_utf8(&self.src[text_start..text_end])
-                    .map_err(|_| SheetError::InvalidXml("invalid UTF-8 in CDATA"))?;
+                self.pos = text_start + end_rel + 3;
                 return Ok(XmlEvent::Text {
-                    raw,
+                    raw: &self.src[text_start..text_start + end_rel],
                     is_cdata: true,
                     start: tag_start,
                     end: self.pos,
                 });
             }
             if rest.starts_with(b"<?") {
-                let end_rel = find_bytes(&rest[2..], b"?>")
-                    .ok_or(SheetError::InvalidXml("unterminated XML PI"))?;
-                self.pos += 2 + end_rel + 2;
+                self.skip_delim(2, b"?>", "unterminated XML PI")?;
                 continue;
             }
             if rest.starts_with(b"<!DOCTYPE") || rest.starts_with(b"<!doctype") {
-                // Reject DOCTYPE with internal subset (`[`) to prevent billion-laughs XXE/DTD bombs.
                 self.pos += 9;
-                let mut quote = 0u8;
-                while self.pos < self.src.len() {
-                    let b = self.src[self.pos];
+                let (mut quote, mut closed) = (0u8, false);
+                while self.pos < bytes.len() {
+                    let b = bytes[self.pos];
+                    self.pos += 1;
                     if quote != 0 {
                         if b == quote {
                             quote = 0;
@@ -175,10 +156,12 @@ impl<'a> XmlScanner<'a> {
                             "XML DOCTYPE internal subset is forbidden",
                         ));
                     } else if b == b'>' {
-                        self.pos += 1;
+                        closed = true;
                         break;
                     }
-                    self.pos += 1;
+                }
+                if !closed {
+                    return Err(SheetError::InvalidXml("unterminated XML DOCTYPE"));
                 }
                 continue;
             }
@@ -186,33 +169,32 @@ impl<'a> XmlScanner<'a> {
                 self.pos += 2;
                 let name = self.read_name()?;
                 self.skip_ws();
-                if self.pos >= self.src.len() || self.src[self.pos] != b'>' {
+                if bytes.get(self.pos) != Some(&b'>') {
                     return Err(SheetError::InvalidXml("expected '>' in closing tag"));
                 }
                 self.pos += 1;
-                self.depth = self.depth.saturating_sub(1);
+                if self.open_tags.pop() != Some(name) {
+                    return Err(SheetError::InvalidXml("mismatched XML closing tag"));
+                }
                 return Ok(XmlEvent::End {
                     name,
                     start: tag_start,
                     end: self.pos,
                 });
             }
-            // Start tag `<name ...>`
             self.pos += 1;
             let name = self.read_name()?;
             let mut attrs = Vec::new();
             let self_closing = loop {
                 self.skip_ws();
-                if self.pos >= self.src.len() {
-                    return Err(SheetError::InvalidXml("unterminated start tag"));
-                }
-                match self.src[self.pos] {
-                    b'>' => {
+                match bytes.get(self.pos) {
+                    None => return Err(SheetError::InvalidXml("unterminated start tag")),
+                    Some(&b'>') => {
                         self.pos += 1;
                         break false;
                     }
-                    b'/' => {
-                        if self.pos + 1 >= self.src.len() || self.src[self.pos + 1] != b'>' {
+                    Some(&b'/') => {
+                        if bytes.get(self.pos + 1) != Some(&b'>') {
                             return Err(SheetError::InvalidXml("expected '/>' in empty tag"));
                         }
                         self.pos += 2;
@@ -221,31 +203,25 @@ impl<'a> XmlScanner<'a> {
                     _ => {
                         let aname = self.read_name()?;
                         self.skip_ws();
-                        if self.pos >= self.src.len() || self.src[self.pos] != b'=' {
+                        if bytes.get(self.pos) != Some(&b'=') {
                             return Err(SheetError::InvalidXml(
                                 "expected '=' after attribute name",
                             ));
                         }
                         self.pos += 1;
                         self.skip_ws();
-                        if self.pos >= self.src.len() {
-                            return Err(SheetError::InvalidXml("missing attribute value"));
-                        }
-                        let q = self.src[self.pos];
-                        if q != b'"' && q != b'\'' {
+                        let Some(&q @ (b'"' | b'\'')) = bytes.get(self.pos) else {
                             return Err(SheetError::InvalidXml("attribute value must be quoted"));
-                        }
+                        };
                         self.pos += 1;
                         let val_start = self.pos;
-                        let rel = memchr::memchr(q, &self.src[self.pos..])
+                        let rel = memchr::memchr(q, &bytes[self.pos..])
                             .ok_or(SheetError::InvalidXml("unterminated attribute value"))?;
                         let val_end = val_start + rel;
                         self.pos = val_end + 1;
-                        let raw_value = core::str::from_utf8(&self.src[val_start..val_end])
-                            .map_err(|_| SheetError::InvalidXml("invalid UTF-8 in attribute"))?;
                         attrs.push(XmlAttr {
                             name: aname,
-                            raw_value,
+                            raw_value: &self.src[val_start..val_end],
                             val_start,
                             val_end,
                         });
@@ -253,10 +229,10 @@ impl<'a> XmlScanner<'a> {
                 }
             };
             if !self_closing {
-                self.depth += 1;
-                if self.depth > self.max_depth {
+                if self.open_tags.len() >= self.max_depth {
                     return Err(SheetError::LimitExceeded("XML nesting depth exceeded"));
                 }
+                self.open_tags.push(name);
             }
             return Ok(XmlEvent::Start {
                 name,
@@ -268,27 +244,38 @@ impl<'a> XmlScanner<'a> {
         }
     }
 
+    fn skip_delim(
+        &mut self,
+        prefix_len: usize,
+        end_pat: &[u8],
+        err: &'static str,
+    ) -> Result<(), SheetError> {
+        let end_rel = find_bytes(&self.src.as_bytes()[self.pos + prefix_len..], end_pat)
+            .ok_or(SheetError::InvalidXml(err))?;
+        self.pos += prefix_len + end_rel + end_pat.len();
+        Ok(())
+    }
+
     #[inline]
     fn skip_ws(&mut self) {
-        while self.pos < self.src.len() && is_xml_ws(self.src[self.pos]) {
+        let b = self.src.as_bytes();
+        while self.pos < b.len() && is_xml_ws(b[self.pos]) {
             self.pos += 1;
         }
     }
 
     fn read_name(&mut self) -> Result<&'a str, SheetError> {
-        let start = self.pos;
-        while self.pos < self.src.len() {
-            let b = self.src[self.pos];
-            if is_xml_ws(b) || matches!(b, b'>' | b'/' | b'=' | b'<' | b'"' | b'\'') {
-                break;
-            }
+        let (b, start) = (self.src.as_bytes(), self.pos);
+        while self.pos < b.len()
+            && !is_xml_ws(b[self.pos])
+            && !matches!(b[self.pos], b'>' | b'/' | b'=' | b'<' | b'"' | b'\'')
+        {
             self.pos += 1;
         }
         if self.pos == start {
             return Err(SheetError::InvalidXml("empty XML tag or attribute name"));
         }
-        core::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|_| SheetError::InvalidXml("invalid UTF-8 in XML name"))
+        Ok(&self.src[start..self.pos])
     }
 }
 
@@ -299,15 +286,10 @@ const fn is_xml_ws(b: u8) -> bool {
 
 #[inline]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    let first = needle[0];
-    let mut off = 0usize;
+    let (&first, mut off) = (needle.first()?, 0usize);
     while off + needle.len() <= haystack.len() {
-        let rel = memchr::memchr(first, &haystack[off..])?;
-        let pos = off + rel;
-        if pos + needle.len() <= haystack.len() && &haystack[pos..pos + needle.len()] == needle {
+        let pos = off + memchr::memchr(first, &haystack[off..])?;
+        if haystack.get(pos..pos + needle.len()) == Some(needle) {
             return Some(pos);
         }
         off = pos + 1;
@@ -325,6 +307,16 @@ pub(crate) fn xml_local_name(name: &str) -> &str {
     }
 }
 
+/// Returns the optional XML namespace prefix including trailing `:` (`x:row` -> `"x:"`, `row` -> `""`).
+#[inline]
+#[must_use]
+pub(crate) fn xml_prefix(name: &str) -> &str {
+    match name.as_bytes().iter().position(|&b| b == b':') {
+        Some(idx) => &name[..=idx],
+        None => "",
+    }
+}
+
 /// Finds an attribute by exact name or local name.
 #[inline]
 #[must_use]
@@ -335,10 +327,37 @@ pub(crate) fn find_attr<'a>(attrs: &[XmlAttr<'a>], exact: &str) -> Option<XmlAtt
         .find(|a| a.name == exact || a.local_name() == exact)
 }
 
-/// Decodes XML predefined entities and numeric character references into `out` (clearing `out`).
-pub(crate) fn unescape_xml_into(raw: &str, out: &mut String) -> Result<(), SheetError> {
-    out.clear();
-    unescape_xml_append(raw, out)
+/// Decodes an optional attribute by name or local name.
+pub(crate) fn attr_opt(attrs: &[XmlAttr<'_>], name: &str) -> Result<Option<String>, SheetError> {
+    find_attr(attrs, name).map(|a| a.decode()).transpose()
+}
+
+/// Decodes an attribute by name or local name, defaulting to empty string when absent.
+pub(crate) fn attr_str(attrs: &[XmlAttr<'_>], name: &str) -> Result<String, SheetError> {
+    Ok(attr_opt(attrs, name)?.unwrap_or_default())
+}
+
+/// Parses an optional `u32` attribute by name or local name.
+#[inline]
+pub(crate) fn attr_u32(attrs: &[XmlAttr<'_>], name: &str) -> Option<u32> {
+    find_attr(attrs, name)
+        .and_then(|a| a.decode().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// Appends XML text or CDATA payload into `out`.
+#[inline]
+pub(crate) fn append_xml_text(
+    raw: &str,
+    is_cdata: bool,
+    out: &mut String,
+) -> Result<(), SheetError> {
+    if is_cdata {
+        out.push_str(raw);
+        Ok(())
+    } else {
+        unescape_xml_append(raw, out)
+    }
 }
 
 /// Appends XML-unescaped text from `raw` into `out`.
@@ -366,30 +385,48 @@ pub(crate) fn unescape_xml_append(raw: &str, out: &mut String) -> Result<(), She
             "apos" => out.push('\''),
             "quot" => out.push('"'),
             _ if entity.starts_with('#') => {
-                let code = if let Some(hex) = entity
+                let code = if let Some(h) = entity
                     .strip_prefix("#x")
                     .or_else(|| entity.strip_prefix("#X"))
                 {
-                    u32::from_str_radix(hex, 16)
+                    (!h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(h, 16).ok())
+                        .flatten()
                 } else {
-                    entity[1..].parse::<u32>()
+                    let d = &entity[1..];
+                    (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| d.parse::<u32>().ok())
+                        .flatten()
                 }
-                .map_err(|_| SheetError::InvalidXml("invalid numeric XML character reference"))?;
-                let ch = char::from_u32(code).ok_or(SheetError::InvalidXml(
-                    "invalid Unicode scalar in XML entity",
+                .and_then(char::from_u32)
+                .ok_or(SheetError::InvalidXml(
+                    "invalid numeric XML character reference",
                 ))?;
-                out.push(ch);
+                out.push(code);
             }
-            _ => {
-                return Err(SheetError::InvalidXml("unknown XML entity reference"));
-            }
+            _ => return Err(SheetError::InvalidXml("unknown XML entity reference")),
         }
         pos = amp + 1 + semi_rel + 1;
     }
     Ok(())
 }
 
-/// Decodes OOXML `_xHHHH_` escape sequences used in spreadsheet shared strings and inline strings.
+fn parse_ooxml_hex4(b: &[u8], off: usize) -> Option<u32> {
+    if off + 7 <= b.len()
+        && b[off] == b'_'
+        && b[off + 1] == b'x'
+        && b[off + 6] == b'_'
+        && b[off + 2..off + 6].iter().all(u8::is_ascii_hexdigit)
+    {
+        core::str::from_utf8(&b[off + 2..off + 6])
+            .ok()
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+    } else {
+        None
+    }
+}
+
+/// Decodes OOXML `_xHHHH_` escape sequences (including UTF-16 surrogate pairs).
 #[must_use]
 pub(crate) fn decode_ooxml_escapes(s: &str) -> String {
     let b = s.as_bytes();
@@ -399,17 +436,21 @@ pub(crate) fn decode_ooxml_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < b.len() {
-        if i + 7 <= b.len()
-            && b[i] == b'_'
-            && b[i + 1] == b'x'
-            && b[i + 6] == b'_'
-            && let Ok(hex) = core::str::from_utf8(&b[i + 2..i + 6])
-            && let Ok(code) = u32::from_str_radix(hex, 16)
-            && let Some(ch) = char::from_u32(code)
-        {
-            out.push(ch);
-            i += 7;
-            continue;
+        if let Some(code) = parse_ooxml_hex4(b, i) {
+            if (0xD800..=0xDBFF).contains(&code)
+                && let Some(low) = parse_ooxml_hex4(b, i + 7)
+                && (0xDC00..=0xDFFF).contains(&low)
+                && let Some(ch) = char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
+            {
+                out.push(ch);
+                i += 14;
+                continue;
+            }
+            if let Some(ch) = char::from_u32(code) {
+                out.push(ch);
+                i += 7;
+                continue;
+            }
         }
         let ch = s[i..].chars().next().unwrap();
         out.push(ch);
@@ -418,33 +459,48 @@ pub(crate) fn decode_ooxml_escapes(s: &str) -> String {
     out
 }
 
-/// Appends XML text content with `<`, `>`, `&` (and `\r`) escaped.
-pub(crate) fn push_xml_text_escaped(dst: &mut Vec<u8>, s: &str) {
+#[inline]
+fn push_ooxml_ctrl_escape(dst: &mut Vec<u8>, b: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let h = [
+        b'_',
+        b'x',
+        b'0',
+        b'0',
+        HEX[(b >> 4) as usize],
+        HEX[(b & 0xF) as usize],
+        b'_',
+    ];
+    dst.extend_from_slice(&h);
+}
+
+fn push_xml_escaped(dst: &mut Vec<u8>, s: &str, is_attr: bool) {
     for b in s.bytes() {
         match b {
             b'&' => dst.extend_from_slice(b"&amp;"),
             b'<' => dst.extend_from_slice(b"&lt;"),
             b'>' => dst.extend_from_slice(b"&gt;"),
+            b'"' if is_attr => dst.extend_from_slice(b"&quot;"),
             b'\r' => dst.extend_from_slice(b"&#xD;"),
+            b'\n' if is_attr => dst.extend_from_slice(b"&#xA;"),
+            b'\t' if is_attr => dst.extend_from_slice(b"&#x9;"),
+            0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F => push_ooxml_ctrl_escape(dst, b),
             _ => dst.push(b),
         }
     }
 }
 
-/// Appends an XML double-quoted attribute value with `&`, `<`, `>`, `"`, `\r`, `\n`, `\t` escaped.
+/// Appends XML text content with `<`, `>`, `&`, `\r`, and XML-illegal control bytes escaped.
+#[inline]
+pub(crate) fn push_xml_text_escaped(dst: &mut Vec<u8>, s: &str) {
+    push_xml_escaped(dst, s, false);
+}
+
+/// Appends an XML double-quoted attribute value with `&`, `<`, `>`, `"`, `\r`, `\n`, `\t`, and
+/// XML-illegal control bytes escaped.
+#[inline]
 pub(crate) fn push_xml_attr_escaped(dst: &mut Vec<u8>, s: &str) {
-    for b in s.bytes() {
-        match b {
-            b'&' => dst.extend_from_slice(b"&amp;"),
-            b'<' => dst.extend_from_slice(b"&lt;"),
-            b'>' => dst.extend_from_slice(b"&gt;"),
-            b'"' => dst.extend_from_slice(b"&quot;"),
-            b'\r' => dst.extend_from_slice(b"&#xD;"),
-            b'\n' => dst.extend_from_slice(b"&#xA;"),
-            b'\t' => dst.extend_from_slice(b"&#x9;"),
-            _ => dst.push(b),
-        }
-    }
+    push_xml_escaped(dst, s, true);
 }
 
 /// Returns `true` when `s` has leading or trailing whitespace requiring `xml:space="preserve"`.

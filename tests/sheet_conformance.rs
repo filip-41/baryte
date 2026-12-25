@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::error::Error as StdError;
 
 use stury::formats::sheet::dates::{civil_from_days, days_from_civil, excel_serial_to_date32};
-use stury::formats::sheet::formula::{eval_expr, parse_formula, recalculate_workbook};
+use stury::formats::sheet::formula::{
+    CellRef, Expr, eval_expr, parse_formula, recalculate_workbook,
+};
 use stury::formats::sheet::zip::{METHOD_STORE, ZipArchive, ZipWriter, crc32_ieee};
 use stury::formats::sheet::{
     CellCoord, CellData, CellEdit, CellValue, PatchOptions, SheetData, SheetError, SheetFormat,
@@ -1180,4 +1182,1518 @@ fn sheet_table_source_integrates_with_sql_query_engine() {
             ScalarValue::Int64(25)
         ]]
     );
+}
+
+#[test]
+fn zip64_overflowing_local_header_offset_rejected_safely() {
+    for bad_offset in [u64::MAX - 29, usize::MAX as u64 - 29, u64::MAX] {
+        let name = b"a.txt";
+        let mut buf = Vec::new();
+        let cd_off = 0u64;
+        // CDFH with ZIP64 sentinel for local_offset pointing to overflowing value.
+        buf.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        buf.extend_from_slice(&45u16.to_le_bytes());
+        buf.extend_from_slice(&45u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&12u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&0x0001u16.to_le_bytes());
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&bad_offset.to_le_bytes());
+        let cd_size = buf.len() as u32;
+
+        buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&(cd_off as u32).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let err = ZipArchive::open(&buf, &SheetLimits::default())
+            .err()
+            .expect("overflowing local_offset must be rejected");
+        assert!(matches!(err, SheetError::InvalidZip(_)), "got {err:?}");
+    }
+}
+
+#[test]
+fn formula_deep_nesting_and_long_chains_bounded_without_stack_overflow() {
+    let wb = WorkbookData::new(SheetFormat::Xlsx);
+
+    // Deep unary chain beyond max_depth -> rejected cleanly.
+    let deep_unary = format!("={}1", "-".repeat(10_000));
+    assert!(matches!(
+        parse_formula(&deep_unary, 64),
+        Err(SheetError::LimitExceeded(_))
+    ));
+
+    // Deep postfix percent chain beyond max_depth -> rejected cleanly.
+    let deep_pct = format!("=1{}", "%".repeat(10_000));
+    assert!(matches!(
+        parse_formula(&deep_pct, 64),
+        Err(SheetError::LimitExceeded(_))
+    ));
+
+    // Huge power chain -> rejected by node/token limit without stack overflow.
+    let huge_pow = format!("=1{}", "^1".repeat(5_000));
+    assert!(matches!(
+        parse_formula(&huge_pow, 64),
+        Err(SheetError::LimitExceeded(_))
+    ));
+
+    // Moderate chains within node cap parse, evaluate, and drop iteratively with zero overflow.
+    let add_chain = format!("=1{}", "+1".repeat(1_500));
+    let ast = parse_formula(&add_chain, 64).expect("1500-term sum parses");
+    assert_eq!(eval_expr(&ast, &wb, 0), CellValue::Int(1_501));
+    drop(ast);
+
+    let pow_chain = format!("=2{}", "^1".repeat(1_000));
+    let pow_ast = parse_formula(&pow_chain, 64).expect("1000-term pow parses");
+    assert_eq!(eval_expr(&pow_ast, &wb, 0), CellValue::Int(2));
+    drop(pow_ast);
+}
+
+#[test]
+fn sparse_far_corner_cells_enforce_max_dense_cells_budget() {
+    // 1. XLSX with a single cell at XFD1048576 (16384 * 1048576 = 17.1B dense cells).
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("Sparse");
+    sh.set(1_048_575, 16_383, CellData::value(CellValue::Int(7)));
+    wb.sheets.push(sh);
+    let xlsx = write_xlsx_workbook(&wb).unwrap();
+
+    let r = SheetReader::open(&xlsx).unwrap();
+    // Sparse workbook read succeeds in O(1) memory.
+    let read_wb = r.read_workbook(&SheetReadOptions::default()).unwrap();
+    assert_eq!(
+        read_wb.sheets[0].value_at(1_048_575, 16_383),
+        &CellValue::Int(7)
+    );
+    // Dense batch and tree-tape projections fail fast with LimitExceeded.
+    assert!(matches!(
+        r.read_batches(&SheetReadOptions::default()),
+        Err(SheetError::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        r.to_tree_tape(&SheetReadOptions::default()),
+        Err(SheetError::LimitExceeded(_))
+    ));
+
+    // 2. ODS skipping 1,048,575 empty rows and 16,383 empty columns before one cell.
+    let sparse_ods_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+<office:body><office:spreadsheet>
+<table:table table:name="FarCorner">
+  <table:table-row table:number-rows-repeated="1048575"><table:table-cell/></table:table-row>
+  <table:table-row>
+    <table:table-cell table:number-columns-repeated="16383"/>
+    <table:table-cell office:value-type="float" office:value="9"><text:p>9</text:p></table:table-cell>
+  </table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#;
+    let mut zw = ZipWriter::new();
+    zw.add_stored(
+        "mimetype",
+        b"application/vnd.oasis.opendocument.spreadsheet",
+    )
+    .unwrap();
+    zw.add_deflated("content.xml", sparse_ods_xml).unwrap();
+    let ods = zw.finish().unwrap();
+
+    let ro = SheetReader::open(&ods).unwrap();
+    assert!(matches!(
+        ro.read_batches(&SheetReadOptions::default()),
+        Err(SheetError::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        ro.to_tree_tape(&SheetReadOptions::default()),
+        Err(SheetError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn ods_text_space_and_repeated_row_memory_expansion_bounded() {
+    // 1. Repeated <text:s text:c="4096"/> inside one cell exceeds tight max_uncompressed_bytes.
+    let spaces = "<text:s text:c=\"4096\"/>".repeat(16);
+    let space_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+<office:body><office:spreadsheet><table:table table:name="S"><table:table-row>
+<table:table-cell office:value-type="string"><text:p>{spaces}</text:p></table:table-cell>
+</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
+    );
+    let mut zw = ZipWriter::new();
+    zw.add_stored(
+        "mimetype",
+        b"application/vnd.oasis.opendocument.spreadsheet",
+    )
+    .unwrap();
+    zw.add_deflated("content.xml", space_xml.as_bytes())
+        .unwrap();
+    let bytes = zw.finish().unwrap();
+
+    let r = SheetReader::open(&bytes).unwrap();
+    let err = r
+        .read_workbook(&SheetReadOptions {
+            limits: SheetLimits {
+                max_uncompressed_bytes: 32 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err, SheetError::LimitExceeded(_)), "got {err:?}");
+
+    // 2. One 16 KiB string cell cloned across 100 repeated rows (1.6 MiB) under 128 KiB budget.
+    let big_str = "X".repeat(16 * 1024);
+    let row_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+<office:body><office:spreadsheet><table:table table:name="R">
+<table:table-row table:number-rows-repeated="100">
+<table:table-cell office:value-type="string"><text:p>{big_str}</text:p></table:table-cell>
+</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
+    );
+    let mut zw2 = ZipWriter::new();
+    zw2.add_stored(
+        "mimetype",
+        b"application/vnd.oasis.opendocument.spreadsheet",
+    )
+    .unwrap();
+    zw2.add_deflated("content.xml", row_xml.as_bytes()).unwrap();
+    let bytes2 = zw2.finish().unwrap();
+
+    let r2 = SheetReader::open(&bytes2).unwrap();
+    let err2 = r2
+        .read_workbook(&SheetReadOptions {
+            limits: SheetLimits {
+                max_uncompressed_bytes: 128 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err2, SheetError::LimitExceeded(_)), "got {err2:?}");
+}
+
+#[test]
+fn zip_forged_large_deflate_header_fails_fast_without_prealloc_and_charges_budget() {
+    // 1. Forge a tiny ZIP claiming 256 MiB uncompressed DEFLATE with 2 bytes of bogus payload.
+    let name = b"fake.xml";
+    let bogus = [0xFFu8, 0xFFu8];
+    let claimed = 256u32 * 1024 * 1024;
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // crc
+    buf.extend_from_slice(&(bogus.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&claimed.to_le_bytes());
+    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(name);
+    buf.extend_from_slice(&bogus);
+
+    let cd_off = buf.len() as u32;
+    buf.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&8u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(bogus.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&claimed.to_le_bytes());
+    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(name);
+    let cd_size = (buf.len() as u32) - cd_off;
+
+    buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_off.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    let arc = ZipArchive::open(&buf, &SheetLimits::default()).unwrap();
+    let err = arc.read_entry(&arc.entries()[0]).unwrap_err();
+    assert!(matches!(err, SheetError::InvalidZip(_)), "got {err:?}");
+
+    // 2. Repeated reads of an entry whose actual DEFLATE output mismatches CRC still charge budget.
+    let mut zw = ZipWriter::new();
+    let payload = vec![b'Z'; 40 * 1024];
+    zw.add_deflated("a.bin", &payload).unwrap();
+    zw.add_deflated("b.bin", &payload).unwrap();
+    let mut zbytes = zw.finish().unwrap();
+    // Corrupt CRC of `a.bin` in Central Directory so read_entry fails AFTER inflating 40 KiB.
+    let cd_pos = zbytes
+        .windows(4)
+        .position(|w| w == 0x0201_4B50u32.to_le_bytes())
+        .unwrap();
+    zbytes[cd_pos + 16] ^= 0xFF;
+    let arc2 = ZipArchive::open(
+        &zbytes,
+        &SheetLimits {
+            max_uncompressed_bytes: 60 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        arc2.read_entry(&arc2.entries()[0]),
+        Err(SheetError::InvalidZip(_))
+    ));
+    // Now only 20 KiB remains in budget -> reading 40 KiB `b.bin` must fail with LimitExceeded!
+    assert!(matches!(
+        arc2.read_entry(&arc2.entries()[1]),
+        Err(SheetError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn full_sheet_sparse_range_evaluation_and_interval_dag_recalculation() {
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("Big");
+    sh.set(0, 0, CellData::value(CellValue::Int(10))); // A1
+    sh.set(4, 0, CellData::value(CellValue::Int(25))); // A5
+    sh.set(99_999, 0, CellData::value(CellValue::Int(5))); // A100000
+    sh.set(4, 1, CellData::value(CellValue::Int(100))); // B5
+    sh.set(
+        0,
+        2,
+        CellData::formula("SUM(A1:A100000)", CellValue::Int(0)),
+    ); // C1
+    // Also add 200 formulas depending on A1:A65536 to verify interval DAG stays fast & O(1) RAM.
+    for r in 1..201u32 {
+        sh.set(r, 3, CellData::formula("SUM(A1:A65536)", CellValue::Int(0)));
+    }
+    wb.sheets.push(sh);
+
+    // Full-sheet sparse aggregates execute in microseconds and O(1) memory.
+    let full_sum = parse_formula("=SUM(A1:XFD1048576)", 64).unwrap();
+    assert_eq!(eval_expr(&full_sum, &wb, 0), CellValue::Int(140));
+    let full_cnt = parse_formula(r#"=COUNTIF(A1:XFD1048576, ">0")"#, 64).unwrap();
+    assert_eq!(eval_expr(&full_cnt, &wb, 0), CellValue::Int(4));
+    let full_sumif = parse_formula(r#"=SUMIF(A1:A1048576, ">10", B1:B1048576)"#, 64).unwrap();
+    assert_eq!(eval_expr(&full_sumif, &wb, 0), CellValue::Int(100));
+
+    let many_ranges = format!("=SUM({})", vec!["A1:A1048576"; 50].join(","));
+    let many_ast = parse_formula(&many_ranges, 64).unwrap();
+    assert_eq!(eval_expr(&many_ast, &wb, 0), CellValue::Int(2_000));
+
+    // Full recalc evaluates C1 and all 200 D-column range formulas accurately.
+    recalculate_workbook(&mut wb, None, &SheetLimits::default()).unwrap();
+    assert_eq!(wb.sheets[0].value_at(0, 2), &CellValue::Int(40));
+    assert_eq!(wb.sheets[0].value_at(200, 3), &CellValue::Int(35));
+
+    // Dirty recalc when A5 changes from 25 -> 125 must find C1 and all D2:D201 via interval DAG!
+    wb.sheets[0].set(4, 0, CellData::value(CellValue::Int(125)));
+    let rep = recalculate_workbook(
+        &mut wb,
+        Some(&[(0, CellCoord::new(4, 0))]),
+        &SheetLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(wb.sheets[0].value_at(0, 2), &CellValue::Int(140));
+    assert_eq!(wb.sheets[0].value_at(1, 3), &CellValue::Int(135));
+    assert_eq!(rep.updated.len(), 201);
+
+    // Range depending on another formula cell inside the range respects topological ordering.
+    let mut wb2 = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh2 = SheetData::new("Order");
+    sh2.set(0, 0, CellData::value(CellValue::Int(3))); // A1 = 3
+    sh2.set(1, 0, CellData::formula("A1 * 10", CellValue::Int(0))); // A2 = 30
+    sh2.set(0, 1, CellData::formula("SUM(A1:A50000)", CellValue::Int(0))); // B1 = 33
+    wb2.sheets.push(sh2);
+    recalculate_workbook(&mut wb2, None, &SheetLimits::default()).unwrap();
+    assert_eq!(wb2.sheets[0].value_at(0, 1), &CellValue::Int(33));
+}
+
+#[test]
+fn xlsx_patch_materializes_shared_formula_followers_when_master_touched() {
+    let mut zw = ZipWriter::new();
+    zw.add_deflated(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/worksheets/sheet1.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1"><v>10</v></c><c r="B1"><v>2</v></c><c r="C1"><f t="shared" si="0" ref="C1:C3">A1*B1</f><v>20</v></c></row>
+<row r="2"><c r="A2"><v>5</v></c><c r="B2"><v>3</v></c><c r="C2"><f t="shared" si="0"/><v>15</v></c></row>
+<row r="3"><c r="A3"><v>7</v></c><c r="B3"><v>4</v></c><c r="C3"><f t="shared" si="0"/><v>28</v></c></row>
+</sheetData></worksheet>"#,
+    )
+    .unwrap();
+    let base = zw.finish().unwrap();
+
+    // Case 1: Touching A1 causes master C1 to be rewritten -> followers C2 and C3 must stay valid!
+    let p1 = patch_xlsx(
+        &base,
+        &[CellEdit::SetValue {
+            sheet: SheetTarget::Index(0),
+            coord: parse_a1("A1").unwrap(),
+            value: CellValue::Int(100),
+        }],
+        &PatchOptions::default(),
+    )
+    .unwrap();
+    let wb1 = SheetReader::open(&p1)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            evaluate_formulas: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(wb1.sheets[0].value_at(0, 2), &CellValue::Int(200));
+    assert_eq!(
+        wb1.sheets[0].get(1, 2).unwrap().formula.as_deref(),
+        Some("A2*B2")
+    );
+    assert_eq!(wb1.sheets[0].value_at(1, 2), &CellValue::Int(15));
+    assert_eq!(
+        wb1.sheets[0].get(2, 2).unwrap().formula.as_deref(),
+        Some("A3*B3")
+    );
+    assert_eq!(wb1.sheets[0].value_at(2, 2), &CellValue::Int(28));
+
+    // Case 2: Clearing master C1 directly -> followers C2 and C3 still preserve their shifted formulas!
+    let p2 = patch_xlsx(
+        &base,
+        &[CellEdit::ClearCell {
+            sheet: SheetTarget::Index(0),
+            coord: parse_a1("C1").unwrap(),
+        }],
+        &PatchOptions::default(),
+    )
+    .unwrap();
+    let wb2 = SheetReader::open(&p2)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            evaluate_formulas: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(wb2.sheets[0].value_at(0, 2), &CellValue::Empty);
+    assert_eq!(
+        wb2.sheets[0].get(1, 2).unwrap().formula.as_deref(),
+        Some("A2*B2")
+    );
+    assert_eq!(wb2.sheets[0].value_at(1, 2), &CellValue::Int(15));
+    assert_eq!(
+        wb2.sheets[0].get(2, 2).unwrap().formula.as_deref(),
+        Some("A3*B3")
+    );
+    assert_eq!(wb2.sheets[0].value_at(2, 2), &CellValue::Int(28));
+}
+
+#[test]
+fn xlsx_patch_preserves_coordinates_of_unaddressed_cells_and_rows() {
+    let mut zw = ZipWriter::new();
+    zw.add_deflated(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="NoR" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    // Row 1 and Row 2 omit `r` on both <row> and <c>; Row 3 has explicit r="3", Row 4 omits `r`.
+    zw.add_deflated(
+        "xl/worksheets/sheet1.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row><c><v>10</v></c><c><v>20</v></c><c><v>30</v></c></row>
+<row r="4"><c><v>40</v></c></row>
+<row><c><v>50</v></c></row>
+</sheetData></worksheet>"#,
+    )
+    .unwrap();
+    let base = zw.finish().unwrap();
+
+    // Clear A1 (shifts following unaddressed B1/C1 if `r` is not injected) AND insert new row 2
+    // before unaddressed row 5!
+    let patched = patch_xlsx(
+        &base,
+        &[
+            CellEdit::ClearCell {
+                sheet: SheetTarget::Index(0),
+                coord: CellCoord::new(0, 0),
+            },
+            CellEdit::SetValue {
+                sheet: SheetTarget::Index(0),
+                coord: CellCoord::new(1, 0),
+                value: CellValue::Int(99),
+            },
+        ],
+        &PatchOptions::default(),
+    )
+    .unwrap();
+
+    let wb = SheetReader::open(&patched)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap();
+    let sh = &wb.sheets[0];
+    assert_eq!(sh.value_at(0, 0), &CellValue::Empty);
+    assert_eq!(sh.value_at(0, 1), &CellValue::Int(20)); // still B1, not shifted to A1!
+    assert_eq!(sh.value_at(0, 2), &CellValue::Int(30)); // still C1!
+    assert_eq!(sh.value_at(1, 0), &CellValue::Int(99)); // new A2!
+    assert_eq!(sh.value_at(3, 0), &CellValue::Int(40)); // still A4!
+    assert_eq!(sh.value_at(4, 0), &CellValue::Int(50)); // still A5!
+}
+
+#[test]
+fn xlsx_patch_preserves_namespace_prefixes_across_worksheet_sst_and_workbook() {
+    let mut zw = ZipWriter::new();
+    zw.add_deflated(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<x:sheets><x:sheet name="Prefixed" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/sharedStrings.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<x:sst xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0" uniqueCount="0"/>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/worksheets/sheet1.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#,
+    )
+    .unwrap();
+    let base = zw.finish().unwrap();
+
+    let patched = patch_xlsx(
+        &base,
+        &[
+            CellEdit::SetValue {
+                sheet: SheetTarget::Index(0),
+                coord: CellCoord::new(0, 0),
+                value: CellValue::Str("Hello".into()),
+            },
+            CellEdit::SetFormula {
+                sheet: SheetTarget::Index(0),
+                coord: CellCoord::new(0, 1),
+                formula: "LEN(A1)".into(),
+            },
+        ],
+        &PatchOptions::default(),
+    )
+    .unwrap();
+
+    let arc = ZipArchive::open(&patched, &SheetLimits::default()).unwrap();
+    let ws_xml = String::from_utf8(
+        arc.read_entry_by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(ws_xml.contains("<x:row"));
+    assert!(ws_xml.contains("</x:sheetData>"));
+    let sst_xml = String::from_utf8(
+        arc.read_entry_by_name("xl/sharedStrings.xml")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(sst_xml.contains("<x:si><x:t>Hello</x:t></x:si></x:sst>"));
+    let wb_xml =
+        String::from_utf8(arc.read_entry_by_name("xl/workbook.xml").unwrap().unwrap()).unwrap();
+    assert!(wb_xml.contains("<x:calcPr fullCalcOnLoad=\"1\"/>"));
+
+    let wb = SheetReader::open(&patched)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(wb.sheets[0].value_at(0, 0), &CellValue::Str("Hello".into()));
+    assert_eq!(wb.sheets[0].value_at(0, 1), &CellValue::Int(5));
+}
+
+#[test]
+fn ods_formula_serialization_emits_valid_openformula_syntax() {
+    let mut wb = WorkbookData::new(SheetFormat::Ods);
+    let mut s1 = SheetData::new("Sales");
+    s1.set(0, 0, CellData::value(CellValue::Int(10)));
+    s1.set(1, 0, CellData::value(CellValue::Int(20)));
+    s1.set(2, 0, CellData::formula("SUM(A1:A2, 5)", CellValue::Int(35)));
+    let mut s2 = SheetData::new("Summary");
+    s2.set(
+        0,
+        0,
+        CellData::formula("SUM(Sales!A1:A2)", CellValue::Int(30)),
+    );
+    wb.sheets.push(s1);
+    wb.sheets.push(s2);
+
+    let ods = write_ods_workbook(&wb).unwrap();
+    let arc = ZipArchive::open(&ods, &SheetLimits::default()).unwrap();
+    let xml = String::from_utf8(arc.read_entry_by_name("content.xml").unwrap().unwrap()).unwrap();
+    assert!(xml.contains("of:=SUM([.A1:.A2]; 5)"), "got {xml}");
+    assert!(xml.contains("of:=SUM([Sales.A1:.A2])"), "got {xml}");
+
+    // Round-trip evaluation confirms full OpenFormula compatibility.
+    let re_wb = SheetReader::open(&ods)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            evaluate_formulas: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(re_wb.sheets[0].value_at(2, 0), &CellValue::Int(35));
+    assert_eq!(re_wb.sheets[1].value_at(0, 0), &CellValue::Int(30));
+}
+
+#[test]
+fn formula_utf8_literals_and_quoted_sheet_names_survive_normalization_and_shifting() {
+    let mut zw = ZipWriter::new();
+    zw.add_deflated(
+        "xl/workbook.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Données" sheetId="1" r:id="rId1"/><sheet name="Calc" sheetId="2" r:id="rId2"/></sheets></workbook>"#.as_bytes(),
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/worksheets/sheet1.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1"><v>10</v></c></row>
+<row r="2"><c r="A2"><v>20</v></c></row>
+</sheetData></worksheet>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/worksheets/sheet2.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1"><f t="shared" si="0" ref="A1:A2">"café:"&amp;'Données'!A1</f><v/></c></row>
+<row r="2"><c r="A2"><f t="shared" si="0"/><v/></c></row>
+</sheetData></worksheet>"#
+            .as_bytes(),
+    )
+    .unwrap();
+    let bytes = zw.finish().unwrap();
+
+    let wb = SheetReader::open(&bytes)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            evaluate_formulas: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        wb.sheets[1].value_at(0, 0),
+        &CellValue::Str("café:10".into())
+    );
+    assert_eq!(
+        wb.sheets[1].value_at(1, 0),
+        &CellValue::Str("café:20".into())
+    );
+
+    // ODS normalize_formula with non-ASCII literal + bracket ref preserves UTF-8 cleanly.
+    let ast = parse_formula(r#"of:=CONCAT("café"; "-"; ['Données'.A1])"#, 64).unwrap();
+    assert_eq!(eval_expr(&ast, &wb, 1), CellValue::Str("café-10".into()));
+}
+
+#[test]
+fn ods_semicolon_formulas_without_brackets_parse_and_evaluate() {
+    let wb = WorkbookData::new(SheetFormat::Ods);
+    let sum_ast = parse_formula("of:=SUM(1;2;3)", 64).unwrap();
+    assert_eq!(eval_expr(&sum_ast, &wb, 0), CellValue::Int(6));
+    let if_ast = parse_formula("of:=IF(1=1;10;20)", 64).unwrap();
+    assert_eq!(eval_expr(&if_ast, &wb, 0), CellValue::Int(10));
+}
+
+#[test]
+fn countif_and_sumif_strict_criteria_typing_wildcards_and_range_resizing() {
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("Criteria");
+    // A1:A5 has mixed types: Int(20), Str("hello"), Bool(true), Empty(row 3), Int(5)
+    sh.set(0, 0, CellData::value(CellValue::Int(20)));
+    sh.set(1, 0, CellData::value(CellValue::Str("apple".into())));
+    sh.set(2, 0, CellData::value(CellValue::Bool(true)));
+    // (3, 0) intentionally Empty
+    sh.set(4, 0, CellData::value(CellValue::Int(5)));
+    sh.set(5, 0, CellData::value(CellValue::Str("a*b?".into())));
+
+    // B1:B6 weights for SUMIF auto-resizing test
+    for (r, v) in [(0, 100), (1, 200), (2, 300), (3, 400), (4, 500), (5, 600)] {
+        sh.set(r, 1, CellData::value(CellValue::Int(v)));
+    }
+    wb.sheets.push(sh);
+
+    let eval = |f: &str| eval_expr(&parse_formula(f, 64).unwrap(), &wb, 0);
+
+    // Relational numeric criteria must NOT match Empty, Str, or Bool!
+    assert_eq!(eval(r#"=COUNTIF(A1:A6, ">10")"#), CellValue::Int(1));
+    assert_eq!(eval(r#"=COUNTIF(A1:A6, "<10")"#), CellValue::Int(1));
+    assert_eq!(eval(r#"=SUMIF(A1:A6, "<10", B1:B6)"#), CellValue::Int(500));
+
+    // Wildcards: *, ?, ~*, ~?
+    assert_eq!(eval(r#"=COUNTIF(A1:A6, "app*")"#), CellValue::Int(1));
+    assert_eq!(eval(r#"=COUNTIF(A1:A6, "a?ple")"#), CellValue::Int(1));
+    assert_eq!(eval(r#"=COUNTIF(A1:A6, "a~*b~?")"#), CellValue::Int(1));
+    assert_eq!(eval(r#"=COUNTIF(A1:A6, "a~*b?")"#), CellValue::Int(1));
+    assert_eq!(eval(r#"=COUNTIF(A1:A6, "a~*c")"#), CellValue::Int(0));
+
+    // SUMIF auto-resizes single-cell sum_range B1 to match A1:A6!
+    assert_eq!(eval(r#"=SUMIF(A1:A6, ">0", B1)"#), CellValue::Int(600));
+    // Empty-matching criteria ("") sums B4 (400) where A4 is Empty!
+    assert_eq!(eval(r#"=SUMIF(A1:A6, "", B1:B6)"#), CellValue::Int(400));
+}
+
+#[test]
+fn formula_power_exp_ln_handle_subnormal_and_extreme_exponents() {
+    let wb = WorkbookData::new(SheetFormat::Xlsx);
+    let eval = |f: &str| eval_expr(&parse_formula(f, 64).unwrap(), &wb, 0);
+
+    // Subnormal powers must return positive finite floats (never negative / NaN / inf / 0).
+    for f in ["=2^-1050.5", "=2^-1050", "=(2^-1050)^0.5"] {
+        match eval(f) {
+            CellValue::Float(v) => assert!(v.is_finite() && v > 0.0, "{f} gave {v}"),
+            other => panic!("{f} expected positive subnormal Float, got {other:?}"),
+        }
+    }
+    // Extreme ROUND digits never panic or return #NUM!
+    assert_eq!(
+        eval("=ROUND(1.5, -100000000000000000000)"),
+        CellValue::Int(0)
+    );
+    assert_eq!(eval("=ROUND(1.5, 400)"), CellValue::Float(1.5));
+    assert_eq!(eval("=ROUND(1e300, 100)"), CellValue::Float(1e300));
+}
+
+#[test]
+fn ods_patch_handles_case_insensitive_entries_and_preserves_columns_and_rows() {
+    let content = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+<office:body><office:spreadsheet>
+<table:table table:name="Styled" table:style-name="ta1">
+  <table:table-column table:style-name="co1" table:number-columns-repeated="3"/>
+  <table:table-row table:style-name="ro_keep">
+    <table:table-cell office:value-type="float" office:value="10"><text:p>10</text:p></table:table-cell>
+    <table:covered-table-cell><text:p>hidden covered text</text:p></table:covered-table-cell>
+  </table:table-row>
+  <table:table-row table:style-name="ro_rep" table:number-rows-repeated="3">
+    <table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell>
+  </table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#;
+
+    // Uppercase MIMETYPE and CONTENT.XML!
+    let mut zw = ZipWriter::new();
+    zw.add_stored(
+        "MIMETYPE",
+        b"application/vnd.oasis.opendocument.spreadsheet",
+    )
+    .unwrap();
+    zw.add_deflated("CONTENT.XML", content).unwrap();
+    let orig = zw.finish().unwrap();
+
+    // Verify covered-table-cell hides its child <text:p> on read.
+    let wb0 = SheetReader::open(&orig)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(wb0.sheets[0].value_at(0, 1), &CellValue::Empty);
+
+    // Patch middle row (row index 2) of the 3-row repeated block -> splits cleanly and preserves
+    // `<table:table-column>`, untouched row 0 (`ro_keep`), and untouched `ro_rep` rows!
+    let patched = patch_ods(
+        &orig,
+        &[CellEdit::SetValue {
+            sheet: SheetTarget::Index(0),
+            coord: CellCoord::new(2, 0),
+            value: CellValue::Int(99),
+        }],
+        &PatchOptions::default(),
+    )
+    .unwrap();
+
+    let arc = ZipArchive::open(&patched, &SheetLimits::default()).unwrap();
+    assert_eq!(arc.entries().len(), 2); // no duplicate mimetype!
+    let xml = String::from_utf8(arc.read_entry_by_name("content.xml").unwrap().unwrap()).unwrap();
+    assert!(xml.contains(r#"table:style-name="ta1""#));
+    assert!(xml.contains(r#"<table:table-column table:style-name="co1""#));
+    assert!(xml.contains(r#"table:style-name="ro_keep""#));
+    assert!(xml.contains(r#"table:style-name="ro_rep""#));
+
+    let wb1 = SheetReader::open(&patched)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(wb1.sheets[0].value_at(0, 0), &CellValue::Int(10));
+    assert_eq!(wb1.sheets[0].value_at(1, 0), &CellValue::Int(1));
+    assert_eq!(wb1.sheets[0].value_at(2, 0), &CellValue::Int(99));
+    assert_eq!(wb1.sheets[0].value_at(3, 0), &CellValue::Int(1));
+}
+
+#[test]
+fn zip_rejects_duplicate_case_colliding_overlapping_and_backslash_entries() {
+    // 1. Backslash rejected on writer and reader.
+    let mut bw = ZipWriter::new();
+    assert!(matches!(
+        bw.add_stored(r"xl\workbook.xml", b"x"),
+        Err(SheetError::InvalidZip(_))
+    ));
+
+    // 2. Duplicate / case-colliding entries rejected.
+    let mut dw = ZipWriter::new();
+    dw.add_stored("xl/a.xml", b"1").unwrap();
+    dw.add_stored("XL/A.XML", b"2").unwrap();
+    let dup_zip = dw.finish().unwrap();
+    assert!(matches!(
+        ZipArchive::open(&dup_zip, &SheetLimits::default()),
+        Err(SheetError::InvalidZip(_))
+    ));
+
+    // 3. Overlapping entry spans rejected (both CD entries point to local_offset 0).
+    let mut ow = ZipWriter::new();
+    ow.add_stored("a.txt", b"hello").unwrap();
+    ow.add_stored("b.txt", b"world").unwrap();
+    let mut ov_zip = ow.finish().unwrap();
+    let cd_positions: Vec<usize> = ov_zip
+        .windows(4)
+        .enumerate()
+        .filter(|&(_, w)| w == 0x0201_4B50u32.to_le_bytes())
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(cd_positions.len(), 2);
+    // Point second CD entry's local_offset (offset + 42) to 0 (overlapping first entry).
+    ov_zip[cd_positions[1] + 42..cd_positions[1] + 46].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        ZipArchive::open(&ov_zip, &SheetLimits::default()),
+        Err(SheetError::InvalidZip(_))
+    ));
+}
+
+#[test]
+fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
+    // 1. SheetReader::read_workbook honors opts.limits.max_uncompressed_bytes AND patch_xlsx
+    //    decompresses each entry once (fits tight budget that 2x decompression would exceed).
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("Tight");
+    for r in 0..80u32 {
+        sh.set(
+            r,
+            0,
+            CellData::value(CellValue::Str(format!("row_{r:04}_payload"))),
+        );
+    }
+    wb.sheets.push(sh);
+    let xlsx = write_xlsx_workbook(&wb).unwrap();
+
+    let arc = ZipArchive::open(&xlsx, &SheetLimits::default()).unwrap();
+    let total_uncomp: usize = arc.entries().iter().map(|e| e.uncomp_size as usize).sum();
+    // Budget smaller than uncompressed size fails read_workbook.
+    let r = SheetReader::open(&xlsx).unwrap();
+    assert!(matches!(
+        r.read_workbook(&SheetReadOptions {
+            limits: SheetLimits {
+                max_uncompressed_bytes: total_uncomp / 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        Err(SheetError::LimitExceeded(_))
+    ));
+    // Budget equal to 1x total_uncomp + 128 succeeds for single-pass patch_xlsx!
+    let patched = patch_xlsx(
+        &xlsx,
+        &[CellEdit::SetValue {
+            sheet: SheetTarget::Index(0),
+            coord: CellCoord::new(0, 1),
+            value: CellValue::Int(42),
+        }],
+        &PatchOptions {
+            limits: SheetLimits {
+                max_uncompressed_bytes: total_uncomp + 128,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("single-pass patch_xlsx must fit 1x uncompressed budget");
+    assert_eq!(
+        SheetReader::open(&patched)
+            .unwrap()
+            .read_workbook(&SheetReadOptions::default())
+            .unwrap()
+            .sheets[0]
+            .value_at(0, 1),
+        &CellValue::Int(42)
+    );
+
+    // 2. XML well-formedness: unterminated DOCTYPE, mismatched tags, and `&#+65;` rejected.
+    for bad_xml in [
+        b"<?xml version=\"1.0\"?><!DOCTYPE foo".as_slice(),
+        b"<?xml version=\"1.0\"?><a></b>".as_slice(),
+        b"<?xml version=\"1.0\"?><table:table table:name=\"&#+65;\"/>".as_slice(),
+    ] {
+        let mut zw = ZipWriter::new();
+        zw.add_deflated("content.xml", bad_xml).unwrap();
+        let z = zw.finish().unwrap();
+        assert!(
+            matches!(SheetReader::open(&z), Err(SheetError::InvalidXml(_))),
+            "bad XML should be rejected"
+        );
+    }
+    let bad_ent_ods = {
+        let mut zw = ZipWriter::new();
+        zw.add_deflated(
+            "content.xml",
+            br#"<?xml version="1.0"?><table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>&#+65;</text:p></table:table-cell></table:table-row></table:table>"#,
+        )
+        .unwrap();
+        zw.finish().unwrap()
+    };
+    assert!(matches!(
+        SheetReader::open(&bad_ent_ods)
+            .unwrap()
+            .read_workbook(&SheetReadOptions::default()),
+        Err(SheetError::InvalidXml(_))
+    ));
+
+    // 3. OOXML surrogate pairs, control byte escaping, rejected `_x+041_`, follower-before-master,
+    //    and shared formula upper-bound overflow -> `#REF!`.
+    let mut zw = ZipWriter::new();
+    zw.add_deflated(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Edge" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/worksheets/sheet1.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1">
+  <c r="A1" t="inlineStr"><is><t>_xD83D__xDE00_ _x+041_</t></is></c>
+  <c r="B1"><v>10</v></c>
+  <c r="C1"><f t="shared" si="0"/><v>0</v></c>
+</row>
+<row r="2">
+  <c r="B2"><v>20</v></c>
+  <c r="C2"><f t="shared" si="0" ref="C1:C2">B2*2</f><v>0</v></c>
+</row>
+<row r="3">
+  <c r="D3"><f t="shared" si="1" ref="D3:D4">XFD1</f><v>0</v></c>
+  <c r="E3"><f t="shared" si="1"/><v>0</v></c>
+</row>
+</sheetData></worksheet>"#,
+    )
+    .unwrap();
+    let edge_xlsx = zw.finish().unwrap();
+    let edge_wb = SheetReader::open(&edge_xlsx)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            evaluate_formulas: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        edge_wb.sheets[0].value_at(0, 0),
+        &CellValue::Str("\u{1F600} _x+041_".into())
+    );
+    // Follower C1 appeared before master C2 -> resolved & shifted to B1*2 = 20!
+    assert_eq!(edge_wb.sheets[0].value_at(0, 2), &CellValue::Int(20));
+    // Shifted col past XFD (16384) -> #REF!
+    assert_eq!(
+        edge_wb.sheets[0].get(2, 4).unwrap().formula.as_deref(),
+        Some("#REF!")
+    );
+
+    // Control byte round-trip through write_xlsx_workbook -> SheetReader.
+    let mut ctrl_wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut csh = SheetData::new("Ctrl");
+    csh.set(0, 0, CellData::value(CellValue::Str("a\x00\x07b".into())));
+    csh.set(0, 1, CellData::value(CellValue::Float(f64::NAN)));
+    ctrl_wb.sheets.push(csh);
+    let ctrl_bytes = write_xlsx_workbook(&ctrl_wb).unwrap();
+    let ctrl_re = SheetReader::open(&ctrl_bytes)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(
+        ctrl_re.sheets[0].value_at(0, 0),
+        &CellValue::Str("a\x00\x07b".into())
+    );
+    assert_eq!(
+        ctrl_re.sheets[0].value_at(0, 1),
+        &CellValue::Error("#NUM!".into())
+    );
+    assert_eq!(format_a1(CellCoord::new(u32::MAX, 0)), "A4294967296");
+
+    // 4. Formula semantics: left-associative `^`, approx MATCH/VLOOKUP skipping headers/blanks,
+    //    COUNT with errors/scalars, MID with >u32::MAX start.
+    let mut fwb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut fsh = SheetData::new("Sem");
+    fsh.set(0, 0, CellData::value(CellValue::Str("Header".into())));
+    fsh.set(0, 1, CellData::value(CellValue::Str("Label".into())));
+    fsh.set(1, 0, CellData::value(CellValue::Int(10)));
+    fsh.set(1, 1, CellData::value(CellValue::Str("ten".into())));
+    // row 2 intentionally empty
+    fsh.set(3, 0, CellData::value(CellValue::Int(30)));
+    fsh.set(3, 1, CellData::value(CellValue::Str("thirty".into())));
+    fwb.sheets.push(fsh);
+
+    let ev = |f: &str| eval_expr(&parse_formula(f, 64).unwrap(), &fwb, 0);
+    assert_eq!(ev("=2^3^2"), CellValue::Int(64));
+    assert_eq!(
+        ev("=VLOOKUP(25, A1:B4, 2, TRUE)"),
+        CellValue::Str("ten".into())
+    );
+    assert_eq!(ev("=MATCH(25, A1:A4, 1)"), CellValue::Int(2));
+    assert_eq!(ev(r#"=COUNT(1, #DIV/0!, "5", TRUE)"#), CellValue::Int(3));
+    assert_eq!(
+        ev(r#"=MID("abc", 4294967297, 2)"#),
+        CellValue::Str(String::new())
+    );
+}
+
+fn minimal_xlsx_with_parts(sheet_xml: &[u8], sst_xml: Option<&[u8]>) -> Vec<u8> {
+    let mut zw = ZipWriter::new();
+    zw.add_deflated(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    if let Some(sst) = sst_xml {
+        zw.add_deflated("xl/sharedStrings.xml", sst).unwrap();
+    }
+    zw.add_deflated("xl/worksheets/sheet1.xml", sheet_xml)
+        .unwrap();
+    zw.finish().unwrap()
+}
+
+#[test]
+fn non_finite_numeric_cells_and_nan_lookup_indices_return_errors_without_panicking() {
+    // 1. XLSX XML with NaN / inf cells referenced by INDEX and VLOOKUP.
+    let xlsx = minimal_xlsx_with_parts(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1">
+  <c r="A1"><v>1</v></c>
+  <c r="B1"><v>NaN</v></c>
+  <c r="C1"><f>INDEX(A1:A2,B1)</f><v>0</v></c>
+  <c r="D1"><f>VLOOKUP(1,A1:B2,B1)</f><v>0</v></c>
+</row>
+<row r="2">
+  <c r="A2"><v>2</v></c>
+  <c r="B2"><v>inf</v></c>
+</row>
+</sheetData></worksheet>"#,
+        None,
+    );
+    let wb = SheetReader::open(&xlsx)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            evaluate_formulas: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        wb.sheets[0].value_at(0, 1),
+        &CellValue::Error("#NUM!".into())
+    );
+    assert_eq!(
+        wb.sheets[0].value_at(1, 1),
+        &CellValue::Error("#NUM!".into())
+    );
+    assert_eq!(
+        wb.sheets[0].value_at(0, 2),
+        &CellValue::Error("#NUM!".into())
+    );
+    assert_eq!(
+        wb.sheets[0].value_at(0, 3),
+        &CellValue::Error("#NUM!".into())
+    );
+
+    // 2. ODS XML with NaN / -inf floats decodes to #NUM!.
+    let ods = {
+        let mut zw = ZipWriter::new();
+        zw.add_stored(
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        )
+        .unwrap();
+        zw.add_deflated(
+            "content.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+<office:body><office:spreadsheet>
+<table:table table:name="S">
+  <table:table-row>
+    <table:table-cell office:value-type="float" office:value="NaN"><text:p>NaN</text:p></table:table-cell>
+    <table:table-cell office:value-type="float" office:value="-inf"><text:p>-inf</text:p></table:table-cell>
+  </table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#,
+        )
+        .unwrap();
+        zw.finish().unwrap()
+    };
+    let ods_wb = SheetReader::open(&ods)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(
+        ods_wb.sheets[0].value_at(0, 0),
+        &CellValue::Error("#NUM!".into())
+    );
+    assert_eq!(
+        ods_wb.sheets[0].value_at(0, 1),
+        &CellValue::Error("#NUM!".into())
+    );
+
+    // 3. Direct in-memory WorkbookData with non-finite floats must never panic in formulas.
+    let mut mem_wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("Mem");
+    sh.set(0, 0, CellData::value(CellValue::Int(1)));
+    sh.set(1, 0, CellData::value(CellValue::Int(2)));
+    sh.set(0, 1, CellData::value(CellValue::Float(f64::NAN)));
+    sh.set(1, 1, CellData::value(CellValue::Float(f64::INFINITY)));
+    mem_wb.sheets.push(sh);
+
+    let ev = |f: &str| eval_expr(&parse_formula(f, 64).unwrap(), &mem_wb, 0);
+    assert_eq!(ev("=INDEX(A1:A2, B1)"), CellValue::Error("#VALUE!".into()));
+    assert_eq!(ev("=INDEX(A1:A2, B2)"), CellValue::Error("#VALUE!".into()));
+    assert_eq!(
+        ev("=VLOOKUP(1, A1:B2, B1)"),
+        CellValue::Error("#VALUE!".into())
+    );
+    assert_eq!(
+        ev("=VLOOKUP(1, A1:B2, B2)"),
+        CellValue::Error("#VALUE!".into())
+    );
+    assert_eq!(ev("=B1 + 1"), CellValue::Error("#VALUE!".into()));
+    assert_eq!(ev("=AND(B1)"), CellValue::Error("#VALUE!".into()));
+}
+
+#[test]
+fn sumif_and_cell_ref_parsing_guard_against_row_col_overflow() {
+    // 1. parse_a1 enforces Excel grid bounds (1..=1_048_576 rows, A..=XFD cols).
+    assert_eq!(
+        parse_a1("XFD1048576"),
+        Some(CellCoord::new(1_048_575, 16_383))
+    );
+    assert_eq!(parse_a1("A4294967295"), None);
+    assert_eq!(parse_a1("A1048577"), None);
+    assert_eq!(parse_a1("XFE1"), None);
+    assert_eq!(parse_a1("A0"), None);
+
+    // 2. Formula text with out-of-range sum_range evaluates cleanly without panic.
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("S");
+    sh.set(0, 0, CellData::value(CellValue::Int(1)));
+    sh.set(1, 0, CellData::value(CellValue::Int(1)));
+    sh.set(2, 0, CellData::value(CellValue::Int(1)));
+    wb.sheets.push(sh);
+
+    let parsed = parse_formula(r#"=SUMIF(A1:A3, ">0", A4294967295)"#, 64).unwrap();
+    assert_eq!(
+        eval_expr(&parsed, &wb, 0),
+        CellValue::Error("#VALUE!".into())
+    );
+
+    // 3. Direct AST with u32::MAX - 1 sum_range origin must neither panic nor wrap to row 0!
+    let ast = Expr::Call {
+        name: "SUMIF".into(),
+        args: vec![
+            Expr::Range {
+                sheet: None,
+                start: CellRef {
+                    sheet: None,
+                    row: 0,
+                    col: 0,
+                    abs_col: false,
+                    abs_row: false,
+                },
+                end: CellRef {
+                    sheet: None,
+                    row: 2,
+                    col: 0,
+                    abs_col: false,
+                    abs_row: false,
+                },
+            },
+            Expr::Str(">0".into()),
+            Expr::Cell(CellRef {
+                sheet: None,
+                row: u32::MAX - 1,
+                col: 0,
+                abs_col: false,
+                abs_row: false,
+            }),
+        ],
+    };
+    assert_eq!(eval_expr(&ast, &wb, 0), CellValue::Int(0));
+}
+
+#[test]
+fn formula_string_concatenation_enforces_output_length_cap() {
+    // 1. Exponential `&` doubling chain across 31 cells must cap cleanly with #VALUE! (no OOM).
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("Bomb");
+    sh.set(0, 0, CellData::value(CellValue::Str("0123456789".into())));
+    for r in 1..31u32 {
+        let prev = format_a1(CellCoord::new(r - 1, 0));
+        sh.set(
+            r,
+            0,
+            CellData::formula(format!("{prev}&{prev}"), CellValue::Empty),
+        );
+    }
+    wb.sheets.push(sh);
+
+    recalculate_workbook(&mut wb, None, &SheetLimits::default()).unwrap();
+    // Row 12 = 10 * 2^12 = 40,960 bytes (under 65,536 cap).
+    match wb.sheets[0].value_at(12, 0) {
+        CellValue::Str(s) => assert_eq!(s.len(), 40_960),
+        other => panic!("expected 40,960-byte string at A13, got {other:?}"),
+    }
+    // Row 13 = 81,920 bytes > 65,536 cap -> #VALUE!, propagated through A31!
+    assert_eq!(
+        wb.sheets[0].value_at(13, 0),
+        &CellValue::Error("#VALUE!".into())
+    );
+    assert_eq!(
+        wb.sheets[0].value_at(30, 0),
+        &CellValue::Error("#VALUE!".into())
+    );
+
+    // 2. CONCAT and CONCATENATE enforce the same cap.
+    let ev = |f: &str| eval_expr(&parse_formula(f, 64).unwrap(), &wb, 0);
+    assert_eq!(ev("=CONCAT(A13, A13)"), CellValue::Error("#VALUE!".into()));
+    assert_eq!(
+        ev("=CONCATENATE(A13, A13)"),
+        CellValue::Error("#VALUE!".into())
+    );
+    match ev("=CONCAT(A12, A12)") {
+        CellValue::Str(s) => assert_eq!(s.len(), 40_960),
+        other => panic!("expected 40,960-byte CONCAT result, got {other:?}"),
+    }
+}
+
+#[test]
+fn xlsx_shared_strings_cloning_respects_uncompressed_memory_budget() {
+    // 1. One 16 KiB SST entry referenced by 64 cells => ~1 MiB materialized clones from ~20 KiB XML.
+    let big_str = "X".repeat(16 * 1024);
+    let sst_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>{big_str}</t></si></sst>"#
+    );
+    let mut sheet_xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    for r in 1..=64u32 {
+        sheet_xml.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+        ));
+    }
+    sheet_xml.push_str("</sheetData></worksheet>");
+
+    let xlsx = minimal_xlsx_with_parts(sheet_xml.as_bytes(), Some(sst_xml.as_bytes()));
+    let tight = SheetLimits {
+        max_uncompressed_bytes: 128 * 1024,
+        ..Default::default()
+    };
+
+    let err_read = SheetReader::open(&xlsx)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            limits: tight,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err_read, SheetError::LimitExceeded(_)),
+        "expected LimitExceeded on SST bomb read, got {err_read:?}"
+    );
+
+    let err_patch = patch_xlsx(
+        &xlsx,
+        &[CellEdit::SetValue {
+            sheet: SheetTarget::Index(0),
+            coord: CellCoord::new(0, 1),
+            value: CellValue::Int(1),
+        }],
+        &PatchOptions {
+            limits: tight,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_patch, SheetError::LimitExceeded(_)),
+        "expected LimitExceeded on SST bomb patch, got {err_patch:?}"
+    );
+
+    // 2. Shared formula amplification is also bounded by max_uncompressed_bytes.
+    let long_formula = format!("SUM(A1:A1)+{}", "1+".repeat(1024) + "0");
+    let mut sf_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1"><f t="shared" si="0" ref="B1:B80">{long_formula}</f><v>0</v></c></row>"#
+    );
+    for r in 2..=80u32 {
+        sf_xml.push_str(&format!(
+            r#"<row r="{r}"><c r="B{r}"><f t="shared" si="0"/><v>0</v></c></row>"#
+        ));
+    }
+    sf_xml.push_str("</sheetData></worksheet>");
+    let sf_xlsx = minimal_xlsx_with_parts(sf_xml.as_bytes(), None);
+    let err_sf = SheetReader::open(&sf_xlsx)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            limits: SheetLimits {
+                max_uncompressed_bytes: 64 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err_sf, SheetError::LimitExceeded(_)),
+        "expected LimitExceeded on shared-formula bomb, got {err_sf:?}"
+    );
+}
+
+#[test]
+fn ods_patch_preserves_header_rows_row_groups_and_trailing_elements() {
+    let content = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  office:version="1.2">
+<office:body><office:spreadsheet>
+<table:table table:name="Structured">
+  <table:table-header-rows>
+    <table:table-row>
+      <table:table-cell office:value-type="string"><text:p>Header</text:p></table:table-cell>
+    </table:table-row>
+  </table:table-header-rows>
+  <table:table-rows>
+    <table:table-row>
+      <table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell>
+    </table:table-row>
+  </table:table-rows>
+  <table:table-row-group>
+    <table:table-row>
+      <table:table-cell office:value-type="float" office:value="2"><text:p>2</text:p></table:table-cell>
+    </table:table-row>
+  </table:table-row-group>
+  <table:named-expressions>
+    <table:named-range table:name="Top" table:cell-range-address="Structured.A1"/>
+  </table:named-expressions>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#;
+
+    let mut zw = ZipWriter::new();
+    zw.add_stored(
+        "mimetype",
+        b"application/vnd.oasis.opendocument.spreadsheet",
+    )
+    .unwrap();
+    zw.add_deflated("content.xml", content).unwrap();
+    let orig = zw.finish().unwrap();
+
+    // Patch existing row inside <table:table-rows> AND append a new trailing row.
+    let patched = patch_ods(
+        &orig,
+        &[
+            CellEdit::SetValue {
+                sheet: SheetTarget::Index(0),
+                coord: CellCoord::new(1, 0),
+                value: CellValue::Int(42),
+            },
+            CellEdit::SetValue {
+                sheet: SheetTarget::Index(0),
+                coord: CellCoord::new(4, 0),
+                value: CellValue::Int(99),
+            },
+        ],
+        &PatchOptions::default(),
+    )
+    .unwrap();
+
+    let arc = ZipArchive::open(&patched, &SheetLimits::default()).unwrap();
+    let xml = String::from_utf8(arc.read_entry_by_name("content.xml").unwrap().unwrap()).unwrap();
+    assert!(xml.contains("</table:table-header-rows>"), "xml: {xml}");
+    assert!(xml.contains("</table:table-rows>"), "xml: {xml}");
+    assert!(xml.contains("</table:table-row-group>"), "xml: {xml}");
+    assert!(xml.contains("<table:named-expressions>"), "xml: {xml}");
+    assert!(xml.contains("</table:named-expressions>"), "xml: {xml}");
+
+    // Must parse cleanly with zero mismatched-tag errors and retain every value!
+    let wb = SheetReader::open(&patched)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap();
+    let sh = &wb.sheets[0];
+    assert_eq!(sh.value_at(0, 0), &CellValue::Str("Header".into()));
+    assert_eq!(sh.value_at(1, 0), &CellValue::Int(42));
+    assert_eq!(sh.value_at(2, 0), &CellValue::Int(2));
+    assert_eq!(sh.value_at(4, 0), &CellValue::Int(99));
+}
+
+#[test]
+fn scientific_notation_literals_preserved_in_ods_openformula_and_shared_formula_shifts() {
+    // 1. ODS write + read with scientific notation literals next to cell refs.
+    let mut wb = WorkbookData::new(SheetFormat::Ods);
+    let mut sh = SheetData::new("Sci");
+    sh.set(0, 0, CellData::value(CellValue::Int(3))); // A1 = 3
+    sh.set(1, 4, CellData::value(CellValue::Int(7))); // E2 = 7
+    sh.set(0, 1, CellData::formula("A1*1e5", CellValue::Empty));
+    sh.set(0, 2, CellData::formula("A1+2.5E-5", CellValue::Empty));
+    sh.set(0, 3, CellData::formula(".5e2+E2", CellValue::Empty));
+    wb.sheets.push(sh);
+
+    let ods_bytes = write_ods_workbook(&wb).unwrap();
+    let arc = ZipArchive::open(&ods_bytes, &SheetLimits::default()).unwrap();
+    let xml = String::from_utf8(arc.read_entry_by_name("content.xml").unwrap().unwrap()).unwrap();
+    assert!(xml.contains("of:=[.A1]*1e5"), "xml: {xml}");
+    assert!(xml.contains("of:=[.A1]+2.5E-5"), "xml: {xml}");
+    assert!(xml.contains("of:=.5e2+[.E2]"), "xml: {xml}");
+    assert!(!xml.contains("[.e5]") && !xml.contains("[.e2]"));
+
+    let re_ods = SheetReader::open(&ods_bytes)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            evaluate_formulas: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(re_ods.sheets[0].value_at(0, 1), &CellValue::Int(300_000));
+    assert_eq!(
+        re_ods.sheets[0].value_at(0, 2),
+        &CellValue::Float(3.000_025)
+    );
+    assert_eq!(re_ods.sheets[0].value_at(0, 3), &CellValue::Int(57));
+
+    // 2. XLSX shared formula shift must not corrupt `1e2` or `2.5E-5` as cell refs `E2`/`E5`.
+    let xlsx = minimal_xlsx_with_parts(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1">
+  <c r="A1"><v>4</v></c>
+  <c r="B1"><f t="shared" si="0" ref="B1:C2">A1*1e2+2.5E-5</f><v>0</v></c>
+  <c r="C1"><f t="shared" si="0"/><v>0</v></c>
+</row>
+<row r="2">
+  <c r="A2"><v>6</v></c>
+  <c r="B2"><f t="shared" si="0"/><v>0</v></c>
+</row>
+</sheetData></worksheet>"#,
+        None,
+    );
+    let re_xlsx = SheetReader::open(&xlsx)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            evaluate_formulas: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let s = &re_xlsx.sheets[0];
+    assert_eq!(
+        s.get(1, 1).unwrap().formula.as_deref(),
+        Some("A2*1e2+2.5E-5")
+    );
+    assert_eq!(
+        s.get(0, 2).unwrap().formula.as_deref(),
+        Some("B1*1e2+2.5E-5")
+    );
+    assert_eq!(s.value_at(0, 1), &CellValue::Float(400.000_025));
+    assert_eq!(s.value_at(1, 1), &CellValue::Float(600.000_025));
+    assert_eq!(s.value_at(0, 2), &CellValue::Float(40_000.002_525));
 }

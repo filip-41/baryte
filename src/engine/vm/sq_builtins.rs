@@ -20,10 +20,10 @@ use crate::engine::sketches::{DdSketch, KllSketch, UltraLogLog};
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::stdlib::{
     base32_decode_str, base32_encode_bytes, base58_decode_str, base58_encode_bytes, bytes_to_hex,
-    crc32_ieee, extract_date_part, fnv1a64_bytes, hex_decode_bytes, hmac_sha256_bytes,
-    hmac_sha512_bytes, html_escape_str, md5_bytes, net, parse_iso_date32, parse_iso_timestamp_us,
-    sha1_bytes, sha256_bytes, sha512_bytes, stats, url_decode_bytes, url_encode_bytes,
-    uuid_v7_string,
+    crc32_ieee, extract_date_part, extract_date_part_from_parts, fnv1a64_bytes, hex_decode_bytes,
+    hmac_sha256_bytes, hmac_sha512_bytes, html_escape_str, md5_bytes, net, parse_iso_date32,
+    parse_iso_timestamp_us, sha1_bytes, sha256_bytes, sha512_bytes, stats, url_decode_bytes,
+    url_encode_bytes, uuid_v7_string,
 };
 use crate::host::CancelToken;
 #[cfg(feature = "ops-query")]
@@ -2109,23 +2109,26 @@ fn eval_cast_time(name: &str, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, S
             "datetime",
         ),
         _ => {
-            let us = match u.tag() {
+            let unit =
+                vh_str(args[1], st).ok_or_else(|| String::from("date_part unit must be string"))?;
+            let part = match u.tag() {
                 VT::Timestamp64 => {
-                    let (t, _, unit) = u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-                    match unit {
+                    let (t, _, unit_t) =
+                        u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
+                    let us = match unit_t {
                         TimeUnit::Second => t.saturating_mul(1_000_000),
                         TimeUnit::Millisecond => t.saturating_mul(1_000),
                         TimeUnit::Microsecond => t,
                         TimeUnit::Nanosecond => t.div_euclid(1_000),
-                    }
+                    };
+                    extract_date_part(us, &unit)
                 }
-                VT::Date32 => i64::from(u.as_date32().unwrap_or(0)) * 86_400 * 1_000_000,
+                VT::Date32 => {
+                    extract_date_part_from_parts(u.as_date32().unwrap_or(0), 0, 0, 0, 0, &unit)
+                }
                 _ => return Err(String::from("date_part expects date or datetime")),
             };
-            let unit =
-                vh_str(args[1], st).ok_or_else(|| String::from("date_part unit must be string"))?;
-            extract_date_part(us, &unit)
-                .map(VH::from_i64)
+            part.map(VH::from_i64)
                 .ok_or_else(|| alloc::format!("unknown date_part unit '{unit}'"))
         }
     }
@@ -3430,7 +3433,7 @@ fn eval_fast_check_tree_for(
         }
 
         for &(is_warn, cond_field, op, ref rhs_val, on_field, ref msg_parts) in spec_rules {
-            let vi = found[cond_field as usize];
+            let vi = found.get(cond_field as usize).copied().unwrap_or(0);
             if vi == 0 {
                 return false;
             }
@@ -3468,7 +3471,9 @@ fn eval_fast_check_tree_for(
             if !pass {
                 let loc_nidx = match on_field {
                     None => cur as u32,
-                    Some(fi) if found[fi as usize] != 0 => found[fi as usize],
+                    Some(fi) if found.get(fi as usize).copied().unwrap_or(0) != 0 => {
+                        found[fi as usize]
+                    }
                     _ => return false,
                 };
                 let mut msg = String::with_capacity(32);
@@ -3476,7 +3481,7 @@ fn eval_fast_check_tree_for(
                     match part {
                         SqFastMsgPart::Lit(s) => msg.push_str(s),
                         SqFastMsgPart::Field(fi) => {
-                            let mvi = found[*fi as usize];
+                            let mvi = found.get(*fi as usize).copied().unwrap_or(0);
                             if mvi == 0 {
                                 return false;
                             }

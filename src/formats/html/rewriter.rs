@@ -9,9 +9,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::atoms::TagAtom;
+use super::arena::NameIndex;
+use super::atoms::{
+    Namespace, TagAtom, is_mathml_text_integration_point, is_special_foreign, meta,
+};
 use super::entities::decode_entities_into;
-use super::tokenizer::is_html_ws;
+use super::tokenizer::{is_html_ws, is_script_delim_tag, is_tag_delimiter};
+use super::write::write_html_escaped;
 use crate::host::{ByteWrite, IoError};
 
 /// Default maximum open-element nesting depth tracked by [`HtmlRewriter`].
@@ -102,7 +106,7 @@ impl Default for RewriterConfig {
 }
 
 // ================================================================================================
-// Compact Streaming CSS Selector Compiler & Matcher (tag, #id, .class, [attr...], ` `, `>`, `,`)
+// Compact Streaming CSS Selector Compiler & O(P * D) Matcher
 // ================================================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +119,15 @@ enum AttrOp {
     Suffix,
     Substring,
 }
+
+const ATTR_OPS: &[(&str, AttrOp)] = &[
+    ("~=", AttrOp::Word),
+    ("|=", AttrOp::DashPrefix),
+    ("^=", AttrOp::Prefix),
+    ("$=", AttrOp::Suffix),
+    ("*=", AttrOp::Substring),
+    ("=", AttrOp::Exact),
+];
 
 #[derive(Debug, Clone)]
 struct AttrMatch {
@@ -139,12 +152,15 @@ enum Combinator {
 }
 
 #[derive(Debug, Clone)]
-struct ComplexSelector {
-    parts: Vec<(Option<Combinator>, CompoundSelector)>,
-}
+struct ComplexSelector(Vec<(Option<Combinator>, CompoundSelector)>);
 
 #[derive(Debug, Clone)]
 struct SelectorList(Vec<ComplexSelector>);
+
+#[inline]
+fn bad_sel(msg: impl Into<String>) -> RewriterError {
+    RewriterError::InvalidSelector(msg.into())
+}
 
 fn skip_css_ws(bytes: &[u8], pos: &mut usize) {
     while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
@@ -153,48 +169,39 @@ fn skip_css_ws(bytes: &[u8], pos: &mut usize) {
 }
 
 fn take_css_ident(s: &str, pos: &mut usize) -> String {
-    let bytes = s.as_bytes();
-    let start = *pos;
-    while *pos < bytes.len() {
-        let b = bytes[*pos];
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':') || b >= 0x80 {
-            *pos += 1;
-        } else {
-            break;
-        }
+    let (bytes, start) = (s.as_bytes(), *pos);
+    while *pos < bytes.len()
+        && (bytes[*pos].is_ascii_alphanumeric()
+            || matches!(bytes[*pos], b'-' | b'_' | b':')
+            || bytes[*pos] >= 0x80)
+    {
+        *pos += 1;
     }
     String::from(&s[start..*pos])
 }
 
 fn parse_selector_list(input: &str) -> Result<SelectorList, RewriterError> {
-    let bytes = input.as_bytes();
-    let (mut list, mut pos) = (Vec::new(), 0);
+    let (bytes, mut list, mut pos) = (input.as_bytes(), Vec::new(), 0);
     loop {
         skip_css_ws(bytes, &mut pos);
         if pos >= bytes.len() {
-            if list.is_empty() {
-                return Err(RewriterError::InvalidSelector(String::from(
-                    "empty selector",
-                )));
-            }
-            return Ok(SelectorList(list));
+            return (!list.is_empty())
+                .then_some(SelectorList(list))
+                .ok_or_else(|| bad_sel("empty selector"));
         }
         list.push(parse_complex_selector(input, &mut pos)?);
         skip_css_ws(bytes, &mut pos);
         if pos < bytes.len() {
-            if bytes[pos] == b',' {
-                pos += 1;
-                skip_css_ws(bytes, &mut pos);
-                if pos >= bytes.len() {
-                    return Err(RewriterError::InvalidSelector(String::from(
-                        "trailing comma",
-                    )));
-                }
-            } else {
-                return Err(RewriterError::InvalidSelector(alloc::format!(
+            if bytes[pos] != b',' {
+                return Err(bad_sel(alloc::format!(
                     "unexpected '{}' at byte {pos}",
                     bytes[pos] as char
                 )));
+            }
+            pos += 1;
+            skip_css_ws(bytes, &mut pos);
+            if pos >= bytes.len() {
+                return Err(bad_sel("trailing comma"));
             }
         }
     }
@@ -206,7 +213,6 @@ fn parse_complex_selector(s: &str, pos: &mut usize) -> Result<ComplexSelector, R
     loop {
         let before = *pos;
         skip_css_ws(bytes, pos);
-        let saw_ws = *pos > before;
         if *pos >= bytes.len() || bytes[*pos] == b',' {
             break;
         }
@@ -214,83 +220,65 @@ fn parse_complex_selector(s: &str, pos: &mut usize) -> Result<ComplexSelector, R
             *pos += 1;
             skip_css_ws(bytes, pos);
             Combinator::Child
-        } else if saw_ws {
+        } else if *pos > before {
             Combinator::Descendant
         } else {
-            return Err(RewriterError::InvalidSelector(alloc::format!(
-                "unexpected token at byte {}",
-                *pos
-            )));
+            return Err(bad_sel(alloc::format!("unexpected token at byte {}", *pos)));
         };
         if parts.len() >= MAX_SELECTOR_PARTS {
-            return Err(RewriterError::InvalidSelector(String::from(
-                "selector exceeds maximum depth",
-            )));
+            return Err(bad_sel("selector exceeds maximum depth"));
         }
         parts.push((Some(comb), parse_compound_selector(s, pos)?));
     }
-    Ok(ComplexSelector { parts })
+    Ok(ComplexSelector(parts))
 }
 
 fn parse_compound_selector(s: &str, pos: &mut usize) -> Result<CompoundSelector, RewriterError> {
-    let bytes = s.as_bytes();
-    let (mut c, mut any) = (CompoundSelector::default(), false);
-    if *pos < bytes.len() {
-        if bytes[*pos] == b'*' {
+    let (bytes, mut c, mut any) = (s.as_bytes(), CompoundSelector::default(), false);
+    if let Some(&b) = bytes.get(*pos)
+        && (b == b'*' || b.is_ascii_alphabetic() || b == b'_')
+    {
+        if b == b'*' {
             *pos += 1;
-            any = true;
-        } else if bytes[*pos].is_ascii_alphabetic() || bytes[*pos] == b'_' {
+        } else {
             c.tag_lower = Some(take_css_ident(s, pos).to_ascii_lowercase());
-            any = true;
         }
+        any = true;
     }
-    while *pos < bytes.len() {
-        match bytes[*pos] {
-            b'#' => {
+    while let Some(&b) = bytes.get(*pos) {
+        match b {
+            b'#' | b'.' => {
                 *pos += 1;
-                let id = take_css_ident(s, pos);
-                if id.is_empty() {
-                    return Err(RewriterError::InvalidSelector(String::from("expected id")));
+                let ident = take_css_ident(s, pos);
+                if ident.is_empty() {
+                    return Err(bad_sel(if b == b'#' {
+                        "expected id"
+                    } else {
+                        "expected class"
+                    }));
                 }
-                c.id = Some(id);
-                any = true;
-            }
-            b'.' => {
-                *pos += 1;
-                let cls = take_css_ident(s, pos);
-                if cls.is_empty() {
-                    return Err(RewriterError::InvalidSelector(String::from(
-                        "expected class",
-                    )));
+                if b == b'#' {
+                    c.id = Some(ident);
+                } else {
+                    c.classes.push(ident);
                 }
-                c.classes.push(cls);
-                any = true;
             }
-            b'[' => {
-                c.attrs.push(parse_attr_selector(s, pos)?);
-                any = true;
-            }
+            b'[' => c.attrs.push(parse_attr_selector(s, pos)?),
             _ => break,
         }
+        any = true;
     }
-    if !any {
-        return Err(RewriterError::InvalidSelector(alloc::format!(
-            "expected simple selector at byte {}",
-            *pos
-        )));
-    }
-    Ok(c)
+    any.then_some(c)
+        .ok_or_else(|| bad_sel(alloc::format!("expected simple selector at byte {}", *pos)))
 }
 
 fn parse_attr_selector(s: &str, pos: &mut usize) -> Result<AttrMatch, RewriterError> {
     let bytes = s.as_bytes();
-    *pos += 1; // skip '['
+    *pos += 1;
     skip_css_ws(bytes, pos);
     let name = take_css_ident(s, pos);
     if name.is_empty() {
-        return Err(RewriterError::InvalidSelector(String::from(
-            "expected attr name",
-        )));
+        return Err(bad_sel("expected attr name"));
     }
     let name_lower = name.to_ascii_lowercase();
     skip_css_ws(bytes, pos);
@@ -303,58 +291,42 @@ fn parse_attr_selector(s: &str, pos: &mut usize) -> Result<AttrMatch, RewriterEr
             case_insensitive: false,
         });
     }
-    let (op, step) = if s[*pos..].starts_with("~=") {
-        (AttrOp::Word, 2)
-    } else if s[*pos..].starts_with("|=") {
-        (AttrOp::DashPrefix, 2)
-    } else if s[*pos..].starts_with("^=") {
-        (AttrOp::Prefix, 2)
-    } else if s[*pos..].starts_with("$=") {
-        (AttrOp::Suffix, 2)
-    } else if s[*pos..].starts_with("*=") {
-        (AttrOp::Substring, 2)
-    } else if s[*pos..].starts_with('=') {
-        (AttrOp::Exact, 1)
-    } else {
-        return Err(RewriterError::InvalidSelector(String::from(
-            "expected attr op",
-        )));
+    let Some(&(tok, op)) = ATTR_OPS.iter().find(|&&(t, _)| s[*pos..].starts_with(t)) else {
+        return Err(bad_sel("expected attr op"));
     };
-    *pos += step;
+    *pos += tok.len();
     skip_css_ws(bytes, pos);
-    let value = if matches!(bytes.get(*pos), Some(b'"' | b'\'')) {
-        let q = bytes[*pos];
+    if let Some(q @ (b'"' | b'\'')) = bytes.get(*pos).copied() {
         *pos += 1;
-        let (mut out, mut closed) = (String::new(), false);
+        let mut out = String::new();
         while *pos < bytes.len() {
+            if bytes[*pos] == q {
+                *pos += 1;
+                return finish_attr(bytes, pos, name_lower, op, out);
+            }
             if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
                 *pos += 1;
-                let ch = s[*pos..].chars().next().expect("utf8");
-                out.push(ch);
-                *pos += ch.len_utf8();
-            } else if bytes[*pos] == q {
-                *pos += 1;
-                closed = true;
-                break;
-            } else {
-                let ch = s[*pos..].chars().next().expect("utf8");
-                out.push(ch);
-                *pos += ch.len_utf8();
             }
+            let ch = s[*pos..].chars().next().expect("utf8");
+            out.push(ch);
+            *pos += ch.len_utf8();
         }
-        if !closed {
-            return Err(RewriterError::InvalidSelector(String::from(
-                "unterminated quote",
-            )));
-        }
-        out
-    } else {
-        let start = *pos;
-        while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() && bytes[*pos] != b']' {
-            *pos += 1;
-        }
-        String::from(&s[start..*pos])
-    };
+        return Err(bad_sel("unterminated quote"));
+    }
+    let start = *pos;
+    while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() && bytes[*pos] != b']' {
+        *pos += 1;
+    }
+    finish_attr(bytes, pos, name_lower, op, String::from(&s[start..*pos]))
+}
+
+fn finish_attr(
+    bytes: &[u8],
+    pos: &mut usize,
+    name_lower: String,
+    op: AttrOp,
+    value: String,
+) -> Result<AttrMatch, RewriterError> {
     skip_css_ws(bytes, pos);
     let mut case_insensitive = false;
     if matches!(bytes.get(*pos), Some(b'i' | b'I' | b's' | b'S')) {
@@ -363,7 +335,7 @@ fn parse_attr_selector(s: &str, pos: &mut usize) -> Result<AttrMatch, RewriterEr
         skip_css_ws(bytes, pos);
     }
     if bytes.get(*pos) != Some(&b']') {
-        return Err(RewriterError::InvalidSelector(String::from("expected ']'")));
+        return Err(bad_sel("expected ']'"));
     }
     *pos += 1;
     Ok(AttrMatch {
@@ -383,17 +355,25 @@ fn bytes_eq(a: &[u8], b: &[u8], ci: bool) -> bool {
     }
 }
 
+#[inline]
+fn find_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
 fn match_compound(sel: &CompoundSelector, tag_lower: &str, attrs: &[(String, String)]) -> bool {
     if sel.tag_lower.as_deref().is_some_and(|w| w != tag_lower) {
         return false;
     }
     if let Some(ref want_id) = sel.id
-        && !attrs.iter().any(|(k, v)| k == "id" && v == want_id)
+        && find_attr(attrs, "id") != Some(want_id.as_str())
     {
         return false;
     }
     if !sel.classes.is_empty() {
-        let Some((_, cls)) = attrs.iter().find(|(k, _)| k == "class") else {
+        let Some(cls) = find_attr(attrs, "class") else {
             return false;
         };
         if sel
@@ -405,7 +385,7 @@ fn match_compound(sel: &CompoundSelector, tag_lower: &str, attrs: &[(String, Str
         }
     }
     for am in &sel.attrs {
-        let Some((_, v)) = attrs.iter().find(|(k, _)| k == &am.name_lower) else {
+        let Some(v) = find_attr(attrs, &am.name_lower) else {
             return false;
         };
         let (vb, nb, ci) = (v.as_bytes(), am.value.as_bytes(), am.case_insensitive);
@@ -442,25 +422,46 @@ fn match_compound(sel: &CompoundSelector, tag_lower: &str, attrs: &[(String, Str
     true
 }
 
-fn match_ancestors(sel: &ComplexSelector, part_idx: usize, ancestors: &[OpenFrame]) -> bool {
-    if part_idx == 0 {
-        return true;
-    }
-    let comb = sel.parts[part_idx].0.expect("combinator");
-    let target = &sel.parts[part_idx - 1].1;
-    match comb {
-        Combinator::Child => {
-            let Some(p) = ancestors.last() else {
-                return false;
-            };
-            match_compound(target, &p.tag_lower, &p.attrs)
-                && match_ancestors(sel, part_idx - 1, &ancestors[..ancestors.len() - 1])
+/// Iterative O(P * D) ancestor matcher: splits the selector into maximal `>` child-chains
+/// separated by ` ` descendant combinators and greedily matches each chain at its rightmost
+/// valid position (monotonicity guarantees optimality with zero backtracking or allocation).
+fn match_ancestors(sel: &ComplexSelector, ancestors: &[OpenFrame]) -> bool {
+    let parts = &sel.0;
+    let (mut part_idx, mut limit) = (parts.len() - 1, ancestors.len());
+    while part_idx > 0 {
+        let comb = parts[part_idx].0.expect("combinator");
+        let seg_end = part_idx - 1;
+        let mut seg_start = seg_end;
+        while seg_start > 0 && parts[seg_start].0 == Some(Combinator::Child) {
+            seg_start -= 1;
         }
-        Combinator::Descendant => (0..ancestors.len()).rev().any(|i| {
-            match_compound(target, &ancestors[i].tag_lower, &ancestors[i].attrs)
-                && match_ancestors(sel, part_idx - 1, &ancestors[..i])
-        }),
+        let seg_len = seg_end - seg_start + 1;
+        if limit < seg_len {
+            return false;
+        }
+        let matches_at = |end_excl: usize| -> bool {
+            (0..seg_len).all(|k| {
+                let f = &ancestors[end_excl - seg_len + k];
+                match_compound(&parts[seg_start + k].1, &f.tag_lower, &f.attrs)
+            })
+        };
+        match comb {
+            Combinator::Child => {
+                if !matches_at(limit) {
+                    return false;
+                }
+                limit -= seg_len;
+            }
+            Combinator::Descendant => {
+                let Some(found_end) = (seg_len..=limit).rev().find(|&e| matches_at(e)) else {
+                    return false;
+                };
+                limit = found_end - seg_len;
+            }
+        }
+        part_idx = seg_start;
     }
+    true
 }
 
 impl SelectorList {
@@ -471,9 +472,8 @@ impl SelectorList {
         cur_attrs: &[(String, String)],
     ) -> bool {
         self.0.iter().any(|c| {
-            let last = c.parts.len() - 1;
-            match_compound(&c.parts[last].1, cur_tag, cur_attrs)
-                && match_ancestors(c, last, ancestors)
+            let last = c.0.len() - 1;
+            match_compound(&c.0[last].1, cur_tag, cur_attrs) && match_ancestors(c, ancestors)
         })
     }
 }
@@ -482,22 +482,25 @@ impl SelectorList {
 // Element Handle & Mutation Buffer
 // ================================================================================================
 
-#[derive(Debug, Clone)]
-struct Insertion {
-    content: String,
-    kind: ContentType,
+macro_rules! push_ins_methods {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$doc])*
+        pub fn $name(&mut self, content: &str, kind: ContentType) {
+            self.$name.push((String::from(content), kind));
+        }
+    )*};
 }
 
+type Insertion = (String, ContentType);
+
 /// Mutable view of a matched HTML element inside an [`HtmlRewriter`] callback.
-///
-/// Leaving the start tag unmodified (no `set_attribute`, `remove_attribute`, or `set_tag_name`)
-/// preserves the exact original start-tag bytes verbatim.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RewriterElement {
     tag_name: String,
     attrs: Vec<(String, String)>,
     is_void: bool,
     self_closing: bool,
+    in_foreign: bool,
     dirty_tag: bool,
     before: Vec<Insertion>,
     after: Vec<Insertion>,
@@ -510,11 +513,15 @@ pub struct RewriterElement {
 }
 
 impl RewriterElement {
-    /// Returns the element's current lowercased tag name.
-    #[inline]
-    #[must_use]
-    pub fn tag_name(&self) -> &str {
-        &self.tag_name
+    crate::model::ref_getters! {
+        /// Returns the element's current lowercased tag name.
+        fn tag_name -> &str = |s| &s.tag_name;
+        /// Returns `true` if this element is a standard HTML5 void element.
+        fn is_void -> bool = |s| s.is_void;
+        /// Returns `true` if the start tag ended with `/>`.
+        fn is_self_closing -> bool = |s| s.self_closing;
+        /// Returns all current `(name, value)` attribute pairs.
+        fn attributes -> &[(String, String)] = |s| &s.attrs;
     }
 
     /// Renames this element's start and matching end tags.
@@ -523,27 +530,10 @@ impl RewriterElement {
         self.dirty_tag = true;
     }
 
-    /// Returns `true` if this element is a standard HTML5 void element.
-    #[inline]
-    #[must_use]
-    pub const fn is_void(&self) -> bool {
-        self.is_void
-    }
-
-    /// Returns `true` if the start tag ended with `/>`.
-    #[inline]
-    #[must_use]
-    pub const fn is_self_closing(&self) -> bool {
-        self.self_closing
-    }
-
     /// Returns the decoded value of attribute `name` (ASCII case-insensitive), if present.
     #[must_use]
     pub fn get_attribute(&self, name: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        find_attr(&self.attrs, name)
     }
 
     /// Returns `true` if attribute `name` (ASCII case-insensitive) is present.
@@ -552,26 +542,25 @@ impl RewriterElement {
         self.get_attribute(name).is_some()
     }
 
-    /// Returns all current `(name, value)` attribute pairs.
-    #[inline]
-    #[must_use]
-    pub fn attributes(&self) -> &[(String, String)] {
-        &self.attrs
-    }
-
-    /// Sets attribute `name` to `value` (updating in place if present, appending otherwise).
+    /// Sets attribute `name` to `value`, preserving camelCase inside foreign SVG/MathML elements.
     pub fn set_attribute(&mut self, name: &str, value: &str) {
         self.dirty_tag = true;
-        if let Some((_, v)) = self
+        let key = if self.in_foreign {
+            String::from(name)
+        } else {
+            name.to_ascii_lowercase()
+        };
+        if let Some((k, v)) = self
             .attrs
             .iter_mut()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
         {
-            v.clear();
-            v.push_str(value);
+            if self.in_foreign {
+                *k = key;
+            }
+            *v = String::from(value);
         } else {
-            self.attrs
-                .push((name.to_ascii_lowercase(), String::from(value)));
+            self.attrs.push((key, String::from(value)));
         }
     }
 
@@ -582,53 +571,27 @@ impl RewriterElement {
         self.dirty_tag |= self.attrs.len() != before;
     }
 
-    /// Inserts `content` immediately before the element's start tag.
-    pub fn before(&mut self, content: &str, kind: ContentType) {
-        self.before.push(Insertion {
-            content: String::from(content),
-            kind,
-        });
-    }
-
-    /// Inserts `content` immediately after the element's end tag (or after a void start tag).
-    pub fn after(&mut self, content: &str, kind: ContentType) {
-        self.after.push(Insertion {
-            content: String::from(content),
-            kind,
-        });
-    }
-
-    /// Inserts `content` immediately after the element's start tag (before existing children).
-    pub fn prepend(&mut self, content: &str, kind: ContentType) {
-        self.prepend.push(Insertion {
-            content: String::from(content),
-            kind,
-        });
-    }
-
-    /// Inserts `content` immediately before the element's closing tag (after existing children).
-    pub fn append(&mut self, content: &str, kind: ContentType) {
-        self.append.push(Insertion {
-            content: String::from(content),
-            kind,
-        });
-    }
+    push_ins_methods!(
+        /// Inserts `content` immediately before the element's start tag.
+        before,
+        /// Inserts `content` immediately after the element's end tag (or after a void start tag).
+        after,
+        /// Inserts `content` immediately after the element's start tag (before existing children).
+        prepend,
+        /// Inserts `content` immediately before the element's closing tag (after existing children).
+        append,
+    );
 
     /// Replaces the element's inner children with `content`, preserving its start and end tags.
     pub fn set_inner_content(&mut self, content: &str, kind: ContentType) {
-        self.inner_override = Some(Insertion {
-            content: String::from(content),
-            kind,
-        });
+        self.inner_override = Some((String::from(content), kind));
     }
 
     /// Replaces the entire element (start tag, children, and end tag) with `content`.
     pub fn replace(&mut self, content: &str, kind: ContentType) {
-        self.replace_override = Some(Insertion {
-            content: String::from(content),
-            kind,
-        });
+        self.replace_override = Some((String::from(content), kind));
         self.removed = true;
+        self.remove_keep_content = false;
     }
 
     /// Removes the entire element and all of its descendant content.
@@ -656,13 +619,39 @@ struct RegisteredHandler<'h> {
 }
 
 struct OpenFrame {
+    atom: TagAtom,
     tag_lower: String,
     attrs: Vec<(String, String)>,
+    ns: Namespace,
+    html_integration: bool,
     renamed_tag: Option<String>,
     append: Vec<Insertion>,
     after: Vec<Insertion>,
     suppress_inner: bool,
     suppress_end_tag: bool,
+}
+
+impl OpenFrame {
+    fn plain(
+        atom: TagAtom,
+        tag_lower: String,
+        attrs: Vec<(String, String)>,
+        ns: Namespace,
+        html_integration: bool,
+    ) -> Self {
+        Self {
+            atom,
+            tag_lower,
+            attrs,
+            ns,
+            html_integration,
+            renamed_tag: None,
+            append: Vec::new(),
+            after: Vec::new(),
+            suppress_inner: false,
+            suppress_end_tag: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,6 +660,7 @@ enum RawScanMode {
     Rawtext,
     ScriptData,
     Rcdata,
+    Plaintext,
 }
 
 /// Constant-RAM streaming token-level HTML rewriter.
@@ -727,26 +717,21 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         if chunk.is_empty() {
             return Ok(());
         }
-        if self.carry.is_empty() {
-            let consumed = self.process_buffer(chunk, false)?;
-            let rem = chunk.len() - consumed;
-            if rem > self.config.max_buffer_bytes {
-                return Err(RewriterError::BufferExceeded);
-            }
-            if rem > 0 {
-                self.carry.extend_from_slice(&chunk[consumed..]);
-            }
+        let owned;
+        let buf: &[u8] = if self.carry.is_empty() {
+            chunk
         } else {
             self.carry.extend_from_slice(chunk);
-            let buf = core::mem::take(&mut self.carry);
-            let consumed = self.process_buffer(&buf, false)?;
-            let rem = buf.len() - consumed;
-            if rem > self.config.max_buffer_bytes {
-                return Err(RewriterError::BufferExceeded);
-            }
-            if rem > 0 {
-                self.carry.extend_from_slice(&buf[consumed..]);
-            }
+            owned = core::mem::take(&mut self.carry);
+            &owned
+        };
+        let consumed = self.process_buffer(buf, false)?;
+        let rem = buf.len() - consumed;
+        if rem > self.config.max_buffer_bytes {
+            return Err(RewriterError::BufferExceeded);
+        }
+        if rem > 0 {
+            self.carry.extend_from_slice(&buf[consumed..]);
         }
         Ok(())
     }
@@ -760,9 +745,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         if !self.carry.is_empty() {
             let buf = core::mem::take(&mut self.carry);
             let consumed = self.process_buffer(&buf, true)?;
-            if consumed < buf.len() && self.suppress_depth == 0 {
-                self.sink.write_all(&buf[consumed..])?;
-            }
+            self.emit_raw(&buf[consumed..])?;
         }
         while let Some(frame) = self.stack.pop() {
             self.finish_frame_unclosed(frame)?;
@@ -771,25 +754,64 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         Ok(self.sink)
     }
 
+    #[inline]
+    fn in_foreign(&self) -> bool {
+        self.stack.last().is_some_and(|f| f.ns != Namespace::Html)
+    }
+
+    fn should_use_foreign_start(&self, atom: TagAtom) -> bool {
+        let Some(top) = self.stack.last() else {
+            return false;
+        };
+        if top.ns == Namespace::Html {
+            return false;
+        }
+        if is_mathml_text_integration_point(top.ns, top.atom)
+            && !matches!(atom, TagAtom::Mglyph | TagAtom::Malignmark)
+        {
+            return false;
+        }
+        if top.ns == Namespace::MathMl && top.atom == TagAtom::AnnotationXml && atom == TagAtom::Svg
+        {
+            return false;
+        }
+        !top.html_integration
+    }
+
+    fn pop_to_html_or_integration(&mut self) -> Result<(), RewriterError> {
+        while let Some(top) = self.stack.last() {
+            if top.ns == Namespace::Html
+                || top.html_integration
+                || is_mathml_text_integration_point(top.ns, top.atom)
+            {
+                break;
+            }
+            let frame = self.stack.pop().expect("frame");
+            self.finish_frame_unclosed(frame)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn emit_raw(&mut self, slice: &[u8]) -> Result<(), RewriterError> {
+        if !slice.is_empty() && self.suppress_depth == 0 {
+            self.sink.write_all(slice)?;
+        }
+        Ok(())
+    }
+
     fn finish_frame_unclosed(&mut self, frame: OpenFrame) -> Result<(), RewriterError> {
         if frame.suppress_inner {
             self.suppress_depth = self.suppress_depth.saturating_sub(1);
         }
         if self.suppress_depth == 0 {
-            for ins in &frame.append {
-                write_insertion(&mut self.sink, ins)?;
-            }
-            for ins in &frame.after {
-                write_insertion(&mut self.sink, ins)?;
-            }
+            write_insertions(&mut self.sink, &frame.append)?;
+            write_insertions(&mut self.sink, &frame.after)?;
         }
         Ok(())
     }
 
-    fn enter_raw_if_needed(&mut self, atom: TagAtom, self_closing: bool) {
-        if self_closing {
-            return;
-        }
+    fn enter_raw_if_needed(&mut self, atom: TagAtom) {
         let next = match atom {
             TagAtom::Script => RawScanMode::ScriptData,
             TagAtom::Style
@@ -798,6 +820,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             | TagAtom::Noembed
             | TagAtom::Noframes => RawScanMode::Rawtext,
             TagAtom::Title | TagAtom::Textarea => RawScanMode::Rcdata,
+            TagAtom::Plaintext => RawScanMode::Plaintext,
             _ => return,
         };
         self.raw_mode = next;
@@ -807,23 +830,88 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         self.script_double_escaped = false;
     }
 
-    fn push_plain_frame(
-        &mut self,
-        tag_lower: String,
-        attrs: Vec<(String, String)>,
-    ) -> Result<(), RewriterError> {
+    fn push_frame(&mut self, frame: OpenFrame) -> Result<(), RewriterError> {
         if self.stack.len() >= self.config.max_depth {
             return Err(RewriterError::DepthExceeded);
         }
-        self.stack.push(OpenFrame {
-            tag_lower,
-            attrs,
-            renamed_tag: None,
-            append: Vec::new(),
-            after: Vec::new(),
-            suppress_inner: false,
-            suppress_end_tag: false,
-        });
+        let (atom, is_html) = (frame.atom, frame.ns == Namespace::Html);
+        if frame.suppress_inner {
+            self.suppress_depth += 1;
+        }
+        self.stack.push(frame);
+        if is_html {
+            self.enter_raw_if_needed(atom);
+        }
+        Ok(())
+    }
+
+    fn close_in_scope(
+        &mut self,
+        targets: &[TagAtom],
+        barriers: &[TagAtom],
+    ) -> Result<(), RewriterError> {
+        for (i, f) in self.stack.iter().enumerate().rev() {
+            if f.ns != Namespace::Html || barriers.contains(&f.atom) {
+                return Ok(());
+            }
+            if targets.contains(&f.atom) {
+                while self.stack.len() > i {
+                    let frame = self.stack.pop().expect("frame");
+                    self.finish_frame_unclosed(frame)?;
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn auto_close_for_start_tag(&mut self, atom: TagAtom) -> Result<(), RewriterError> {
+        use TagAtom::*;
+        if (atom.flags() & meta::P_CLOSER) != 0 || matches!(atom, Table | Form | Xmp | Li | Dt | Dd)
+        {
+            self.close_in_scope(
+                &[P],
+                &[
+                    Button, Table, Td, Th, Caption, Template, Object, Applet, Marquee, Html,
+                ],
+            )?;
+        }
+        if matches!(
+            atom,
+            Caption | Colgroup | Col | Thead | Tbody | Tfoot | Tr | Td | Th
+        ) {
+            self.close_in_scope(&[Caption], &[Table, Template, Html])?;
+        }
+        let (targets, barriers): (&[TagAtom], &[TagAtom]) = match atom {
+            Li => (&[Li], &[Ul, Ol, Menu, Dir, Table, Td, Th, Template, Html]),
+            Dt | Dd => (&[Dt, Dd], &[Dl, Table, Td, Th, Template, Html]),
+            Option => (
+                &[Option],
+                &[Select, Optgroup, Table, Td, Th, Template, Html],
+            ),
+            Optgroup => (
+                &[Option, Optgroup],
+                &[Select, Table, Td, Th, Template, Html],
+            ),
+            Select => (&[Select], &[Table, Td, Th, Caption, Template, Html]),
+            Td | Th => (&[Td, Th], &[Tr, Table, Thead, Tbody, Tfoot, Template, Html]),
+            Tr => (&[Tr], &[Table, Thead, Tbody, Tfoot, Template, Html]),
+            Thead | Tbody | Tfoot => (&[Thead, Tbody, Tfoot], &[Table, Template, Html]),
+            _ => return Ok(()),
+        };
+        self.close_in_scope(targets, barriers)
+    }
+
+    fn flush_eof_tail(
+        &mut self,
+        buf: &[u8],
+        pos: &mut usize,
+        is_eof: bool,
+    ) -> Result<(), RewriterError> {
+        if is_eof {
+            self.emit_raw(&buf[*pos..])?;
+            *pos = buf.len();
+        }
         Ok(())
     }
 
@@ -841,64 +929,55 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             }
             if buf[pos] != b'<' {
                 let stop = memchr::memchr(b'<', &buf[pos..]).map_or(buf.len(), |o| pos + o);
-                if self.suppress_depth == 0 {
-                    self.sink.write_all(&buf[pos..stop])?;
-                }
+                self.emit_raw(&buf[pos..stop])?;
                 pos = stop;
                 continue;
             }
             let Some(&next) = buf.get(pos + 1) else {
-                if is_eof {
-                    if self.suppress_depth == 0 {
-                        self.sink.write_all(&buf[pos..])?;
-                    }
-                    pos = buf.len();
-                }
+                self.flush_eof_tail(buf, &mut pos, is_eof)?;
                 break;
             };
             match next {
-                b'!' => {
-                    let Some(end) = find_bang_token_end(buf, pos, is_eof) else {
-                        break;
+                b'!' | b'?' => {
+                    let end = if next == b'!' {
+                        find_bang_token_end(buf, pos, is_eof, self.in_foreign())
+                    } else {
+                        find_gt_end(buf, pos + 2, is_eof)
                     };
-                    if self.suppress_depth == 0 {
-                        self.sink.write_all(&buf[pos..end])?;
-                    }
-                    pos = end;
-                }
-                b'?' => {
-                    let Some(end) = find_gt_end(buf, pos + 2, is_eof) else {
-                        break;
-                    };
-                    if self.suppress_depth == 0 {
-                        self.sink.write_all(&buf[pos..end])?;
-                    }
+                    let Some(end) = end else { break };
+                    self.emit_raw(&buf[pos..end])?;
                     pos = end;
                 }
                 b'/' => {
-                    let Some(end) = find_gt_end(buf, pos + 2, is_eof) else {
+                    let Some(&b) = buf.get(pos + 2) else {
+                        self.flush_eof_tail(buf, &mut pos, is_eof)?;
                         break;
                     };
-                    self.handle_end_tag(&buf[pos..end])?;
-                    pos = end;
+                    if b.is_ascii_alphabetic() {
+                        let Some(end) = find_tag_end(buf, pos + 2) else {
+                            self.flush_eof_tail(buf, &mut pos, is_eof)?;
+                            break;
+                        };
+                        self.handle_end_tag(&buf[pos..end])?;
+                        pos = end;
+                    } else {
+                        let Some(end) = find_gt_end(buf, pos + 2, is_eof) else {
+                            break;
+                        };
+                        self.emit_raw(&buf[pos..end])?;
+                        pos = end;
+                    }
                 }
                 b if b.is_ascii_alphabetic() => {
-                    let Some(end) = find_start_tag_end(buf, pos + 1) else {
-                        if is_eof {
-                            if self.suppress_depth == 0 {
-                                self.sink.write_all(&buf[pos..])?;
-                            }
-                            pos = buf.len();
-                        }
+                    let Some(end) = find_tag_end(buf, pos + 1) else {
+                        self.flush_eof_tail(buf, &mut pos, is_eof)?;
                         break;
                     };
                     self.handle_start_tag(&buf[pos..end])?;
                     pos = end;
                 }
                 _ => {
-                    if self.suppress_depth == 0 {
-                        self.sink.write_all(b"<")?;
-                    }
+                    self.emit_raw(b"<")?;
                     pos += 1;
                 }
             }
@@ -906,20 +985,26 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         Ok(pos)
     }
 
-    fn flush_raw_prefix(
+    fn pause_raw(
         &mut self,
         buf: &[u8],
-        from: usize,
-        to: usize,
+        pos: usize,
+        emit_from: usize,
+        cur: usize,
     ) -> Result<Option<usize>, RewriterError> {
-        if to > from {
-            if self.suppress_depth == 0 {
-                self.sink.write_all(&buf[from..to])?;
-            }
-            Ok(Some(to))
-        } else {
-            Ok(None)
-        }
+        self.emit_raw(&buf[emit_from..cur])?;
+        Ok((cur > pos).then_some(cur))
+    }
+
+    fn commit_raw(
+        &mut self,
+        buf: &[u8],
+        emit_from: &mut usize,
+        cur: usize,
+    ) -> Result<(), RewriterError> {
+        self.emit_raw(&buf[*emit_from..cur])?;
+        *emit_from = cur;
+        Ok(())
     }
 
     fn step_raw_mode(
@@ -928,9 +1013,12 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         pos: usize,
         is_eof: bool,
     ) -> Result<Option<usize>, RewriterError> {
+        if self.raw_mode == RawScanMode::Plaintext {
+            self.emit_raw(&buf[pos..])?;
+            return Ok(Some(buf.len()));
+        }
         let end_len = self.raw_end_tag.len();
-        let need_tail = end_len.max(8) + 4;
-        let mut cur = pos;
+        let (mut emit_from, mut cur) = (pos, pos);
         while cur < buf.len() {
             let next_off = if self.raw_mode == RawScanMode::ScriptData
                 && (self.script_escaped || self.script_double_escaped)
@@ -940,61 +1028,51 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                 memchr::memchr(b'<', &buf[cur..])
             };
             let Some(off) = next_off else {
-                let emit = if is_eof {
-                    buf.len()
-                } else {
-                    buf.len().saturating_sub(need_tail)
-                };
-                return self.flush_raw_prefix(buf, pos, emit);
+                self.emit_raw(&buf[emit_from..])?;
+                return Ok(Some(buf.len()));
             };
             cur += off;
             if buf[cur] == b'-' {
                 if cur + 3 > buf.len() && !is_eof {
-                    return self.flush_raw_prefix(buf, pos, cur);
+                    return self.pause_raw(buf, pos, emit_from, cur);
                 }
                 if buf[cur..].starts_with(b"-->") {
-                    self.script_escaped = false;
-                    self.script_double_escaped = false;
+                    (self.script_escaped, self.script_double_escaped) = (false, false);
                     cur += 3;
+                    self.commit_raw(buf, &mut emit_from, cur)?;
                 } else {
                     cur += 1;
                 }
                 continue;
             }
             if self.raw_mode == RawScanMode::ScriptData {
-                if cur + 9 > buf.len() && !is_eof {
-                    return self.flush_raw_prefix(buf, pos, cur);
-                }
                 let rem = &buf[cur..];
-                if !self.script_escaped && rem.starts_with(b"<!--") {
-                    self.script_escaped = true;
-                    cur += 4;
-                    continue;
-                }
-                if self.script_escaped
-                    && !self.script_double_escaped
-                    && rem.len() >= 8
-                    && rem[1..7].eq_ignore_ascii_case(b"script")
-                    && matches!(rem[7], b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'/' | b'>')
-                {
-                    self.script_double_escaped = true;
-                    cur += 7;
-                    continue;
-                }
-                if self.script_double_escaped
-                    && rem.len() >= 9
-                    && rem[1] == b'/'
-                    && rem[2..8].eq_ignore_ascii_case(b"script")
-                    && matches!(rem[8], b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'/' | b'>')
-                {
-                    self.script_double_escaped = false;
-                    cur += 8;
-                    continue;
+                if !self.script_escaped {
+                    if rem.len() < 4 && !is_eof {
+                        return self.pause_raw(buf, pos, emit_from, cur);
+                    }
+                    if rem.starts_with(b"<!--") {
+                        self.script_escaped = true;
+                        cur += 2;
+                        self.commit_raw(buf, &mut emit_from, cur)?;
+                        continue;
+                    }
+                } else {
+                    let need = 8 + usize::from(self.script_double_escaped);
+                    if rem.len() < need && !is_eof {
+                        return self.pause_raw(buf, pos, emit_from, cur);
+                    }
+                    if is_script_delim_tag(rem, self.script_double_escaped) {
+                        self.script_double_escaped = !self.script_double_escaped;
+                        cur += need - 1;
+                        self.commit_raw(buf, &mut emit_from, cur)?;
+                        continue;
+                    }
                 }
             }
             if cur + 2 + end_len >= buf.len() {
                 if !is_eof {
-                    return self.flush_raw_prefix(buf, pos, cur);
+                    return self.pause_raw(buf, pos, emit_from, cur);
                 }
                 cur += 1;
                 continue;
@@ -1002,62 +1080,104 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             if !self.script_double_escaped
                 && buf[cur + 1] == b'/'
                 && buf[cur + 2..cur + 2 + end_len].eq_ignore_ascii_case(&self.raw_end_tag)
-                && matches!(
-                    buf[cur + 2 + end_len],
-                    b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'/' | b'>'
-                )
+                && is_tag_delimiter(buf[cur + 2 + end_len])
             {
-                if cur > pos && self.suppress_depth == 0 {
-                    self.sink.write_all(&buf[pos..cur])?;
-                }
-                let Some(end) = find_gt_end(buf, cur + 2 + end_len, is_eof) else {
+                self.emit_raw(&buf[emit_from..cur])?;
+                let Some(end) = find_tag_end(buf, cur + 2).or_else(|| is_eof.then_some(buf.len()))
+                else {
                     return Ok((cur > pos).then_some(cur));
                 };
                 self.raw_mode = RawScanMode::Data;
-                self.script_escaped = false;
-                self.script_double_escaped = false;
+                (self.script_escaped, self.script_double_escaped) = (false, false);
                 self.handle_end_tag(&buf[cur..end])?;
                 return Ok(Some(end));
             }
             cur += 1;
         }
-        if is_eof {
-            self.flush_raw_prefix(buf, pos, buf.len())
-        } else {
-            Ok(None)
-        }
+        self.emit_raw(&buf[emit_from..])?;
+        Ok(Some(buf.len()))
     }
 
     fn handle_start_tag(&mut self, raw: &[u8]) -> Result<(), RewriterError> {
-        let (tag_lower, attrs, self_closing) = parse_raw_start_tag(raw);
+        let (tag_lower, attr_start) = parse_raw_start_tag_name(raw);
         let atom = TagAtom::from_lower(tag_lower.as_bytes());
-        let is_void = atom.is_void();
-
-        if self.suppress_depth > 0 {
-            if !is_void && !self_closing {
-                self.push_plain_frame(tag_lower, attrs)?;
-            }
-            self.enter_raw_if_needed(atom, self_closing);
-            return Ok(());
-        }
-
-        let matched: Vec<usize> = self
-            .handlers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                h.selector
-                    .matches(&self.stack, &tag_lower, &attrs)
-                    .then_some(i)
+        let mut use_foreign = self.should_use_foreign_start(atom);
+        let mut breakout = use_foreign && (atom.flags() & meta::FOREIGN_BREAKOUT) != 0;
+        let preserve_case = if breakout {
+            false
+        } else {
+            use_foreign || matches!(atom, TagAtom::Svg | TagAtom::Math)
+        };
+        let (mut attrs, self_closing) = parse_raw_start_attrs(raw, attr_start, preserve_case);
+        if use_foreign
+            && !breakout
+            && atom == TagAtom::Font
+            && attrs.iter().any(|(k, _)| {
+                k.eq_ignore_ascii_case("color")
+                    || k.eq_ignore_ascii_case("face")
+                    || k.eq_ignore_ascii_case("size")
             })
-            .collect();
-
-        if matched.is_empty() {
-            self.sink.write_all(raw)?;
-            if !is_void && !self_closing {
-                self.push_plain_frame(tag_lower, attrs)?;
+        {
+            breakout = true;
+            (attrs, _) = parse_raw_start_attrs(raw, attr_start, false);
+        }
+        if breakout {
+            self.pop_to_html_or_integration()?;
+            use_foreign = false;
+        }
+        let elem_ns = if use_foreign {
+            self.stack.last().expect("foreign parent").ns
+        } else {
+            match atom {
+                TagAtom::Svg => Namespace::Svg,
+                TagAtom::Math => Namespace::MathMl,
+                _ => Namespace::Html,
             }
-            self.enter_raw_if_needed(atom, self_closing);
+        };
+        let is_foreign_elem = elem_ns != Namespace::Html;
+        let html_integration = match elem_ns {
+            Namespace::Svg => matches!(
+                atom,
+                TagAtom::ForeignObject | TagAtom::Desc | TagAtom::Title
+            ),
+            Namespace::MathMl if atom == TagAtom::AnnotationXml => attrs.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("encoding")
+                    && (v.eq_ignore_ascii_case("text/html")
+                        || v.eq_ignore_ascii_case("application/xhtml+xml"))
+            }),
+            _ => false,
+        };
+        if !is_foreign_elem {
+            self.auto_close_for_start_tag(atom)?;
+        }
+        let is_void = !is_foreign_elem && atom.is_void();
+        let closes =
+            (!is_foreign_elem && atom.is_serialize_void()) || (is_foreign_elem && self_closing);
+
+        let matched: Vec<usize> = if self.suppress_depth > 0 {
+            Vec::new()
+        } else {
+            self.handlers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| {
+                    h.selector
+                        .matches(&self.stack, &tag_lower, &attrs)
+                        .then_some(i)
+                })
+                .collect()
+        };
+        if matched.is_empty() {
+            self.emit_raw(raw)?;
+            if !closes {
+                self.push_frame(OpenFrame::plain(
+                    atom,
+                    tag_lower,
+                    attrs,
+                    elem_ns,
+                    html_integration,
+                ))?;
+            }
             return Ok(());
         }
 
@@ -1067,75 +1187,85 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             attrs,
             is_void,
             self_closing,
-            dirty_tag: false,
-            before: Vec::new(),
-            after: Vec::new(),
-            prepend: Vec::new(),
-            append: Vec::new(),
-            inner_override: None,
-            replace_override: None,
-            removed: false,
-            remove_keep_content: false,
+            in_foreign: is_foreign_elem,
+            ..Default::default()
         };
         for idx in matched {
             (self.handlers[idx].handler)(&mut el)?;
         }
-        for ins in &el.before {
-            write_insertion(&mut self.sink, ins)?;
-        }
+        write_insertions(&mut self.sink, &el.before)?;
         let suppress_inner = el.inner_override.is_some() || (el.removed && !el.remove_keep_content);
         if let Some(ref rep) = el.replace_override {
-            write_insertion(&mut self.sink, rep)?;
+            write_insertions(&mut self.sink, core::slice::from_ref(rep))?;
         } else if !el.removed {
             if !el.dirty_tag {
                 self.sink.write_all(raw)?;
             } else {
                 write_rebuilt_start_tag(&mut self.sink, &el)?;
             }
-            for ins in &el.prepend {
-                write_insertion(&mut self.sink, ins)?;
-            }
+            write_insertions(&mut self.sink, &el.prepend)?;
             if let Some(ref inner) = el.inner_override {
-                write_insertion(&mut self.sink, inner)?;
+                write_insertions(&mut self.sink, core::slice::from_ref(inner))?;
+            }
+        } else if el.remove_keep_content {
+            write_insertions(&mut self.sink, &el.prepend)?;
+            if let Some(ref inner) = el.inner_override {
+                write_insertions(&mut self.sink, core::slice::from_ref(inner))?;
             }
         }
-        if is_void || self_closing {
-            for ins in &el.after {
-                write_insertion(&mut self.sink, ins)?;
-            }
+        if closes {
+            write_insertions(&mut self.sink, &el.after)?;
         } else {
-            if self.stack.len() >= self.config.max_depth {
-                return Err(RewriterError::DepthExceeded);
-            }
-            if suppress_inner {
-                self.suppress_depth += 1;
-            }
-            let renamed = (el.dirty_tag && el.tag_name != orig_tag).then_some(el.tag_name);
-            self.stack.push(OpenFrame {
-                tag_lower: orig_tag,
-                attrs: el.attrs,
-                renamed_tag: renamed,
-                append: if el.removed && !el.remove_keep_content {
-                    Vec::new()
-                } else {
-                    el.append
-                },
-                after: el.after,
-                suppress_inner,
-                suppress_end_tag: el.removed,
-            });
-            self.enter_raw_if_needed(atom, self_closing);
+            let mut frame = OpenFrame::plain(atom, orig_tag, el.attrs, elem_ns, html_integration);
+            frame.renamed_tag =
+                (el.dirty_tag && el.tag_name != frame.tag_lower).then_some(el.tag_name);
+            frame.append = if el.removed && !el.remove_keep_content {
+                Vec::new()
+            } else {
+                el.append
+            };
+            frame.after = el.after;
+            frame.suppress_inner = suppress_inner;
+            frame.suppress_end_tag = el.removed;
+            self.push_frame(frame)?;
         }
         Ok(())
     }
 
+    fn find_end_tag_target(&self, name_lower: &str) -> Option<usize> {
+        if self.in_foreign() {
+            for i in (0..self.stack.len()).rev() {
+                if self.stack[i].ns != Namespace::Html && self.stack[i].tag_lower == name_lower {
+                    return Some(i);
+                }
+                if i > 0 && self.stack[i - 1].ns == Namespace::Html {
+                    break;
+                }
+                if i == 0 {
+                    return None;
+                }
+            }
+        }
+        for i in (0..self.stack.len()).rev() {
+            let f = &self.stack[i];
+            if f.ns == Namespace::Html && f.tag_lower == name_lower {
+                return Some(i);
+            }
+            if is_special_foreign(f.ns, f.atom) {
+                return None;
+            }
+        }
+        None
+    }
+
     fn handle_end_tag(&mut self, raw: &[u8]) -> Result<(), RewriterError> {
         let name_lower = parse_raw_end_tag_name(raw);
-        let Some(pos) = self.stack.iter().rposition(|f| f.tag_lower == name_lower) else {
-            if self.suppress_depth == 0 {
-                self.sink.write_all(raw)?;
-            }
-            return Ok(());
+        let atom = TagAtom::from_lower(name_lower.as_bytes());
+        if self.in_foreign() && matches!(atom, TagAtom::Br | TagAtom::P) {
+            self.pop_to_html_or_integration()?;
+        }
+        let Some(pos) = self.find_end_tag_target(&name_lower) else {
+            return self.emit_raw(raw);
         };
         while self.stack.len() > pos + 1 {
             let inner = self.stack.pop().expect("frame");
@@ -1146,9 +1276,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             self.suppress_depth = self.suppress_depth.saturating_sub(1);
         }
         if self.suppress_depth == 0 {
-            for ins in &frame.append {
-                write_insertion(&mut self.sink, ins)?;
-            }
+            write_insertions(&mut self.sink, &frame.append)?;
             if !frame.suppress_end_tag {
                 if let Some(ref renamed) = frame.renamed_tag {
                     self.sink.write_all(b"</")?;
@@ -1158,9 +1286,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                     self.sink.write_all(raw)?;
                 }
             }
-            for ins in &frame.after {
-                write_insertion(&mut self.sink, ins)?;
-            }
+            write_insertions(&mut self.sink, &frame.after)?;
         }
         Ok(())
     }
@@ -1181,43 +1307,12 @@ where
     rw.end()
 }
 
-fn write_insertion(sink: &mut impl ByteWrite, ins: &Insertion) -> Result<(), RewriterError> {
-    match ins.kind {
-        ContentType::Html => sink.write_all(ins.content.as_bytes())?,
-        ContentType::Text => write_escaped(sink, ins.content.as_bytes(), false)?,
-    }
-    Ok(())
-}
-
-fn write_escaped(
-    sink: &mut impl ByteWrite,
-    bytes: &[u8],
-    is_attr: bool,
-) -> Result<(), RewriterError> {
-    let mut i = 0;
-    while i < bytes.len() {
-        let stop = if is_attr {
-            memchr::memchr2(b'&', b'"', &bytes[i..])
-        } else {
-            memchr::memchr3(b'&', b'<', b'>', &bytes[i..])
+fn write_insertions(sink: &mut impl ByteWrite, list: &[Insertion]) -> Result<(), RewriterError> {
+    for (content, kind) in list {
+        match kind {
+            ContentType::Html => sink.write_all(content.as_bytes())?,
+            ContentType::Text => write_html_escaped(sink, content.as_bytes(), false, false)?,
         }
-        .map_or(bytes.len(), |o| i + o);
-        if stop > i {
-            sink.write_all(&bytes[i..stop])?;
-            i = stop;
-            if i >= bytes.len() {
-                break;
-            }
-        }
-        let rep: &[u8] = match bytes[i] {
-            b'&' => b"&amp;",
-            b'<' => b"&lt;",
-            b'>' => b"&gt;",
-            b'"' => b"&quot;",
-            _ => unreachable!(),
-        };
-        sink.write_all(rep)?;
-        i += 1;
     }
     Ok(())
 }
@@ -1232,7 +1327,7 @@ fn write_rebuilt_start_tag(
         sink.write_all(b" ")?;
         sink.write_all(k.as_bytes())?;
         sink.write_all(b"=\"")?;
-        write_escaped(sink, v.as_bytes(), true)?;
+        write_html_escaped(sink, v.as_bytes(), true, false)?;
         sink.write_all(b"\"")?;
     }
     sink.write_all(if el.self_closing { b" />" } else { b">" })?;
@@ -1249,7 +1344,35 @@ fn find_gt_end(buf: &[u8], start: usize, is_eof: bool) -> Option<usize> {
         .or_else(|| is_eof.then_some(buf.len()))
 }
 
-fn find_bang_token_end(buf: &[u8], pos: usize, is_eof: bool) -> Option<usize> {
+fn scan_delim(
+    buf: &[u8],
+    start: usize,
+    needle: u8,
+    d1: &[u8],
+    d2: Option<&[u8]>,
+    is_eof: bool,
+) -> Option<usize> {
+    let max_len = d2.map_or(d1.len(), |b| d1.len().max(b.len()));
+    let mut cur = start;
+    while let Some(off) = memchr::memchr(needle, &buf[cur..]) {
+        cur += off;
+        if buf[cur..].starts_with(d1) {
+            return Some(cur + d1.len());
+        }
+        if let Some(alt) = d2
+            && buf[cur..].starts_with(alt)
+        {
+            return Some(cur + alt.len());
+        }
+        if cur + max_len > buf.len() && !is_eof {
+            return None;
+        }
+        cur += 1;
+    }
+    is_eof.then_some(buf.len())
+}
+
+fn find_bang_token_end(buf: &[u8], pos: usize, is_eof: bool, allow_cdata: bool) -> Option<usize> {
     let rem = &buf[pos..];
     if rem.len() < 4 && !is_eof {
         return None;
@@ -1261,131 +1384,162 @@ fn find_bang_token_end(buf: &[u8], pos: usize, is_eof: bool) -> Option<usize> {
         if rem.starts_with(b"<!--->") {
             return Some(pos + 6);
         }
-        let mut cur = pos + 4;
-        while let Some(off) = memchr::memchr(b'-', &buf[cur..]) {
-            cur += off;
-            if buf[cur..].starts_with(b"-->") {
-                return Some(cur + 3);
-            }
-            if buf[cur..].starts_with(b"--!>") {
-                return Some(cur + 4);
-            }
-            if cur + 4 > buf.len() && !is_eof {
-                return None;
-            }
-            cur += 1;
-        }
-        return is_eof.then_some(buf.len());
+        return scan_delim(buf, pos + 4, b'-', b"-->", Some(b"--!>"), is_eof);
     }
-    if rem.starts_with(b"<![CDATA[") {
-        let mut cur = pos + 9;
-        while let Some(off) = memchr::memchr(b']', &buf[cur..]) {
-            cur += off;
-            if buf[cur..].starts_with(b"]]>") {
-                return Some(cur + 3);
-            }
-            if cur + 3 > buf.len() && !is_eof {
-                return None;
-            }
-            cur += 1;
+    if allow_cdata {
+        if rem.len() < 9 && b"<![CDATA[".starts_with(rem) && !is_eof {
+            return None;
         }
-        return is_eof.then_some(buf.len());
+        if rem.starts_with(b"<![CDATA[") {
+            return scan_delim(buf, pos + 9, b']', b"]]>", None, is_eof);
+        }
     }
     find_gt_end(buf, pos + 2, is_eof)
 }
 
-fn find_start_tag_end(buf: &[u8], start: usize) -> Option<usize> {
+/// Scans a start or end tag past its tag name using the WHATWG §13.2.5.32–39 attribute state
+/// machine so quotes inside attribute names or unquoted values stay literal.
+fn find_tag_end(buf: &[u8], start: usize) -> Option<usize> {
+    #[derive(Clone, Copy)]
+    enum St {
+        BeforeName,
+        Name,
+        AfterName,
+        BeforeVal,
+        UnquotedVal,
+        QuotedVal(u8),
+    }
     let mut i = start;
-    while i < buf.len() && !is_html_ws(buf[i]) && buf[i] != b'/' && buf[i] != b'>' {
+    while i < buf.len() && !is_tag_delimiter(buf[i]) {
         i += 1;
     }
-    let mut quote = 0u8;
+    let mut st = St::BeforeName;
     while i < buf.len() {
-        if quote != 0 {
-            let off = memchr::memchr(quote, &buf[i..])?;
-            i += off + 1;
-            quote = 0;
-            continue;
-        }
-        match buf[i] {
-            b'>' => return Some(i + 1),
-            b'"' | b'\'' => {
-                quote = buf[i];
-                i += 1;
+        let b = buf[i];
+        match st {
+            St::QuotedVal(q) => {
+                i += memchr::memchr(q, &buf[i..])? + 1;
+                st = St::BeforeName;
+                continue;
             }
-            _ => i += 1,
+            St::BeforeName if b == b'>' => return Some(i + 1),
+            St::BeforeName if !is_html_ws(b) && b != b'/' => st = St::Name,
+            St::Name | St::AfterName => match b {
+                b'>' => return Some(i + 1),
+                b'=' => st = St::BeforeVal,
+                b'/' => st = St::BeforeName,
+                c if is_html_ws(c) => st = St::AfterName,
+                _ => st = St::Name,
+            },
+            St::BeforeVal => match b {
+                b'>' => return Some(i + 1),
+                b'"' | b'\'' => st = St::QuotedVal(b),
+                c if is_html_ws(c) => {}
+                _ => st = St::UnquotedVal,
+            },
+            St::UnquotedVal if b == b'>' => return Some(i + 1),
+            St::UnquotedVal if is_html_ws(b) => st = St::BeforeName,
+            _ => {}
         }
+        i += 1;
     }
     None
 }
 
-fn parse_raw_start_tag(raw: &[u8]) -> (String, Vec<(String, String)>, bool) {
+#[inline]
+fn skip_raw_ws(raw: &[u8], i: &mut usize, end: usize) {
+    while *i < end && is_html_ws(raw[*i]) {
+        *i += 1;
+    }
+}
+
+#[inline]
+fn take_while_raw<'a>(
+    raw: &'a [u8],
+    i: &mut usize,
+    end: usize,
+    pred: impl Fn(u8) -> bool,
+) -> &'a [u8] {
+    let start = *i;
+    while *i < end && pred(raw[*i]) {
+        *i += 1;
+    }
+    &raw[start..*i]
+}
+
+fn parse_raw_start_tag_name(raw: &[u8]) -> (String, usize) {
     let end = raw.len() - usize::from(raw.ends_with(b">"));
     let mut i = 1;
-    while i < end && !is_html_ws(raw[i]) && raw[i] != b'/' {
-        i += 1;
-    }
-    let tag_lower = String::from_utf8_lossy(&raw[1..i]).to_ascii_lowercase();
-    let (mut attrs, mut self_closing, mut dec_buf) =
-        (Vec::<(String, String)>::new(), false, Vec::new());
+    let tag_lower = String::from_utf8_lossy(take_while_raw(raw, &mut i, end, |b| {
+        !is_html_ws(b) && b != b'/'
+    }))
+    .to_ascii_lowercase();
+    (tag_lower, i)
+}
+
+fn parse_raw_start_attrs(
+    raw: &[u8],
+    mut i: usize,
+    preserve_case: bool,
+) -> (Vec<(String, String)>, bool) {
+    let end = raw.len() - usize::from(raw.ends_with(b">"));
+    let (mut attrs, mut seen, mut self_closing, mut dec_buf) = (
+        Vec::<(String, String)>::new(),
+        NameIndex::default(),
+        false,
+        Vec::new(),
+    );
 
     while i < end {
-        while i < end && is_html_ws(raw[i]) {
-            i += 1;
-        }
+        skip_raw_ws(raw, &mut i, end);
         if i >= end {
             break;
         }
         if raw[i] == b'/' {
-            if i + 1 == end {
-                self_closing = true;
-                break;
-            }
+            self_closing |= i + 1 == end;
             i += 1;
             continue;
         }
-        let nstart = i;
-        while i < end && !is_html_ws(raw[i]) && raw[i] != b'=' && raw[i] != b'/' {
-            i += 1;
-        }
-        if i == nstart {
+        let nslice = take_while_raw(raw, &mut i, end, |b| {
+            !is_html_ws(b) && b != b'=' && b != b'/'
+        });
+        if nslice.is_empty() {
             i += 1;
             continue;
         }
-        let name = String::from_utf8_lossy(&raw[nstart..i]).to_ascii_lowercase();
-        while i < end && is_html_ws(raw[i]) {
-            i += 1;
-        }
+        let raw_name = String::from_utf8_lossy(nslice);
+        let name = if preserve_case {
+            raw_name.into_owned()
+        } else {
+            raw_name.to_ascii_lowercase()
+        };
+        skip_raw_ws(raw, &mut i, end);
         let val = if i < end && raw[i] == b'=' {
             i += 1;
-            while i < end && is_html_ws(raw[i]) {
-                i += 1;
-            }
-            if i < end && matches!(raw[i], b'"' | b'\'') {
+            skip_raw_ws(raw, &mut i, end);
+            let slice = if i < end && matches!(raw[i], b'"' | b'\'') {
                 let q = raw[i];
                 i += 1;
-                let vs = i;
-                while i < end && raw[i] != q {
-                    i += 1;
-                }
-                let s = &raw[vs..i];
+                let s = take_while_raw(raw, &mut i, end, |b| b != q);
                 i += usize::from(i < end && raw[i] == q);
-                decode_attr_str(s, &mut dec_buf)
+                s
             } else {
-                let vs = i;
-                while i < end && !is_html_ws(raw[i]) {
-                    i += 1;
-                }
-                decode_attr_str(&raw[vs..i], &mut dec_buf)
-            }
+                take_while_raw(raw, &mut i, end, |b| !is_html_ws(b))
+            };
+            decode_attr_str(slice, &mut dec_buf)
         } else {
             String::new()
         };
-        if !attrs.iter().any(|(k, _)| k == &name) {
+        if seen
+            .insert_if_absent(attrs.len() as u32, name.as_bytes(), |idx| {
+                attrs[idx as usize].0.as_bytes()
+            })
+            .unwrap_or(false)
+        {
             attrs.push((name, val));
         }
     }
-    (tag_lower, attrs, self_closing)
+    (attrs, self_closing)
 }
 
 fn decode_attr_str(raw: &[u8], buf: &mut Vec<u8>) -> String {
@@ -1400,12 +1554,9 @@ fn decode_attr_str(raw: &[u8], buf: &mut Vec<u8>) -> String {
 fn parse_raw_end_tag_name(raw: &[u8]) -> String {
     let end = raw.len() - usize::from(raw.ends_with(b">"));
     let mut i = 2;
-    while i < end && is_html_ws(raw[i]) {
-        i += 1;
-    }
-    let start = i;
-    while i < end && !is_html_ws(raw[i]) && raw[i] != b'/' {
-        i += 1;
-    }
-    String::from_utf8_lossy(&raw[start..i]).to_ascii_lowercase()
+    skip_raw_ws(raw, &mut i, end);
+    String::from_utf8_lossy(take_while_raw(raw, &mut i, end, |b| {
+        !is_html_ws(b) && b != b'/'
+    }))
+    .to_ascii_lowercase()
 }

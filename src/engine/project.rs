@@ -6,7 +6,7 @@ use crate::ir::{BinaryOp, EvalDialect, Expr, ExprArena, ExprId, ExprNode, UnaryO
 use crate::model::columnar::{ColumnVector, LogicalType, OutlierRows, ValidityBitmap, VectorBatch};
 
 use super::eval_ops::scalar_logical_type;
-use super::filter::{decimal_add_sub_type, eval_expr_arena, eval_expr_arena_capturing};
+use super::filter::{decimal_binop_type, eval_expr_arena, eval_expr_arena_capturing};
 use super::{EngineError, unwrap_dict_type};
 
 /// Computes the output schema produced by applying `exprs` to an `input_schema`.
@@ -146,9 +146,7 @@ fn infer_arena_expr_type(
             {
                 return Ok(LogicalType::Utf8);
             }
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub)
-                && let Some((precision, scale, _, _)) = decimal_add_sub_type(&lt, &rt)
-            {
+            if let Some((precision, scale, _, _)) = decimal_binop_type(op, &lt, &rt) {
                 return Ok(LogicalType::Decimal { precision, scale });
             }
             let rank = |t: &LogicalType| match t {

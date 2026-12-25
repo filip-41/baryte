@@ -22,29 +22,15 @@ use crate::model::{
 };
 
 pub(crate) const FLAG_LONG_STR: u8 = TF::BLOCK_SCALAR;
-type TableEntry<'t> = (Cow<'t, [u8]>, Option<TokenId>, NodeId);
-
-#[inline]
-pub(crate) const fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-#[inline]
-pub(crate) const fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-#[inline]
-pub(crate) const fn is_lua_ws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
-}
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
+const MAX_ALIAS_NODES: usize = 1_000_000;
+const MAX_ALIAS_BYTES: usize = 16 * 1024 * 1024;
+type TableEntry<'t> = (
+    Cow<'t, [u8]>,
+    Option<NodeId>,
+    Option<TokenId>,
+    NodeId,
+    Option<TokenId>,
+);
 
 const LUA_KEYWORDS: &[&[u8]] = &[
     b"and",
@@ -71,36 +57,26 @@ const LUA_KEYWORDS: &[&[u8]] = &[
     b"while",
 ];
 
-pub(crate) fn is_lua_keyword(s: &[u8]) -> bool {
-    LUA_KEYWORDS.binary_search(&s).is_ok()
+macro_rules! lua_p_helpers {
+    ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) -> $r { $b } )*};
 }
-
-pub(crate) fn is_valid_ident(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty()
-        && is_ident_start(b[0])
-        && b[1..].iter().all(|&c| is_ident_cont(c))
-        && !is_lua_keyword(b)
-}
-
-pub(crate) fn match_long_open(b: &[u8], pos: usize) -> Option<(usize, usize)> {
-    if b.get(pos) != Some(&b'[') {
-        return None;
-    }
-    let eq = b[pos + 1..].iter().take_while(|&&c| c == b'=').count();
-    (b.get(pos + 1 + eq) == Some(&b'[')).then_some((eq, eq + 2))
-}
-
-fn find_long_close(b: &[u8], mut p: usize, eq: usize) -> Option<usize> {
-    while p.saturating_add(eq + 1) < b.len() {
-        if b[p] == b']' && b[p + 1..p + 1 + eq].iter().all(|&c| c == b'=') && b[p + 1 + eq] == b']'
-        {
-            return Some(p);
-        }
-        p += 1;
-    }
-    None
-}
+lua_p_helpers!(
+    pub(crate) fn is_ident_start(b: u8) -> bool = b.is_ascii_alphabetic() || b == b'_';
+    pub(crate) fn is_ident_cont(b: u8) -> bool = b.is_ascii_alphanumeric() || b == b'_';
+    pub(crate) fn is_lua_ws(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
+    fn hex_val(b: u8) -> Option<u8> = match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None };
+    pub(crate) fn is_lua_keyword(s: &[u8]) -> bool = LUA_KEYWORDS.binary_search(&s).is_ok();
+    pub(crate) fn is_valid_ident(s: &str) -> bool = { let b = s.as_bytes(); !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_cont(c)) && !is_lua_keyword(b) };
+    pub(crate) fn match_long_open(b: &[u8], pos: usize) -> Option<(usize, usize)> = { if b.get(pos) != Some(&b'[') { return None; } let eq = b[pos + 1..].iter().take_while(|&&c| c == b'=').count(); (b.get(pos + 1 + eq) == Some(&b'[')).then_some((eq, eq + 2)) };
+    fn find_long_close(b: &[u8], p: usize, eq: usize) -> Option<usize> = { let mut p = p; while p.saturating_add(eq + 1) < b.len() { if b[p] == b']' && b[p + 1 + eq] == b']' && b[p + 1..p + 1 + eq].iter().all(|&c| c == b'=') { return Some(p); } p += 1; } None };
+    fn push_ltok(b: &mut CstBuilder, t: &LTok, tk: TK) -> Result<TokenId, EE> = Ok(b.push_token(tk, t.flags, SpanRef::source(t.start, t.end - t.start)?, &t.lead, &t.trail)?);
+    pub(crate) fn is_array_table(tree: &CstTree, nid: NodeId) -> bool = { let mut has = false; for &c in tree.children_of(nid) { match c.as_node().and_then(|cn| tree.kind_of(cn)) { Some(SK::MEMBER) => return false, Some(SK::ITEM) => has = true, _ => {} } } has };
+    pub(crate) fn member_key_token(tree: &CstTree, mn: NodeId) -> Option<TokenId> = { let kids = tree.children_of(mn); let t0 = kids.first()?.as_token()?; if tree.is_tok_kind(t0, TK::PUNCT) && tree.token_bytes(t0) == b"[" { kids.get(1)?.as_token() } else { Some(t0) } };
+    pub(crate) fn entry_val_node(tree: &CstTree, en: NodeId) -> Option<NodeId> = tree.children_of(en).iter().find_map(|c| c.as_node());
+    fn entry_delim_token(tree: &CstTree, en: NodeId) -> Option<TokenId> = tree.last_child_token(en).filter(|&t| tree.is_tok_kind(t, TK::PUNCT) && matches!(tree.token_bytes(t), b"," | b";"));
+    fn record_comments(tree: &CstTree, facts: &mut TreeFacts, tid: TokenId, ti: u32) -> () = { if !tree.token(tid).is_some_and(|t| t.has_comment()) { return; } for &p in tree.leading_trivia(tid).iter().chain(tree.trailing_trivia(tid)) { if p.kind().is_comment() && let Some(sp) = if p.is_synth() { facts.push_arena(tree.trivia_bytes(p)) } else { Some(FactSpan::source(u64::from(p.offset()), p.len())) } { facts.push(ti, FactKind::Comment(sp)); } } };
+    fn filter_dups<'t>(entries: Vec<TableEntry<'t>>, dups: Duplicates) -> Result<Vec<TableEntry<'t>>, EE> = { if dups == Duplicates::All { return Ok(entries); } let mut out: Vec<TableEntry<'t>> = Vec::with_capacity(entries.len()); for item in entries { if let Some(slot) = out.iter_mut().find(|e| e.0.as_ref() == item.0.as_ref()) { if dups == Duplicates::Refuse { return Err(EE::SyntaxError); } else if dups == Duplicates::Last { *slot = item; } } else { out.push(item); } } Ok(out) };
+);
 
 /// Parsed Lua numeric literal value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -171,10 +147,9 @@ pub fn parse_lua_number(raw: &[u8]) -> Result<LuaNumber, EE> {
 }
 
 fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
-    let (mut sig, mut bits, mut sticky) = (0u64, 0usize, false);
+    let (mut sig, mut bits, mut sticky, mut has_exp) = (0u64, 0usize, false, false);
     let (mut frac_n, mut in_f, mut nz, mut lz_f, mut p, mut digs) =
-        (0i32, false, false, 0i32, 0usize, 0usize);
-    let mut has_exp = false;
+        (0i32, false, false, 0i32, 0, 0);
     while p < s.len() {
         let b = s[p];
         p += 1;
@@ -192,13 +167,9 @@ fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
             lz_f += i32::from(in_f);
             continue;
         }
-        nz = true;
-        if in_f {
-            frac_n += 1;
-        }
+        (nz, frac_n) = (true, frac_n + i32::from(in_f));
         if bits < 60 {
-            sig = (sig << 4) | d;
-            bits += 4;
+            (sig, bits) = ((sig << 4) | d, bits + 4);
         } else {
             sticky |= d != 0;
             frac_n -= i32::from(!in_f);
@@ -213,8 +184,7 @@ fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
         p += usize::from(matches!(s.get(p), Some(b'+' | b'-')));
         let es = p;
         while p < s.len() && s[p].is_ascii_digit() {
-            exp = (exp * 10 + i32::from(s[p] - b'0')).min(100_000);
-            p += 1;
+            (exp, p) = ((exp * 10 + i32::from(s[p] - b'0')).min(100_000), p + 1);
         }
         if p == es || p != s.len() {
             return Err(EE::SyntaxError);
@@ -230,7 +200,7 @@ fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
     sig <<= lz as u32;
     let mut msb = exp - 4 * (frac_n + lz_f) + (63 - lz);
     if msb > 1023 {
-        return Ok(f64::INFINITY);
+        return Err(EE::SyntaxError);
     }
     if msb < -1075 {
         return Ok(0.0);
@@ -256,10 +226,9 @@ fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
         return Ok(f64::from_bits(mant));
     }
     if mant == (1u64 << 53) {
-        mant >>= 1;
-        msb += 1;
+        (mant, msb) = (mant >> 1, msb + 1);
         if msb > 1023 {
-            return Ok(f64::INFINITY);
+            return Err(EE::SyntaxError);
         }
     }
     Ok(f64::from_bits(
@@ -270,17 +239,36 @@ fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
 fn decode_lua_escape(b: &[u8], i: usize, out: &mut Vec<u8>) -> Result<usize, EE> {
     let c = *b.get(i + 1).ok_or(EE::SyntaxError)?;
     match c {
-        b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'"' | b'\'' => {
-            out.push(match c {
-                b'a' => 0x07,
-                b'b' => 0x08,
-                b'f' => 0x0C,
-                b'n' => b'\n',
-                b'r' => b'\r',
-                b't' => b'\t',
-                b'v' => 0x0B,
-                _ => c,
-            });
+        b'a' => {
+            out.push(0x07);
+            Ok(2)
+        }
+        b'b' => {
+            out.push(0x08);
+            Ok(2)
+        }
+        b'f' => {
+            out.push(0x0C);
+            Ok(2)
+        }
+        b'n' => {
+            out.push(b'\n');
+            Ok(2)
+        }
+        b'r' => {
+            out.push(b'\r');
+            Ok(2)
+        }
+        b't' => {
+            out.push(b'\t');
+            Ok(2)
+        }
+        b'v' => {
+            out.push(0x0B);
+            Ok(2)
+        }
+        b'\\' | b'"' | b'\'' => {
+            out.push(c);
             Ok(2)
         }
         b'\n' | b'\r' => {
@@ -292,8 +280,10 @@ fn decode_lua_escape(b: &[u8], i: usize, out: &mut Vec<u8>) -> Result<usize, EE>
         }
         b'z' => Ok(2 + b[i + 2..].iter().take_while(|&&x| is_lua_ws(x)).count()),
         b'x' => {
-            let hi = hex_val(*b.get(i + 2).ok_or(EE::SyntaxError)?).ok_or(EE::SyntaxError)?;
-            let lo = hex_val(*b.get(i + 3).ok_or(EE::SyntaxError)?).ok_or(EE::SyntaxError)?;
+            let (hi, lo) = (
+                hex_val(*b.get(i + 2).ok_or(EE::SyntaxError)?).ok_or(EE::SyntaxError)?,
+                hex_val(*b.get(i + 3).ok_or(EE::SyntaxError)?).ok_or(EE::SyntaxError)?,
+            );
             out.push((hi << 4) | lo);
             Ok(4)
         }
@@ -304,8 +294,7 @@ fn decode_lua_escape(b: &[u8], i: usize, out: &mut Vec<u8>) -> Result<usize, EE>
                 if cp > 0x10_FFFF {
                     return Err(EE::SyntaxError);
                 }
-                cp = (cp << 4) | nib;
-                p += 1;
+                (cp, p) = ((cp << 4) | nib, p + 1);
             }
             if p >= b.len() || p == i + 3 {
                 return Err(EE::SyntaxError);
@@ -322,8 +311,7 @@ fn decode_lua_escape(b: &[u8], i: usize, out: &mut Vec<u8>) -> Result<usize, EE>
         b'0'..=b'9' => {
             let (mut val, mut p) = (u32::from(c - b'0'), i + 2);
             while p < (i + 4).min(b.len()) && b[p].is_ascii_digit() {
-                val = val * 10 + u32::from(b[p] - b'0');
-                p += 1;
+                (val, p) = (val * 10 + u32::from(b[p] - b'0'), p + 1);
             }
             if val > 255 {
                 return Err(EE::SyntaxError);
@@ -353,17 +341,16 @@ pub fn decode_lua_string(raw: &[u8], flags: u8) -> Result<Cow<'_, [u8]>, EE> {
         }
         let (mut out, mut i) = (Vec::with_capacity(inner.len()), 0);
         while i < inner.len() {
-            if matches!(inner[i], b'\r' | b'\n')
+            let pair = matches!(inner[i], b'\r' | b'\n')
                 && inner
                     .get(i + 1)
-                    .is_some_and(|&x| matches!(x, b'\r' | b'\n') && x != inner[i])
-            {
-                out.push(b'\n');
-                i += 2;
+                    .is_some_and(|&x| matches!(x, b'\r' | b'\n') && x != inner[i]);
+            out.push(if pair || inner[i] == b'\r' {
+                b'\n'
             } else {
-                out.push(if inner[i] == b'\r' { b'\n' } else { inner[i] });
-                i += 1;
-            }
+                inner[i]
+            });
+            i += 1 + usize::from(pair);
         }
         return Ok(Cow::Owned(out));
     }
@@ -387,26 +374,8 @@ pub fn decode_lua_string(raw: &[u8], flags: u8) -> Result<Cow<'_, [u8]>, EE> {
     Ok(Cow::Owned(out))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LKind {
-    LBrace,
-    RBrace,
-    LBracket,
-    RBracket,
-    Eq,
-    Comma,
-    Semi,
-    Ident,
-    String,
-    Number,
-    Bool,
-    Nil,
-    Eof,
-}
-
-#[derive(Debug, Clone)]
 struct LTok {
-    kind: LKind,
+    tk: TK,
     flags: u8,
     start: usize,
     end: usize,
@@ -453,19 +422,6 @@ fn scan_ws_comments(b: &[u8], mut i: usize, out: &mut Vec<Tp>) -> Result<usize, 
     Ok(i)
 }
 
-fn scan_digits(b: &[u8], p: usize, hex: bool) -> usize {
-    p + b[p..]
-        .iter()
-        .take_while(|&&c| {
-            if hex {
-                hex_val(c).is_some()
-            } else {
-                c.is_ascii_digit()
-            }
-        })
-        .count()
-}
-
 fn scan_number_end(b: &[u8], start: usize) -> Result<usize, EE> {
     let mut p = start + usize::from(matches!(b.get(start), Some(b'+' | b'-')));
     if p >= b.len() {
@@ -475,27 +431,39 @@ fn scan_number_end(b: &[u8], start: usize) -> Result<usize, EE> {
         return Ok(p + 9);
     }
     let hex = b[p] == b'0' && matches!(b.get(p + 1), Some(b'x' | b'X'));
-    if hex {
-        p += 2;
-    }
-    let is = p;
-    p = scan_digits(b, p, hex);
+    p += usize::from(hex) * 2;
+    let digs = |q: usize, h: bool| {
+        q + b[q..]
+            .iter()
+            .take_while(|&&c| {
+                if h {
+                    hex_val(c).is_some()
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+            .count()
+    };
+    let (is, np) = (p, digs(p, hex));
+    p = np;
     let (id, mut fd) = (p - is, 0);
     if b.get(p) == Some(&b'.') {
         let fs = p + 1;
-        p = scan_digits(b, fs, hex);
+        p = digs(fs, hex);
         fd = p - fs;
     }
     if id == 0 && fd == 0 {
         return Err(EE::SyntaxError);
     }
-    if if hex {
-        matches!(b.get(p), Some(b'p' | b'P'))
-    } else {
-        matches!(b.get(p), Some(b'e' | b'E'))
-    } {
+    if b.get(p).is_some_and(|&c| {
+        if hex {
+            matches!(c, b'p' | b'P')
+        } else {
+            matches!(c, b'e' | b'E')
+        }
+    }) {
         let es = p + 1 + usize::from(matches!(b.get(p + 1), Some(b'+' | b'-')));
-        p = scan_digits(b, es, false);
+        p = digs(es, false);
         if p == es {
             return Err(EE::SyntaxError);
         }
@@ -554,7 +522,7 @@ fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, EE> {
                 nl + 1
             } else if pos >= n {
                 pending.len()
-            } else if matches!(prev.kind, LKind::Eq | LKind::Comma | LKind::Semi) {
+            } else if prev.tk == TK::PUNCT && matches!(b[prev.start], b'=' | b',' | b';') {
                 pending
                     .iter()
                     .take_while(|p| p.kind().is_horizontal_ws())
@@ -567,7 +535,7 @@ fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, EE> {
         }
         if pos >= n {
             toks.push(LTok {
-                kind: LKind::Eof,
+                tk: TK::EOF,
                 flags: 0,
                 start: n,
                 end: n,
@@ -577,20 +545,16 @@ fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, EE> {
             return Ok(toks);
         }
         let (start, ch) = (pos, b[pos]);
-        let (kind, flags, end) = match ch {
-            b'{' => (LKind::LBrace, 0, pos + 1),
-            b'}' => (LKind::RBrace, 0, pos + 1),
-            b']' => (LKind::RBracket, 0, pos + 1),
-            b',' => (LKind::Comma, 0, pos + 1),
-            b';' => (LKind::Semi, 0, pos + 1),
-            b'=' if b.get(pos + 1) != Some(&b'=') => (LKind::Eq, 0, pos + 1),
+        let (tk, flags, end) = match ch {
+            b'{' | b'}' | b']' | b',' | b';' => (TK::PUNCT, 0, pos + 1),
+            b'=' if b.get(pos + 1) != Some(&b'=') => (TK::PUNCT, 0, pos + 1),
             b'[' => match match_long_open(b, pos) {
                 Some((eq, olen)) => (
-                    LKind::String,
+                    TK::STRING,
                     FLAG_LONG_STR,
                     find_long_close(b, pos + olen, eq).ok_or(EE::SyntaxError)? + eq + 2,
                 ),
-                None => (LKind::LBracket, 0, pos + 1),
+                None => (TK::PUNCT, 0, pos + 1),
             },
             b'"' | b'\'' => {
                 let (mut p, mut tmp) = (pos + 1, Vec::new());
@@ -613,18 +577,18 @@ fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, EE> {
                     TF::SINGLE_QUOTED
                 };
                 let _ = decode_lua_string(&b[pos..p + 1], fl)?;
-                (LKind::String, fl, p + 1)
+                (TK::STRING, fl, p + 1)
             }
             b'0'..=b'9' | b'+' | b'-' | b'.' => {
                 let e = scan_number_end(b, pos)?;
                 let _ = parse_lua_number(&b[pos..e])?;
-                (LKind::Number, 0, e)
+                (TK::NUMBER, 0, e)
             }
             c if is_ident_start(c) => {
                 if b[pos..].starts_with(b"math.huge")
                     && !b.get(pos + 9).is_some_and(|&x| is_ident_cont(x))
                 {
-                    (LKind::Number, 0, pos + 9)
+                    (TK::NUMBER, 0, pos + 9)
                 } else {
                     let p = pos
                         + 1
@@ -632,18 +596,18 @@ fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, EE> {
                             .iter()
                             .take_while(|&&x| is_ident_cont(x))
                             .count();
-                    let k = match &b[pos..p] {
-                        b"true" | b"false" => LKind::Bool,
-                        b"nil" => LKind::Nil,
-                        _ => LKind::Ident,
+                    let tk = match &b[pos..p] {
+                        b"true" | b"false" => TK::BOOL,
+                        b"nil" => TK::NULL,
+                        _ => TK::IDENT,
                     };
-                    (k, 0, p)
+                    (tk, 0, p)
                 }
             }
             _ => return Err(EE::SyntaxError),
         };
         toks.push(LTok {
-            kind,
+            tk,
             flags,
             start,
             end,
@@ -651,28 +615,6 @@ fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, EE> {
             trail: Vec::new(),
         });
         pos = end;
-    }
-}
-
-fn push_ltok(b: &mut CstBuilder, t: &LTok, tk: TK) -> Result<TokenId, EE> {
-    Ok(b.push_token(
-        tk,
-        t.flags,
-        SpanRef::source(t.start, t.end - t.start)?,
-        &t.lead,
-        &t.trail,
-    )?)
-}
-
-fn lkind_to_tk(k: LKind) -> TK {
-    match k {
-        LKind::Ident => TK::IDENT,
-        LKind::String => TK::STRING,
-        LKind::Number => TK::NUMBER,
-        LKind::Bool => TK::BOOL,
-        LKind::Nil => TK::NULL,
-        LKind::Eof => TK::EOF,
-        _ => TK::PUNCT,
     }
 }
 
@@ -688,10 +630,19 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
     let mut builder = CstBuilder::new(FormatId::Lua, src);
     builder.start_node(SK::ROOT, 0, 0)?;
     let (mut ti, mut used, mut depth) = (0usize, 0usize, 0usize);
+    let (mut bound, mut pending_bind): (Vec<&[u8]>, Option<&[u8]>) = (Vec::new(), None);
+    let is_p = |idx: usize, ch: u8| {
+        toks.get(idx)
+            .is_some_and(|t| t.tk == TK::PUNCT && b[t.start] == ch)
+    };
     macro_rules! emit {
         ($tk:expr) => {{
             push_ltok(&mut builder, &toks[ti], $tk)?;
             ti += 1;
+        }};
+        () => {{
+            let tk = toks[ti].tk;
+            emit!(tk);
         }};
     }
     macro_rules! bump {
@@ -710,7 +661,7 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
         };
     }
 
-    if toks[ti].kind == LKind::Eof {
+    if toks[ti].tk == TK::EOF {
         builder.start_node(SK::OBJECT, 0, 0)?;
         builder.finish_node()?;
         push_ltok(&mut builder, &toks[ti], TK::EOF)?;
@@ -719,16 +670,16 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
     }
     let has_return = {
         let mut d = 0usize;
-        toks.iter().any(|t| match t.kind {
-            LKind::LBrace => {
+        toks.iter().any(|t| match t.tk {
+            TK::PUNCT if b[t.start] == b'{' => {
                 d += 1;
                 false
             }
-            LKind::RBrace => {
+            TK::PUNCT if b[t.start] == b'}' => {
                 d = d.saturating_sub(1);
                 false
             }
-            LKind::Ident if d == 0 && &b[t.start..t.end] == b"return" => true,
+            TK::IDENT if d == 0 && &b[t.start..t.end] == b"return" => true,
             _ => false,
         })
     };
@@ -738,54 +689,41 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
         TopAssigns,
         Preamble,
     }
-    #[derive(Clone, Copy)]
-    struct Frame {
-        kind: FKind,
-        saw: bool,
-        in_e: bool,
-    }
-    let (mut frames, mut want_val) = (Vec::<Frame>::new(), false);
+    let (mut frames, mut want_val): (Vec<(FKind, bool, bool)>, bool) = (Vec::new(), false);
     macro_rules! next_preamble {
         () => {{
-            while toks[ti].kind == LKind::Semi {
+            while is_p(ti, b';') {
                 emit!(TK::PUNCT);
             }
-            if toks[ti].kind == LKind::Ident && word!() == b"return" {
+            if toks[ti].tk == TK::IDENT && word!() == b"return" {
                 emit!(TK::DIRECTIVE);
                 want_val = true;
             } else {
                 builder.start_node(SK::ENTRY, 0, 0)?;
-                if toks[ti].kind == LKind::Ident && word!() == b"local" {
+                if toks[ti].tk == TK::IDENT && word!() == b"local" {
                     emit!(TK::DIRECTIVE);
                 }
-                if toks[ti].kind != LKind::Ident || is_lua_keyword(word!()) {
+                if toks[ti].tk != TK::IDENT || is_lua_keyword(word!()) {
                     return Err(EE::SyntaxError);
                 }
+                pending_bind = Some(word!());
                 emit!(TK::IDENT);
-                if toks[ti].kind != LKind::Eq {
+                if !is_p(ti, b'=') {
                     return Err(EE::SyntaxError);
                 }
                 emit!(TK::PUNCT);
-                frames.push(Frame {
-                    kind: FKind::Preamble,
-                    saw: false,
-                    in_e: true,
-                });
+                frames.push((FKind::Preamble, false, true));
                 want_val = true;
             }
         }};
     }
     if has_return {
         next_preamble!();
-    } else if toks[ti].kind == LKind::LBrace {
+    } else if is_p(ti, b'{') {
         want_val = true;
-    } else if toks[ti].kind == LKind::Ident && !is_lua_keyword(word!()) {
+    } else if toks[ti].tk == TK::IDENT && !is_lua_keyword(word!()) {
         builder.start_node(SK::OBJECT, 0, 0)?;
-        frames.push(Frame {
-            kind: FKind::TopAssigns,
-            saw: false,
-            in_e: false,
-        });
+        frames.push((FKind::TopAssigns, false, false));
     } else {
         return Err(EE::SyntaxError);
     }
@@ -794,82 +732,83 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
         if want_val {
             want_val = false;
             bump!();
-            match toks[ti].kind {
-                LKind::LBrace => {
-                    depth += 1;
-                    if opts.max_depth != 0 && depth > opts.max_depth {
-                        return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
-                    }
-                    builder.start_node(SK::OBJECT, NF::FLOW, 0)?;
-                    emit!(TK::PUNCT);
-                    frames.push(Frame {
-                        kind: FKind::Table,
-                        saw: false,
-                        in_e: false,
-                    });
+            if is_p(ti, b'{') {
+                depth += 1;
+                if opts.max_depth != 0 && depth > opts.max_depth {
+                    return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
                 }
-                LKind::String | LKind::Number | LKind::Bool | LKind::Nil => {
-                    builder.start_node(SK::SCALAR, 0, 0)?;
-                    emit!(lkind_to_tk(toks[ti].kind));
-                    builder.finish_node()?;
-                }
-                _ => return Err(EE::SyntaxError),
+                builder.start_node(SK::OBJECT, NF::FLOW, 0)?;
+                emit!(TK::PUNCT);
+                frames.push((FKind::Table, false, false));
+            } else if matches!(toks[ti].tk, TK::STRING | TK::NUMBER | TK::BOOL | TK::NULL)
+                || (toks[ti].tk == TK::IDENT
+                    && !is_lua_keyword(word!())
+                    && bound.contains(&word!()))
+            {
+                builder.start_node(SK::SCALAR, 0, 0)?;
+                emit!();
+                builder.finish_node()?;
+            } else {
+                return Err(EE::SyntaxError);
             }
             continue;
         }
-        let Some(top) = frames.last_mut() else {
-            while toks[ti].kind == LKind::Semi {
+        let Some(&mut (kind, ref mut saw, ref mut in_e)) = frames.last_mut() else {
+            while is_p(ti, b';') {
                 emit!(TK::PUNCT);
             }
-            if toks[ti].kind != LKind::Eof {
+            if toks[ti].tk != TK::EOF {
                 return Err(EE::SyntaxError);
             }
             break;
         };
-        match top.kind {
+        match kind {
             FKind::Preamble => {
-                if toks[ti].kind == LKind::Semi {
+                if is_p(ti, b';') {
                     emit!(TK::PUNCT);
                 }
                 builder.finish_node()?;
                 frames.pop();
+                if let Some(name) = pending_bind.take() {
+                    bound.push(name);
+                }
                 next_preamble!();
             }
             FKind::TopAssigns => {
-                if top.in_e {
-                    if toks[ti].kind == LKind::Semi {
+                if *in_e {
+                    if is_p(ti, b';') {
                         emit!(TK::PUNCT);
                     }
                     builder.finish_node()?;
-                    top.in_e = false;
+                    *in_e = false;
                 }
-                while toks[ti].kind == LKind::Semi {
+                while is_p(ti, b';') {
                     emit!(TK::PUNCT);
                 }
-                if toks[ti].kind == LKind::Eof {
+                if toks[ti].tk == TK::EOF {
                     builder.finish_node()?;
                     frames.pop();
                     break;
                 }
-                if toks[ti].kind != LKind::Ident || is_lua_keyword(word!()) {
+                if toks[ti].tk != TK::IDENT || is_lua_keyword(word!()) {
                     return Err(EE::SyntaxError);
                 }
                 bump!();
                 builder.start_node(SK::MEMBER, 0, 0)?;
                 emit!(TK::IDENT);
-                if toks[ti].kind != LKind::Eq {
+                if !is_p(ti, b'=') {
                     return Err(EE::SyntaxError);
                 }
                 emit!(TK::PUNCT);
-                (top.in_e, want_val) = (true, true);
+                (*in_e, want_val) = (true, true);
             }
             FKind::Table => {
-                if top.in_e {
-                    if matches!(toks[ti].kind, LKind::Comma | LKind::Semi) {
+                if *in_e {
+                    if is_p(ti, b',') || is_p(ti, b';') {
                         emit!(TK::PUNCT);
                         builder.finish_node()?;
-                        (top.in_e, top.saw) = (false, false);
-                    } else if toks[ti].kind == LKind::RBrace {
+                        (*in_e, *saw) = (false, false);
+                    } else if is_p(ti, b'}') {
                         builder.finish_node()?;
                         emit!(TK::PUNCT);
                         builder.finish_node()?;
@@ -880,35 +819,33 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
                         return Err(EE::SyntaxError);
                     }
                 }
-                if toks[ti].kind == LKind::RBrace {
+                if is_p(ti, b'}') {
                     emit!(TK::PUNCT);
                     builder.finish_node()?;
                     frames.pop();
                     depth -= 1;
                     continue;
                 }
-                if top.saw {
+                if *saw {
                     return Err(EE::SyntaxError);
                 }
                 bump!();
-                if toks[ti].kind == LKind::LBracket {
+                if is_p(ti, b'[') {
                     builder.start_node(SK::MEMBER, NF::FLOW, 0)?;
                     emit!(TK::PUNCT);
-                    if !matches!(toks[ti].kind, LKind::String | LKind::Number | LKind::Bool) {
+                    if !matches!(toks[ti].tk, TK::STRING | TK::NUMBER | TK::BOOL) {
                         return Err(EE::SyntaxError);
                     }
-                    emit!(lkind_to_tk(toks[ti].kind));
-                    if toks[ti].kind != LKind::RBracket {
-                        return Err(EE::SyntaxError);
-                    }
-                    emit!(TK::PUNCT);
-                    if toks[ti].kind != LKind::Eq {
+                    emit!();
+                    if !is_p(ti, b']') {
                         return Err(EE::SyntaxError);
                     }
                     emit!(TK::PUNCT);
-                } else if toks[ti].kind == LKind::Ident
-                    && !is_lua_keyword(word!())
-                    && toks.get(ti + 1).is_some_and(|t| t.kind == LKind::Eq)
+                    if !is_p(ti, b'=') {
+                        return Err(EE::SyntaxError);
+                    }
+                    emit!(TK::PUNCT);
+                } else if toks[ti].tk == TK::IDENT && !is_lua_keyword(word!()) && is_p(ti + 1, b'=')
                 {
                     builder.start_node(SK::MEMBER, NF::FLOW, 0)?;
                     emit!(TK::IDENT);
@@ -916,39 +853,13 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
                 } else {
                     builder.start_node(SK::ITEM, NF::FLOW, 0)?;
                 }
-                (top.in_e, top.saw, want_val) = (true, true, true);
+                (*in_e, *saw, want_val) = (true, true, true);
             }
         }
     }
     push_ltok(&mut builder, &toks[ti], TK::EOF)?;
     builder.finish_node()?;
     Ok(builder.finish()?)
-}
-
-pub(crate) fn is_array_table(tree: &CstTree, nid: NodeId) -> bool {
-    let mut has_item = false;
-    for &c in tree.children_of(nid) {
-        match c.as_node().and_then(|cn| tree.kind_of(cn)) {
-            Some(SK::MEMBER) => return false,
-            Some(SK::ITEM) => has_item = true,
-            _ => {}
-        }
-    }
-    has_item
-}
-
-pub(crate) fn member_key_token(tree: &CstTree, mn: NodeId) -> Option<TokenId> {
-    let kids = tree.children_of(mn);
-    let t0 = kids.first()?.as_token()?;
-    if tree.is_tok_kind(t0, TK::PUNCT) && tree.token_bytes(t0) == b"[" {
-        kids.get(1)?.as_token()
-    } else {
-        Some(t0)
-    }
-}
-
-pub(crate) fn entry_val_node(tree: &CstTree, en: NodeId) -> Option<NodeId> {
-    tree.children_of(en).iter().find_map(|c| c.as_node())
 }
 
 pub(crate) fn decode_member_key_bytes<'a>(
@@ -977,27 +888,6 @@ pub(crate) fn decode_member_key_bytes<'a>(
     }
 }
 
-fn record_comments(tree: &CstTree, facts: &mut TreeFacts, tid: TokenId, ti: u32) {
-    if !tree.token(tid).is_some_and(|t| t.has_comment()) {
-        return;
-    }
-    for &p in tree
-        .leading_trivia(tid)
-        .iter()
-        .chain(tree.trailing_trivia(tid))
-    {
-        if p.kind().is_comment()
-            && let Some(sp) = if p.is_synth() {
-                facts.push_arena(tree.trivia_bytes(p))
-            } else {
-                Some(FactSpan::source(u64::from(p.offset()), p.len()))
-            }
-        {
-            facts.push(ti, FactKind::Comment(sp));
-        }
-    }
-}
-
 /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from a Lua [`CstTree`].
 pub fn project_lua_tape(
     tree: &CstTree,
@@ -1011,6 +901,18 @@ pub fn project_lua_tape_with_options(
     opts: LuaOptions,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     let root_val = root_value_node(tree).ok_or(EE::InvalidTarget)?;
+    let mut env: Vec<(&[u8], NodeId)> = Vec::new();
+    for &c in tree.children_of(tree.root()) {
+        if let Some(en) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK::ENTRY))
+            && let Some(id_tok) = tree
+                .children_of(en)
+                .iter()
+                .find_map(|x| x.as_token().filter(|&t| tree.is_tok_kind(t, TK::IDENT)))
+            && let Some(vn) = entry_val_node(tree, en)
+        {
+            env.push((tree.token_bytes(id_tok), vn));
+        }
+    }
     let mut sink = TapeSink::new(tree.source().as_bytes());
     let (mut regs, mut facts, mut prov) = (
         sink.init_regs(),
@@ -1024,15 +926,56 @@ pub fn project_lua_tape_with_options(
         record_comments(tree, &mut facts, eof, 0);
     }
     enum Work<'t> {
-        Val(NodeId, NR),
-        Keyed(Cow<'t, [u8]>, Option<TokenId>, NodeId),
+        Val(NodeId, NR, Option<TokenId>, usize, usize),
+        Keyed(TableEntry<'t>, usize, usize),
         Close(NodeId, NK),
     }
     let tok_off = |t: Option<TokenId>| {
         t.and_then(|t| tree.token(t))
             .map_or(0, |t| u64::from(t.span.offset()))
     };
-    let mut stack: Vec<Work<'_>> = vec![Work::Val(root_val, NR::Value)];
+    let node_cap = if opts.max_nodes != 0 {
+        opts.max_nodes.min(MAX_ALIAS_NODES)
+    } else {
+        MAX_ALIAS_NODES
+    };
+    let mut alias_bytes: usize = 0;
+    macro_rules! charge_alias {
+        ($bytes:expr) => {{
+            if !env.is_empty() {
+                alias_bytes = alias_bytes.saturating_add($bytes);
+                let fact_bytes = facts
+                    .entries()
+                    .len()
+                    .saturating_mul(core::mem::size_of::<crate::model::facts::FactEntry>());
+                if prov.len() >= node_cap
+                    || alias_bytes.saturating_add(fact_bytes) > MAX_ALIAS_BYTES
+                {
+                    sink.finish_regs(regs);
+                    return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                }
+            }
+        }};
+    }
+    macro_rules! rec_comments {
+        ($tok:expr, $idx:expr) => {{
+            let _t = $tok;
+            if !env.is_empty() {
+                let est = (tree.leading_trivia(_t).len() + tree.trailing_trivia(_t).len())
+                    .saturating_mul(core::mem::size_of::<crate::model::facts::FactEntry>());
+                let fact_bytes = facts
+                    .entries()
+                    .len()
+                    .saturating_mul(core::mem::size_of::<crate::model::facts::FactEntry>());
+                if alias_bytes.saturating_add(fact_bytes).saturating_add(est) > MAX_ALIAS_BYTES {
+                    sink.finish_regs(regs);
+                    return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                }
+            }
+            record_comments(tree, &mut facts, _t, $idx);
+        }};
+    }
+    let mut stack: Vec<Work<'_>> = vec![Work::Val(root_val, NR::Value, None, 0, env.len())];
     while let Some(item) = stack.pop() {
         let act = match item {
             Work::Close(nid, nk) => {
@@ -1040,9 +983,17 @@ pub fn project_lua_tape_with_options(
                 regs = r;
                 a
             }
-            Work::Keyed(kb, ktok, vn) => {
+            Work::Keyed((kb, mn_opt, ktok, vn, delim), depth, scope_limit) => {
+                charge_alias!(kb.len().max(16));
+                let ki = prov.len() as u32;
+                if let Some(mn) = mn_opt
+                    && let Some(ft) = tree.first_token(mn)
+                    && Some(ft) != ktok
+                {
+                    rec_comments!(ft, ki);
+                }
                 if let Some(kt) = ktok {
-                    record_comments(tree, &mut facts, kt, prov.len() as u32);
+                    rec_comments!(kt, ki);
                 }
                 let (r, a) = sink.on_scalar_bytes(
                     regs,
@@ -1060,20 +1011,26 @@ pub fn project_lua_tape_with_options(
                     Some(kt) => ChildId::token(kt)?,
                     None => ChildId::node(vn)?,
                 }));
-                stack.push(Work::Val(vn, NR::Value));
+                stack.push(Work::Val(vn, NR::Value, delim, depth, scope_limit));
                 a
             }
-            Work::Val(nid, role) => {
+            Work::Val(nid, role, delim, depth, scope_limit) => {
                 let ti = prov.len() as u32;
                 match tree.kind_of(nid) {
                     Some(SK::OBJECT) => {
+                        charge_alias!(16);
                         let is_arr = is_array_table(tree, nid);
                         let nk = if is_arr { NK::Array } else { NK::Object };
-                        for t in [tree.first_token(nid), tree.last_token(nid)]
-                            .into_iter()
-                            .flatten()
-                        {
-                            record_comments(tree, &mut facts, t, ti);
+                        if tree.node(nid).is_some_and(|n| n.has_flag(NF::FLOW)) {
+                            for t in [tree.first_token(nid), tree.last_token(nid)]
+                                .into_iter()
+                                .flatten()
+                            {
+                                rec_comments!(t, ti);
+                            }
+                        }
+                        if let Some(dt) = delim {
+                            rec_comments!(dt, ti);
                         }
                         let (r, a) = sink.on_open(regs, tok_off(tree.first_token(nid)), nk, role);
                         regs = r;
@@ -1085,7 +1042,13 @@ pub fn project_lua_tape_with_options(
                                     c.as_node().filter(|&n| tree.kind_of(n) == Some(SK::ITEM))
                                     && let Some(vn) = entry_val_node(tree, cn)
                                 {
-                                    stack.push(Work::Val(vn, NR::Value));
+                                    stack.push(Work::Val(
+                                        vn,
+                                        NR::Value,
+                                        entry_delim_token(tree, cn),
+                                        depth + 1,
+                                        scope_limit,
+                                    ));
                                 }
                             }
                         } else {
@@ -1093,11 +1056,14 @@ pub fn project_lua_tape_with_options(
                                 (0, Vec::new());
                             for &c in tree.children_of(nid) {
                                 let Some(cn) = c.as_node() else { continue };
+                                let dt = entry_delim_token(tree, cn);
                                 if tree.kind_of(cn) == Some(SK::MEMBER) {
                                     entries.push((
                                         decode_member_key_bytes(tree, cn)?,
+                                        Some(cn),
                                         member_key_token(tree, cn),
                                         entry_val_node(tree, cn).ok_or(EE::InvalidTarget)?,
+                                        dt,
                                     ));
                                 } else if tree.kind_of(cn) == Some(SK::ITEM) {
                                     pos_idx += 1;
@@ -1106,14 +1072,14 @@ pub fn project_lua_tape_with_options(
                                     entries.push((
                                         Cow::Owned(buf),
                                         None,
+                                        None,
                                         entry_val_node(tree, cn).ok_or(EE::InvalidTarget)?,
+                                        dt,
                                     ));
                                 }
                             }
-                            for (kb, kt, vn) in
-                                filter_dups(entries, opts.duplicates)?.into_iter().rev()
-                            {
-                                stack.push(Work::Keyed(kb, kt, vn));
+                            for entry in filter_dups(entries, opts.duplicates)?.into_iter().rev() {
+                                stack.push(Work::Keyed(entry, depth + 1, scope_limit));
                             }
                         }
                         a
@@ -1124,7 +1090,29 @@ pub fn project_lua_tape_with_options(
                             tree.token(tid).ok_or(EE::InvalidTarget)?,
                             tree.token_bytes(tid),
                         );
-                        record_comments(tree, &mut facts, tid, ti);
+                        if tok.token_kind() == TK::IDENT {
+                            if opts.max_depth != 0 && depth >= opts.max_depth {
+                                sink.finish_regs(regs);
+                                return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                            }
+                            let Some((idx, &(_, target))) = env[..scope_limit]
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, (n, _))| *n == raw)
+                            else {
+                                sink.finish_regs(regs);
+                                return Err(EE::SyntaxError);
+                            };
+                            rec_comments!(tid, ti);
+                            stack.push(Work::Val(target, role, delim, depth + 1, idx));
+                            continue;
+                        }
+                        charge_alias!(16);
+                        rec_comments!(tid, ti);
+                        if let Some(dt) = delim {
+                            rec_comments!(dt, ti);
+                        }
                         let (r, a) = match tok.token_kind() {
                             TK::STRING => {
                                 let st = if tok.has_flag(FLAG_LONG_STR) {
@@ -1136,6 +1124,7 @@ pub fn project_lua_tape_with_options(
                                 };
                                 facts.push(ti, FactKind::Style(st));
                                 let dec = decode_lua_string(raw, tok.flags)?;
+                                charge_alias!(dec.len());
                                 sink.on_scalar_bytes(
                                     regs,
                                     &dec,
@@ -1210,30 +1199,4 @@ pub fn project_lua_tape_with_options(
         }),
         prov,
     ))
-}
-
-fn filter_dups<'t>(
-    entries: Vec<TableEntry<'t>>,
-    dups: Duplicates,
-) -> Result<Vec<TableEntry<'t>>, EE> {
-    if dups == Duplicates::All {
-        return Ok(entries);
-    }
-    let mut out: Vec<TableEntry<'t>> = Vec::with_capacity(entries.len());
-    for item in entries {
-        if let Some(slot) = out
-            .iter_mut()
-            .find(|(ek, _, _)| ek.as_ref() == item.0.as_ref())
-        {
-            if dups == Duplicates::Refuse {
-                return Err(EE::SyntaxError);
-            }
-            if dups == Duplicates::Last {
-                *slot = item;
-            }
-        } else {
-            out.push(item);
-        }
-    }
-    Ok(out)
 }

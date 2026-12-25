@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 
-use super::arena::{NONE, StagingArena, StagingAttr, StagingKind, StrSpan};
+use super::arena::{NONE, NameIndex, StagingArena, StagingAttr, StagingKind, StrSpan};
 use super::atoms::{
     AttrNs, Namespace, TagAtom, adjust_foreign_attr, adjust_mathml_attr_name, adjust_svg_attr_name,
     adjust_svg_tag_name, is_mathml_text_integration_point, is_special_foreign, meta,
@@ -75,7 +75,20 @@ const fn is_table_ignorable_end(a: TagAtom) -> bool {
     )
 }
 
-// Compile-time verification of `TagAtom` bitmask layout:
+#[inline(always)]
+fn is_hidden_input(t: &StartTag) -> bool {
+    t.atom == TagAtom::Input
+        && t.attrs
+            .iter()
+            .any(|a| a.name == b"type" && a.value.eq_ignore_ascii_case(b"hidden"))
+}
+
+#[inline(always)]
+const fn is_default_barrier(e: StackEntry) -> bool {
+    (matches!(e.ns, Namespace::Html) && (e.atom.flags() & meta::BARRIER_DEFAULT) != 0)
+        || is_special_foreign(e.ns, e.atom)
+}
+
 // `1..=11` = table-scoped tags (`Html..=Caption`); `10..=70` = default-scoped tags (`Table..=Xmp`, 61 bits).
 const _: () = {
     assert!(TagAtom::Html as u16 == 1);
@@ -127,16 +140,11 @@ struct StackEntry {
 #[derive(Debug, Clone, Copy)]
 enum AfeEntry {
     Marker,
-    Elem {
-        node: u32,
-        atom: TagAtom,
-        attr_hash: u64,
-    },
+    Elem(u32, TagAtom, u64),
 }
 
 const MAX_AFE_ENTRIES: usize = 128;
 
-/// Built HTML5 staging tree plus document quirks mode.
 pub(crate) struct BuiltHtml {
     pub(crate) arena: StagingArena,
     pub(crate) root_id: u32,
@@ -186,10 +194,10 @@ struct TreeBuilder<'a> {
     pending_table_text: Vec<u8>,
     pending_table_has_non_ws: bool,
     skip_leading_lf: bool,
+    last_pushed: bool,
+    text_mode_folded: Option<u32>,
     max_depth: usize,
-    strict_depth: bool,
-    spec_mode: SpecMode,
-    scripting: bool,
+    opts: HtmlParseOptions,
     context_atom: Option<TagAtom>,
     fragment_root: Option<u32>,
 }
@@ -217,48 +225,33 @@ impl<'a> TreeBuilder<'a> {
             pending_table_text: Vec::new(),
             pending_table_has_non_ws: false,
             skip_leading_lf: false,
+            last_pushed: true,
+            text_mode_folded: None,
             max_depth: opts.max_depth.max(4),
-            strict_depth: opts.strict_depth,
-            spec_mode: opts.spec_mode,
-            scripting: opts.scripting,
+            opts: *opts,
             context_atom: fragment_ctx.as_ref().map(|(a, _)| *a),
             fragment_root: None,
         };
         if let Some((ctx_atom, ctx_bytes)) = fragment_ctx {
-            match ctx_atom {
-                TagAtom::Title | TagAtom::Textarea => {
-                    tb.tok.mode = TextMode::Rcdata;
-                    tb.tok.set_last_start_tag(&ctx_bytes);
-                }
+            let tm = match ctx_atom {
+                TagAtom::Title | TagAtom::Textarea => Some(TextMode::Rcdata),
                 TagAtom::Style
                 | TagAtom::Xmp
                 | TagAtom::Iframe
                 | TagAtom::Noembed
-                | TagAtom::Noframes => {
-                    tb.tok.mode = TextMode::Rawtext;
+                | TagAtom::Noframes => Some(TextMode::Rawtext),
+                TagAtom::Script => Some(TextMode::ScriptData),
+                TagAtom::Noscript if tb.opts.scripting => Some(TextMode::Rawtext),
+                TagAtom::Plaintext => Some(TextMode::Plaintext),
+                _ => None,
+            };
+            if let Some(m) = tm {
+                tb.tok.mode = m;
+                if m != TextMode::Plaintext {
                     tb.tok.set_last_start_tag(&ctx_bytes);
                 }
-                TagAtom::Script => {
-                    tb.tok.mode = TextMode::ScriptData;
-                    tb.tok.set_last_start_tag(&ctx_bytes);
-                }
-                TagAtom::Noscript if tb.scripting => {
-                    tb.tok.mode = TextMode::Rawtext;
-                    tb.tok.set_last_start_tag(&ctx_bytes);
-                }
-                TagAtom::Plaintext => tb.tok.mode = TextMode::Plaintext,
-                _ => {}
             }
-            let html_span = tb.arena.push_utf8(b"html")?;
-            let root = tb.arena.alloc_node(StagingKind::Element {
-                atom: TagAtom::Html,
-                ns: Namespace::Html,
-                name: html_span,
-                attr_lo: 0,
-                attr_len: 0,
-            })?;
-            tb.arena.append_child(0, root);
-            tb.push_stack(root, TagAtom::Html, Namespace::Html, false)?;
+            let root = tb.insert_implied(TagAtom::Html, true)?;
             tb.fragment_root = Some(root);
             if ctx_atom == TagAtom::Template {
                 tb.template_modes.push(Mode::InTemplate);
@@ -286,6 +279,11 @@ impl<'a> TreeBuilder<'a> {
     }
 
     #[inline]
+    fn is_ws_text(&self, t: &TextTok) -> bool {
+        t.as_bytes(self.src).iter().all(|&b| is_html_ws(b))
+    }
+
+    #[inline]
     fn adjusted_current_ns_atom(&self) -> (Namespace, TagAtom, bool) {
         if let Some(e) = self.stack.last() {
             if self.stack.len() == 1
@@ -306,14 +304,14 @@ impl<'a> TreeBuilder<'a> {
         if ns == Namespace::Html {
             return false;
         }
-        if is_mathml_text_integration_point(ns, atom) {
-            match token {
-                Token::StartTag(t) if !matches!(t.atom, TagAtom::Mglyph | TagAtom::Malignmark) => {
-                    return false;
-                }
-                Token::Text(_) => return false,
-                _ => {}
-            }
+        if is_mathml_text_integration_point(ns, atom)
+            && (matches!(token, Token::Text(_))
+                || matches!(
+                    token,
+                    Token::StartTag(t) if !matches!(t.atom, TagAtom::Mglyph | TagAtom::Malignmark)
+                ))
+        {
+            return false;
         }
         if ns == Namespace::MathMl
             && atom == TagAtom::AnnotationXml
@@ -366,9 +364,7 @@ impl<'a> TreeBuilder<'a> {
         }
         if ns == Namespace::Html {
             let b = scope_bit(atom);
-            sd |= b;
-            sb |= b;
-            sl |= b;
+            (sd, sb, sl) = (sd | b, sb | b, sl | b);
             st |= table_scope_bit(atom);
             in_sel |= atom == TagAtom::Select;
         }
@@ -391,51 +387,55 @@ impl<'a> TreeBuilder<'a> {
         atom: TagAtom,
         ns: Namespace,
         html_int: bool,
-    ) -> Result<(), HtmlError> {
+    ) -> Result<bool, HtmlError> {
         if self.stack.len() >= self.max_depth {
-            return if self.strict_depth {
+            return if self.opts.strict_depth {
                 Err(HtmlError::DepthExceeded)
             } else {
-                Ok(())
+                self.last_pushed = false;
+                Ok(false)
             };
         }
-        let entry = Self::compute_entry(self.stack.last(), node, atom, ns, html_int);
-        self.stack.push(entry);
-        Ok(())
+        self.stack.push(Self::compute_entry(
+            self.stack.last(),
+            node,
+            atom,
+            ns,
+            html_int,
+        ));
+        self.last_pushed = true;
+        Ok(true)
     }
 
     fn recompute_scopes_from(&mut self, start: usize) {
         for i in start..self.stack.len() {
-            let prev = i.checked_sub(1).map(|p| &self.stack[p]);
             let c = self.stack[i];
+            let prev = i.checked_sub(1).map(|p| &self.stack[p]);
             self.stack[i] = Self::compute_entry(prev, c.node, c.atom, c.ns, c.html_integration);
         }
     }
 
     #[inline(always)]
-    fn in_scope(&self, atom: TagAtom) -> bool {
+    fn in_scope_mask(&self, atom: TagAtom, get: impl Fn(&StackEntry) -> u64) -> bool {
         let bit = scope_bit(atom);
-        bit != 0
-            && self
-                .stack
-                .last()
-                .is_some_and(|e| (e.scope_default & bit) != 0)
+        bit != 0 && self.stack.last().is_some_and(|e| (get(e) & bit) != 0)
     }
 
     #[inline(always)]
-    fn in_button_scope(&self, atom: TagAtom) -> bool {
-        let bit = scope_bit(atom);
-        bit != 0
-            && self
-                .stack
-                .last()
-                .is_some_and(|e| (e.scope_button & bit) != 0)
+    fn in_scope(&self, a: TagAtom) -> bool {
+        self.in_scope_mask(a, |e| e.scope_default)
     }
 
-    #[inline(always)]
-    fn in_list_item_scope(&self, atom: TagAtom) -> bool {
-        let bit = scope_bit(atom);
-        bit != 0 && self.stack.last().is_some_and(|e| (e.scope_list & bit) != 0)
+    fn in_scope_dyn(&self, target: TagAtom) -> bool {
+        for &e in self.stack.iter().rev() {
+            if e.ns == Namespace::Html && e.atom == target {
+                return true;
+            }
+            if is_default_barrier(e) {
+                return false;
+            }
+        }
+        false
     }
 
     #[inline(always)]
@@ -449,22 +449,21 @@ impl<'a> TreeBuilder<'a> {
     }
 
     #[inline(always)]
-    fn in_select_scope(&self) -> bool {
-        self.stack.last().is_some_and(|e| e.in_select_scope)
-    }
-
-    #[inline(always)]
-    fn any_heading_in_scope(&self) -> bool {
-        self.stack
-            .last()
-            .is_some_and(|e| (e.scope_default & HEADING_SCOPE_MASK) != 0)
-    }
-
     fn has_on_stack(&self, atom: TagAtom) -> bool {
         self.stack
             .iter()
             .rev()
             .any(|e| e.ns == Namespace::Html && e.atom == atom)
+    }
+
+    #[inline]
+    fn pop_if(&mut self, atom: TagAtom) -> bool {
+        if self.cur_atom() == Some(atom) {
+            self.stack.pop();
+            true
+        } else {
+            false
+        }
     }
 
     fn pop_until(&mut self, atom: TagAtom) {
@@ -475,12 +474,16 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn generate_implied_end_tags(&mut self, except: Option<TagAtom>) {
+    fn remove_stack_node(&mut self, node: u32) {
+        if let Some(p) = self.stack.iter().rposition(|e| e.node == node) {
+            self.stack.remove(p);
+            self.recompute_scopes_from(p);
+        }
+    }
+
+    fn generate_implied(&mut self, mask: u32, except: Option<TagAtom>) {
         while let Some(e) = self.stack.last() {
-            if e.ns == Namespace::Html
-                && (e.atom.flags() & meta::IMPLIED_END) != 0
-                && Some(e.atom) != except
-            {
+            if e.ns == Namespace::Html && (e.atom.flags() & mask) != 0 && Some(e.atom) != except {
                 self.stack.pop();
             } else {
                 break;
@@ -488,22 +491,55 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn generate_all_implied_end_tags_thoroughly(&mut self) {
-        while let Some(e) = self.stack.last() {
-            if e.ns == Namespace::Html
-                && (e.atom.flags() & (meta::IMPLIED_END | meta::THOROUGH_IMPLIED)) != 0
-            {
-                self.stack.pop();
-            } else {
-                break;
-            }
+    #[inline]
+    fn generate_implied_end_tags(&mut self, except: Option<TagAtom>) {
+        self.generate_implied(meta::IMPLIED_END, except);
+    }
+
+    fn close_in_scope(&mut self, atom: TagAtom, except: Option<TagAtom>) -> bool {
+        if self.in_scope(atom) {
+            self.generate_implied_end_tags(except);
+            self.pop_until(atom);
+            true
+        } else {
+            false
         }
     }
 
     fn close_p_in_button_scope(&mut self) {
-        if self.in_button_scope(TagAtom::P) {
+        if self.in_scope_mask(TagAtom::P, |e| e.scope_button) {
             self.generate_implied_end_tags(Some(TagAtom::P));
             self.pop_until(TagAtom::P);
+        }
+    }
+
+    fn close_template(&mut self, thorough: bool) {
+        if thorough {
+            self.generate_implied(meta::IMPLIED_END | meta::THOROUGH_IMPLIED, None);
+        }
+        self.pop_until(TagAtom::Template);
+        self.clear_afe_to_last_marker();
+        self.template_modes.pop();
+        self.reset_insertion_mode();
+    }
+
+    fn leave_select(&mut self) {
+        self.pop_until(TagAtom::Select);
+        self.reset_insertion_mode();
+    }
+
+    fn elem_matches(&self, e: StackEntry, atom: TagAtom, name: &[u8], ci: bool) -> bool {
+        if atom != TagAtom::Other {
+            return e.atom == atom;
+        }
+        let StagingKind::Element { name: en, .. } = self.arena.nodes[e.node as usize].kind else {
+            return false;
+        };
+        let b = en.as_bytes(self.src, &self.arena.utf8);
+        if ci {
+            b.eq_ignore_ascii_case(name)
+        } else {
+            b == name
         }
     }
 
@@ -532,7 +568,7 @@ impl<'a> TreeBuilder<'a> {
                 continue;
             }
             self.mode = match atom {
-                TagAtom::Select if self.spec_mode == SpecMode::Html5LibLegacy => {
+                TagAtom::Select if self.opts.spec_mode == SpecMode::Html5LibLegacy => {
                     let in_tbl = !last
                         && self.stack[..idx]
                             .iter()
@@ -547,10 +583,10 @@ impl<'a> TreeBuilder<'a> {
                         Mode::InSelect
                     }
                 }
-                TagAtom::Select => Mode::InBody,
+                TagAtom::Select | TagAtom::Body => Mode::InBody,
                 TagAtom::Td | TagAtom::Th if !last => Mode::InCell,
                 TagAtom::Tr => Mode::InRow,
-                TagAtom::Tbody | TagAtom::Thead | TagAtom::Tfoot => Mode::InTableBody,
+                a if is_table_section(a) => Mode::InTableBody,
                 TagAtom::Caption => Mode::InCaption,
                 TagAtom::Colgroup => Mode::InColumnGroup,
                 TagAtom::Table => Mode::InTable,
@@ -560,7 +596,6 @@ impl<'a> TreeBuilder<'a> {
                     .copied()
                     .unwrap_or(Mode::InTemplate),
                 TagAtom::Head if !last => Mode::InHead,
-                TagAtom::Body => Mode::InBody,
                 TagAtom::Frameset => Mode::InFrameset,
                 TagAtom::Html => {
                     if self.head_elem == NONE {
@@ -624,9 +659,36 @@ impl<'a> TreeBuilder<'a> {
         src_span: Option<(usize, usize)>,
     ) -> Result<StrSpan, HtmlError> {
         match src_span {
-            Some((lo, len)) if lo + len <= u32::MAX as usize => Ok(StrSpan::src(lo, len)),
+            Some((lo, len)) if lo.checked_add(len).is_some_and(|e| e <= u32::MAX as usize) => {
+                Ok(StrSpan::src(lo, len))
+            }
             _ => self.arena.push_utf8(bytes),
         }
+    }
+
+    fn intern_raw_attr(&mut self, ra: &RawAttr, ns: Namespace) -> Result<StagingAttr, HtmlError> {
+        let (name, attr_ns) = if ns == Namespace::Html {
+            (self.intern_span(&ra.name, ra.name_src)?, AttrNs::None)
+        } else if let Some((adj, ans)) = adjust_foreign_attr(&ra.name) {
+            (self.arena.push_utf8(adj.as_bytes())?, ans)
+        } else {
+            let adj = if ns == Namespace::Svg {
+                adjust_svg_attr_name(&ra.name)
+            } else {
+                adjust_mathml_attr_name(&ra.name)
+            };
+            let span = match adj {
+                Some(s) => self.arena.push_utf8(s.as_bytes())?,
+                None => self.intern_span(&ra.name, ra.name_src)?,
+            };
+            (span, AttrNs::None)
+        };
+        let value = self.intern_span(&ra.value, ra.value_src)?;
+        Ok(StagingAttr {
+            name,
+            value,
+            ns: attr_ns,
+        })
     }
 
     fn intern_attrs(
@@ -637,41 +699,19 @@ impl<'a> TreeBuilder<'a> {
         if raw_attrs.is_empty() {
             return Ok((0, 0));
         }
-        let attr_lo = self.arena.attrs.len() as u32;
         let count = raw_attrs.len().min(u16::MAX as usize);
+        let lo = self.arena.attrs.len();
+        if lo.checked_add(count).is_none_or(|e| e > u32::MAX as usize) {
+            return Err(HtmlError::NodeLimitExceeded);
+        }
         if self.arena.attrs.try_reserve(count).is_err() {
             return Err(HtmlError::OutOfMemory);
         }
         for ra in &raw_attrs[..count] {
-            let (name_span, attr_ns) = match ns {
-                Namespace::Html => (self.intern_span(&ra.name, ra.name_src)?, AttrNs::None),
-                Namespace::Svg => {
-                    if let Some((adj, ans)) = adjust_foreign_attr(&ra.name) {
-                        (self.arena.push_utf8(adj.as_bytes())?, ans)
-                    } else if let Some(adj) = adjust_svg_attr_name(&ra.name) {
-                        (self.arena.push_utf8(adj.as_bytes())?, AttrNs::None)
-                    } else {
-                        (self.intern_span(&ra.name, ra.name_src)?, AttrNs::None)
-                    }
-                }
-                Namespace::MathMl => {
-                    if let Some((adj, ans)) = adjust_foreign_attr(&ra.name) {
-                        (self.arena.push_utf8(adj.as_bytes())?, ans)
-                    } else if let Some(adj) = adjust_mathml_attr_name(&ra.name) {
-                        (self.arena.push_utf8(adj.as_bytes())?, AttrNs::None)
-                    } else {
-                        (self.intern_span(&ra.name, ra.name_src)?, AttrNs::None)
-                    }
-                }
-            };
-            let val_span = self.intern_span(&ra.value, ra.value_src)?;
-            self.arena.attrs.push(StagingAttr {
-                name: name_span,
-                value: val_span,
-                ns: attr_ns,
-            });
+            let attr = self.intern_raw_attr(ra, ns)?;
+            self.arena.attrs.push(attr);
         }
-        Ok((attr_lo, count as u16))
+        Ok((lo as u32, count as u16))
     }
 
     fn insert_tag(&mut self, t: &StartTag, ns: Namespace, push: bool) -> Result<u32, HtmlError> {
@@ -683,15 +723,16 @@ impl<'a> TreeBuilder<'a> {
             self.intern_span(&t.name, t.name_src)?
         };
         let (attr_lo, attr_len) = self.intern_attrs(&t.attrs, ns)?;
-        let nid = self.arena.alloc_node(StagingKind::Element {
-            atom: t.atom,
-            ns,
-            name: name_span,
-            attr_lo,
-            attr_len,
-        })?;
-        let (parent, before) = self.appropriate_insertion_place(None);
-        self.arena.insert_before(parent, before, nid);
+        let nid = self.attach_node(
+            StagingKind::Element {
+                atom: t.atom,
+                ns,
+                name: name_span,
+                attr_lo,
+                attr_len,
+            },
+            None,
+        )?;
         if push {
             let html_int = match ns {
                 Namespace::Svg => matches!(
@@ -717,28 +758,43 @@ impl<'a> TreeBuilder<'a> {
         self.insert_tag(t, Namespace::Html, push)
     }
 
-    fn insert_implied(&mut self, atom: TagAtom, push: bool) -> Result<u32, HtmlError> {
-        let name_span = self.arena.push_utf8(atom.as_bytes())?;
-        let nid = self.arena.alloc_node(StagingKind::Element {
-            atom,
-            ns: Namespace::Html,
-            name: name_span,
-            attr_lo: 0,
-            attr_len: 0,
-        })?;
-        let (parent, before) = self.appropriate_insertion_place(None);
+    fn insert_raw(&mut self, t: &StartTag, tm: TextMode) -> Result<(), HtmlError> {
+        let nid = self.insert_html(t, true)?;
+        self.tok.mode = tm;
+        self.orig_mode = self.mode;
+        self.text_mode_folded = (!self.last_pushed).then_some(nid);
+        self.mode = Mode::Text;
+        Ok(())
+    }
+
+    fn attach_node(
+        &mut self,
+        kind: StagingKind,
+        parent_override: Option<u32>,
+    ) -> Result<u32, HtmlError> {
+        let nid = self.arena.alloc_node(kind)?;
+        let (parent, before) =
+            parent_override.map_or_else(|| self.appropriate_insertion_place(None), |p| (p, NONE));
         self.arena.insert_before(parent, before, nid);
+        Ok(nid)
+    }
+
+    fn insert_implied(&mut self, atom: TagAtom, push: bool) -> Result<u32, HtmlError> {
+        let name = self.arena.push_utf8(atom.as_bytes())?;
+        let nid = self.attach_node(
+            StagingKind::Element {
+                atom,
+                ns: Namespace::Html,
+                name,
+                attr_lo: 0,
+                attr_len: 0,
+            },
+            None,
+        )?;
         if push {
             self.push_stack(nid, atom, Namespace::Html, false)?;
         }
         Ok(nid)
-    }
-
-    #[inline]
-    fn enter_raw_mode(&mut self, tm: TextMode) {
-        self.tok.mode = tm;
-        self.orig_mode = self.mode;
-        self.mode = Mode::Text;
     }
 
     fn insert_comment(
@@ -747,11 +803,8 @@ impl<'a> TreeBuilder<'a> {
         parent_override: Option<u32>,
     ) -> Result<(), HtmlError> {
         let span = self.intern_span(&c.data, c.src_span)?;
-        let cid = self.arena.alloc_node(StagingKind::Comment { span })?;
-        let (parent, before) =
-            parent_override.map_or_else(|| self.appropriate_insertion_place(None), |p| (p, NONE));
-        self.arena.insert_before(parent, before, cid);
-        Ok(())
+        self.attach_node(StagingKind::Comment(span), parent_override)
+            .map(|_| ())
     }
 
     fn insert_pi(
@@ -760,15 +813,28 @@ impl<'a> TreeBuilder<'a> {
         data: &[u8],
         parent_override: Option<u32>,
     ) -> Result<(), HtmlError> {
-        let tspan = self.arena.push_utf8(target)?;
-        let dspan = self.arena.push_utf8(data)?;
-        let pid = self.arena.alloc_node(StagingKind::Pi {
-            target: tspan,
-            data: dspan,
-        })?;
-        let (parent, before) =
-            parent_override.map_or_else(|| self.appropriate_insertion_place(None), |p| (p, NONE));
-        self.arena.insert_before(parent, before, pid);
+        let (t, d) = (self.arena.push_utf8(target)?, self.arena.push_utf8(data)?);
+        self.attach_node(StagingKind::Pi(t, d), parent_override)
+            .map(|_| ())
+    }
+
+    fn strip_lf<'b>(&mut self, t: &'b TextTok) -> (&'b [u8], Option<(usize, usize)>)
+    where
+        'a: 'b,
+    {
+        let (bytes, span) = (t.as_bytes(self.src), t.src_span);
+        if core::mem::replace(&mut self.skip_leading_lf, false) && bytes.starts_with(b"\n") {
+            (&bytes[1..], span.map(|(lo, len)| (lo + 1, len - 1)))
+        } else {
+            (bytes, span)
+        }
+    }
+
+    fn insert_fmt(&mut self, t: &StartTag, atom: TagAtom) -> Result<(), HtmlError> {
+        let nid = self.insert_html(t, true)?;
+        if self.last_pushed {
+            self.push_afe(nid, atom);
+        }
         Ok(())
     }
 
@@ -784,8 +850,7 @@ impl<'a> TreeBuilder<'a> {
         if parent == 0 && self.fragment_root.is_none() {
             return Ok(());
         }
-        self.arena
-            .append_text(parent, before, self.src, text, src_span)
+        self.arena.append_text(parent, before, text, src_span)
     }
 
     fn insert_text_strip_nul(
@@ -800,65 +865,101 @@ impl<'a> TreeBuilder<'a> {
         self.insert_text(&clean, None)
     }
 
+    fn insert_ws_only(&mut self, t: TextTok) -> Result<(), HtmlError> {
+        let ws: Vec<u8> = t
+            .as_bytes(self.src)
+            .iter()
+            .copied()
+            .filter(|&b| is_html_ws(b))
+            .collect();
+        self.insert_text(&ws, None)
+    }
+
+    fn handle_trivia(
+        &mut self,
+        token: Token,
+        parent_override: Option<u32>,
+    ) -> Result<Option<Token>, HtmlError> {
+        match token {
+            Token::Comment(c) => {
+                self.insert_comment(&c, parent_override)?;
+                Ok(None)
+            }
+            Token::Pi(target, data) => {
+                self.insert_pi(&target, &data, parent_override)?;
+                Ok(None)
+            }
+            Token::Doctype(_) => Ok(None),
+            other => Ok(Some(other)),
+        }
+    }
+
+    fn foster_in_body(&mut self, token: Token) -> Result<(), HtmlError> {
+        self.foster_parenting = true;
+        let r = self.mode_in_body(token);
+        self.foster_parenting = false;
+        r
+    }
+
     // -------------------------------------------------------------------------
     // Active Formatting Elements & Bounded Adoption Agency Algorithm (8 x 3)
     // -------------------------------------------------------------------------
 
-    fn compute_attr_hash(&self, node: u32) -> u64 {
-        let StagingKind::Element {
-            attr_lo, attr_len, ..
-        } = self.arena.nodes[node as usize].kind
-        else {
-            return 0;
-        };
-        let mut acc = 0x517c_c1b7_2722_0a95u64 ^ u64::from(attr_len);
-        for a in &self.arena.attrs[attr_lo as usize..attr_lo as usize + attr_len as usize] {
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for &b in a.name.as_bytes(self.src, &self.arena.utf8) {
-                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-            }
-            h ^= 0xFF;
-            for &b in a.value.as_bytes(self.src, &self.arena.utf8) {
-                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-            }
-            acc ^= h;
+    fn elem_attrs(&self, node: u32) -> &[StagingAttr] {
+        match self.arena.nodes[node as usize].kind {
+            StagingKind::Element {
+                attr_lo, attr_len, ..
+            } => &self.arena.attrs[attr_lo as usize..attr_lo as usize + attr_len as usize],
+            _ => &[],
         }
-        acc
+    }
+
+    fn compute_attr_hash(&self, node: u32) -> u64 {
+        let (sa, src, utf8) = (self.elem_attrs(node), self.src, &self.arena.utf8);
+        let fnv = |h: u64, bytes: &[u8]| {
+            bytes
+                .iter()
+                .fold(h, |a, &b| (a ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+        };
+        sa.iter()
+            .fold(0x517c_c1b7_2722_0a95u64 ^ (sa.len() as u64), |acc, a| {
+                let h = fnv(0xcbf2_9ce4_8422_2325u64, a.name.as_bytes(src, utf8)) ^ 0xFF;
+                acc ^ fnv(h, a.value.as_bytes(src, utf8))
+            })
     }
 
     fn attrs_equal(&self, a: u32, b: u32) -> bool {
-        let (
-            StagingKind::Element {
-                attr_lo: alo,
-                attr_len: alen,
-                ..
-            },
-            StagingKind::Element {
-                attr_lo: blo,
-                attr_len: blen,
-                ..
-            },
-        ) = (
-            self.arena.nodes[a as usize].kind,
-            self.arena.nodes[b as usize].kind,
-        )
-        else {
-            return false;
-        };
-        if alen != blen {
+        let (sa, sb) = (self.elem_attrs(a), self.elem_attrs(b));
+        if sa.len() != sb.len() {
             return false;
         }
-        let sa = &self.arena.attrs[alo as usize..alo as usize + alen as usize];
-        let sb = &self.arena.attrs[blo as usize..blo as usize + blen as usize];
+        let (src, utf8) = (self.src, &self.arena.utf8);
+        if sa.len() < 16 {
+            return sa.iter().all(|aa| {
+                let (an, av) = (aa.name.as_bytes(src, utf8), aa.value.as_bytes(src, utf8));
+                sb.iter().any(|ba| {
+                    ba.name.as_bytes(src, utf8) == an && ba.value.as_bytes(src, utf8) == av
+                })
+            });
+        }
+        let mut idx = NameIndex::default();
+        for (i, ba) in sb.iter().enumerate() {
+            if idx
+                .insert_if_absent(i as u32, ba.name.as_bytes(src, utf8), |j| {
+                    sb[j as usize].name.as_bytes(src, utf8)
+                })
+                .is_err()
+            {
+                return false;
+            }
+        }
         sa.iter().all(|aa| {
-            let (an, av) = (
-                aa.name.as_bytes(self.src, &self.arena.utf8),
-                aa.value.as_bytes(self.src, &self.arena.utf8),
-            );
-            sb.iter().any(|ba| {
-                ba.name.as_bytes(self.src, &self.arena.utf8) == an
-                    && ba.value.as_bytes(self.src, &self.arena.utf8) == av
-            })
+            let (an, av) = (aa.name.as_bytes(src, utf8), aa.value.as_bytes(src, utf8));
+            idx.find(an, |j| sb[j as usize].name.as_bytes(src, utf8))
+                .is_some_and(|j| {
+                    let ba = sb[j as usize];
+                    ba.name.as_bytes(src, utf8) == an && ba.value.as_bytes(src, utf8) == av
+                })
         })
     }
 
@@ -868,11 +969,9 @@ impl<'a> TreeBuilder<'a> {
         for (i, &entry) in self.afe.iter().enumerate().rev() {
             match entry {
                 AfeEntry::Marker => break,
-                AfeEntry::Elem {
-                    node: en,
-                    atom: ea,
-                    attr_hash: eh,
-                } if ea == atom && eh == attr_hash && self.attrs_equal(en, node) => {
+                AfeEntry::Elem(en, ea, eh)
+                    if ea == atom && eh == attr_hash && self.attrs_equal(en, node) =>
+                {
                     matches += 1;
                     earliest = Some(i);
                 }
@@ -887,11 +986,7 @@ impl<'a> TreeBuilder<'a> {
         if self.afe.len() >= MAX_AFE_ENTRIES {
             self.afe.remove(0);
         }
-        self.afe.push(AfeEntry::Elem {
-            node,
-            atom,
-            attr_hash,
-        });
+        self.afe.push(AfeEntry::Elem(node, atom, attr_hash));
     }
 
     fn clear_afe_to_last_marker(&mut self) {
@@ -902,45 +997,38 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn is_in_stack(&self, node: u32) -> bool {
-        self.stack.iter().rev().any(|e| e.node == node)
+    fn is_afe_stop(&self, e: AfeEntry) -> bool {
+        matches!(e, AfeEntry::Marker)
+            || matches!(e, AfeEntry::Elem(node, ..) if self.stack.iter().rev().any(|s| s.node == node))
     }
 
     fn reconstruct_afe(&mut self) -> Result<(), HtmlError> {
         let Some(&last) = self.afe.last() else {
             return Ok(());
         };
-        if matches!(last, AfeEntry::Marker)
-            || matches!(last, AfeEntry::Elem { node, .. } if self.is_in_stack(node))
-        {
+        if self.is_afe_stop(last) {
             return Ok(());
         }
         let mut idx = self.afe.len() - 1;
         while idx > 0 {
             idx -= 1;
-            if matches!(self.afe[idx], AfeEntry::Marker)
-                || matches!(self.afe[idx], AfeEntry::Elem { node, .. } if self.is_in_stack(node))
-            {
+            if self.is_afe_stop(self.afe[idx]) {
                 idx += 1;
                 break;
             }
         }
         while idx < self.afe.len() {
-            if let AfeEntry::Elem {
-                node,
-                atom,
-                attr_hash,
-            } = self.afe[idx]
-            {
+            if let AfeEntry::Elem(node, atom, attr_hash) = self.afe[idx] {
+                if self.stack.len() >= self.max_depth && !self.opts.strict_depth {
+                    break;
+                }
                 let cloned = self.arena.clone_element(node)?;
                 let (parent, before) = self.appropriate_insertion_place(None);
                 self.arena.insert_before(parent, before, cloned);
-                self.push_stack(cloned, atom, Namespace::Html, false)?;
-                self.afe[idx] = AfeEntry::Elem {
-                    node: cloned,
-                    atom,
-                    attr_hash,
-                };
+                if !self.push_stack(cloned, atom, Namespace::Html, false)? {
+                    break;
+                }
+                self.afe[idx] = AfeEntry::Elem(cloned, atom, attr_hash);
             }
             idx += 1;
         }
@@ -954,7 +1042,7 @@ impl<'a> TreeBuilder<'a> {
             && !self
                 .afe
                 .iter()
-                .any(|e| matches!(e, AfeEntry::Elem { node, .. } if *node == top.node))
+                .any(|e| matches!(e, AfeEntry::Elem(node, ..) if *node == top.node))
         {
             self.stack.pop();
             return Ok(());
@@ -967,11 +1055,9 @@ impl<'a> TreeBuilder<'a> {
                 .rev()
                 .find_map(|(i, &e)| match e {
                     AfeEntry::Marker => Some(None),
-                    AfeEntry::Elem {
-                        node,
-                        atom,
-                        attr_hash,
-                    } if atom == subject => Some(Some((i, node, attr_hash))),
+                    AfeEntry::Elem(node, atom, attr_hash) if atom == subject => {
+                        Some(Some((i, node, attr_hash)))
+                    }
                     _ => None,
                 });
             let Some(Some((mut fmt_afe_pos, fmt_node, fmt_hash))) = found else {
@@ -982,7 +1068,10 @@ impl<'a> TreeBuilder<'a> {
                 self.afe.remove(fmt_afe_pos);
                 return Ok(());
             };
-            if !self.in_scope(subject) {
+            if self.stack[fmt_stack_pos + 1..]
+                .iter()
+                .any(|&e| is_default_barrier(e))
+            {
                 return Ok(());
             }
             let fb_opt = self
@@ -1013,31 +1102,26 @@ impl<'a> TreeBuilder<'a> {
                 if ne.node == fmt_node {
                     break;
                 }
-                let in_afe = self
+                let mut in_afe = self
                     .afe
                     .iter()
-                    .position(|e| matches!(e, AfeEntry::Elem { node, .. } if *node == ne.node));
+                    .position(|e| matches!(e, AfeEntry::Elem(node, ..) if *node == ne.node));
                 if inner > 3
                     && let Some(pos) = in_afe
                 {
                     self.afe.remove(pos);
                     fmt_afe_pos -= usize::from(pos < fmt_afe_pos);
                     bookmark -= usize::from(pos < bookmark);
-                    continue;
+                    in_afe = None;
                 }
                 let Some(afe_pos) = in_afe else {
                     self.stack.remove(node_pos);
                     fb_pos -= 1;
-                    self.recompute_scopes_from(node_pos);
                     continue;
                 };
                 let cloned = self.arena.clone_element(ne.node)?;
                 let hash = self.compute_attr_hash(cloned);
-                self.afe[afe_pos] = AfeEntry::Elem {
-                    node: cloned,
-                    atom: ne.atom,
-                    attr_hash: hash,
-                };
+                self.afe[afe_pos] = AfeEntry::Elem(cloned, ne.atom, hash);
                 self.stack[node_pos].node = cloned;
                 if last_node == furthest_block {
                     bookmark = afe_pos + 1;
@@ -1054,34 +1138,16 @@ impl<'a> TreeBuilder<'a> {
 
             if fmt_afe_pos < self.afe.len() {
                 self.afe.remove(fmt_afe_pos);
-                if bookmark > fmt_afe_pos {
-                    bookmark -= 1;
-                }
+                bookmark -= usize::from(bookmark > fmt_afe_pos);
             }
             let bm = bookmark.min(self.afe.len());
-            self.afe.insert(
-                bm,
-                AfeEntry::Elem {
-                    node: new_fmt,
-                    atom: subject,
-                    attr_hash: fmt_hash,
-                },
-            );
+            self.afe
+                .insert(bm, AfeEntry::Elem(new_fmt, subject, fmt_hash));
             self.stack.remove(fmt_stack_pos);
             let ins_at = fb_pos.min(self.stack.len());
             self.stack.insert(
                 ins_at,
-                StackEntry {
-                    node: new_fmt,
-                    atom: subject,
-                    ns: Namespace::Html,
-                    scope_default: 0,
-                    scope_button: 0,
-                    scope_list: 0,
-                    scope_table: 0,
-                    in_select_scope: false,
-                    html_integration: false,
-                },
+                Self::compute_entry(None, new_fmt, subject, Namespace::Html, false),
             );
             self.recompute_scopes_from(fmt_stack_pos);
         }
@@ -1113,32 +1179,21 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn process_foreign(&mut self, token: Token) -> Result<(), HtmlError> {
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
         match token {
             Token::Text(t) => {
                 let bytes = t.as_bytes(self.src);
+                self.frameset_ok &= bytes.iter().all(|&b| b == 0 || is_html_ws(b));
                 if memchr::memchr(0, bytes).is_some() {
-                    let mut rep = Vec::with_capacity(bytes.len());
-                    for &b in bytes {
-                        if b == 0 {
-                            rep.extend_from_slice("\u{FFFD}".as_bytes());
-                        } else {
-                            rep.push(b);
-                        }
-                    }
-                    if rep.iter().any(|&b| !is_html_ws(b)) {
-                        self.frameset_ok = false;
-                    }
+                    self.frameset_ok = false;
+                    let rep = super::tokenizer::normalize_text_bytes(bytes, true);
                     self.insert_text(&rep, None)?;
                 } else {
-                    if bytes.iter().any(|&b| !is_html_ws(b)) {
-                        self.frameset_ok = false;
-                    }
                     self.insert_text(bytes, t.src_span)?;
                 }
             }
-            Token::Comment(c) => self.insert_comment(&c, None)?,
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None)?,
-            Token::Doctype(_) | Token::Eof => {}
             Token::StartTag(t) => {
                 let font_break = t.atom == TagAtom::Font
                     && t.attrs
@@ -1151,32 +1206,22 @@ impl<'a> TreeBuilder<'a> {
                 let ns = self.adjusted_current_ns_atom().0;
                 self.insert_tag(&t, ns, !t.self_closing)?;
             }
-            Token::EndTag { atom, name } => {
+            Token::EndTag(atom, name) => {
                 if matches!(atom, TagAtom::Br | TagAtom::P) {
                     self.pop_to_html_or_integration();
-                    return self.process_in_mode(self.mode, Token::EndTag { atom, name });
+                    return self.process_in_mode(self.mode, Token::EndTag(atom, name));
                 }
                 for i in (0..self.stack.len()).rev() {
-                    let entry = self.stack[i];
-                    let same = if atom != TagAtom::Other {
-                        entry.atom == atom
-                    } else if let StagingKind::Element { name: en, .. } =
-                        self.arena.nodes[entry.node as usize].kind
-                    {
-                        en.as_bytes(self.src, &self.arena.utf8)
-                            .eq_ignore_ascii_case(&name)
-                    } else {
-                        false
-                    };
-                    if same {
+                    if self.elem_matches(self.stack[i], atom, &name, true) {
                         self.stack.truncate(i);
                         return Ok(());
                     }
                     if i > 0 && self.stack[i - 1].ns == Namespace::Html {
-                        return self.process_in_mode(self.mode, Token::EndTag { atom, name });
+                        return self.process_in_mode(self.mode, Token::EndTag(atom, name));
                     }
                 }
             }
+            _ => {}
         }
         Ok(())
     }
@@ -1188,8 +1233,8 @@ impl<'a> TreeBuilder<'a> {
     fn process_in_mode(&mut self, mode: Mode, token: Token) -> Result<(), HtmlError> {
         match mode {
             Mode::Initial => self.mode_initial(token),
-            Mode::BeforeHtml => self.mode_before_html(token),
-            Mode::BeforeHead => self.mode_before_head(token),
+            Mode::BeforeHtml => self.mode_before_structural(token, true),
+            Mode::BeforeHead => self.mode_before_structural(token, false),
             Mode::InHead => self.mode_in_head(token),
             Mode::InHeadNoscript => self.mode_in_head_noscript(token),
             Mode::AfterHead => self.mode_after_head(token),
@@ -1206,349 +1251,259 @@ impl<'a> TreeBuilder<'a> {
             Mode::InSelectInTable => self.mode_in_select_in_table(token),
             Mode::InTemplate => self.mode_in_template(token),
             Mode::AfterBody => self.mode_after_body(token),
-            Mode::InFrameset => self.mode_in_frameset(token),
-            Mode::AfterFrameset => self.mode_after_frameset(token),
-            Mode::AfterAfterBody => self.mode_after_after_body(token),
-            Mode::AfterAfterFrameset => self.mode_after_after_frameset(token),
+            Mode::InFrameset => self.mode_frameset(token, false),
+            Mode::AfterFrameset => self.mode_frameset(token, true),
+            Mode::AfterAfterBody => self.mode_after_after(token, false),
+            Mode::AfterAfterFrameset => self.mode_after_after(token, true),
         }
     }
 
     fn mode_initial(&mut self, token: Token) -> Result<(), HtmlError> {
         match token {
-            Token::Text(t) if t.as_bytes(self.src).iter().all(|&b| is_html_ws(b)) => Ok(()),
+            Token::Text(t) if self.is_ws_text(&t) => Ok(()),
             Token::Comment(c) => self.insert_comment(&c, Some(0)),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, Some(0)),
+            Token::Pi(target, data) => self.insert_pi(&target, &data, Some(0)),
             Token::Doctype(dt) => {
                 self.quirks_mode = classify_doctype_quirks(&dt);
-                let text = StrSpan::src(dt.raw_inner.0, dt.raw_inner.1 - dt.raw_inner.0);
-                let nid = self.arena.alloc_node(StagingKind::Doctype { text })?;
-                self.arena.append_child(0, nid);
+                let text = self.intern_span(&dt.raw_inner.data, dt.raw_inner.src_span)?;
+                self.attach_node(StagingKind::Doctype(text), Some(0))?;
                 self.mode = Mode::BeforeHtml;
                 Ok(())
             }
             other => {
                 self.quirks_mode = QuirksMode::Quirks;
                 self.mode = Mode::BeforeHtml;
-                self.mode_before_html(other)
+                self.mode_before_structural(other, true)
             }
         }
     }
 
-    fn mode_before_html(&mut self, token: Token) -> Result<(), HtmlError> {
-        match token {
-            Token::Doctype(_) => Ok(()),
-            Token::Comment(c) => self.insert_comment(&c, Some(0)),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, Some(0)),
-            Token::Text(t) => {
-                let (_, Some(rest)) = t.split_leading_ws(self.src) else {
-                    return Ok(());
-                };
-                self.insert_implied(TagAtom::Html, true)?;
-                self.mode = Mode::BeforeHead;
-                self.mode_before_head(Token::Text(rest))
-            }
-            Token::StartTag(t) if t.atom == TagAtom::Html => {
-                self.insert_html(&t, true)?;
-                self.mode = Mode::BeforeHead;
-                Ok(())
-            }
-            Token::EndTag { atom, .. }
-                if !matches!(
-                    atom,
-                    TagAtom::Head | TagAtom::Body | TagAtom::Html | TagAtom::Br
-                ) =>
-            {
-                Ok(())
-            }
-            other => {
-                self.insert_implied(TagAtom::Html, true)?;
-                self.mode = Mode::BeforeHead;
-                self.mode_before_head(other)
-            }
+    fn split_ws_text(&mut self, t: TextTok, emit_ws: bool) -> Result<Option<Token>, HtmlError> {
+        let (ws, rest) = t.split_leading_ws(self.src);
+        if emit_ws && let Some(w) = ws {
+            self.insert_text(w.as_bytes(self.src), w.src_span)?;
         }
+        Ok(rest.map(Token::Text))
     }
 
-    fn mode_before_head(&mut self, token: Token) -> Result<(), HtmlError> {
-        match token {
-            Token::Doctype(_) => Ok(()),
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::Text(t) => {
-                let (_, Some(rest)) = t.split_leading_ws(self.src) else {
-                    return Ok(());
-                };
-                self.head_elem = self.insert_implied(TagAtom::Head, true)?;
-                self.mode = Mode::InHead;
-                self.mode_in_head(Token::Text(rest))
+    fn mode_before_structural(&mut self, token: Token, before_html: bool) -> Result<(), HtmlError> {
+        use TagAtom::*;
+        let Some(token) = self.handle_trivia(token, before_html.then_some(0))? else {
+            return Ok(());
+        };
+        let (target, next_mode) = if before_html {
+            (Html, Mode::BeforeHead)
+        } else {
+            (Head, Mode::InHead)
+        };
+        let reprocess = match token {
+            Token::Text(t) => match self.split_ws_text(t, false)? {
+                Some(r) => r,
+                None => return Ok(()),
+            },
+            Token::StartTag(t) if !before_html && t.atom == Html => {
+                return self.merge_into_html(&t.attrs);
             }
-            Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(&t.attrs),
-            Token::StartTag(t) if t.atom == TagAtom::Head => {
-                self.head_elem = self.insert_html(&t, true)?;
-                self.mode = Mode::InHead;
-                Ok(())
+            Token::StartTag(t) if t.atom == target => {
+                let nid = self.insert_html(&t, true)?;
+                if !before_html {
+                    self.head_elem = nid;
+                }
+                self.mode = next_mode;
+                return Ok(());
             }
-            Token::EndTag { atom, .. }
-                if !matches!(
-                    atom,
-                    TagAtom::Head | TagAtom::Body | TagAtom::Html | TagAtom::Br
-                ) =>
-            {
-                Ok(())
-            }
-            other => {
-                self.head_elem = self.insert_implied(TagAtom::Head, true)?;
-                self.mode = Mode::InHead;
-                self.mode_in_head(other)
-            }
+            Token::EndTag(atom, _) if !matches!(atom, Head | Body | Html | Br) => return Ok(()),
+            other => other,
+        };
+        let nid = self.insert_implied(target, true)?;
+        if !before_html {
+            self.head_elem = nid;
         }
+        self.mode = next_mode;
+        self.process_in_mode(next_mode, reprocess)
+    }
+
+    fn leave_head(&mut self) {
+        self.pop_if(TagAtom::Head);
+        self.mode = Mode::AfterHead;
     }
 
     fn mode_in_head(&mut self, token: Token) -> Result<(), HtmlError> {
+        use TagAtom::*;
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
         match token {
             Token::Text(t) => {
-                let (ws, rest) = t.split_leading_ws(self.src);
-                if let Some(w) = ws {
-                    self.insert_text(w.as_bytes(self.src), w.src_span)?;
-                }
-                if let Some(r) = rest {
-                    self.stack.pop();
-                    self.mode = Mode::AfterHead;
-                    return self.mode_after_head(Token::Text(r));
+                if let Some(r) = self.split_ws_text(t, true)? {
+                    self.leave_head();
+                    return self.mode_after_head(r);
                 }
                 Ok(())
             }
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::Doctype(_) => Ok(()),
             Token::StartTag(t) => match t.atom {
-                TagAtom::Html => self.merge_into_html(&t.attrs),
-                TagAtom::Base
-                | TagAtom::Basefont
-                | TagAtom::Bgsound
-                | TagAtom::Link
-                | TagAtom::Meta => self.insert_html(&t, false).map(|_| ()),
-                TagAtom::Title => {
-                    self.insert_html(&t, true)?;
-                    self.enter_raw_mode(TextMode::Rcdata);
-                    Ok(())
+                Html => self.merge_into_html(&t.attrs),
+                Base | Basefont | Bgsound | Link | Meta => self.insert_html(&t, false).map(|_| ()),
+                Title | Noframes | Style | Script => {
+                    let tm = match t.atom {
+                        Title => TextMode::Rcdata,
+                        Script => TextMode::ScriptData,
+                        _ => TextMode::Rawtext,
+                    };
+                    self.insert_raw(&t, tm)
                 }
-                TagAtom::Noframes | TagAtom::Style => {
+                Noscript if self.opts.scripting => self.insert_raw(&t, TextMode::Rawtext),
+                Noscript => {
                     self.insert_html(&t, true)?;
-                    self.enter_raw_mode(TextMode::Rawtext);
-                    Ok(())
-                }
-                TagAtom::Noscript => {
-                    self.insert_html(&t, true)?;
-                    if self.scripting {
-                        self.enter_raw_mode(TextMode::Rawtext);
-                    } else {
+                    if self.last_pushed {
                         self.mode = Mode::InHeadNoscript;
                     }
                     Ok(())
                 }
-                TagAtom::Script => {
+                Template => {
                     self.insert_html(&t, true)?;
-                    self.enter_raw_mode(TextMode::ScriptData);
+                    if self.last_pushed {
+                        self.afe.push(AfeEntry::Marker);
+                        self.frameset_ok = false;
+                        self.mode = Mode::InTemplate;
+                        self.template_modes.push(Mode::InTemplate);
+                    }
                     Ok(())
                 }
-                TagAtom::Template => {
-                    self.insert_html(&t, true)?;
-                    self.afe.push(AfeEntry::Marker);
-                    self.frameset_ok = false;
-                    self.mode = Mode::InTemplate;
-                    self.template_modes.push(Mode::InTemplate);
-                    Ok(())
-                }
-                TagAtom::Head => Ok(()),
+                Head => Ok(()),
                 _ => {
-                    self.stack.pop();
-                    self.mode = Mode::AfterHead;
+                    self.leave_head();
                     self.mode_after_head(Token::StartTag(t))
                 }
             },
-            Token::EndTag {
-                atom: TagAtom::Head,
-                ..
-            } => {
-                self.stack.pop();
-                self.mode = Mode::AfterHead;
+            Token::EndTag(Head, _) => {
+                self.leave_head();
                 Ok(())
             }
-            Token::EndTag {
-                atom: TagAtom::Template,
-                ..
-            } => {
-                if self.has_on_stack(TagAtom::Template) {
-                    self.generate_all_implied_end_tags_thoroughly();
-                    self.pop_until(TagAtom::Template);
-                    self.clear_afe_to_last_marker();
-                    self.template_modes.pop();
-                    self.reset_insertion_mode();
+            Token::EndTag(Template, _) => {
+                if self.has_on_stack(Template) {
+                    self.close_template(true);
                 }
                 Ok(())
             }
-            Token::EndTag { atom, .. }
-                if !matches!(atom, TagAtom::Body | TagAtom::Html | TagAtom::Br) =>
-            {
-                Ok(())
-            }
+            Token::EndTag(atom, _) if !matches!(atom, Body | Html | Br) => Ok(()),
             other => {
-                self.stack.pop();
-                self.mode = Mode::AfterHead;
+                self.leave_head();
                 self.mode_after_head(other)
             }
         }
     }
 
     fn mode_in_head_noscript(&mut self, token: Token) -> Result<(), HtmlError> {
+        use TagAtom::*;
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
         match token {
-            Token::Doctype(_) => Ok(()),
-            Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(&t.attrs),
-            Token::EndTag {
-                atom: TagAtom::Noscript,
-                ..
-            } => {
-                self.stack.pop();
-                self.mode = Mode::InHead;
-                Ok(())
-            }
-            Token::Comment(_) | Token::Pi { .. } => self.mode_in_head(token),
-            Token::Text(t) if t.as_bytes(self.src).iter().all(|&b| is_html_ws(b)) => {
-                self.mode_in_head(Token::Text(t))
-            }
+            Token::StartTag(t) if t.atom == Html => self.merge_into_html(&t.attrs),
+            Token::Text(t) if self.is_ws_text(&t) => self.mode_in_head(Token::Text(t)),
             Token::StartTag(ref t)
-                if matches!(
-                    t.atom,
-                    TagAtom::Basefont
-                        | TagAtom::Bgsound
-                        | TagAtom::Link
-                        | TagAtom::Meta
-                        | TagAtom::Noframes
-                        | TagAtom::Style
-                ) =>
+                if matches!(t.atom, Basefont | Bgsound | Link | Meta | Noframes | Style) =>
             {
                 self.mode_in_head(token)
             }
-            Token::StartTag(t) if matches!(t.atom, TagAtom::Head | TagAtom::Noscript) => Ok(()),
-            Token::EndTag { atom, .. } if atom != TagAtom::Br => Ok(()),
+            Token::StartTag(t) if matches!(t.atom, Head | Noscript) => Ok(()),
+            Token::EndTag(atom, _) if !matches!(atom, Noscript | Br) => Ok(()),
             other => {
-                self.stack.pop();
+                let is_ns = matches!(other, Token::EndTag(Noscript, _));
+                self.pop_if(Noscript);
                 self.mode = Mode::InHead;
-                self.mode_in_head(other)
+                if is_ns {
+                    Ok(())
+                } else {
+                    self.mode_in_head(other)
+                }
             }
         }
     }
 
     fn mode_after_head(&mut self, token: Token) -> Result<(), HtmlError> {
-        match token {
-            Token::Text(t) => {
-                let (ws, rest) = t.split_leading_ws(self.src);
-                if let Some(w) = ws {
-                    self.insert_text(w.as_bytes(self.src), w.src_span)?;
-                }
-                if let Some(r) = rest {
-                    self.insert_implied(TagAtom::Body, true)?;
-                    self.mode = Mode::InBody;
-                    return self.mode_in_body(Token::Text(r));
-                }
-                Ok(())
-            }
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::Doctype(_) => Ok(()),
+        use TagAtom::*;
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
+        let reprocess = match token {
+            Token::Text(t) => match self.split_ws_text(t, true)? {
+                Some(r) => r,
+                None => return Ok(()),
+            },
             Token::StartTag(t) => match t.atom {
-                TagAtom::Html => self.merge_into_html(&t.attrs),
-                TagAtom::Body => {
+                Html => return self.merge_into_html(&t.attrs),
+                Body => {
                     self.insert_html(&t, true)?;
                     self.frameset_ok = false;
                     self.mode = Mode::InBody;
-                    Ok(())
+                    return Ok(());
                 }
-                TagAtom::Frameset => {
+                Frameset => {
                     self.insert_html(&t, true)?;
                     self.mode = Mode::InFrameset;
-                    Ok(())
+                    return Ok(());
                 }
                 a if is_head_start_tag(a) => {
                     if self.head_elem != NONE {
-                        self.push_stack(self.head_elem, TagAtom::Head, Namespace::Html, false)?;
+                        let pushed =
+                            self.push_stack(self.head_elem, Head, Namespace::Html, false)?;
                         self.mode_in_head(Token::StartTag(t))?;
-                        if let Some(p) = self.stack.iter().rposition(|e| e.node == self.head_elem) {
-                            self.stack.remove(p);
-                            self.recompute_scopes_from(p);
+                        if pushed {
+                            self.remove_stack_node(self.head_elem);
                         }
                     }
-                    Ok(())
+                    return Ok(());
                 }
-                TagAtom::Head => Ok(()),
-                _ => {
-                    self.insert_implied(TagAtom::Body, true)?;
-                    self.mode = Mode::InBody;
-                    self.mode_in_body(Token::StartTag(t))
-                }
+                Head => return Ok(()),
+                _ => Token::StartTag(t),
             },
-            Token::EndTag {
-                atom: TagAtom::Template,
-                ..
-            } => self.mode_in_head(token),
-            Token::EndTag { atom, .. }
-                if !matches!(atom, TagAtom::Body | TagAtom::Html | TagAtom::Br) =>
-            {
-                Ok(())
-            }
-            other => {
-                self.insert_implied(TagAtom::Body, true)?;
-                self.mode = Mode::InBody;
-                self.mode_in_body(other)
-            }
-        }
+            Token::EndTag(Template, _) => return self.mode_in_head(token),
+            Token::EndTag(atom, _) if !matches!(atom, Body | Html | Br) => return Ok(()),
+            other => other,
+        };
+        self.insert_implied(Body, true)?;
+        self.mode = Mode::InBody;
+        self.mode_in_body(reprocess)
     }
 
     fn mode_text(&mut self, token: Token) -> Result<(), HtmlError> {
         match token {
             Token::Text(t) => {
-                let bytes = t.as_bytes(self.src);
-                if self.skip_leading_lf {
-                    self.skip_leading_lf = false;
-                    if bytes.starts_with(b"\n") {
-                        return self.insert_text(
-                            &bytes[1..],
-                            t.src_span.map(|(lo, len)| (lo + 1, len - 1)),
-                        );
-                    }
+                let (bytes, span) = self.strip_lf(&t);
+                if let Some(folded_parent) = self.text_mode_folded {
+                    self.arena.append_text(folded_parent, NONE, bytes, span)
+                } else {
+                    self.insert_text(bytes, span)
                 }
-                self.insert_text(bytes, t.src_span)
             }
-            Token::Eof => {
+            Token::Eof | Token::EndTag(..) => {
+                let is_eof = matches!(token, Token::Eof);
                 self.skip_leading_lf = false;
-                self.stack.pop();
+                if self.text_mode_folded.take().is_none() {
+                    self.stack.pop();
+                }
                 self.mode = self.orig_mode;
-                self.process_in_mode(self.mode, Token::Eof)
-            }
-            Token::EndTag { .. } => {
-                self.skip_leading_lf = false;
-                self.stack.pop();
-                self.mode = self.orig_mode;
-                Ok(())
+                if is_eof {
+                    self.process_in_mode(self.mode, Token::Eof)
+                } else {
+                    Ok(())
+                }
             }
             _ => Ok(()),
         }
     }
 
     fn mode_in_body(&mut self, token: Token) -> Result<(), HtmlError> {
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
         match token {
             Token::Text(t) => {
-                let mut bytes = t.as_bytes(self.src);
-                let mut span = t.src_span;
-                if self.skip_leading_lf {
-                    self.skip_leading_lf = false;
-                    if bytes.starts_with(b"\n") {
-                        bytes = &bytes[1..];
-                        span = span.map(|(lo, len)| (lo + 1, len - 1));
-                        if bytes.is_empty() {
-                            return Ok(());
-                        }
-                    }
+                let (bytes, span) = self.strip_lf(&t);
+                if bytes.iter().all(|&b| b == 0) {
+                    return Ok(());
                 }
                 if bytes.iter().any(|&b| b != 0 && !is_html_ws(b)) {
                     self.frameset_ok = false;
@@ -1556,9 +1511,6 @@ impl<'a> TreeBuilder<'a> {
                 self.reconstruct_afe()?;
                 self.insert_text_strip_nul(bytes, span)
             }
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::Doctype(_) => Ok(()),
             Token::Eof => {
                 if !self.template_modes.is_empty() {
                     return self.mode_in_template(Token::Eof);
@@ -1569,19 +1521,19 @@ impl<'a> TreeBuilder<'a> {
                 self.skip_leading_lf = false;
                 self.in_body_start(t)
             }
-            Token::EndTag { atom, name } => {
+            Token::EndTag(atom, name) => {
                 self.skip_leading_lf = false;
                 self.in_body_end(atom, name)
             }
+            _ => Ok(()),
         }
     }
 
-    fn in_body_start(&mut self, t: StartTag) -> Result<(), HtmlError> {
+    fn in_body_start(&mut self, mut t: StartTag) -> Result<(), HtmlError> {
         use TagAtom::*;
         match t.atom {
             Html => self.merge_into_html(&t.attrs),
-            Base | Basefont | Bgsound | Link | Meta | Noframes | Script | Style | Template
-            | Title => self.mode_in_head(Token::StartTag(t)),
+            a if is_head_start_tag(a) => self.mode_in_head(Token::StartTag(t)),
             Body => {
                 if self.stack.len() > 1
                     && self.stack[1].ns == Namespace::Html
@@ -1589,27 +1541,17 @@ impl<'a> TreeBuilder<'a> {
                     && !self.has_on_stack(Template)
                 {
                     self.frameset_ok = false;
-                    let body_id = self.stack[1].node;
-                    let extra = self.build_staging_attrs(&t.attrs)?;
-                    self.arena.merge_attrs_onto(body_id, &extra, self.src)?;
+                    self.merge_into_elem(self.stack[1].node, &t.attrs)?;
                 }
                 Ok(())
             }
             Frameset => {
                 if self.frameset_ok && self.stack.len() > 1 && self.stack[1].atom == Body {
-                    let body_id = self.stack[1].node;
-                    self.arena.remove_from_parent(body_id);
+                    self.arena.remove_from_parent(self.stack[1].node);
                     self.stack.truncate(1);
                     self.insert_html(&t, true)?;
                     self.mode = Mode::InFrameset;
                 }
-                Ok(())
-            }
-            Pre | Listing => {
-                self.close_p_in_button_scope();
-                self.insert_html(&t, true)?;
-                self.skip_leading_lf = true;
-                self.frameset_ok = false;
                 Ok(())
             }
             Form => {
@@ -1647,72 +1589,51 @@ impl<'a> TreeBuilder<'a> {
                 self.close_p_in_button_scope();
                 self.insert_html(&t, true).map(|_| ())
             }
-            Plaintext => {
-                self.close_p_in_button_scope();
-                self.insert_html(&t, true)?;
-                self.tok.mode = TextMode::Plaintext;
-                Ok(())
-            }
             Button => {
-                if self.in_scope(Button) {
-                    self.generate_implied_end_tags(None);
-                    self.pop_until(Button);
-                }
+                self.close_in_scope(Button, None);
                 self.reconstruct_afe()?;
                 self.insert_html(&t, true)?;
                 self.frameset_ok = false;
                 Ok(())
             }
             A => {
-                let has_a = self
+                let active_a = self
                     .afe
                     .iter()
                     .rev()
                     .take_while(|e| !matches!(e, AfeEntry::Marker))
-                    .any(|e| matches!(e, AfeEntry::Elem { atom: A, .. }));
-                if has_a {
+                    .find_map(|&e| match e {
+                        AfeEntry::Elem(node, A, _) => Some(node),
+                        _ => None,
+                    });
+                if let Some(a_node) = active_a {
                     self.run_adoption_agency(A)?;
                     if let Some(p) = self
                         .afe
                         .iter()
-                        .rposition(|e| matches!(e, AfeEntry::Elem { atom: A, .. }))
+                        .rposition(|e| matches!(e, AfeEntry::Elem(node, ..) if *node == a_node))
                     {
                         self.afe.remove(p);
                     }
-                    if let Some(p) = self
-                        .stack
-                        .iter()
-                        .rposition(|e| e.ns == Namespace::Html && e.atom == A)
-                    {
-                        self.stack.remove(p);
-                        self.recompute_scopes_from(p);
-                    }
+                    self.remove_stack_node(a_node);
                 }
                 self.reconstruct_afe()?;
-                let nid = self.insert_html(&t, true)?;
-                self.push_afe(nid, A);
-                Ok(())
-            }
-            Nobr => {
-                self.reconstruct_afe()?;
-                if self.in_scope(Nobr) {
-                    self.run_adoption_agency(Nobr)?;
-                    self.reconstruct_afe()?;
-                }
-                let nid = self.insert_html(&t, true)?;
-                self.push_afe(nid, Nobr);
-                Ok(())
+                self.insert_fmt(&t, A)
             }
             a if a.is_formatting() => {
                 self.reconstruct_afe()?;
-                let nid = self.insert_html(&t, true)?;
-                self.push_afe(nid, a);
-                Ok(())
+                if a == Nobr && self.in_scope(Nobr) {
+                    self.run_adoption_agency(Nobr)?;
+                    self.reconstruct_afe()?;
+                }
+                self.insert_fmt(&t, a)
             }
             Applet | Marquee | Object => {
                 self.reconstruct_afe()?;
                 self.insert_html(&t, true)?;
-                self.afe.push(AfeEntry::Marker);
+                if self.last_pushed {
+                    self.afe.push(AfeEntry::Marker);
+                }
                 self.frameset_ok = false;
                 Ok(())
             }
@@ -1722,25 +1643,19 @@ impl<'a> TreeBuilder<'a> {
                 }
                 self.insert_html(&t, true)?;
                 self.frameset_ok = false;
-                self.mode = Mode::InTable;
-                Ok(())
-            }
-            Area | Br | Embed | Img | Keygen | Wbr => {
-                self.reconstruct_afe()?;
-                self.insert_html(&t, false)?;
-                self.frameset_ok = false;
-                Ok(())
-            }
-            Input => {
-                self.reconstruct_afe()?;
-                let hidden = t
-                    .attrs
-                    .iter()
-                    .any(|a| a.name == b"type" && a.value.eq_ignore_ascii_case(b"hidden"));
-                self.insert_html(&t, false)?;
-                if !hidden {
-                    self.frameset_ok = false;
+                if self.last_pushed {
+                    self.mode = Mode::InTable;
                 }
+                Ok(())
+            }
+            Area | Br | Embed | Img | Keygen | Wbr | Input | Image => {
+                self.reconstruct_afe()?;
+                let hidden = is_hidden_input(&t);
+                if t.atom == Image {
+                    (t.atom, t.name, t.name_src) = (Img, b"img".to_vec(), None);
+                }
+                self.insert_html(&t, false)?;
+                self.frameset_ok &= hidden;
                 Ok(())
             }
             Param | Source | Track => self.insert_html(&t, false).map(|_| ()),
@@ -1750,52 +1665,34 @@ impl<'a> TreeBuilder<'a> {
                 self.frameset_ok = false;
                 Ok(())
             }
-            Image => {
-                self.reconstruct_afe()?;
-                let img_tag = StartTag {
-                    atom: Img,
-                    name: b"img".to_vec(),
-                    name_src: None,
-                    attrs: t.attrs,
-                    self_closing: t.self_closing,
-                };
-                self.insert_html(&img_tag, false)?;
-                self.frameset_ok = false;
-                Ok(())
-            }
-            Textarea => {
-                self.insert_html(&t, true)?;
-                self.skip_leading_lf = true;
-                self.frameset_ok = false;
-                self.enter_raw_mode(TextMode::Rcdata);
-                Ok(())
-            }
-            Xmp => {
-                self.close_p_in_button_scope();
-                self.reconstruct_afe()?;
-                self.frameset_ok = false;
-                self.insert_html(&t, true)?;
-                self.enter_raw_mode(TextMode::Rawtext);
-                Ok(())
-            }
-            Iframe | Noembed => {
-                if t.atom == Iframe {
+            Textarea | Xmp | Iframe | Noembed => {
+                if t.atom == Xmp {
+                    self.close_p_in_button_scope();
+                    self.reconstruct_afe()?;
+                }
+                if t.atom == Textarea {
+                    self.skip_leading_lf = true;
+                }
+                if t.atom != Noembed {
                     self.frameset_ok = false;
                 }
-                self.insert_html(&t, true)?;
-                self.enter_raw_mode(TextMode::Rawtext);
-                Ok(())
+                let tm = if t.atom == Textarea {
+                    TextMode::Rcdata
+                } else {
+                    TextMode::Rawtext
+                };
+                self.insert_raw(&t, tm)
             }
-            Noscript if self.scripting => {
-                self.insert_html(&t, true)?;
-                self.enter_raw_mode(TextMode::Rawtext);
-                Ok(())
-            }
+            Noscript if self.opts.scripting => self.insert_raw(&t, TextMode::Rawtext),
             Select => {
+                if self.opts.spec_mode == SpecMode::Living2026 && self.close_in_scope(Select, None)
+                {
+                    return Ok(());
+                }
                 self.reconstruct_afe()?;
                 self.insert_html(&t, true)?;
                 self.frameset_ok = false;
-                if self.spec_mode == SpecMode::Html5LibLegacy {
+                if self.opts.spec_mode == SpecMode::Html5LibLegacy && self.last_pushed {
                     self.mode = if matches!(
                         self.mode,
                         Mode::InTable
@@ -1811,19 +1708,21 @@ impl<'a> TreeBuilder<'a> {
                 }
                 Ok(())
             }
-            Optgroup => {
-                if self.cur_atom() == Some(Option) {
-                    self.stack.pop();
-                }
-                if self.cur_atom() == Some(Optgroup) {
-                    self.stack.pop();
-                }
-                self.reconstruct_afe()?;
-                self.insert_html(&t, true).map(|_| ())
-            }
-            Option => {
-                if self.cur_atom() == Some(Option) {
-                    self.stack.pop();
+            Optgroup | Option => {
+                let to_close: &[TagAtom] = if t.atom == Optgroup {
+                    &[Option, Optgroup]
+                } else {
+                    &[Option]
+                };
+                for &ca in to_close {
+                    if self.opts.spec_mode == SpecMode::Living2026 {
+                        if self.in_scope_dyn(ca) {
+                            self.generate_implied_end_tags(Some(ca));
+                            self.pop_until(ca);
+                        }
+                    } else {
+                        self.pop_if(ca);
+                    }
                 }
                 self.reconstruct_afe()?;
                 self.insert_html(&t, true).map(|_| ())
@@ -1834,33 +1733,34 @@ impl<'a> TreeBuilder<'a> {
                 }
                 self.insert_html(&t, true).map(|_| ())
             }
-            Math => {
+            Math | Svg => {
                 self.reconstruct_afe()?;
-                self.insert_tag(&t, Namespace::MathMl, !t.self_closing)
-                    .map(|_| ())
+                let ns = if t.atom == Svg {
+                    Namespace::Svg
+                } else {
+                    Namespace::MathMl
+                };
+                self.insert_tag(&t, ns, !t.self_closing).map(|_| ())
             }
-            Svg => {
-                self.reconstruct_afe()?;
-                self.insert_tag(&t, Namespace::Svg, !t.self_closing)
-                    .map(|_| ())
-            }
-            Caption | Col | Colgroup | Frame | Head | Tbody | Td | Tfoot | Th | Thead | Tr => {
-                Ok(())
-            }
-            a if a.is_heading() => {
+            a if is_table_struct_tag(a) || matches!(a, Frame | Head) => Ok(()),
+            a if (a.flags() & meta::P_CLOSER) != 0 => {
                 self.close_p_in_button_scope();
-                if self
-                    .stack
-                    .last()
-                    .is_some_and(|e| e.ns == Namespace::Html && e.atom.is_heading())
+                if a.is_heading()
+                    && self
+                        .stack
+                        .last()
+                        .is_some_and(|e| e.ns == Namespace::Html && e.atom.is_heading())
                 {
                     self.stack.pop();
                 }
-                self.insert_html(&t, true).map(|_| ())
-            }
-            a if (a.flags() & meta::P_CLOSER) != 0 => {
-                self.close_p_in_button_scope();
-                self.insert_html(&t, true).map(|_| ())
+                self.insert_html(&t, true)?;
+                if matches!(a, Pre | Listing) {
+                    self.skip_leading_lf = true;
+                    self.frameset_ok = false;
+                } else if a == Plaintext {
+                    self.tok.mode = TextMode::Plaintext;
+                }
+                Ok(())
             }
             _ => {
                 self.reconstruct_afe()?;
@@ -1872,69 +1772,61 @@ impl<'a> TreeBuilder<'a> {
     fn in_body_end(&mut self, atom: TagAtom, name: Vec<u8>) -> Result<(), HtmlError> {
         use TagAtom::*;
         match atom {
-            Template => self.mode_in_head(Token::EndTag { atom, name }),
-            Body => {
+            Template => self.mode_in_head(Token::EndTag(atom, name)),
+            Body | Html => {
                 if self.in_scope(Body) {
                     self.mode = Mode::AfterBody;
+                    if atom == Html {
+                        return self.mode_after_body(Token::EndTag(atom, name));
+                    }
                 }
                 Ok(())
             }
-            Html => {
-                if self.in_scope(Body) {
-                    self.mode = Mode::AfterBody;
-                    return self.mode_after_body(Token::EndTag { atom, name });
-                }
+            Address | Article | Aside | Blockquote | Button | Center | Dd | Details | Dialog
+            | Dir | Div | Dl | Dt | Fieldset | Figcaption | Figure | Footer | Header | Hgroup
+            | Listing | Main | Menu | Nav | Ol | Pre | Search | Section | Select | Summary | Ul => {
+                self.close_in_scope(atom, matches!(atom, Dd | Dt).then_some(atom));
                 Ok(())
             }
-            Address | Article | Aside | Blockquote | Button | Center | Details | Dialog | Dir
-            | Div | Dl | Fieldset | Figcaption | Figure | Footer | Header | Hgroup | Listing
-            | Main | Menu | Nav | Ol | Pre | Search | Section | Summary | Ul => {
-                if self.in_scope(atom) {
-                    self.generate_implied_end_tags(None);
+            Option | Optgroup if self.opts.spec_mode == SpecMode::Living2026 => {
+                if self.in_scope_dyn(atom) {
+                    self.generate_implied_end_tags(Some(atom));
                     self.pop_until(atom);
                 }
                 Ok(())
             }
             Form => {
                 if !self.has_on_stack(Template) {
-                    let node = self.form_elem;
-                    self.form_elem = NONE;
+                    let node = core::mem::replace(&mut self.form_elem, NONE);
                     if node != NONE && self.in_scope(Form) {
                         self.generate_implied_end_tags(None);
-                        if let Some(p) = self.stack.iter().rposition(|e| e.node == node) {
-                            self.stack.remove(p);
-                            self.recompute_scopes_from(p);
-                        }
+                        self.remove_stack_node(node);
                     }
-                } else if self.in_scope(Form) {
-                    self.generate_implied_end_tags(None);
-                    self.pop_until(Form);
+                } else {
+                    self.close_in_scope(Form, None);
                 }
                 Ok(())
             }
             P => {
-                if !self.in_button_scope(P) {
+                if !self.in_scope_mask(P, |e| e.scope_button) {
                     self.insert_implied(P, true)?;
                 }
                 self.close_p_in_button_scope();
                 Ok(())
             }
             Li => {
-                if self.in_list_item_scope(Li) {
+                if self.in_scope_mask(Li, |e| e.scope_list) {
                     self.generate_implied_end_tags(Some(Li));
                     self.pop_until(Li);
                 }
                 Ok(())
             }
-            Dd | Dt => {
-                if self.in_scope(atom) {
-                    self.generate_implied_end_tags(Some(atom));
-                    self.pop_until(atom);
-                }
-                Ok(())
-            }
             a if a.is_heading() => {
-                if self.any_heading_in_scope() {
+                if self
+                    .stack
+                    .last()
+                    .is_some_and(|e| (e.scope_default & HEADING_SCOPE_MASK) != 0)
+                {
                     self.generate_implied_end_tags(None);
                     while let Some(e) = self.stack.pop() {
                         if e.ns == Namespace::Html && e.atom.is_heading() {
@@ -1946,9 +1838,7 @@ impl<'a> TreeBuilder<'a> {
             }
             a if a.is_formatting() => self.run_adoption_agency(a),
             Applet | Marquee | Object => {
-                if self.in_scope(atom) {
-                    self.generate_implied_end_tags(None);
-                    self.pop_until(atom);
+                if self.close_in_scope(atom, None) {
                     self.clear_afe_to_last_marker();
                 }
                 Ok(())
@@ -1969,21 +1859,9 @@ impl<'a> TreeBuilder<'a> {
     fn any_other_end_tag(&mut self, atom: TagAtom, name: &[u8]) {
         for i in (0..self.stack.len()).rev() {
             let e = self.stack[i];
-            let matches = e.ns == Namespace::Html
-                && if atom != TagAtom::Other {
-                    e.atom == atom
-                } else if let StagingKind::Element { name: en, .. } =
-                    self.arena.nodes[e.node as usize].kind
-                {
-                    en.as_bytes(self.src, &self.arena.utf8) == name
-                } else {
-                    false
-                };
-            if matches {
+            if e.ns == Namespace::Html && self.elem_matches(e, atom, name, false) {
                 self.generate_implied_end_tags(Some(atom));
-                if i < self.stack.len() {
-                    self.stack.truncate(i);
-                }
+                self.stack.truncate(i.min(self.stack.len()));
                 return;
             }
             if (e.ns == Namespace::Html && e.atom.is_special_html())
@@ -2000,6 +1878,9 @@ impl<'a> TreeBuilder<'a> {
 
     fn mode_in_table(&mut self, token: Token) -> Result<(), HtmlError> {
         use TagAtom::*;
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
         let cur_foster = self
             .stack
             .last()
@@ -2012,40 +1893,39 @@ impl<'a> TreeBuilder<'a> {
                 self.mode = Mode::InTableText;
                 self.mode_in_table_text(Token::Text(t))
             }
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::Doctype(_) => Ok(()),
             Token::StartTag(t) => match t.atom {
-                Caption => {
+                Caption | Colgroup | Tbody | Tfoot | Thead => {
                     self.clear_stack_until(|a| matches!(a, Table | Template | Html));
-                    self.afe.push(AfeEntry::Marker);
+                    let next = match t.atom {
+                        Caption => Mode::InCaption,
+                        Colgroup => Mode::InColumnGroup,
+                        _ => Mode::InTableBody,
+                    };
                     self.insert_html(&t, true)?;
-                    self.mode = Mode::InCaption;
+                    if self.last_pushed {
+                        if t.atom == Caption {
+                            self.afe.push(AfeEntry::Marker);
+                        }
+                        self.mode = next;
+                    }
                     Ok(())
                 }
-                Colgroup => {
+                Col | Td | Th | Tr => {
                     self.clear_stack_until(|a| matches!(a, Table | Template | Html));
-                    self.insert_html(&t, true)?;
-                    self.mode = Mode::InColumnGroup;
+                    let (imp, next) = if t.atom == Col {
+                        (Colgroup, Mode::InColumnGroup)
+                    } else {
+                        (Tbody, Mode::InTableBody)
+                    };
+                    self.insert_implied(imp, true)?;
+                    if self.last_pushed {
+                        self.mode = next;
+                        return self.process_in_mode(next, Token::StartTag(t));
+                    }
+                    if t.atom == Col {
+                        self.insert_html(&t, false)?;
+                    }
                     Ok(())
-                }
-                Col => {
-                    self.clear_stack_until(|a| matches!(a, Table | Template | Html));
-                    self.insert_implied(Colgroup, true)?;
-                    self.mode = Mode::InColumnGroup;
-                    self.mode_in_colgroup(Token::StartTag(t))
-                }
-                Tbody | Tfoot | Thead => {
-                    self.clear_stack_until(|a| matches!(a, Table | Template | Html));
-                    self.insert_html(&t, true)?;
-                    self.mode = Mode::InTableBody;
-                    Ok(())
-                }
-                Td | Th | Tr => {
-                    self.clear_stack_until(|a| matches!(a, Table | Template | Html));
-                    self.insert_implied(Tbody, true)?;
-                    self.mode = Mode::InTableBody;
-                    self.mode_in_table_body(Token::StartTag(t))
                 }
                 Table => {
                     if self.in_table_scope(Table) {
@@ -2056,45 +1936,26 @@ impl<'a> TreeBuilder<'a> {
                     Ok(())
                 }
                 Style | Script | Template => self.mode_in_head(Token::StartTag(t)),
-                Input
-                    if t.attrs
-                        .iter()
-                        .any(|a| a.name == b"type" && a.value.eq_ignore_ascii_case(b"hidden")) =>
-                {
-                    self.insert_html(&t, false).map(|_| ())
-                }
+                Input if is_hidden_input(&t) => self.insert_html(&t, false).map(|_| ()),
                 Form => {
                     if self.form_elem == NONE && !self.has_on_stack(Template) {
                         self.form_elem = self.insert_html(&t, false)?;
                     }
                     Ok(())
                 }
-                _ => {
-                    self.foster_parenting = true;
-                    let r = self.mode_in_body(Token::StartTag(t));
-                    self.foster_parenting = false;
-                    r
-                }
+                _ => self.foster_in_body(Token::StartTag(t)),
             },
-            Token::EndTag { atom: Table, .. } => {
+            Token::EndTag(Table, _) => {
                 if self.in_table_scope(Table) {
                     self.pop_until(Table);
                     self.reset_insertion_mode();
                 }
                 Ok(())
             }
-            Token::EndTag {
-                atom: Body | Caption | Col | Colgroup | Html | Tbody | Td | Tfoot | Th | Thead | Tr,
-                ..
-            } => Ok(()),
-            Token::EndTag { atom: Template, .. } => self.mode_in_head(token),
+            Token::EndTag(atom, _) if is_table_ignorable_end(atom) => Ok(()),
+            Token::EndTag(Template, _) => self.mode_in_head(token),
             Token::Eof => self.mode_in_body(Token::Eof),
-            other => {
-                self.foster_parenting = true;
-                let r = self.mode_in_body(other);
-                self.foster_parenting = false;
-                r
-            }
+            other => self.foster_in_body(other),
         }
     }
 
@@ -2109,17 +1970,10 @@ impl<'a> TreeBuilder<'a> {
             return Ok(());
         }
         let pending = core::mem::take(&mut self.pending_table_text);
-        let non_ws = self.pending_table_has_non_ws;
-        self.pending_table_has_non_ws = false;
+        let non_ws = core::mem::replace(&mut self.pending_table_has_non_ws, false);
         if !pending.is_empty() {
             if non_ws {
-                self.foster_parenting = true;
-                let r = self.mode_in_body(Token::Text(TextTok {
-                    data: pending,
-                    src_span: None,
-                }));
-                self.foster_parenting = false;
-                r?;
+                self.foster_in_body(Token::Text(TextTok::owned(pending)))?;
             } else {
                 self.insert_text(&pending, None)?;
             }
@@ -2129,202 +1983,169 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn mode_in_caption(&mut self, token: Token) -> Result<(), HtmlError> {
-        let close_caption = matches!(
-            &token,
-            Token::EndTag {
-                atom: TagAtom::Caption | TagAtom::Table,
-                ..
-            }
-        ) || matches!(&token, Token::StartTag(t) if is_table_struct_tag(t.atom));
+        use TagAtom::*;
+        let close_caption = matches!(&token, Token::EndTag(Caption | Table, _))
+            || matches!(&token, Token::StartTag(t) if is_table_struct_tag(t.atom));
         if close_caption {
-            if self.in_table_scope(TagAtom::Caption) {
+            if self.in_table_scope(Caption) {
                 self.generate_implied_end_tags(None);
-                self.pop_until(TagAtom::Caption);
+                self.pop_until(Caption);
                 self.clear_afe_to_last_marker();
                 self.mode = Mode::InTable;
-                if !matches!(
-                    token,
-                    Token::EndTag {
-                        atom: TagAtom::Caption,
-                        ..
-                    }
-                ) {
+                if !matches!(token, Token::EndTag(Caption, _)) {
                     return self.mode_in_table(token);
                 }
             }
             return Ok(());
         }
-        if matches!(token, Token::EndTag { atom, .. } if is_table_ignorable_end(atom)) {
+        if matches!(token, Token::EndTag(atom, _) if is_table_ignorable_end(atom)) {
             return Ok(());
         }
         self.mode_in_body(token)
     }
 
     fn mode_in_colgroup(&mut self, token: Token) -> Result<(), HtmlError> {
-        match token {
-            Token::Text(t) => {
-                let (ws, rest) = t.split_leading_ws(self.src);
-                if let Some(w) = ws {
-                    self.insert_text(w.as_bytes(self.src), w.src_span)?;
-                }
-                if let Some(r) = rest
-                    && self.cur_atom() == Some(TagAtom::Colgroup)
-                {
-                    self.stack.pop();
-                    self.mode = Mode::InTable;
-                    return self.mode_in_table(Token::Text(r));
-                }
-                Ok(())
-            }
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::Doctype(_)
-            | Token::EndTag {
-                atom: TagAtom::Col, ..
-            } => Ok(()),
-            Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(&t.attrs),
-            Token::StartTag(t) if t.atom == TagAtom::Col => self.insert_html(&t, false).map(|_| ()),
-            Token::EndTag {
-                atom: TagAtom::Colgroup,
-                ..
-            } => {
-                if self.cur_atom() == Some(TagAtom::Colgroup) {
-                    self.stack.pop();
+        use TagAtom::*;
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
+        let reprocess = match token {
+            Token::Text(t) => match self.split_ws_text(t, true)? {
+                Some(r) => r,
+                None => return Ok(()),
+            },
+            Token::EndTag(Col, _) => return Ok(()),
+            Token::StartTag(t) if t.atom == Html => return self.merge_into_html(&t.attrs),
+            Token::StartTag(t) if t.atom == Col => return self.insert_html(&t, false).map(|_| ()),
+            Token::EndTag(Colgroup, _) => {
+                if self.pop_if(Colgroup) {
                     self.mode = Mode::InTable;
                 }
-                Ok(())
+                return Ok(());
             }
-            Token::StartTag(ref t) if t.atom == TagAtom::Template => self.mode_in_head(token),
-            Token::EndTag {
-                atom: TagAtom::Template,
-                ..
-            } => self.mode_in_head(token),
-            Token::Eof => self.mode_in_body(Token::Eof),
-            other => {
-                if self.cur_atom() == Some(TagAtom::Colgroup) {
-                    self.stack.pop();
-                    self.mode = Mode::InTable;
-                    return self.mode_in_table(other);
-                }
-                Ok(())
+            Token::StartTag(StartTag { atom: Template, .. }) | Token::EndTag(Template, _) => {
+                return self.mode_in_head(token);
             }
+            Token::Eof => return self.mode_in_body(Token::Eof),
+            other => other,
+        };
+        if self.pop_if(Colgroup) {
+            self.mode = Mode::InTable;
+            return self.mode_in_table(reprocess);
+        }
+        Ok(())
+    }
+
+    fn exit_table_body(&mut self, target: Option<TagAtom>) -> bool {
+        use TagAtom::*;
+        let ok = target.map_or_else(
+            || {
+                self.in_table_scope(Tbody)
+                    || self.in_table_scope(Thead)
+                    || self.in_table_scope(Tfoot)
+            },
+            |a| self.in_table_scope(a),
+        );
+        if ok {
+            self.clear_stack_until(|a| is_table_section(a) || matches!(a, Template | Html));
+            self.stack.pop();
+            self.mode = Mode::InTable;
+        }
+        ok
+    }
+
+    fn exit_row(&mut self) -> bool {
+        use TagAtom::*;
+        if self.in_table_scope(Tr) {
+            self.clear_stack_until(|a| matches!(a, Tr | Template | Html));
+            self.stack.pop();
+            self.mode = Mode::InTableBody;
+            true
+        } else {
+            false
         }
     }
 
     fn mode_in_table_body(&mut self, token: Token) -> Result<(), HtmlError> {
         use TagAtom::*;
-        let clear_body = |s: &mut Self| {
-            s.clear_stack_until(|a| matches!(a, Tbody | Tfoot | Thead | Template | Html))
-        };
         match token {
             Token::StartTag(t) if t.atom == Tr => {
-                clear_body(self);
+                self.clear_stack_until(|a| is_table_section(a) || matches!(a, Template | Html));
                 self.insert_html(&t, true)?;
-                self.mode = Mode::InRow;
+                if self.last_pushed {
+                    self.mode = Mode::InRow;
+                }
                 Ok(())
             }
             Token::StartTag(t) if matches!(t.atom, Th | Td) => {
-                clear_body(self);
+                self.clear_stack_until(|a| is_table_section(a) || matches!(a, Template | Html));
                 self.insert_implied(Tr, true)?;
-                self.mode = Mode::InRow;
-                self.mode_in_row(Token::StartTag(t))
-            }
-            Token::EndTag { atom, .. } if is_table_section(atom) => {
-                if self.in_table_scope(atom) {
-                    clear_body(self);
-                    self.stack.pop();
-                    self.mode = Mode::InTable;
+                if self.last_pushed {
+                    self.mode = Mode::InRow;
+                    return self.mode_in_row(Token::StartTag(t));
                 }
                 Ok(())
             }
-            Token::StartTag(ref t)
-                if matches!(t.atom, Caption | Col | Colgroup) || is_table_section(t.atom) =>
-            {
-                if self.in_table_scope(Tbody)
-                    || self.in_table_scope(Thead)
-                    || self.in_table_scope(Tfoot)
-                {
-                    clear_body(self);
-                    self.stack.pop();
-                    self.mode = Mode::InTable;
+            Token::EndTag(atom, _) if is_table_section(atom) => {
+                self.exit_table_body(Some(atom));
+                Ok(())
+            }
+            Token::StartTag(StartTag {
+                atom: Caption | Col | Colgroup | Tbody | Tfoot | Thead,
+                ..
+            })
+            | Token::EndTag(Table, _) => {
+                if self.exit_table_body(None) {
                     return self.mode_in_table(token);
                 }
                 Ok(())
             }
-            Token::EndTag { atom: Table, .. } => {
-                if self.in_table_scope(Tbody)
-                    || self.in_table_scope(Thead)
-                    || self.in_table_scope(Tfoot)
-                {
-                    clear_body(self);
-                    self.stack.pop();
-                    self.mode = Mode::InTable;
-                    return self.mode_in_table(token);
-                }
-                Ok(())
-            }
-            Token::EndTag { atom, .. } if is_table_ignorable_end(atom) => Ok(()),
+            Token::EndTag(atom, _) if is_table_ignorable_end(atom) => Ok(()),
             other => self.mode_in_table(other),
         }
     }
 
     fn mode_in_row(&mut self, token: Token) -> Result<(), HtmlError> {
         use TagAtom::*;
-        let clear_row = |s: &mut Self| s.clear_stack_until(|a| matches!(a, Tr | Template | Html));
         match token {
             Token::StartTag(t) if matches!(t.atom, Th | Td) => {
-                clear_row(self);
+                self.clear_stack_until(|a| matches!(a, Tr | Template | Html));
                 self.insert_html(&t, true)?;
-                self.mode = Mode::InCell;
-                self.afe.push(AfeEntry::Marker);
+                if self.last_pushed {
+                    self.mode = Mode::InCell;
+                    self.afe.push(AfeEntry::Marker);
+                }
                 Ok(())
             }
-            Token::EndTag { atom: Tr, .. } => {
-                if self.in_table_scope(Tr) {
-                    clear_row(self);
-                    self.stack.pop();
-                    self.mode = Mode::InTableBody;
-                }
+            Token::EndTag(Tr, _) => {
+                self.exit_row();
                 Ok(())
             }
             Token::StartTag(StartTag {
                 atom: Caption | Col | Colgroup | Tbody | Tfoot | Thead | Tr,
                 ..
             })
-            | Token::EndTag { atom: Table, .. } => {
-                if self.in_table_scope(Tr) {
-                    clear_row(self);
-                    self.stack.pop();
-                    self.mode = Mode::InTableBody;
+            | Token::EndTag(Table | Tbody | Tfoot | Thead, _) => {
+                let sec_ok = !matches!(token, Token::EndTag(a, _) if is_table_section(a) && !self.in_table_scope(a));
+                if sec_ok && self.exit_row() {
                     return self.mode_in_table_body(token);
                 }
                 Ok(())
             }
-            Token::EndTag {
-                atom: atom @ (Tbody | Tfoot | Thead),
-                ..
-            } => {
-                if self.in_table_scope(atom) && self.in_table_scope(Tr) {
-                    clear_row(self);
-                    self.stack.pop();
-                    self.mode = Mode::InTableBody;
-                    return self.mode_in_table_body(token);
-                }
-                Ok(())
-            }
-            Token::EndTag {
-                atom: Body | Caption | Col | Colgroup | Html | Td | Th,
-                ..
-            } => Ok(()),
+            Token::EndTag(atom, _) if is_table_ignorable_end(atom) => Ok(()),
             other => self.mode_in_table(other),
         }
     }
 
-    fn close_cell(&mut self) {
+    fn close_cell(&mut self, target: Option<TagAtom>) {
         self.generate_implied_end_tags(None);
-        while let Some(e) = self.stack.pop() {
-            if e.ns == Namespace::Html && matches!(e.atom, TagAtom::Td | TagAtom::Th) {
-                break;
+        if let Some(a) = target {
+            self.pop_until(a);
+        } else {
+            while let Some(e) = self.stack.pop() {
+                if e.ns == Namespace::Html && matches!(e.atom, TagAtom::Td | TagAtom::Th) {
+                    break;
+                }
             }
         }
         self.clear_afe_to_last_marker();
@@ -2334,36 +2155,27 @@ impl<'a> TreeBuilder<'a> {
     fn mode_in_cell(&mut self, token: Token) -> Result<(), HtmlError> {
         use TagAtom::*;
         match token {
-            Token::EndTag {
-                atom: atom @ (Td | Th),
-                ..
-            } => {
+            Token::EndTag(atom @ (Td | Th), _) => {
                 if self.in_table_scope(atom) {
-                    self.generate_implied_end_tags(None);
-                    self.pop_until(atom);
-                    self.clear_afe_to_last_marker();
-                    self.mode = Mode::InRow;
+                    self.close_cell(Some(atom));
                 }
                 Ok(())
             }
             Token::StartTag(ref t) if is_table_struct_tag(t.atom) => {
                 if self.in_table_scope(Td) || self.in_table_scope(Th) {
-                    self.close_cell();
+                    self.close_cell(None);
                     return self.mode_in_row(token);
                 }
                 Ok(())
             }
-            Token::EndTag {
-                atom: Body | Caption | Col | Colgroup | Html,
-                ..
-            } => Ok(()),
-            Token::EndTag { atom, .. } if matches!(atom, Table | Tr) || is_table_section(atom) => {
+            Token::EndTag(atom, _) if matches!(atom, Table | Tr) || is_table_section(atom) => {
                 if self.in_table_scope(atom) {
-                    self.close_cell();
+                    self.close_cell(None);
                     return self.mode_in_row(token);
                 }
                 Ok(())
             }
+            Token::EndTag(atom, _) if is_table_ignorable_end(atom) => Ok(()),
             other => self.mode_in_body(other),
         }
     }
@@ -2374,72 +2186,56 @@ impl<'a> TreeBuilder<'a> {
 
     fn mode_in_select(&mut self, token: Token) -> Result<(), HtmlError> {
         use TagAtom::*;
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
         match token {
             Token::Text(t) => self.insert_text_strip_nul(t.as_bytes(self.src), t.src_span),
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::Doctype(_) => Ok(()),
             Token::StartTag(t) => match t.atom {
                 Html => self.merge_into_html(&t.attrs),
                 Option => {
-                    if self.cur_atom() == Some(Option) {
-                        self.stack.pop();
-                    }
+                    self.pop_if(Option);
                     self.insert_html(&t, true).map(|_| ())
                 }
                 Optgroup | Hr => {
-                    if self.cur_atom() == Some(Option) {
-                        self.stack.pop();
-                    }
-                    if self.cur_atom() == Some(Optgroup) {
-                        self.stack.pop();
-                    }
+                    self.pop_if(Option);
+                    self.pop_if(Optgroup);
                     self.insert_html(&t, t.atom == Optgroup).map(|_| ())
                 }
-                Select => {
-                    if self.in_select_scope() {
-                        self.pop_until(Select);
-                        self.reset_insertion_mode();
-                    }
-                    Ok(())
-                }
-                Input | Keygen | Textarea => {
-                    if self.in_select_scope() {
-                        self.pop_until(Select);
-                        self.reset_insertion_mode();
-                        return self.process_in_mode(self.mode, Token::StartTag(t));
+                Select | Input | Keygen | Textarea => {
+                    let reprocess = t.atom != Select;
+                    if self.stack.last().is_some_and(|e| e.in_select_scope) {
+                        self.leave_select();
+                        if reprocess {
+                            return self.process_in_mode(self.mode, Token::StartTag(t));
+                        }
                     }
                     Ok(())
                 }
                 Script | Template => self.mode_in_head(Token::StartTag(t)),
                 _ => Ok(()),
             },
-            Token::EndTag { atom: Optgroup, .. } => {
+            Token::EndTag(Optgroup, _) => {
                 if self.cur_atom() == Some(Option)
                     && self.stack.len() >= 2
                     && self.stack[self.stack.len() - 2].atom == Optgroup
                 {
                     self.stack.pop();
                 }
-                if self.cur_atom() == Some(Optgroup) {
-                    self.stack.pop();
+                self.pop_if(Optgroup);
+                Ok(())
+            }
+            Token::EndTag(Option, _) => {
+                self.pop_if(Option);
+                Ok(())
+            }
+            Token::EndTag(Select, _) => {
+                if self.stack.last().is_some_and(|e| e.in_select_scope) {
+                    self.leave_select();
                 }
                 Ok(())
             }
-            Token::EndTag { atom: Option, .. } => {
-                if self.cur_atom() == Some(Option) {
-                    self.stack.pop();
-                }
-                Ok(())
-            }
-            Token::EndTag { atom: Select, .. } => {
-                if self.in_select_scope() {
-                    self.pop_until(Select);
-                    self.reset_insertion_mode();
-                }
-                Ok(())
-            }
-            Token::EndTag { atom: Template, .. } => self.mode_in_head(token),
+            Token::EndTag(Template, _) => self.mode_in_head(token),
             Token::Eof => self.mode_in_body(Token::Eof),
             _ => Ok(()),
         }
@@ -2448,17 +2244,15 @@ impl<'a> TreeBuilder<'a> {
     fn mode_in_select_in_table(&mut self, token: Token) -> Result<(), HtmlError> {
         use TagAtom::*;
         let tbl_tag =
-            |a: TagAtom| matches!(a, Caption | Table | Tbody | Tfoot | Thead | Tr | Td | Th);
+            |a: TagAtom| matches!(a, Caption | Table | Tr | Td | Th) || is_table_section(a);
         match &token {
             Token::StartTag(t) if tbl_tag(t.atom) => {
-                self.pop_until(Select);
-                self.reset_insertion_mode();
+                self.leave_select();
                 self.process_in_mode(self.mode, token)
             }
-            Token::EndTag { atom, .. } if tbl_tag(*atom) => {
+            Token::EndTag(atom, _) if tbl_tag(*atom) => {
                 if self.in_table_scope(*atom) {
-                    self.pop_until(Select);
-                    self.reset_insertion_mode();
+                    self.leave_select();
                     return self.process_in_mode(self.mode, token);
                 }
                 Ok(())
@@ -2470,16 +2264,11 @@ impl<'a> TreeBuilder<'a> {
     fn mode_in_template(&mut self, token: Token) -> Result<(), HtmlError> {
         use TagAtom::*;
         match &token {
-            Token::Text(_) | Token::Comment(_) | Token::Pi { .. } | Token::Doctype(_) => {
+            Token::Text(_) | Token::Comment(_) | Token::Pi(..) | Token::Doctype(_) => {
                 self.mode_in_body(token)
             }
-            Token::StartTag(StartTag {
-                atom:
-                    Base | Basefont | Bgsound | Link | Meta | Noframes | Script | Style | Template
-                    | Title,
-                ..
-            })
-            | Token::EndTag { atom: Template, .. } => self.mode_in_head(token),
+            Token::StartTag(t) if is_head_start_tag(t.atom) => self.mode_in_head(token),
+            Token::EndTag(Template, _) => self.mode_in_head(token),
             Token::StartTag(t) => {
                 let next_mode = match t.atom {
                     Caption | Colgroup | Tbody | Tfoot | Thead => Mode::InTable,
@@ -2493,39 +2282,28 @@ impl<'a> TreeBuilder<'a> {
                 self.mode = next_mode;
                 self.process_in_mode(next_mode, token)
             }
-            Token::EndTag { .. } => Ok(()),
+            Token::EndTag(..) => Ok(()),
             Token::Eof => {
                 if !self.has_on_stack(Template) {
                     return Ok(());
                 }
-                self.pop_until(Template);
-                self.clear_afe_to_last_marker();
-                self.template_modes.pop();
-                self.reset_insertion_mode();
+                self.close_template(false);
                 self.process_in_mode(self.mode, Token::Eof)
             }
         }
     }
 
     fn mode_after_body(&mut self, token: Token) -> Result<(), HtmlError> {
+        use TagAtom::*;
+        let html_node = Some(self.stack.first().map_or(0, |e| e.node));
+        let Some(token) = self.handle_trivia(token, html_node)? else {
+            return Ok(());
+        };
         match token {
-            Token::Text(t) if t.as_bytes(self.src).iter().all(|&b| is_html_ws(b)) => {
-                self.mode_in_body(Token::Text(t))
-            }
-            Token::Comment(c) => {
-                self.insert_comment(&c, Some(self.stack.first().map_or(0, |e| e.node)))
-            }
-            Token::Pi { target, data } => self.insert_pi(
-                &target,
-                &data,
-                Some(self.stack.first().map_or(0, |e| e.node)),
-            ),
-            Token::Doctype(_) | Token::Eof => Ok(()),
-            Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(&t.attrs),
-            Token::EndTag {
-                atom: TagAtom::Html,
-                ..
-            } => {
+            Token::Text(t) if self.is_ws_text(&t) => self.mode_in_body(Token::Text(t)),
+            Token::Eof => Ok(()),
+            Token::StartTag(t) if t.atom == Html => self.merge_into_html(&t.attrs),
+            Token::EndTag(Html, _) => {
                 if self.fragment_root.is_none() {
                     self.mode = Mode::AfterAfterBody;
                 }
@@ -2538,64 +2316,31 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn mode_in_frameset(&mut self, token: Token) -> Result<(), HtmlError> {
+    fn mode_frameset(&mut self, token: Token, after: bool) -> Result<(), HtmlError> {
+        use TagAtom::*;
+        let Some(token) = self.handle_trivia(token, None)? else {
+            return Ok(());
+        };
         match token {
-            Token::Text(t) => {
-                let ws: Vec<u8> = t
-                    .as_bytes(self.src)
-                    .iter()
-                    .copied()
-                    .filter(|&b| is_html_ws(b))
-                    .collect();
-                self.insert_text(&ws, None)
-            }
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::Doctype(_) | Token::Eof => Ok(()),
+            Token::Text(t) => self.insert_ws_only(t),
             Token::StartTag(t) => match t.atom {
-                TagAtom::Html => self.merge_into_html(&t.attrs),
-                TagAtom::Frameset => self.insert_html(&t, true).map(|_| ()),
-                TagAtom::Frame => self.insert_html(&t, false).map(|_| ()),
-                TagAtom::Noframes => self.mode_in_head(Token::StartTag(t)),
+                Html => self.merge_into_html(&t.attrs),
+                Noframes => self.mode_in_head(Token::StartTag(t)),
+                Frameset if !after => self.insert_html(&t, true).map(|_| ()),
+                Frame if !after => self.insert_html(&t, false).map(|_| ()),
                 _ => Ok(()),
             },
-            Token::EndTag {
-                atom: TagAtom::Frameset,
-                ..
-            } => {
-                if self.stack.len() > 1 {
-                    self.stack.pop();
-                    if self.fragment_root.is_none() && self.cur_atom() != Some(TagAtom::Frameset) {
-                        self.mode = Mode::AfterFrameset;
-                    }
+            Token::EndTag(Frameset, _) if !after => {
+                if self.stack.len() > 1
+                    && self.pop_if(Frameset)
+                    && self.fragment_root.is_none()
+                    && self.cur_atom() != Some(Frameset)
+                {
+                    self.mode = Mode::AfterFrameset;
                 }
                 Ok(())
             }
-            _ => Ok(()),
-        }
-    }
-
-    fn mode_after_frameset(&mut self, token: Token) -> Result<(), HtmlError> {
-        match token {
-            Token::Text(t) => {
-                let ws: Vec<u8> = t
-                    .as_bytes(self.src)
-                    .iter()
-                    .copied()
-                    .filter(|&b| is_html_ws(b))
-                    .collect();
-                self.insert_text(&ws, None)
-            }
-            Token::Comment(c) => self.insert_comment(&c, None),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, None),
-            Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(&t.attrs),
-            Token::StartTag(t) if t.atom == TagAtom::Noframes => {
-                self.mode_in_head(Token::StartTag(t))
-            }
-            Token::EndTag {
-                atom: TagAtom::Html,
-                ..
-            } => {
+            Token::EndTag(Html, _) if after => {
                 self.mode = Mode::AfterAfterFrameset;
                 Ok(())
             }
@@ -2603,57 +2348,38 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn mode_after_after_body(&mut self, token: Token) -> Result<(), HtmlError> {
+    fn mode_after_after(&mut self, token: Token, is_frameset: bool) -> Result<(), HtmlError> {
+        let Some(token) = self.handle_trivia(token, Some(0))? else {
+            return Ok(());
+        };
         match token {
-            Token::Comment(c) => self.insert_comment(&c, Some(0)),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, Some(0)),
-            Token::Doctype(_) | Token::Eof => Ok(()),
+            Token::Eof => Ok(()),
             Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(&t.attrs),
-            Token::Text(t) if t.as_bytes(self.src).iter().all(|&b| is_html_ws(b)) => {
-                self.mode_in_body(Token::Text(t))
-            }
-            other => {
-                self.mode = Mode::InBody;
-                self.mode_in_body(other)
-            }
-        }
-    }
-
-    fn mode_after_after_frameset(&mut self, token: Token) -> Result<(), HtmlError> {
-        match token {
-            Token::Comment(c) => self.insert_comment(&c, Some(0)),
-            Token::Pi { target, data } => self.insert_pi(&target, &data, Some(0)),
-            Token::Doctype(_) | Token::Eof => Ok(()),
-            Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(&t.attrs),
-            Token::StartTag(t) if t.atom == TagAtom::Noframes => {
+            Token::StartTag(t) if is_frameset && t.atom == TagAtom::Noframes => {
                 self.mode_in_head(Token::StartTag(t))
             }
-            Token::Text(t) if t.as_bytes(self.src).iter().all(|&b| is_html_ws(b)) => {
-                self.mode_in_body(Token::Text(t))
+            Token::Text(t) if self.is_ws_text(&t) => self.mode_in_body(Token::Text(t)),
+            other if !is_frameset => {
+                self.mode = Mode::InBody;
+                self.mode_in_body(other)
             }
             _ => Ok(()),
         }
     }
 
-    fn build_staging_attrs(&mut self, attrs: &[RawAttr]) -> Result<Vec<StagingAttr>, HtmlError> {
-        let mut out = Vec::with_capacity(attrs.len());
+    fn merge_into_elem(&mut self, elem_id: u32, attrs: &[RawAttr]) -> Result<(), HtmlError> {
+        let mut extra = Vec::with_capacity(attrs.len());
         for ra in attrs {
-            out.push(StagingAttr {
-                name: self.intern_span(&ra.name, ra.name_src)?,
-                value: self.intern_span(&ra.value, ra.value_src)?,
-                ns: AttrNs::None,
-            });
+            extra.push(self.intern_raw_attr(ra, Namespace::Html)?);
         }
-        Ok(out)
+        self.arena.merge_attrs_onto(elem_id, &extra, self.src)
     }
 
     fn merge_into_html(&mut self, attrs: &[RawAttr]) -> Result<(), HtmlError> {
         if !self.has_on_stack(TagAtom::Template)
             && let Some(first) = self.stack.first()
         {
-            let html_id = first.node;
-            let extra = self.build_staging_attrs(attrs)?;
-            self.arena.merge_attrs_onto(html_id, &extra, self.src)?;
+            return self.merge_into_elem(first.node, attrs);
         }
         Ok(())
     }
@@ -2683,38 +2409,31 @@ fn classify_doctype_quirks(dt: &DoctypeToken) -> QuirksMode {
             return QuirksMode::Quirks;
         }
         const QUIRKS_PREFIXES: &str = "\
-+//silmaril//dtd html pro v0r11 19970101//\n\
--//as//dtd html 3.0 aswedit + extensions//\n\
--//advasoft ltd//dtd html 3.0 aswedit + extensions//\n\
--//ietf//dtd html 2.0 level 1//\n-//ietf//dtd html 2.0 level 2//\n\
--//ietf//dtd html 2.0 strict level 1//\n-//ietf//dtd html 2.0 strict level 2//\n\
--//ietf//dtd html 2.0 strict//\n-//ietf//dtd html 2.0//\n-//ietf//dtd html 2.1e//\n\
--//ietf//dtd html 3.0//\n-//ietf//dtd html 3.2 final//\n-//ietf//dtd html 3.2//\n\
--//ietf//dtd html 3//\n-//ietf//dtd html level 0//\n-//ietf//dtd html level 1//\n\
--//ietf//dtd html level 2//\n-//ietf//dtd html level 3//\n\
++//silmaril//dtd html pro v0r11 19970101//\n-//as//dtd html 3.0 aswedit + extensions//\n\
+-//advasoft ltd//dtd html 3.0 aswedit + extensions//\n-//ietf//dtd html 2.0 level 1//\n\
+-//ietf//dtd html 2.0 level 2//\n-//ietf//dtd html 2.0 strict level 1//\n\
+-//ietf//dtd html 2.0 strict level 2//\n-//ietf//dtd html 2.0 strict//\n-//ietf//dtd html 2.0//\n\
+-//ietf//dtd html 2.1e//\n-//ietf//dtd html 3.0//\n-//ietf//dtd html 3.2 final//\n\
+-//ietf//dtd html 3.2//\n-//ietf//dtd html 3//\n-//ietf//dtd html level 0//\n\
+-//ietf//dtd html level 1//\n-//ietf//dtd html level 2//\n-//ietf//dtd html level 3//\n\
 -//ietf//dtd html strict level 0//\n-//ietf//dtd html strict level 1//\n\
--//ietf//dtd html strict level 2//\n-//ietf//dtd html strict level 3//\n\
--//ietf//dtd html strict//\n-//ietf//dtd html//\n\
--//metrius//dtd metrius presentational//\n\
--//microsoft//dtd internet explorer 2.0 html strict//\n\
--//microsoft//dtd internet explorer 2.0 html//\n-//microsoft//dtd internet explorer 2.0 tables//\n\
--//microsoft//dtd internet explorer 3.0 html strict//\n\
+-//ietf//dtd html strict level 2//\n-//ietf//dtd html strict level 3//\n-//ietf//dtd html strict//\n\
+-//ietf//dtd html//\n-//metrius//dtd metrius presentational//\n\
+-//microsoft//dtd internet explorer 2.0 html strict//\n-//microsoft//dtd internet explorer 2.0 html//\n\
+-//microsoft//dtd internet explorer 2.0 tables//\n-//microsoft//dtd internet explorer 3.0 html strict//\n\
 -//microsoft//dtd internet explorer 3.0 html//\n-//microsoft//dtd internet explorer 3.0 tables//\n\
 -//netscape comm. corp.//dtd html//\n-//netscape comm. corp.//dtd strict html//\n\
--//o'reilly and associates//dtd html 2.0//\n\
--//o'reilly and associates//dtd html extended 1.0//\n\
--//o'reilly and associates//dtd html extended relaxed 1.0//\n\
--//sq//dtd html 2.0 hotmetal + extensions//\n\
+-//o'reilly and associates//dtd html 2.0//\n-//o'reilly and associates//dtd html extended 1.0//\n\
+-//o'reilly and associates//dtd html extended relaxed 1.0//\n-//sq//dtd html 2.0 hotmetal + extensions//\n\
 -//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//\n\
 -//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//\n\
--//spyglass//dtd html 2.0 extended//\n\
--//sun microsystems corp.//dtd hotjava html//\n-//sun microsystems corp.//dtd hotjava strict html//\n\
--//w3c//dtd html 3 1995-03-24//\n-//w3c//dtd html 3.2 draft//\n\
--//w3c//dtd html 3.2 final//\n-//w3c//dtd html 3.2//\n-//w3c//dtd html 3.2s draft//\n\
--//w3c//dtd html 4.0 frameset//\n-//w3c//dtd html 4.0 transitional//\n\
+-//spyglass//dtd html 2.0 extended//\n-//sun microsystems corp.//dtd hotjava html//\n\
+-//sun microsystems corp.//dtd hotjava strict html//\n-//w3c//dtd html 3 1995-03-24//\n\
+-//w3c//dtd html 3.2 draft//\n-//w3c//dtd html 3.2 final//\n-//w3c//dtd html 3.2//\n\
+-//w3c//dtd html 3.2s draft//\n-//w3c//dtd html 4.0 frameset//\n-//w3c//dtd html 4.0 transitional//\n\
 -//w3c//dtd html experimental 19960712//\n-//w3c//dtd html experimental 970421//\n\
--//w3c//dtd w3 html//\n-//w3o//dtd w3 html 3.0//\n\
--//webtechs//dtd mozilla html 2.0//\n-//webtechs//dtd mozilla html//";
+-//w3c//dtd w3 html//\n-//w3o//dtd w3 html 3.0//\n-//webtechs//dtd mozilla html 2.0//\n\
+-//webtechs//dtd mozilla html//";
         if QUIRKS_PREFIXES
             .split('\n')
             .any(|pfx| low.starts_with(pfx.as_bytes()))

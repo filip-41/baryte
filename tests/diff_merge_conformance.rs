@@ -12,13 +12,14 @@ use std::error::Error;
 
 use stury::formats::json;
 use stury::model::columnar::{
-    BufferBacking, ColumnData, LogicalType, OwnedBatch, ScalarValue, StringView, ValidityBitmap,
-    VectorBatch,
+    BufferBacking, ColumnData, ColumnVector, LogicalType, NumericDriftMode, OwnedBatch,
+    ScalarValue, StringView, ValidityBitmap, VectorBatch, merge_and_promote,
 };
 use stury::ops::diff::{
     ColumnarDiffOptions, ConflictKind, ConflictStrategy, DiffError, DiffOp, DiffOptions, DiffValue,
-    MergeError, MergeOptions, MergeResult, PatchError, apply_patch_cst, apply_patch_scalar,
-    apply_patch_to_session, apply_patch_value, diff_batches, diff_batches_with_options,
+    MergeError, MergeOptions, MergeResult, PatchError, PatchOptions, apply_patch_cst,
+    apply_patch_scalar, apply_patch_to_session, apply_patch_to_session_with_options,
+    apply_patch_value, apply_patch_value_with_options, diff_batches, diff_batches_with_options,
     diff_scalars, diff_tapes, diff_to_json_patch, diff_values, merge_cst, merge_values,
     parse_json_patch,
 };
@@ -1307,4 +1308,1128 @@ fn columnar_diff_composite_keys_and_edge_cases() {
         diff_batches(&[], &[], &[]),
         Err(DiffError::InvalidColumn { .. })
     ));
+}
+
+// ============================================================================
+// 5. Targeted Conformance & Regression Tests
+// ============================================================================
+
+#[test]
+fn diff_cross_container_move_preserves_array_index_invariants() {
+    let opts = DiffOptions {
+        detect_moves: true,
+        ..DiffOptions::default()
+    };
+
+    // Unkeyed: add at /0 shifts /1/sub -> /2/sub before remove executes.
+    let base1 = DiffValue::Array(vec![
+        DiffValue::Int(10),
+        DiffValue::Object(vec![("sub".into(), DiffValue::Int(99))]),
+    ]);
+    let target1 = DiffValue::Array(vec![
+        DiffValue::Int(99),
+        DiffValue::Int(10),
+        DiffValue::Object(vec![]),
+    ]);
+    let ops1 = diff_values(&base1, &target1, &opts).unwrap();
+    assert!(
+        apply_patch_value(&base1, &ops1)
+            .unwrap()
+            .semantically_eq(&target1),
+        "ops1={ops1:?}"
+    );
+
+    // Unkeyed: must not move unrelated sibling sub-field (777) when indices shift.
+    let base2 = DiffValue::Array(vec![
+        DiffValue::Int(10),
+        DiffValue::Object(vec![("sub".into(), DiffValue::Int(99))]),
+        DiffValue::Object(vec![("sub".into(), DiffValue::Int(777))]),
+    ]);
+    let target2 = DiffValue::Array(vec![
+        DiffValue::Int(99),
+        DiffValue::Int(10),
+        DiffValue::Object(vec![]),
+        DiffValue::Object(vec![("sub".into(), DiffValue::Int(777))]),
+    ]);
+    let ops2 = diff_values(&base2, &target2, &opts).unwrap();
+    assert!(
+        apply_patch_value(&base2, &ops2)
+            .unwrap()
+            .semantically_eq(&target2),
+        "ops2={ops2:?}"
+    );
+
+    // Keyed array variant: adding a nested object at /0 shifts existing row 0 -> row 1.
+    let keyed_opts = DiffOptions {
+        array_key: Some("id"),
+        detect_moves: true,
+        ..DiffOptions::default()
+    };
+    let kbase = DiffValue::Array(vec![DiffValue::Object(vec![
+        ("id".into(), DiffValue::Int(1)),
+        (
+            "sub".into(),
+            DiffValue::Object(vec![("id".into(), DiffValue::Int(2))]),
+        ),
+    ])]);
+    let ktarget = DiffValue::Array(vec![
+        DiffValue::Object(vec![("id".into(), DiffValue::Int(2))]),
+        DiffValue::Object(vec![("id".into(), DiffValue::Int(1))]),
+    ]);
+    let kops = diff_values(&kbase, &ktarget, &keyed_opts).unwrap();
+    assert!(
+        apply_patch_value(&kbase, &kops)
+            .unwrap()
+            .semantically_eq(&ktarget),
+        "kops={kops:?}"
+    );
+}
+
+#[test]
+fn merge_keyed_array_index_shifts_with_theirs_and_markers() {
+    let base = br#"{
+  "items": [
+    {"id": 1, "v": 1},
+    {"id": 2, "v": 2},
+    {"id": 3, "v": 3}
+  ]
+}
+"#;
+    let ours = br#"{
+  "items": [
+    {"id": 1, "v": 1},
+    {"id": 2, "v": 200},
+    {"id": 3, "v": 3}
+  ]
+}
+"#;
+    let theirs = br#"{
+  "items": [
+    {"id": 2, "v": 201},
+    {"id": 3, "v": 3}
+  ]
+}
+"#;
+    let theirs_opts = MergeOptions {
+        array_key: Some("id"),
+        strategy: ConflictStrategy::Theirs,
+        ..MergeOptions::default()
+    };
+
+    // 1. 3-row Strategy::Theirs must apply id=2's update to id=2, not shift onto id=3.
+    let MergeResult::Clean(bytes) =
+        merge_cst(base, ours, theirs, FormatId::Json, &theirs_opts).unwrap()
+    else {
+        panic!("expected clean Strategy::Theirs merge");
+    };
+    let expected = DiffValue::Object(vec![(
+        "items".into(),
+        DiffValue::Array(vec![
+            DiffValue::Object(vec![
+                ("id".into(), DiffValue::Int(2)),
+                ("v".into(), DiffValue::Int(201)),
+            ]),
+            DiffValue::Object(vec![
+                ("id".into(), DiffValue::Int(3)),
+                ("v".into(), DiffValue::Int(3)),
+            ]),
+        ]),
+    )]);
+    assert!(
+        parse_cst_value(&bytes, FormatId::Json).semantically_eq(&expected),
+        "CST merged mismatch: {}",
+        core::str::from_utf8(&bytes).unwrap()
+    );
+
+    let (mv, mconflicts) = merge_values(
+        &parse_cst_value(base, FormatId::Json),
+        &parse_cst_value(ours, FormatId::Json),
+        &parse_cst_value(theirs, FormatId::Json),
+        &theirs_opts,
+    )
+    .unwrap();
+    assert!(mconflicts.is_empty());
+    assert!(mv.semantically_eq(&expected));
+
+    // 2. 2-row variant under Strategy::Theirs must not fail with NotFound.
+    let b2 = br#"{"items":[{"id":1,"v":1},{"id":2,"v":2}]}"#;
+    let o2 = br#"{"items":[{"id":1,"v":1},{"id":2,"v":200}]}"#;
+    let t2 = br#"{"items":[{"id":2,"v":201}]}"#;
+    let MergeResult::Clean(b2_out) = merge_cst(b2, o2, t2, FormatId::Json, &theirs_opts).unwrap()
+    else {
+        panic!("expected clean 2-row Strategy::Theirs merge");
+    };
+    assert!(
+        parse_cst_value(&b2_out, FormatId::Json)
+            .semantically_eq(&parse_cst_value(t2, FormatId::Json))
+    );
+
+    // 3. Multiple DeleteModify conflicts under Strategy::Theirs must remove descending cleanly.
+    let b3 = br#"{"items":[{"id":1,"v":1},{"id":2,"v":2}]}"#;
+    let o3 = br#"{"items":[{"id":1,"v":10},{"id":2,"v":20}]}"#;
+    let t3 = br#"{"items":[]}"#;
+    let MergeResult::Clean(b3_out) = merge_cst(b3, o3, t3, FormatId::Json, &theirs_opts).unwrap()
+    else {
+        panic!("expected clean empty-array Strategy::Theirs merge");
+    };
+    assert!(
+        parse_cst_value(&b3_out, FormatId::Json)
+            .semantically_eq(&parse_cst_value(t3, FormatId::Json))
+    );
+
+    // 4. Strategy::Markers must frame id=2's line after id=1's clean removal, not id=3's.
+    let marker_opts = MergeOptions {
+        array_key: Some("id"),
+        strategy: ConflictStrategy::Markers,
+        ..MergeOptions::default()
+    };
+    let MergeResult::Conflicts { output, conflicts } =
+        merge_cst(base, ours, theirs, FormatId::Json, &marker_opts).unwrap()
+    else {
+        panic!("expected conflicts with Strategy::Markers");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].path, "/items/0/v");
+    let mtext = core::str::from_utf8(&output).unwrap();
+    let marker_pos = mtext
+        .find("<<<<<<< ours (/items/0/v)")
+        .expect("marker header");
+    let row3_pos = mtext.find("\"id\": 3").expect("row 3 preserved");
+    assert!(
+        marker_pos < row3_pos,
+        "marker must precede row 3, got:\n{mtext}"
+    );
+    assert!(mtext.contains("200") && mtext.contains("201"));
+
+    // 5. Ours deletes id=2 while theirs modifies it under Markers: id=1 stays intact!
+    let o_del = br#"{"items":[{"id":1,"v":1}]}"#;
+    let t_mod = br#"{"items":[{"id":1,"v":1},{"id":2,"v":99}]}"#;
+    let MergeResult::Conflicts {
+        output: del_out,
+        conflicts: del_c,
+    } = merge_cst(b2, o_del, t_mod, FormatId::Json, &marker_opts).unwrap()
+    else {
+        panic!("expected DeleteModify conflict");
+    };
+    assert_eq!(del_c.len(), 1);
+    assert_eq!(del_c[0].path, "/items/-");
+    let del_text = core::str::from_utf8(&del_out).unwrap();
+    assert!(
+        del_text.contains(r#"{"id":1,"v":1}"#),
+        "row 0 must stay untouched: {del_text}"
+    );
+    assert!(
+        del_text.contains("<<<<<<< ours (/items/-)"),
+        "unplaced marker must be appended: {del_text}"
+    );
+}
+
+#[test]
+fn patch_copy_amplification_enforces_node_budget() {
+    let base = DiffValue::Object(vec![("a".into(), DiffValue::Int(1))]);
+    let ops: Vec<DiffOp> = (0..25)
+        .map(|i| DiffOp::Copy {
+            from: String::new(),
+            path: format!("/c{i}"),
+        })
+        .collect();
+
+    assert_eq!(
+        apply_patch_value(&base, &ops),
+        Err(PatchError::BudgetExceeded)
+    );
+
+    let src = br#"{"a": 1}"#;
+    let mut sess = EditSession::parse(src, FormatId::Json).unwrap();
+    assert_eq!(
+        apply_patch_to_session(&mut sess, &ops),
+        Err(PatchError::BudgetExceeded)
+    );
+    assert_eq!(sess.commit(EditOptions::default()).unwrap().bytes, src);
+
+    // Explicit PatchOptions budget limit.
+    let small_opts = PatchOptions {
+        max_nodes: 4,
+        max_depth: 16,
+    };
+    let big_add = [DiffOp::Add {
+        path: "/arr".into(),
+        value: DiffValue::Array(vec![
+            DiffValue::Int(1),
+            DiffValue::Int(2),
+            DiffValue::Int(3),
+            DiffValue::Int(4),
+        ]),
+    }];
+    assert_eq!(
+        apply_patch_value_with_options(&base, &big_add, &small_opts),
+        Err(PatchError::BudgetExceeded)
+    );
+    assert_eq!(
+        apply_patch_to_session_with_options(&mut sess, &big_add, &small_opts),
+        Err(PatchError::BudgetExceeded)
+    );
+}
+
+#[test]
+fn xml_cst_patch_and_merge_preserves_mixed_content_attrs_and_text_removals() {
+    // 1. Mixed-content #text update preserves sibling elements & comments.
+    let base = b"<doc><!-- keep --><p>hello <b>world</b></p><x>1</x></doc>";
+    let ours = b"<doc><!-- keep --><p>hello <b>world</b></p><x>2</x></doc>";
+    let theirs = b"<doc><!-- keep --><p>hi <b>world</b></p><x>1</x></doc>";
+    let MergeResult::Clean(merged) =
+        merge_cst(base, ours, theirs, FormatId::Xml, &MergeOptions::default()).unwrap()
+    else {
+        panic!("expected clean mixed-content XML merge");
+    };
+    let mtext = core::str::from_utf8(&merged).unwrap();
+    assert!(mtext.contains("<!-- keep -->"), "lost comment: {mtext}");
+    assert!(
+        mtext.contains("<b>world</b>"),
+        "dropped child element: {mtext}"
+    );
+    assert!(mtext.contains("<x>2</x>"), "lost ours edit: {mtext}");
+    assert!(mtext.contains("hi "), "lost theirs text edit: {mtext}");
+
+    // 2. Adding & replacing elements containing @attr and #text via merge & patch.
+    let abase = b"<config><port>8080</port></config>";
+    let aours = b"<config><port>8081</port></config>";
+    let atheirs = b"<config><port>8080</port><tls enabled=\"true\">yes</tls></config>";
+    let MergeResult::Clean(amerged) = merge_cst(
+        abase,
+        aours,
+        atheirs,
+        FormatId::Xml,
+        &MergeOptions::default(),
+    )
+    .unwrap() else {
+        panic!("expected clean XML element-with-attr addition");
+    };
+    let atext = core::str::from_utf8(&amerged).unwrap();
+    assert!(
+        atext.contains("<tls enabled=\"true\">yes</tls>"),
+        "expected structured XML attr/text element, got: {atext}"
+    );
+    let aval = parse_cst_value(&amerged, FormatId::Xml);
+    let tls = aval.get_field("config").unwrap().get_field("tls").unwrap();
+    assert_eq!(
+        tls.get_field("@enabled"),
+        Some(&DiffValue::String("true".into()))
+    );
+    assert_eq!(
+        tls.get_field("#text"),
+        Some(&DiffValue::String("yes".into()))
+    );
+
+    // 3. Remove on #text deletes only text while keeping @attr; removing again fails NotFound.
+    let host_xml = b"<config><host env=\"dev\">localhost</host></config>";
+    let rm_res = apply_patch_cst(
+        host_xml,
+        FormatId::Xml,
+        &[DiffOp::Remove {
+            path: "/config/host/#text".into(),
+        }],
+        EditOptions::default(),
+    )
+    .unwrap();
+    let rm_text = core::str::from_utf8(&rm_res.bytes).unwrap();
+    assert!(
+        rm_text.contains("env=\"dev\""),
+        "lost attr on #text remove: {rm_text}"
+    );
+    assert!(
+        !rm_text.contains("localhost"),
+        "failed to remove #text: {rm_text}"
+    );
+    assert!(matches!(
+        apply_patch_cst(
+            &rm_res.bytes,
+            FormatId::Xml,
+            &[DiffOp::Remove {
+                path: "/config/host/#text".into(),
+            }],
+            EditOptions::default(),
+        ),
+        Err(PatchError::NotFound { .. })
+    ));
+
+    // 4. Replace on nonexistent @attr returns NotFound and leaves document unchanged.
+    assert!(matches!(
+        apply_patch_cst(
+            host_xml,
+            FormatId::Xml,
+            &[DiffOp::Replace {
+                path: "/config/host/@missing".into(),
+                old_value: None,
+                value: DiffValue::String("x".into()),
+            }],
+            EditOptions::default(),
+        ),
+        Err(PatchError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn duplicate_object_keys_follow_last_wins_equivalence_and_diff() {
+    let a = DiffValue::Object(vec![
+        ("k".into(), DiffValue::Int(1)),
+        ("k".into(), DiffValue::Int(2)),
+        ("x".into(), DiffValue::Int(0)),
+    ]);
+    let b = DiffValue::Object(vec![
+        ("k".into(), DiffValue::Int(99)),
+        ("k".into(), DiffValue::Int(2)),
+        ("x".into(), DiffValue::Int(0)),
+    ]);
+    let c = DiffValue::Object(vec![
+        ("x".into(), DiffValue::Int(0)),
+        ("k".into(), DiffValue::Int(99)),
+        ("k".into(), DiffValue::Int(2)),
+    ]);
+    assert!(a.semantically_eq(&b));
+    assert!(b.semantically_eq(&c));
+    assert!(a.semantically_eq(&c));
+    assert_eq!(a.content_hash(7), b.content_hash(7));
+    assert_eq!(b.content_hash(7), c.content_hash(7));
+
+    // Removing a duplicated key must prune all earlier shadowed entries.
+    let dup_tape = json::build(br#"{"k":1,"k":2}"#).unwrap();
+    let empty_tape = json::build(br#"{}"#).unwrap();
+    let ops = diff_tapes(&dup_tape, &empty_tape, &DiffOptions::default()).unwrap();
+    let patched = apply_patch_value(&DiffValue::from_tape(&dup_tape, 0), &ops).unwrap();
+    assert!(patched.semantically_eq(&DiffValue::Object(vec![])));
+
+    // Replacing a duplicated key also prunes earlier shadowed entries.
+    let replaced = apply_patch_value(
+        &DiffValue::from_tape(&dup_tape, 0),
+        &[
+            DiffOp::Replace {
+                path: "/k".into(),
+                old_value: None,
+                value: DiffValue::Int(5),
+            },
+            DiffOp::Remove { path: "/k".into() },
+        ],
+    )
+    .unwrap();
+    assert!(replaced.semantically_eq(&DiffValue::Object(vec![])));
+}
+
+#[test]
+fn cst_move_into_shifted_array_descendant_matches_rfc6902() {
+    let src1 = br#"[10, [20, 30], [40, 50]]"#;
+    let op = [DiffOp::Move {
+        from: "/0".into(),
+        path: "/1/0".into(),
+    }];
+    let expected = apply_patch_value(&parse_cst_value(src1, FormatId::Json), &op).unwrap();
+    let cst_res = apply_patch_cst(src1, FormatId::Json, &op, EditOptions::default()).unwrap();
+    assert!(
+        parse_cst_value(&cst_res.bytes, FormatId::Json).semantically_eq(&expected),
+        "expected {expected:?}, got {}",
+        core::str::from_utf8(&cst_res.bytes).unwrap()
+    );
+
+    // Out-of-bounds post-removal destination must fail cleanly instead of mutating [20, 30].
+    let src2 = br#"[10, [20, 30]]"#;
+    assert!(matches!(
+        apply_patch_value(&parse_cst_value(src2, FormatId::Json), &op),
+        Err(PatchError::IndexOutOfBounds { .. })
+    ));
+    assert!(matches!(
+        apply_patch_cst(src2, FormatId::Json, &op, EditOptions::default()),
+        Err(PatchError::IndexOutOfBounds { .. })
+    ));
+}
+
+#[test]
+fn diff_patience_peeling_input_stays_subquadratic_and_exact() {
+    const K: i64 = 1_000;
+    let mut xs = Vec::with_capacity((2 * K + 1) as usize);
+    for i in 1..=K {
+        xs.push(DiffValue::Int(i + 1));
+        xs.push(DiffValue::Int(i));
+    }
+    xs.push(DiffValue::Int(K + 1));
+
+    let mut ys = Vec::with_capacity((2 * K) as usize);
+    for i in 1..=K {
+        ys.push(DiffValue::Int(i));
+    }
+    for i in 1..=K {
+        ys.push(DiffValue::Int(100_000 + i));
+    }
+
+    let (base, target) = (DiffValue::Array(xs), DiffValue::Array(ys));
+    let opts = DiffOptions {
+        max_myers_edits: 32,
+        detect_moves: true,
+        ..DiffOptions::default()
+    };
+    let ops = diff_values(&base, &target, &opts).unwrap();
+    assert!(
+        apply_patch_value(&base, &ops)
+            .unwrap()
+            .semantically_eq(&target)
+    );
+}
+
+#[test]
+fn columnar_diff_high_multiplicity_duplicate_and_null_keys_linear() {
+    const N: usize = 4_000;
+    let left_rows: Vec<(i64, &str, f64, Option<bool>)> =
+        (0..N).map(|_| (42, "same", 1.0, Some(true))).collect();
+    let right_rows: Vec<(i64, &str, f64, Option<bool>)> =
+        (0..N + 5).map(|_| (42, "same", 1.0, Some(true))).collect();
+    let res = diff_batches(
+        &[build_test_batch(&left_rows)],
+        &[build_test_batch(&right_rows)],
+        &[0],
+    )
+    .unwrap();
+    assert_eq!(res.unchanged, N);
+    assert_eq!(res.added.len(), 5);
+    assert!(res.removed.is_empty() && res.modified.is_empty());
+
+    // All-NULL key column also runs in O(N) FIFO order.
+    let mut lb = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Int64], 2_000);
+    if let ColumnData::FlatI64(v) = &mut lb.columns[0].data {
+        v.resize(2_000, 0);
+    }
+    let mut bm = ValidityBitmap::all_valid(2_000);
+    for i in 0..2_000 {
+        bm.set_null(i);
+    }
+    lb.columns[0].set_arrow_validity(Some(bm));
+    if let ColumnData::FlatI64(v) = &mut lb.columns[1].data {
+        v.extend(0..2_000i64);
+    }
+    lb.raw_len = 2_000;
+    let left_null = lb.into_owned();
+    let right_null = left_null.clone();
+    let null_res = diff_batches(&[left_null], &[right_null], &[0]).unwrap();
+    assert_eq!(null_res.unchanged, 2_000);
+    assert!(
+        null_res.added.is_empty() && null_res.removed.is_empty() && null_res.modified.is_empty()
+    );
+}
+
+#[test]
+fn merge_large_keyed_array_scales_linearly() {
+    const N: i64 = 1_000;
+    let mk = |id: i64, a: i64, b: i64| {
+        DiffValue::Object(vec![
+            ("id".into(), DiffValue::Int(id)),
+            ("a".into(), DiffValue::Int(a)),
+            ("b".into(), DiffValue::Int(b)),
+        ])
+    };
+    let base = DiffValue::Array((0..N).map(|i| mk(i, i, i)).collect());
+    let ours = DiffValue::Array((0..N).map(|i| mk(i, i + 1, i)).collect());
+    let mut t_items: Vec<DiffValue> = (1..N).map(|i| mk(i, i, i + 2)).collect();
+    t_items.push(mk(N, N, N));
+    let theirs = DiffValue::Array(t_items);
+
+    let opts = MergeOptions {
+        array_key: Some("id"),
+        strategy: ConflictStrategy::Theirs,
+        ..MergeOptions::default()
+    };
+    let (merged, conflicts) = merge_values(&base, &ours, &theirs, &opts).unwrap();
+    assert!(conflicts.is_empty());
+    let DiffValue::Array(rows) = &merged else {
+        panic!("expected merged array");
+    };
+    assert_eq!(rows.len(), N as usize);
+    assert_eq!(rows[0].get_field("id"), Some(&DiffValue::Int(1)));
+    assert_eq!(rows[0].get_field("a"), Some(&DiffValue::Int(2)));
+    assert_eq!(rows[0].get_field("b"), Some(&DiffValue::Int(3)));
+    assert_eq!(
+        rows.last().unwrap().get_field("id"),
+        Some(&DiffValue::Int(N))
+    );
+}
+
+#[test]
+fn merge_yaml_anchor_guard_covers_mapping_keys() {
+    // 1. Aliased mapping key edited by theirs must be refused.
+    let base1 = b"anchor: &k foo\n*k : 1\nother: 1\n";
+    let ours1 = b"anchor: &k foo\n*k : 1\nother: 2\n";
+    let theirs1 = b"anchor: &k foo\n*k : 99\nother: 1\n";
+    assert!(matches!(
+        merge_cst(
+            base1,
+            ours1,
+            theirs1,
+            FormatId::Yaml,
+            &MergeOptions::default()
+        ),
+        Err(MergeError::YamlAnchorGuard { .. })
+    ));
+
+    // 2. Anchored mapping key deleted by theirs must be refused.
+    let base2 = b"&k foo: 1\nother: 1\n";
+    let ours2 = b"&k foo: 1\nother: 2\n";
+    let theirs2 = b"other: 1\n";
+    assert!(matches!(
+        merge_cst(
+            base2,
+            ours2,
+            theirs2,
+            FormatId::Yaml,
+            &MergeOptions::default()
+        ),
+        Err(MergeError::YamlAnchorGuard { .. })
+    ));
+
+    // 3. Disjoint sibling edit outside the anchored key merges cleanly and preserves `&k`.
+    let theirs3 = b"&k foo: 1\nother: 1\nextra: 3\n";
+    let MergeResult::Clean(ok) = merge_cst(
+        base2,
+        ours2,
+        theirs3,
+        FormatId::Yaml,
+        &MergeOptions::default(),
+    )
+    .unwrap() else {
+        panic!("expected clean disjoint YAML merge");
+    };
+    let ok_text = core::str::from_utf8(&ok).unwrap();
+    assert!(ok_text.contains("&k"), "lost key anchor: {ok_text}");
+    assert!(ok_text.contains("other: 2") && ok_text.contains("extra: 3"));
+}
+
+#[test]
+fn merge_conflict_markers_locate_at_prefixed_json_keys() {
+    let base = b"{\n  \"@type\": \"Thing\",\n  \"@context\": \"https://schema.org\"\n}\n";
+    let ours = b"{\n  \"@type\": \"Person\",\n  \"@context\": \"https://schema.org\"\n}\n";
+    let theirs = b"{\n  \"@type\": \"Organization\",\n  \"@context\": \"https://schema.org\"\n}\n";
+    let opts = MergeOptions {
+        strategy: ConflictStrategy::Markers,
+        ..MergeOptions::default()
+    };
+    let MergeResult::Conflicts { output, conflicts } =
+        merge_cst(base, ours, theirs, FormatId::Json, &opts).unwrap()
+    else {
+        panic!("expected JSON-LD conflict");
+    };
+    assert_eq!(conflicts.len(), 1);
+    let text = core::str::from_utf8(&output).unwrap();
+    let marker_pos = text
+        .find("<<<<<<< ours (/@type)")
+        .expect("inline @type marker");
+    let ctx_pos = text.find("\"@context\"").expect("@context line");
+    assert!(
+        marker_pos < ctx_pos,
+        "marker for /@type must be placed inline before @context, got:\n{text}"
+    );
+}
+
+#[test]
+fn columnar_diff_rejects_left_dups_when_right_empty_and_matches_cross_type_and_variant() {
+    // 1. reject_duplicate_keys must still catch duplicates in left when right is empty.
+    let dup = build_test_batch(&[(1, "a", 1.0, Some(true)), (1, "b", 2.0, Some(false))]);
+    let empty_right = build_test_batch(&[]);
+    let err = diff_batches_with_options(
+        &[dup],
+        &[empty_right],
+        &[0],
+        &ColumnarDiffOptions {
+            reject_duplicate_keys: true,
+            seed: 0,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, DiffError::DuplicateKey { row: 1 });
+
+    // 2. Cross-type numeric key & value equality: Int32(5) == Int64(5) == UInt64(5) == Float64(5.0) == Decimal128(500, 2).
+    let make_single = |c0: ColumnVector<'static>, c1: ColumnVector<'static>| {
+        let mut vb = VectorBatch::new_with_schema(&[], 0);
+        vb.columns.push(c0);
+        vb.columns.push(c1);
+        vb.raw_len = 1;
+        vb.into_owned()
+    };
+    let b_i32 = make_single(
+        ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![5])),
+        ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vec![5])),
+    );
+    let b_u64 = make_single(
+        ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vec![5])),
+        ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![5.0])),
+    );
+    let b_dec = make_single(
+        ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![5.0])),
+        ColumnVector::new(
+            LogicalType::Decimal {
+                precision: 10,
+                scale: 2,
+            },
+            ColumnData::FlatI128(vec![500]),
+        ),
+    );
+    for (l, r) in [(&b_i32, &b_u64), (&b_u64, &b_dec), (&b_i32, &b_dec)] {
+        let res = diff_batches(std::slice::from_ref(l), std::slice::from_ref(r), &[0]).unwrap();
+        assert_eq!(res.unchanged, 1);
+        assert!(res.added.is_empty() && res.removed.is_empty() && res.modified.is_empty());
+    }
+
+    // 3. Semantic Variant equality: -0.0 == +0.0 and reordered object keys compare equal.
+    let f_neg = ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![-0.0]));
+    let f_pos = ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![0.0]));
+    let dummy_bool = ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1]));
+    let v_neg = merge_and_promote(&f_neg, &dummy_bool, NumericDriftMode::Sql3vl);
+    let v_pos = merge_and_promote(&f_pos, &dummy_bool, NumericDriftMode::Sql3vl);
+    // Keep only row 0 from each promoted 2-row Variant column via selection vector.
+    let mut vb_l = VectorBatch::new_with_schema(&[], 0);
+    vb_l.columns.push(ColumnVector::new(
+        LogicalType::Int64,
+        ColumnData::FlatI64(vec![1, 2]),
+    ));
+    vb_l.columns.push(v_neg);
+    vb_l.raw_len = 2;
+    let mut ob_l = vb_l.into_owned();
+    ob_l.apply_selection(vec![0]);
+
+    let mut vb_r = VectorBatch::new_with_schema(&[], 0);
+    vb_r.columns.push(ColumnVector::new(
+        LogicalType::Int64,
+        ColumnData::FlatI64(vec![1, 2]),
+    ));
+    vb_r.columns.push(v_pos);
+    vb_r.raw_len = 2;
+    let mut ob_r = vb_r.into_owned();
+    ob_r.apply_selection(vec![0]);
+
+    let vres = diff_batches(&[ob_l], &[ob_r], &[0]).unwrap();
+    assert_eq!(vres.unchanged, 1);
+    assert!(vres.modified.is_empty());
+}
+
+#[test]
+fn diff_merge_patch_edge_cases_depth_overflow_yaml_typed_keys_and_lossless_decimals() {
+    // 1. diff_tapes enforces max_depth instead of silently truncating to Null.
+    let deep_a = json::build(br#"{"a":{"b":{"c":1}}}"#).unwrap();
+    let deep_b = json::build(br#"{"a":{"b":{"c":2}}}"#).unwrap();
+    assert_eq!(
+        diff_tapes(
+            &deep_a,
+            &deep_b,
+            &DiffOptions {
+                max_depth: 2,
+                ..DiffOptions::default()
+            }
+        ),
+        Err(DiffError::DepthExceeded)
+    );
+
+    // Iterative PartialEq stays reflexive at depth > DEFAULT_MAX_DEPTH.
+    let mut deep_val = DiffValue::Int(1);
+    for _ in 0..1_100 {
+        deep_val = DiffValue::Array(vec![deep_val]);
+    }
+    assert_eq!(deep_val, deep_val);
+
+    // 2. Overflowing JSON float literal in RFC 6902 patch is rejected.
+    assert!(matches!(
+        parse_json_patch(br#"[{"op":"add","path":"/x","value":1e999999}]"#),
+        Err(PatchError::InvalidPatchJson { .. })
+    ));
+
+    // 3. YAML distinct typed keys with colliding stringified pointers (`1` vs `"1"`) are refused.
+    let ybase = b"1: int_val\n\"1\": str_val\nx: 1\n";
+    let yours = b"1: int_val\n\"1\": str_val\nx: 2\n";
+    let ytheirs = b"1: int_val\n\"1\": str_val\nx: 1\ny: 3\n";
+    assert!(matches!(
+        merge_cst(
+            ybase,
+            yours,
+            ytheirs,
+            FormatId::Yaml,
+            &MergeOptions::default(),
+        ),
+        Err(MergeError::DuplicateKey {
+            revision: "base",
+            ref key,
+            ..
+        }) if key == "1"
+    ));
+
+    // 4. Keyed array where only theirs changed still preserves comments inside ours's array.
+    let kbase = b"{\n  \"rows\": [\n    // keep row comment\n    {\"id\": 1, \"v\": 1},\n    {\"id\": 2, \"v\": 2}\n  ],\n  \"meta\": \"a\"\n}\n";
+    let kours = b"{\n  \"rows\": [\n    // keep row comment\n    {\"id\": 1, \"v\": 1},\n    {\"id\": 2, \"v\": 2}\n  ],\n  \"meta\": \"b\"\n}\n";
+    let ktheirs = b"{\n  \"rows\": [\n    {\"id\": 1, \"v\": 1},\n    {\"id\": 2, \"v\": 20}\n  ],\n  \"meta\": \"a\"\n}\n";
+    let MergeResult::Clean(kmerged) = merge_cst(
+        kbase,
+        kours,
+        ktheirs,
+        FormatId::Jsonc,
+        &MergeOptions {
+            array_key: Some("id"),
+            ..MergeOptions::default()
+        },
+    )
+    .unwrap() else {
+        panic!("expected clean keyed array merge preserving comments");
+    };
+    let ktext = core::str::from_utf8(&kmerged).unwrap();
+    assert!(
+        ktext.contains("// keep row comment"),
+        "lost array comment: {ktext}"
+    );
+    assert!(ktext.contains("20") && ktext.contains("\"b\""));
+
+    // 5. diff_tapes(non_empty, empty) produces an applicable root Replace patch.
+    let non_empty = json::build(br#"{"a":1}"#).unwrap();
+    let empty_sess = EditSession::parse(b"", FormatId::Yaml).unwrap();
+    let (empty_tape, _, _) = empty_sess.project_tape().unwrap();
+    let ops = diff_tapes(&non_empty, &empty_tape, &DiffOptions::default()).unwrap();
+    let patched = apply_patch_value(&DiffValue::from_tape(&non_empty, 0), &ops).unwrap();
+    assert!(patched.semantically_eq(&DiffValue::Null));
+
+    // 6. apply_patch_scalar with empty patch preserves exact ScalarValue tag; Decimal128 is lossless.
+    assert_eq!(
+        apply_patch_scalar(&ScalarValue::Int32(7), &[]).unwrap(),
+        ScalarValue::Int32(7)
+    );
+    assert_eq!(
+        apply_patch_scalar(&ScalarValue::Date32(100), &[]).unwrap(),
+        ScalarValue::Date32(100)
+    );
+    assert_eq!(
+        apply_patch_scalar(&ScalarValue::Absent, &[]).unwrap(),
+        ScalarValue::Absent
+    );
+    let d1 = ScalarValue::Decimal128 {
+        value: 123_456_789_012_345_678_901,
+        precision: 21,
+        scale: 2,
+    };
+    let d2 = ScalarValue::Decimal128 {
+        value: 123_456_789_012_345_678_902,
+        precision: 21,
+        scale: 2,
+    };
+    assert!(
+        !diff_scalars(&d1, &d2, &DiffOptions::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn merge_yaml_refuses_stringified_key_collisions_and_complex_key_aliases() {
+    // 1. Distinct YAML key types that stringify to the same RFC 6901 segment (`1` vs `"1"`,
+    // `true` vs `"true"`) must be refused rather than silently dropping/overwriting edits.
+    let base_num = b"1: int_val\n\"1\": str_val\nx: 1\n";
+    let ours_num = b"1: int_val\n\"1\": str_val\nx: 2\n";
+    let theirs_int_edit = b"1: INT_EDITED\n\"1\": str_val\nx: 1\n";
+    let theirs_str_edit = b"1: int_val\n\"1\": STR_EDITED\nx: 1\n";
+    for theirs in [theirs_int_edit.as_slice(), theirs_str_edit.as_slice()] {
+        assert!(matches!(
+            merge_cst(
+                base_num,
+                ours_num,
+                theirs,
+                FormatId::Yaml,
+                &MergeOptions::default()
+            ),
+            Err(MergeError::DuplicateKey { ref key, .. }) if key == "1"
+        ));
+    }
+
+    let base_bool = b"true: bool_val\n\"true\": str_val\nx: 1\n";
+    let ours_bool = b"true: bool_val\n\"true\": str_val\nx: 2\n";
+    let theirs_bool = b"true: BOOL_EDITED\n\"true\": str_val\nx: 1\n";
+    assert!(matches!(
+        merge_cst(
+            base_bool,
+            ours_bool,
+            theirs_bool,
+            FormatId::Yaml,
+            &MergeOptions::default()
+        ),
+        Err(MergeError::DuplicateKey { ref key, .. }) if key == "true"
+    ));
+
+    // 2. YAML alias nested inside a complex container key (`? [*a]: 1`) triggers YamlAnchorGuard.
+    let ck_base = b"a: &a 1\n? [*a]\n: 1\nother: 1\n";
+    let ck_ours = b"a: &a 1\n? [*a]\n: 1\nother: 2\n";
+    let ck_theirs = b"a: &a 1\n? [*a]\n: 9\nother: 1\n";
+    assert!(matches!(
+        merge_cst(
+            ck_base,
+            ck_ours,
+            ck_theirs,
+            FormatId::Yaml,
+            &MergeOptions::default()
+        ),
+        Err(MergeError::YamlAnchorGuard { .. })
+    ));
+}
+
+#[test]
+fn xml_cst_replace_and_remove_clean_up_repeated_same_name_siblings() {
+    // 1. Merge reducing repeated elements with @attr -> single element removes trailing siblings.
+    let base_attr = b"<doc><item a=\"1\">x</item><item a=\"2\">y</item><k>1</k></doc>";
+    let ours_attr = b"<doc><item a=\"1\">x</item><item a=\"2\">y</item><k>2</k></doc>";
+    let theirs_attr = b"<doc><item a=\"1\">single</item><k>1</k></doc>";
+    let MergeResult::Clean(merged_attr) = merge_cst(
+        base_attr,
+        ours_attr,
+        theirs_attr,
+        FormatId::Xml,
+        &MergeOptions::default(),
+    )
+    .unwrap() else {
+        panic!("expected clean repeated->single XML merge with attrs");
+    };
+    let text_attr = core::str::from_utf8(&merged_attr).unwrap();
+    assert_eq!(text_attr, "<doc><item a=\"1\">single</item><k>2</k></doc>");
+
+    // 2. Same reduction without @attr removes trailing siblings too.
+    let base_plain = b"<doc><item>x</item><item>y</item><k>1</k></doc>";
+    let ours_plain = b"<doc><item>x</item><item>y</item><k>2</k></doc>";
+    let theirs_plain = b"<doc><item>single</item><k>1</k></doc>";
+    let MergeResult::Clean(merged_plain) = merge_cst(
+        base_plain,
+        ours_plain,
+        theirs_plain,
+        FormatId::Xml,
+        &MergeOptions::default(),
+    )
+    .unwrap() else {
+        panic!("expected clean repeated->single plain XML merge");
+    };
+    assert_eq!(
+        core::str::from_utf8(&merged_plain).unwrap(),
+        "<doc><item>single</item><k>2</k></doc>"
+    );
+
+    // 3. Removing all repeated elements leaves no stale siblings behind.
+    let theirs_removed = b"<doc><k>1</k></doc>";
+    let MergeResult::Clean(merged_rm) = merge_cst(
+        base_plain,
+        ours_plain,
+        theirs_removed,
+        FormatId::Xml,
+        &MergeOptions::default(),
+    )
+    .unwrap() else {
+        panic!("expected clean XML repeated-element removal merge");
+    };
+    assert_eq!(
+        core::str::from_utf8(&merged_rm).unwrap(),
+        "<doc><k>2</k></doc>"
+    );
+
+    // 4. Indexed removal (`/doc/item/0`) still deletes only that single sibling.
+    let rm_first = apply_patch_cst(
+        base_plain,
+        FormatId::Xml,
+        &[DiffOp::Remove {
+            path: "/doc/item/0".into(),
+        }],
+        EditOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        core::str::from_utf8(&rm_first.bytes).unwrap(),
+        "<doc><item>y</item><k>1</k></doc>"
+    );
+
+    // 5. Replacing repeated elements with a 1-element DiffValue::Array carrying @attr and #text.
+    let single_arr = apply_patch_cst(
+        b"<doc><item a=\"1\">x</item><item a=\"2\">y</item></doc>",
+        FormatId::Xml,
+        &[DiffOp::Replace {
+            path: "/doc/item".into(),
+            old_value: None,
+            value: DiffValue::Array(vec![DiffValue::Object(vec![
+                ("@a".into(), DiffValue::String("9".into())),
+                ("#text".into(), DiffValue::String("only".into())),
+            ])]),
+        }],
+        EditOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        core::str::from_utf8(&single_arr.bytes).unwrap(),
+        "<doc><item a=\"9\">only</item></doc>"
+    );
+}
+
+#[test]
+fn xml_cst_text_leaf_ops_and_moves_match_rfc6902_value_semantics() {
+    // 1. Replace on nonexistent #text returns NotFound (self-closing with attr & child-only elem).
+    for (src, path) in [
+        (
+            b"<config><host env=\"dev\"/></config>".as_slice(),
+            "/config/host/#text",
+        ),
+        (
+            b"<config><p><b>world</b></p></config>".as_slice(),
+            "/config/p/#text",
+        ),
+    ] {
+        let op = [DiffOp::Replace {
+            path: path.into(),
+            old_value: None,
+            value: DiffValue::String("oops".into()),
+        }];
+        assert!(matches!(
+            apply_patch_value(&parse_cst_value(src, FormatId::Xml), &op),
+            Err(PatchError::NotFound { .. })
+        ));
+        assert!(matches!(
+            apply_patch_cst(src, FormatId::Xml, &op, EditOptions::default()),
+            Err(PatchError::NotFound { .. })
+        ));
+    }
+
+    // Add on nonexistent #text on an element with attributes succeeds.
+    let added = apply_patch_cst(
+        b"<config><host env=\"dev\"/></config>",
+        FormatId::Xml,
+        &[DiffOp::Add {
+            path: "/config/host/#text".into(),
+            value: DiffValue::String("ok".into()),
+        }],
+        EditOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        core::str::from_utf8(&added.bytes).unwrap(),
+        "<config><host env=\"dev\">ok</host></config>"
+    );
+
+    // 2. #text leaf ops on plain-scalar elements (no attrs, no child elements) are rejected.
+    for plain in [
+        b"<doc><p>hello</p></doc>".as_slice(),
+        b"<doc><p/></doc>".as_slice(),
+    ] {
+        let rm = [DiffOp::Remove {
+            path: "/doc/p/#text".into(),
+        }];
+        let rep = [DiffOp::Replace {
+            path: "/doc/p/#text".into(),
+            old_value: None,
+            value: DiffValue::String("x".into()),
+        }];
+        let add = [DiffOp::Add {
+            path: "/doc/p/#text".into(),
+            value: DiffValue::String("x".into()),
+        }];
+        assert!(matches!(
+            apply_patch_cst(plain, FormatId::Xml, &rm, EditOptions::default()),
+            Err(PatchError::NotFound { .. })
+        ));
+        assert!(matches!(
+            apply_patch_cst(plain, FormatId::Xml, &rep, EditOptions::default()),
+            Err(PatchError::NotFound { .. })
+        ));
+        assert!(matches!(
+            apply_patch_cst(plain, FormatId::Xml, &add, EditOptions::default()),
+            Err(PatchError::InvalidTarget { .. })
+        ));
+    }
+
+    // 3. XML #text Move and self-Move match apply_patch_value.
+    let xml = b"<doc><a env=\"1\">hello</a><b env=\"2\">world</b></doc>";
+    let mv_op = [DiffOp::Move {
+        from: "/doc/a/#text".into(),
+        path: "/doc/b/#text".into(),
+    }];
+    let expected = apply_patch_value(&parse_cst_value(xml, FormatId::Xml), &mv_op).unwrap();
+    let mv_cst = apply_patch_cst(xml, FormatId::Xml, &mv_op, EditOptions::default()).unwrap();
+    assert!(parse_cst_value(&mv_cst.bytes, FormatId::Xml).semantically_eq(&expected));
+
+    let self_mv = [DiffOp::Move {
+        from: "/doc/a/#text".into(),
+        path: "/doc/a/#text".into(),
+    }];
+    let self_cst = apply_patch_cst(xml, FormatId::Xml, &self_mv, EditOptions::default()).unwrap();
+    assert_eq!(self_cst.bytes, xml);
+
+    // Self-move on absent #text returns NotFound.
+    assert!(matches!(
+        apply_patch_cst(
+            b"<doc><a env=\"1\"/></doc>",
+            FormatId::Xml,
+            &self_mv,
+            EditOptions::default(),
+        ),
+        Err(PatchError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn diff_value_iterative_drop_handles_30k_nesting_without_stack_overflow() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let mut deep_arr = DiffValue::Int(1);
+            for _ in 0..30_000 {
+                deep_arr = DiffValue::Array(vec![deep_arr]);
+            }
+            assert_eq!(deep_arr, deep_arr);
+            drop(deep_arr);
+
+            let mut deep_obj = DiffValue::String("leaf".into());
+            for _ in 0..30_000 {
+                deep_obj = DiffValue::Object(vec![("k".into(), deep_obj)]);
+            }
+            assert_eq!(deep_obj, deep_obj);
+            drop(deep_obj);
+        })
+        .expect("spawn 2 MiB stack thread");
+    handle.join().expect("30k-deep DiffValue dropped cleanly");
+}
+
+#[test]
+fn cst_move_enforces_patch_max_depth_on_fast_and_fallback_paths() {
+    let src = br#"{"a": {"b": 1}, "dst": {"inner": {}}}"#;
+    let mv_same_key = [DiffOp::Move {
+        from: "/a".into(),
+        path: "/dst/inner/a".into(),
+    }];
+    let opts = PatchOptions {
+        max_nodes: 1024,
+        max_depth: 3,
+    };
+    // Moving {"b": 1} to depth 3 puts leaf `1` at depth 4 > max_depth(3).
+    assert_eq!(
+        apply_patch_value_with_options(&parse_cst_value(src, FormatId::Json), &mv_same_key, &opts),
+        Err(PatchError::DepthExceeded)
+    );
+    let mut sess = EditSession::parse(src, FormatId::Json).unwrap();
+    assert_eq!(
+        apply_patch_to_session_with_options(&mut sess, &mv_same_key, &opts),
+        Err(PatchError::DepthExceeded)
+    );
+    assert_eq!(sess.commit(EditOptions::default()).unwrap().bytes, src);
+
+    // Sequence fast path also enforces max_depth.
+    let seq_src = br#"[[1], [[]]]"#;
+    let seq_mv = [DiffOp::Move {
+        from: "/0".into(),
+        path: "/1/0/-".into(),
+    }];
+    let seq_opts = PatchOptions {
+        max_nodes: 1024,
+        max_depth: 3,
+    };
+    assert_eq!(
+        apply_patch_value_with_options(
+            &parse_cst_value(seq_src, FormatId::Json),
+            &seq_mv,
+            &seq_opts
+        ),
+        Err(PatchError::DepthExceeded)
+    );
+    let mut seq_sess = EditSession::parse(seq_src, FormatId::Json).unwrap();
+    assert_eq!(
+        apply_patch_to_session_with_options(&mut seq_sess, &seq_mv, &seq_opts),
+        Err(PatchError::DepthExceeded)
+    );
 }

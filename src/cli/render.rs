@@ -186,10 +186,14 @@ impl HandleFormatter {
             return Ok(());
         }
 
-        if let Some((tid, 0)) = h.as_tree_node()
+        if let Some((tid, nidx)) = h.as_tree_node()
             && let Some(tape) = store.tape(tid)
         {
-            self.writer.write_tree(tape, None, out)?;
+            if nidx == 0 {
+                self.writer.write_tree(tape, None, out)?;
+            } else {
+                stury::model::write::write_tape_json_at(tape, nidx as usize, &self.opts, out)?;
+            }
         } else {
             let sc = handle_to_scalar(h, store);
             self.writer.write_scalar(&sc, out)?;
@@ -537,8 +541,10 @@ fn write_scalars_as_table(
         }
         _ => rows,
     };
-    let mut names: Vec<String> = Vec::new();
-    let has_struct = items.iter().any(|v| matches!(v, ScalarValue::Struct(_)));
+    let (mut names, has_struct): (Vec<String>, bool) = (
+        Vec::new(),
+        items.iter().any(|v| matches!(v, ScalarValue::Struct(_))),
+    );
     if has_struct {
         for item in &items {
             match item {
@@ -562,26 +568,30 @@ fn write_scalars_as_table(
     }
     let table_rows: Vec<Vec<ScalarValue>> = items
         .into_iter()
-        .map(|item| match item {
-            ScalarValue::Struct(fs) if has_struct => names
-                .iter()
-                .map(|c| {
-                    fs.iter()
-                        .find(|(k, _)| k.as_ref() == c.as_str())
-                        .map_or(ScalarValue::Null, |(_, v)| v.clone())
-                })
-                .collect(),
-            other if has_struct => names
-                .iter()
-                .map(|c| {
-                    if c == "value" {
-                        other.clone()
-                    } else {
-                        ScalarValue::Null
-                    }
-                })
-                .collect(),
-            other => vec![other],
+        .map(|item| {
+            if !has_struct {
+                return vec![item];
+            }
+            match item {
+                ScalarValue::Struct(fs) => names
+                    .iter()
+                    .map(|c| {
+                        fs.iter()
+                            .find(|(k, _)| k.as_ref() == c.as_str())
+                            .map_or(ScalarValue::Null, |(_, v)| v.clone())
+                    })
+                    .collect(),
+                other => names
+                    .iter()
+                    .map(|c| {
+                        if c == "value" {
+                            other.clone()
+                        } else {
+                            ScalarValue::Null
+                        }
+                    })
+                    .collect(),
+            }
         })
         .collect();
     let tys = vec![LogicalType::Variant; names.len()];

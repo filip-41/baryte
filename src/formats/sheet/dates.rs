@@ -39,19 +39,7 @@ pub const fn days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
 #[inline]
 #[must_use]
 pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
-    }
-    (y, m as u32, d as u32)
+    crate::model::write::civil_from_days_i64(z)
 }
 
 #[inline]
@@ -64,13 +52,7 @@ const fn days_in_month(y: i64, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(y) {
-                29
-            } else {
-                28
-            }
-        }
+        2 => 28 + is_leap_year(y) as u32,
         _ => 0,
     }
 }
@@ -103,8 +85,7 @@ pub(crate) fn f64_trunc(x: f64) -> f64 {
     if exp < 0 {
         return f64::from_bits(bits & (1u64 << 63));
     }
-    let frac_mask = (1u64 << (52 - exp)) - 1;
-    f64::from_bits(bits & !frac_mask)
+    f64::from_bits(bits & !((1u64 << (52 - exp)) - 1))
 }
 
 /// Pure `no_std` IEEE-754 round-half-away-from-zero (`round(f64)`).
@@ -112,9 +93,8 @@ pub(crate) fn f64_trunc(x: f64) -> f64 {
 #[must_use]
 pub(crate) fn f64_round(x: f64) -> f64 {
     if !x.is_finite() {
-        return x;
-    }
-    if x >= 0.0 {
+        x
+    } else if x >= 0.0 {
         f64_floor(x + 0.5)
     } else {
         f64_ceil(x - 0.5)
@@ -291,22 +271,18 @@ pub fn format_date32_iso(days: i32) -> String {
 /// Formats UTC microseconds since Unix epoch as `YYYY-MM-DDTHH:MM:SS[.ffffff]`.
 #[must_use]
 pub fn format_timestamp_us_iso(us: i64) -> String {
-    let days = us.div_euclid(MICROS_PER_DAY);
-    let rem_us = us.rem_euclid(MICROS_PER_DAY);
-    let secs = rem_us / 1_000_000;
-    let sub_us = rem_us % 1_000_000;
-    let hh = secs / 3600;
-    let mm = (secs % 3600) / 60;
-    let ss = secs % 60;
+    let (days, rem_us) = (us.div_euclid(MICROS_PER_DAY), us.rem_euclid(MICROS_PER_DAY));
+    let (secs, sub_us) = (rem_us / 1_000_000, rem_us % 1_000_000);
+    let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     let date = format_date32_iso(days as i32);
     if sub_us == 0 {
         format!("{date}T{hh:02}:{mm:02}:{ss:02}")
     } else {
-        let mut frac = format!("{sub_us:06}");
-        while frac.ends_with('0') {
-            frac.pop();
-        }
-        format!("{date}T{hh:02}:{mm:02}:{ss:02}.{frac}")
+        let frac = format!("{sub_us:06}");
+        format!(
+            "{date}T{hh:02}:{mm:02}:{ss:02}.{}",
+            frac.trim_end_matches('0')
+        )
     }
 }
 
@@ -314,20 +290,14 @@ pub fn format_timestamp_us_iso(us: i64) -> String {
 /// time serial representation).
 #[must_use]
 pub fn parse_ods_time_duration_days(s: &str) -> Option<f64> {
-    let mut b = s.as_bytes();
-    let neg = if b.first() == Some(&b'-') {
-        b = &b[1..];
-        true
-    } else {
-        false
+    let (neg, b) = match s.as_bytes().strip_prefix(b"-") {
+        Some(rest) => (true, rest),
+        None => (false, s.as_bytes()),
     };
-    if !b.starts_with(b"PT") && !b.starts_with(b"P") {
+    if !b.starts_with(b"P") {
         return None;
     }
-    let mut i = 1usize;
-    let mut in_time = false;
-    let mut total_secs = 0.0f64;
-    let mut saw_any = false;
+    let (mut i, mut in_time, mut total_secs, mut saw_any) = (1usize, false, 0.0f64, false);
     while i < b.len() {
         if b[i] == b'T' {
             in_time = true;
@@ -358,9 +328,9 @@ pub fn parse_ods_time_duration_days(s: &str) -> Option<f64> {
             _ => return None,
         }
     }
-    if !saw_any {
-        return None;
-    }
-    let days = total_secs / SECS_PER_DAY;
-    Some(if neg { -days } else { days })
+    saw_any.then_some(if neg {
+        -total_secs / SECS_PER_DAY
+    } else {
+        total_secs / SECS_PER_DAY
+    })
 }

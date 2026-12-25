@@ -34,6 +34,8 @@ pub const SK_ARRAY_TABLE_SECTION: SyntaxKind = SyntaxKind(101);
 pub const SK_HEADER: SyntaxKind = SyntaxKind(102);
 /// TOML-specific CST syntax node kind for a simple or dotted key path (`a.b."c"`).
 pub const SK_KEY_PATH: SyntaxKind = SyntaxKind(103);
+/// TOML-specific CST syntax node kind wrapping one segment inside [`SK_KEY_PATH`] (`meta` = segment index).
+pub(crate) const SK_KEY_SEG: SyntaxKind = SyntaxKind(104);
 
 /// TOML-specific token flag for multiline double-quoted (`"""..."""`) or single-quoted (`'''...'''`).
 pub(crate) const TF_MULTILINE: u8 = 1 << 6;

@@ -3,8 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 use crate::host::ByteWrite;
 use crate::model::facts::{FactMask, TreeFacts};
@@ -18,17 +17,13 @@ use crate::model::{NodeKind, TreeTape, node_flags};
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::ScalarValue;
 
-fn write_u16_escape(v: u16, out: &mut Vec<u8>) {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    out.extend_from_slice(&[
-        b'\\',
-        b'u',
-        H[((v >> 12) & 0xF) as usize],
-        H[((v >> 8) & 0xF) as usize],
-        H[((v >> 4) & 0xF) as usize],
-        H[(v & 0xF) as usize],
-    ]);
+macro_rules! prop_w_helpers {
+    ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) $(-> $r:ty)? = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) $(-> $r)? { $b } )*};
 }
+prop_w_helpers!(
+    fn write_u16_escape(v: u16, out: &mut Vec<u8>) = { const H: &[u8; 16] = b"0123456789abcdef"; out.extend_from_slice(&[b'\\', b'u', H[((v >> 12) & 0xF) as usize], H[((v >> 8) & 0xF) as usize], H[((v >> 4) & 0xF) as usize], H[(v & 0xF) as usize]]); };
+    fn decode_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> = { let n = *tape.nodes().get(idx).filter(|n| n.kind() == Some(NodeKind::String)).ok_or(WriteError::UnsupportedValue("expected string"))?; let bytes = if (n.flags() & node_flags::NEEDS_DECODE) == 0 { tape.raw_bytes(n).unwrap_or(&[]) } else if matches!(tape.decode_string(n, buf), Some(Ok(()))) { buf.as_slice() } else { return Err(WriteError::UnsupportedValue("decode failed")); }; core::str::from_utf8(bytes).map(String::from).map_err(|_| WriteError::UnsupportedValue("invalid UTF-8")) };
+);
 
 /// Escapes a Java `.properties` key (`is_key = true`) or value (`is_key = false`) into `out`.
 pub(crate) fn escape_prop_bytes(s: &str, is_key: bool, ascii: bool, out: &mut Vec<u8>) {
@@ -58,34 +53,21 @@ pub(crate) fn escape_prop_bytes(s: &str, is_key: bool, ascii: bool, out: &mut Ve
             '\n' => out.extend_from_slice(b"\\n"),
             '\r' => out.extend_from_slice(b"\\r"),
             '\x0C' => out.extend_from_slice(b"\\f"),
-            '=' | ':' if is_key => {
-                out.push(b'\\');
-                out.push(cp as u8);
-            }
-            '#' | '!' if is_key && idx == 0 => {
-                out.push(b'\\');
-                out.push(cp as u8);
-            }
+            '=' | ':' if is_key => out.extend_from_slice(&[b'\\', cp as u8]),
+            '#' | '!' if is_key && idx == 0 => out.extend_from_slice(&[b'\\', cp as u8]),
             _ if cp < 0x20 || cp == 0x7F => write_u16_escape(cp as u16, out),
             _ => out.push(cp as u8),
         }
     }
 }
 
-enum PropVal<'a> {
-    Empty,
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    Raw(&'a [u8]),
-    Str(String),
-}
-
-fn render_props(
-    mut entries: Vec<(String, PropVal<'_>)>,
+fn emit_props(
+    mut entries: Vec<(String, Vec<u8>)>,
     opts: &WriteOptions,
-) -> Result<Vec<u8>, WriteError> {
+    out: &mut dyn ByteWrite,
+    total: &mut u64,
+    dropped: FactMask,
+) -> Result<WriteReport, WriteError> {
     if opts.sort_keys {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
     }
@@ -93,44 +75,15 @@ fn render_props(
     for (k, v) in entries {
         escape_prop_bytes(&k, true, opts.ascii, &mut buf);
         buf.push(b'=');
-        match v {
-            PropVal::Empty => {}
-            PropVal::Bool(b) => buf.extend_from_slice(if b { b"true" } else { b"false" }),
-            PropVal::Int(n) => write_i64_bytes(n, &mut buf),
-            PropVal::Uint(n) => write_u64_bytes(n, &mut buf),
-            PropVal::Float(f) if f.is_finite() => write_f64_json_bytes(f, &mut buf),
-            PropVal::Float(_) => {
-                return Err(WriteError::UnsupportedValue(
-                    "Properties forbids non-finite floats",
-                ));
-            }
-            PropVal::Raw(r) => buf.extend_from_slice(r),
-            PropVal::Str(s) => escape_prop_bytes(&s, false, opts.ascii, &mut buf),
-        }
+        buf.extend_from_slice(&v);
         buf.push(b'\n');
     }
-    Ok(buf)
-}
-
-fn decode_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> {
-    let n = *tape
-        .nodes()
-        .get(idx)
-        .ok_or(WriteError::UnsupportedValue("invalid node"))?;
-    if n.kind() != Some(NodeKind::String) {
-        return Err(WriteError::UnsupportedValue("expected string"));
-    }
-    let bytes = if (n.flags() & node_flags::NEEDS_DECODE) == 0 {
-        tape.raw_bytes(n).unwrap_or(&[])
-    } else {
-        if !matches!(tape.decode_string(n, buf), Some(Ok(()))) {
-            return Err(WriteError::UnsupportedValue("decode failed"));
-        }
-        buf.as_slice()
-    };
-    core::str::from_utf8(bytes)
-        .map(String::from)
-        .map_err(|_| WriteError::UnsupportedValue("invalid UTF-8"))
+    out.write_all(&buf)?;
+    *total += buf.len() as u64;
+    Ok(WriteReport {
+        bytes_written: buf.len() as u64,
+        dropped_facts: dropped,
+    })
 }
 
 /// Streaming Java `.properties` document writer implementing [`FormatWriter`].
@@ -168,7 +121,7 @@ impl FormatWriter for PropertiesWriter {
                 "Properties root must be an object",
             ));
         }
-        let dropped = present_facts(tape, facts) - FormatId::Properties.caps().native_facts;
+        let dropped = present_facts(tape, facts);
         let (mut sc, mut entries, end, mut ki) = (
             Vec::new(),
             Vec::new(),
@@ -180,33 +133,41 @@ impl FormatWriter for PropertiesWriter {
             if vi >= end {
                 break;
             }
-            let k = decode_str(tape, ki, &mut sc)?;
-            let vn = nodes[vi];
-            let v = match vn.kind() {
-                Some(NodeKind::Null) => PropVal::Empty,
-                Some(NodeKind::True) => PropVal::Bool(true),
-                Some(NodeKind::False) => PropVal::Bool(false),
-                Some(NodeKind::Int) => PropVal::Int(vn.lo() as i64),
-                Some(NodeKind::Uint) => PropVal::Uint(vn.lo()),
-                Some(NodeKind::Float) => PropVal::Float(f64::from_bits(vn.lo())),
-                Some(NodeKind::Number) => PropVal::Raw(tape.raw_bytes(vn).unwrap_or(&[])),
-                Some(NodeKind::String) => PropVal::Str(decode_str(tape, vi, &mut sc)?),
+            let (k, vn, mut v) = (decode_str(tape, ki, &mut sc)?, nodes[vi], Vec::new());
+            match vn.kind() {
+                Some(NodeKind::Null) => {}
+                Some(NodeKind::True) => v.extend_from_slice(b"true"),
+                Some(NodeKind::False) => v.extend_from_slice(b"false"),
+                Some(NodeKind::Int) => write_i64_bytes(vn.lo() as i64, &mut v),
+                Some(NodeKind::Uint) => write_u64_bytes(vn.lo(), &mut v),
+                Some(NodeKind::Float) => {
+                    let f = f64::from_bits(vn.lo());
+                    if !f.is_finite() {
+                        return Err(WriteError::UnsupportedValue(
+                            "Properties forbids non-finite floats",
+                        ));
+                    }
+                    write_f64_json_bytes(f, &mut v);
+                }
+                Some(NodeKind::Number) => v.extend_from_slice(tape.raw_bytes(vn).unwrap_or(&[])),
+                Some(NodeKind::String) => {
+                    escape_prop_bytes(
+                        &decode_str(tape, vi, &mut sc)?,
+                        false,
+                        self.opts.ascii,
+                        &mut v,
+                    );
+                }
                 _ => {
                     return Err(WriteError::UnsupportedValue(
                         "Properties forbids nested containers",
                     ));
                 }
-            };
+            }
             entries.push((k, v));
             ki = tape.next_sibling(vi);
         }
-        let buf = render_props(entries, &self.opts)?;
-        out.write_all(&buf)?;
-        self.bytes_written += buf.len() as u64;
-        Ok(WriteReport {
-            bytes_written: buf.len() as u64,
-            dropped_facts: dropped,
-        })
+        emit_props(entries, &self.opts, out, &mut self.bytes_written, dropped)
     }
 
     #[cfg(feature = "__columnar")]
@@ -220,28 +181,27 @@ impl FormatWriter for PropertiesWriter {
                 "Properties root must be an object",
             ));
         };
-        let entries = fields
-            .iter()
-            .map(|(k, v)| {
-                let pv = match v {
-                    ScalarValue::Null => PropVal::Empty,
-                    ScalarValue::Bool(b) => PropVal::Bool(*b),
-                    ScalarValue::Int64(n) => PropVal::Int(*n),
-                    ScalarValue::UInt64(n) => PropVal::Uint(*n),
-                    ScalarValue::Float64(f) => PropVal::Float(*f),
-                    ScalarValue::Utf8(s) => PropVal::Str(s.clone()),
-                    _ => return Err(WriteError::UnsupportedValue("unsupported Properties value")),
-                };
-                Ok((String::from(k.as_ref()), pv))
-            })
-            .collect::<Result<Vec<_>, WriteError>>()?;
-        let buf = render_props(entries, &self.opts)?;
-        out.write_all(&buf)?;
-        self.bytes_written += buf.len() as u64;
-        Ok(WriteReport {
-            bytes_written: buf.len() as u64,
-            dropped_facts: FactMask::NONE,
-        })
+        let mut entries = Vec::with_capacity(fields.len());
+        for (k, val) in fields {
+            let mut v = Vec::new();
+            match val {
+                ScalarValue::Null => {}
+                ScalarValue::Bool(b) => v.extend_from_slice(if *b { b"true" } else { b"false" }),
+                ScalarValue::Int64(n) => write_i64_bytes(*n, &mut v),
+                ScalarValue::UInt64(n) => write_u64_bytes(*n, &mut v),
+                ScalarValue::Float64(f) if f.is_finite() => write_f64_json_bytes(*f, &mut v),
+                ScalarValue::Utf8(s) => escape_prop_bytes(s, false, self.opts.ascii, &mut v),
+                _ => return Err(WriteError::UnsupportedValue("unsupported Properties value")),
+            }
+            entries.push((String::from(k.as_ref()), v));
+        }
+        emit_props(
+            entries,
+            &self.opts,
+            out,
+            &mut self.bytes_written,
+            FactMask::NONE,
+        )
     }
 
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {

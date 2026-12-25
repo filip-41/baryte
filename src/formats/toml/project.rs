@@ -1,9 +1,13 @@
 //! Layer-2 TOML Definition-Mode DOM builder, strict spec validator, and `TreeTape`/`TreeFacts`/
 //! `TapeProvenance` projector (`no_std + alloc`, `#![forbid(unsafe_code)]`).
+//!
+//! Flat arena vectors + explicit heap stacks ensure deep nesting never overflows the call stack.
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::cst::editor::TapeProvenance;
@@ -21,40 +25,36 @@ use super::scalar::{
     parse_toml_number,
 };
 use super::{
-    SK_ARRAY_TABLE_SECTION, SK_HEADER, SK_KEY_PATH, SK_TABLE_SECTION, TF_MULTILINE, TF_TEMPORAL,
-    TK_DATETIME, TomlLimits, TomlSpec,
+    SK_ARRAY_TABLE_SECTION, SK_HEADER, SK_KEY_PATH, SK_KEY_SEG, SK_TABLE_SECTION, TF_MULTILINE,
+    TF_TEMPORAL, TK_DATETIME, TomlLimits, TomlSpec,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TableMode {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableMode {
     ImplicitSuper,
     ExplicitHeader,
     DottedDefined,
     InlineSealed,
 }
 
-#[derive(Debug)]
-pub(crate) enum DomValue {
-    Table(DomTable),
-    ArrayOfTables {
-        header_node: NodeId,
-        elems: Vec<DomTable>,
-    },
-    StaticArray {
-        cst_node: NodeId,
-        elems: Vec<DomValue>,
-    },
-    Scalar {
-        cst_node: NodeId,
-        token: TokenId,
-    },
+enum DomVal {
+    Table(usize),
+    Aot(NodeId, Vec<usize>),
+    Array(NodeId, usize),
+    Scalar(NodeId, TokenId),
 }
 
-#[derive(Debug)]
-pub(crate) struct DomTable {
-    pub(crate) mode: TableMode,
-    pub(crate) cst_node: NodeId,
-    pub(crate) entries: Vec<(String, DomValue, Option<NodeId>)>,
+struct DomEntry {
+    key: String,
+    val: DomVal,
+    owner: Option<NodeId>,
+}
+
+struct DomTable {
+    mode: TableMode,
+    cst_node: NodeId,
+    entries: Vec<DomEntry>,
+    index: Option<BTreeMap<String, usize>>,
 }
 
 impl DomTable {
@@ -63,65 +63,123 @@ impl DomTable {
             mode,
             cst_node,
             entries: Vec::new(),
+            index: None,
         }
     }
-    fn find_mut(&mut self, key: &str) -> Option<&mut DomValue> {
-        self.entries
-            .iter_mut()
-            .find(|(k, _, _)| k == key)
-            .map(|(_, v, _)| v)
+    fn find(&self, key: &str) -> Option<usize> {
+        self.index.as_ref().map_or_else(
+            || self.entries.iter().position(|e| e.key == key),
+            |m| m.get(key).copied(),
+        )
     }
-    fn contains(&self, key: &str) -> bool {
-        self.entries.iter().any(|(k, _, _)| k == key)
+    fn push(&mut self, key: String, val: DomVal, owner: Option<NodeId>) -> usize {
+        let idx = self.entries.len();
+        if let Some(m) = &mut self.index {
+            m.insert(key.clone(), idx);
+        }
+        self.entries.push(DomEntry { key, val, owner });
+        if self.index.is_none() && self.entries.len() > 16 {
+            self.index = Some(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.key.clone(), i))
+                    .collect(),
+            );
+        }
+        idx
     }
+}
+
+struct DomArena {
+    tables: Vec<DomTable>,
+    arrays: Vec<Vec<DomVal>>,
+}
+
+impl DomArena {
+    fn alloc_tbl(&mut self, mode: TableMode, cst: NodeId) -> usize {
+        let id = self.tables.len();
+        self.tables.push(DomTable::new(mode, cst));
+        id
+    }
+    fn seal_all(&mut self, root_tbl: usize) {
+        let mut st = vec![root_tbl];
+        while let Some(tid) = st.pop() {
+            self.tables[tid].mode = TableMode::InlineSealed;
+            for e in &self.tables[tid].entries {
+                if let DomVal::Table(sub) = e.val
+                    && self.tables[sub].mode != TableMode::InlineSealed
+                {
+                    st.push(sub);
+                }
+            }
+        }
+    }
+}
+
+enum BuildFrame {
+    Arr(NodeId, usize, Vec<NodeId>, usize, usize),
+    Tbl(
+        usize,
+        Vec<NodeId>,
+        usize,
+        usize,
+        Option<(usize, String, NodeId)>,
+    ),
 }
 
 struct DomBuilder<'a> {
     tree: &'a CstTree,
     spec: TomlSpec,
     limits: TomlLimits,
-    node_count: usize,
+    arena: DomArena,
+    nodes: usize,
 }
 
 impl<'a> DomBuilder<'a> {
     fn new(tree: &'a CstTree, spec: TomlSpec, limits: TomlLimits) -> Self {
+        let arena = DomArena {
+            tables: Vec::new(),
+            arrays: Vec::new(),
+        };
         Self {
             tree,
             spec,
             limits,
-            node_count: 1,
+            arena,
+            nodes: 1,
         }
     }
     fn bump(&mut self) -> Result<(), EditError> {
-        self.node_count += 1;
-        if self.limits.max_nodes > 0 && self.node_count > self.limits.max_nodes {
+        self.nodes += 1;
+        if self.limits.max_nodes > 0 && self.nodes > self.limits.max_nodes {
             return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
         }
         Ok(())
     }
-    fn check_depth(&self, depth: usize) -> Result<(), EditError> {
-        if depth > self.limits.max_depth {
+    fn check_depth(&self, d: usize) -> Result<(), EditError> {
+        if d > self.limits.max_depth {
             return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
         }
         Ok(())
     }
 
-    fn build(&mut self) -> Result<DomTable, EditError> {
+    fn build(mut self) -> Result<(DomArena, usize), EditError> {
         let root_id = self.tree.root();
-        let mut root = DomTable::new(TableMode::ExplicitHeader, root_id);
-        for &child in self.tree.children_of(root_id) {
-            let Some(nid) = child.as_node() else { continue };
+        let root = self.arena.alloc_tbl(TableMode::ExplicitHeader, root_id);
+        for &c in self.tree.children_of(root_id) {
+            let Some(nid) = c.as_node() else { continue };
             match self.tree.kind_of(nid) {
-                Some(SK::ENTRY) => self.insert_entry(&mut root, nid, 0)?,
+                Some(SK::ENTRY) => self.insert_entry(root, nid, 0)?,
                 Some(kind @ (SK_TABLE_SECTION | SK_ARRAY_TABLE_SECTION)) => {
-                    let path = self.header_key_path(nid)?;
+                    let hdr =
+                        child_of_kind(self.tree, nid, SK_HEADER).ok_or(EditError::SyntaxError)?;
+                    let kp =
+                        child_of_kind(self.tree, hdr, SK_KEY_PATH).ok_or(EditError::SyntaxError)?;
+                    let path = decode_key_path(self.tree, kp, self.spec)?;
                     self.check_depth(path.len())?;
-                    let target = self.open_header_table(
-                        &mut root,
-                        &path,
-                        nid,
-                        kind == SK_ARRAY_TABLE_SECTION,
-                    )?;
+                    let target =
+                        self.open_header(root, &path, nid, kind == SK_ARRAY_TABLE_SECTION)?;
                     for &sc in self.tree.children_of(nid) {
                         if let Some(en) = sc
                             .as_node()
@@ -134,187 +192,221 @@ impl<'a> DomBuilder<'a> {
                 _ => {}
             }
         }
-        Ok(root)
+        Ok((self.arena, root))
     }
 
-    fn header_key_path(&self, section: NodeId) -> Result<Vec<String>, EditError> {
-        let hdr = self
-            .tree
-            .children_of(section)
-            .iter()
-            .find_map(|c| {
-                c.as_node()
-                    .filter(|&n| self.tree.kind_of(n) == Some(SK_HEADER))
-            })
-            .ok_or(EditError::SyntaxError)?;
-        let kp = self
-            .tree
-            .children_of(hdr)
-            .iter()
-            .find_map(|c| {
-                c.as_node()
-                    .filter(|&n| self.tree.kind_of(n) == Some(SK_KEY_PATH))
-            })
-            .ok_or(EditError::SyntaxError)?;
-        decode_key_path(self.tree, kp, self.spec)
-    }
-
-    fn open_header_table<'t>(
+    fn open_header(
         &mut self,
-        root: &'t mut DomTable,
+        root: usize,
         path: &[String],
-        sec_node: NodeId,
-        is_array: bool,
-    ) -> Result<&'t mut DomTable, EditError> {
+        sec: NodeId,
+        is_arr: bool,
+    ) -> Result<usize, EditError> {
         let (last, parents) = path.split_last().ok_or(EditError::SyntaxError)?;
         let mut cur = root;
         for seg in parents {
-            if !cur.contains(seg) {
-                self.bump()?;
-                cur.entries.push((
-                    seg.clone(),
-                    DomValue::Table(DomTable::new(TableMode::ImplicitSuper, sec_node)),
-                    Some(sec_node),
-                ));
-            }
-            cur = match cur.find_mut(seg).ok_or(EditError::SyntaxError)? {
-                DomValue::Table(t) if t.mode != TableMode::InlineSealed => t,
-                DomValue::ArrayOfTables { elems, .. } => {
-                    elems.last_mut().ok_or(EditError::SyntaxError)?
+            let ei = match self.arena.tables[cur].find(seg) {
+                Some(i) => i,
+                None => {
+                    self.bump()?;
+                    let sub = self.arena.alloc_tbl(TableMode::ImplicitSuper, sec);
+                    self.arena.tables[cur].push(seg.clone(), DomVal::Table(sub), None)
                 }
+            };
+            cur = match &self.arena.tables[cur].entries[ei].val {
+                DomVal::Table(t) if self.arena.tables[*t].mode != TableMode::InlineSealed => *t,
+                DomVal::Aot(_, elems) => *elems.last().ok_or(EditError::SyntaxError)?,
                 _ => return Err(EditError::SyntaxError),
             };
         }
-        if is_array {
-            if !cur.contains(last) {
-                self.bump()?;
-                cur.entries.push((
-                    last.clone(),
-                    DomValue::ArrayOfTables {
-                        header_node: sec_node,
-                        elems: Vec::new(),
-                    },
-                    Some(sec_node),
-                ));
-            }
-            match cur.find_mut(last).ok_or(EditError::SyntaxError)? {
-                DomValue::ArrayOfTables { elems, .. } => {
+        if is_arr {
+            let ei = match self.arena.tables[cur].find(last) {
+                Some(i) => i,
+                None => {
                     self.bump()?;
-                    elems.push(DomTable::new(TableMode::ExplicitHeader, sec_node));
-                    elems.last_mut().ok_or(EditError::SyntaxError)
+                    self.arena.tables[cur].push(last.clone(), DomVal::Aot(sec, Vec::new()), None)
                 }
-                _ => Err(EditError::SyntaxError),
-            }
-        } else {
-            if cur.contains(last) {
-                return match cur.find_mut(last).ok_or(EditError::SyntaxError)? {
-                    DomValue::Table(t) if t.mode == TableMode::ImplicitSuper => {
-                        t.mode = TableMode::ExplicitHeader;
-                        t.cst_node = sec_node;
-                        Ok(t)
-                    }
-                    _ => Err(EditError::SyntaxError),
-                };
+            };
+            if !matches!(self.arena.tables[cur].entries[ei].val, DomVal::Aot(..)) {
+                return Err(EditError::SyntaxError);
             }
             self.bump()?;
-            cur.entries.push((
-                last.clone(),
-                DomValue::Table(DomTable::new(TableMode::ExplicitHeader, sec_node)),
-                Some(sec_node),
-            ));
-            match cur.find_mut(last).ok_or(EditError::SyntaxError)? {
-                DomValue::Table(t) => Ok(t),
-                _ => Err(EditError::SyntaxError),
+            let elem = self.arena.alloc_tbl(TableMode::ExplicitHeader, sec);
+            if let DomVal::Aot(_, elems) = &mut self.arena.tables[cur].entries[ei].val {
+                elems.push(elem);
             }
+            return Ok(elem);
         }
+        if let Some(ei) = self.arena.tables[cur].find(last) {
+            let DomVal::Table(t) = self.arena.tables[cur].entries[ei].val else {
+                return Err(EditError::SyntaxError);
+            };
+            if self.arena.tables[t].mode != TableMode::ImplicitSuper {
+                return Err(EditError::SyntaxError);
+            }
+            self.arena.tables[t].mode = TableMode::ExplicitHeader;
+            self.arena.tables[t].cst_node = sec;
+            self.arena.tables[cur].entries[ei].owner = Some(sec);
+            return Ok(t);
+        }
+        self.bump()?;
+        let t = self.arena.alloc_tbl(TableMode::ExplicitHeader, sec);
+        self.arena.tables[cur].push(last.clone(), DomVal::Table(t), Some(sec));
+        Ok(t)
+    }
+
+    fn resolve_dotted(
+        &mut self,
+        table: usize,
+        entry: NodeId,
+        base_d: usize,
+    ) -> Result<(usize, String, NodeId, usize), EditError> {
+        let kp = entry_key_path_node(self.tree, entry).ok_or(EditError::SyntaxError)?;
+        let vn = entry_value_node(self.tree, entry).ok_or(EditError::SyntaxError)?;
+        let path = decode_key_path(self.tree, kp, self.spec)?;
+        let d = base_d + path.len();
+        self.check_depth(d)?;
+        let (leaf, parents) = path.split_last().ok_or(EditError::SyntaxError)?;
+        let mut cur = table;
+        for seg in parents {
+            let ei = match self.arena.tables[cur].find(seg) {
+                Some(i) => i,
+                None => {
+                    self.bump()?;
+                    let sub = self.arena.alloc_tbl(TableMode::DottedDefined, entry);
+                    self.arena.tables[cur].push(seg.clone(), DomVal::Table(sub), None)
+                }
+            };
+            cur = match self.arena.tables[cur].entries[ei].val {
+                DomVal::Table(t) if self.arena.tables[t].mode == TableMode::DottedDefined => t,
+                _ => return Err(EditError::SyntaxError),
+            };
+        }
+        if self.arena.tables[cur].find(leaf).is_some() {
+            return Err(EditError::SyntaxError);
+        }
+        Ok((cur, leaf.clone(), vn, d))
     }
 
     fn insert_entry(
         &mut self,
-        table: &mut DomTable,
-        entry_nid: NodeId,
-        base_depth: usize,
+        table: usize,
+        entry: NodeId,
+        base_d: usize,
     ) -> Result<(), EditError> {
-        let kp = entry_key_path_node(self.tree, entry_nid).ok_or(EditError::SyntaxError)?;
-        let val_nid = entry_value_node(self.tree, entry_nid).ok_or(EditError::SyntaxError)?;
-        let path = decode_key_path(self.tree, kp, self.spec)?;
-        self.check_depth(base_depth + path.len())?;
-        let (leaf, parents) = path.split_last().ok_or(EditError::SyntaxError)?;
-        let mut cur = table;
-        for seg in parents {
-            if !cur.contains(seg) {
-                self.bump()?;
-                cur.entries.push((
-                    seg.clone(),
-                    DomValue::Table(DomTable::new(TableMode::DottedDefined, entry_nid)),
-                    Some(entry_nid),
-                ));
-            }
-            cur = match cur.find_mut(seg).ok_or(EditError::SyntaxError)? {
-                DomValue::Table(t) if t.mode == TableMode::DottedDefined => t,
-                _ => return Err(EditError::SyntaxError),
-            };
-        }
-        if cur.contains(leaf) {
-            return Err(EditError::SyntaxError);
-        }
-        let dom_val = self.build_value(val_nid, base_depth + path.len())?;
+        let (tgt, leaf, vn, d) = self.resolve_dotted(table, entry, base_d)?;
+        let val = self.build_value(vn, d)?;
         self.bump()?;
-        cur.entries.push((leaf.clone(), dom_val, Some(entry_nid)));
+        self.arena.tables[tgt].push(leaf, val, Some(entry));
         Ok(())
     }
 
-    fn build_value(&mut self, val_nid: NodeId, depth: usize) -> Result<DomValue, EditError> {
-        self.check_depth(depth)?;
-        match self.tree.kind_of(val_nid) {
-            Some(SK::SCALAR) => Ok(DomValue::Scalar {
-                cst_node: val_nid,
-                token: self
-                    .tree
-                    .first_token(val_nid)
-                    .ok_or(EditError::SyntaxError)?,
-            }),
+    fn start_val(
+        &mut self,
+        vn: NodeId,
+        d: usize,
+        st: &mut Vec<BuildFrame>,
+    ) -> Result<Option<DomVal>, EditError> {
+        self.check_depth(d)?;
+        match self.tree.kind_of(vn) {
+            Some(SK::SCALAR) => Ok(Some(DomVal::Scalar(
+                vn,
+                self.tree.first_token(vn).ok_or(EditError::SyntaxError)?,
+            ))),
             Some(SK::ARRAY) => {
-                let mut elems = Vec::new();
-                for &c in self.tree.children_of(val_nid) {
-                    if let Some(item) = c
-                        .as_node()
-                        .filter(|&n| self.tree.kind_of(n) == Some(SK::ITEM))
-                    {
-                        let inner =
-                            entry_value_node(self.tree, item).ok_or(EditError::SyntaxError)?;
-                        elems.push(self.build_value(inner, depth + 1)?);
-                    }
-                }
-                Ok(DomValue::StaticArray {
-                    cst_node: val_nid,
-                    elems,
-                })
+                let items = self
+                    .tree
+                    .children_of(vn)
+                    .iter()
+                    .filter_map(|c| {
+                        let it = c
+                            .as_node()
+                            .filter(|&n| self.tree.kind_of(n) == Some(SK::ITEM))?;
+                        entry_value_node(self.tree, it)
+                    })
+                    .collect();
+                let ai = self.arena.arrays.len();
+                self.arena.arrays.push(Vec::new());
+                st.push(BuildFrame::Arr(vn, ai, items, 0, d));
+                Ok(None)
             }
             Some(SK::OBJECT) => {
-                let mut tbl = DomTable::new(TableMode::InlineSealed, val_nid);
-                for &c in self.tree.children_of(val_nid) {
-                    if let Some(en) = c
-                        .as_node()
-                        .filter(|&n| self.tree.kind_of(n) == Some(SK::ENTRY))
-                    {
-                        self.insert_entry(&mut tbl, en, depth)?;
-                    }
-                }
-                seal_all_tables(&mut tbl);
-                Ok(DomValue::Table(tbl))
+                let ens = self
+                    .tree
+                    .children_of(vn)
+                    .iter()
+                    .filter_map(|c| {
+                        c.as_node()
+                            .filter(|&n| self.tree.kind_of(n) == Some(SK::ENTRY))
+                    })
+                    .collect();
+                let ti = self.arena.alloc_tbl(TableMode::InlineSealed, vn);
+                st.push(BuildFrame::Tbl(ti, ens, 0, d, None));
+                Ok(None)
             }
             _ => Err(EditError::SyntaxError),
         }
     }
+
+    fn build_value(&mut self, root_vn: NodeId, root_d: usize) -> Result<DomVal, EditError> {
+        let mut st = Vec::new();
+        let mut done = self.start_val(root_vn, root_d, &mut st)?;
+        loop {
+            if let Some(val) = done.take() {
+                match st.last_mut() {
+                    None => return Ok(val),
+                    Some(BuildFrame::Arr(_, ai, ..)) => self.arena.arrays[*ai].push(val),
+                    Some(BuildFrame::Tbl(_, _, _, _, pend)) => {
+                        let (tgt, leaf, en) = pend.take().ok_or(EditError::SyntaxError)?;
+                        self.bump()?;
+                        self.arena.tables[tgt].push(leaf, val, Some(en));
+                    }
+                }
+            }
+            match st.last_mut().ok_or(EditError::SyntaxError)? {
+                BuildFrame::Arr(cst, ai, items, next, d) => {
+                    if *next < items.len() {
+                        let (inner, nd) = (items[*next], *d + 1);
+                        *next += 1;
+                        done = self.start_val(inner, nd, &mut st)?;
+                    } else {
+                        let (cst, ai) = (*cst, *ai);
+                        st.pop();
+                        done = Some(DomVal::Array(cst, ai));
+                    }
+                }
+                BuildFrame::Tbl(tid, ens, next, d, pend) => {
+                    if *next < ens.len() {
+                        let (en, t, dd) = (ens[*next], *tid, *d);
+                        *next += 1;
+                        let (tgt, leaf, vn, vd) = self.resolve_dotted(t, en, dd)?;
+                        *pend = Some((tgt, leaf, en));
+                        done = self.start_val(vn, vd, &mut st)?;
+                    } else {
+                        let t = *tid;
+                        st.pop();
+                        self.arena.seal_all(t);
+                        done = Some(DomVal::Table(t));
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn seal_all_tables(tbl: &mut DomTable) {
-    tbl.mode = TableMode::InlineSealed;
-    for (_, v, _) in &mut tbl.entries {
-        if let DomValue::Table(sub) = v {
-            seal_all_tables(sub);
-        }
+macro_rules! fns { ($($i:item)*) => { $($i)* }; }
+fns! {
+    fn child_of_kind(t: &CstTree, n: NodeId, k: SK) -> Option<NodeId> {
+        t.children_of(n).iter().find_map(|c| c.as_node().filter(|&x| t.kind_of(x) == Some(k)))
+    }
+    pub(crate) fn entry_key_path_node(t: &CstTree, e: NodeId) -> Option<NodeId> { child_of_kind(t, e, SK_KEY_PATH) }
+    pub(crate) fn entry_value_node(t: &CstTree, e: NodeId) -> Option<NodeId> {
+        t.children_of(e).iter().find_map(|c| {
+            c.as_node().filter(|&n| matches!(t.kind_of(n), Some(SK::SCALAR | SK::ARRAY | SK::OBJECT)))
+        })
+    }
+    pub(crate) fn validate_toml_semantics(tree: &CstTree, spec: TomlSpec, limits: TomlLimits) -> Result<(), EditError> {
+        DomBuilder::new(tree, spec, limits).build().map(|_| ())
     }
 }
 
@@ -325,13 +417,20 @@ pub(crate) fn decode_key_path(
 ) -> Result<Vec<String>, EditError> {
     let mut out = Vec::new();
     for &c in tree.children_of(kp) {
-        if let Some(tid) = c.as_token()
-            && matches!(
-                tree.token(tid).map(|t| t.token_kind()),
-                Some(TK::IDENT | TK::STRING)
-            )
-        {
-            out.push(decode_toml_key(tree.token_bytes(tid), spec)?.into_owned());
+        let tid = c
+            .as_node()
+            .filter(|&n| tree.kind_of(n) == Some(SK_KEY_SEG))
+            .and_then(|n| tree.first_token(n))
+            .or_else(|| {
+                c.as_token().filter(|&t| {
+                    matches!(
+                        tree.token(t).map(|tk| tk.token_kind()),
+                        Some(TK::IDENT | TK::STRING)
+                    )
+                })
+            });
+        if let Some(t) = tid {
+            out.push(decode_toml_key(tree.token_bytes(t), spec)?.into_owned());
         }
     }
     (!out.is_empty())
@@ -339,34 +438,16 @@ pub(crate) fn decode_key_path(
         .ok_or(EditError::SyntaxError)
 }
 
-#[inline]
-pub(crate) fn entry_key_path_node(tree: &CstTree, entry: NodeId) -> Option<NodeId> {
-    tree.children_of(entry).iter().find_map(|c| {
-        c.as_node()
-            .filter(|&n| tree.kind_of(n) == Some(SK_KEY_PATH))
-    })
+enum EmitFrame {
+    Tbl(usize, usize),
+    Aot(usize, usize, usize),
+    Arr(usize, usize),
 }
 
-#[inline]
-pub(crate) fn entry_value_node(tree: &CstTree, entry: NodeId) -> Option<NodeId> {
-    tree.children_of(entry).iter().find_map(|c| {
-        c.as_node()
-            .filter(|&n| matches!(tree.kind_of(n), Some(SK::SCALAR | SK::ARRAY | SK::OBJECT)))
-    })
-}
-
-pub(crate) fn validate_toml_semantics(
-    tree: &CstTree,
-    spec: TomlSpec,
-    limits: TomlLimits,
-) -> Result<(), EditError> {
-    let _ = DomBuilder::new(tree, spec, limits).build()?;
-    Ok(())
-}
-
-struct Projector<'t> {
+struct Projector<'t, 'a> {
     tree: &'t CstTree,
     spec: TomlSpec,
+    arena: &'a DomArena,
     sink: TapeSink<'t>,
     regs: <TapeSink<'t> as DemandSink>::Regs,
     facts: TreeFacts,
@@ -374,7 +455,7 @@ struct Projector<'t> {
     idx: u32,
 }
 
-impl<'t> Projector<'t> {
+impl<'t, 'a> Projector<'t, 'a> {
     fn step(
         &mut self,
         res: (<TapeSink<'t> as DemandSink>::Regs, SinkAction),
@@ -384,118 +465,163 @@ impl<'t> Projector<'t> {
             .then_some(())
             .ok_or(EditError::InvalidResult)
     }
-
-    fn emit_table(&mut self, tbl: &DomTable, is_root: bool) -> Result<(), EditError> {
-        let open_idx = self.idx;
-        let r = self.sink.on_open(self.regs, 0, NK::Object, NR::Value);
+    fn open_node(&mut self, nk: NK, cst: NodeId, st: Option<FS>) -> Result<u32, EditError> {
+        let oi = self.idx;
+        let r = self.sink.on_open(self.regs, 0, nk, NR::Value);
         self.step(r)?;
-        self.prov
-            .push(TapeProvenance::Direct(ChildId::node(tbl.cst_node)?));
+        self.prov.push(TapeProvenance::Direct(ChildId::node(cst)?));
+        if let Some(s) = st {
+            self.facts.push(oi, FK::Style(s));
+        }
         self.idx += 1;
-        if !is_root {
-            let st = match tbl.mode {
-                TableMode::InlineSealed => FS::Flow,
-                TableMode::DottedDefined => FS::Dotted,
-                TableMode::ImplicitSuper => FS::Implicit,
-                TableMode::ExplicitHeader => FS::Block,
-            };
-            self.facts.push(open_idx, FK::Style(st));
-            if let Some(ft) = self.tree.first_token(tbl.cst_node) {
-                record_comments(
-                    self.tree,
-                    &mut self.facts,
-                    self.tree.leading_trivia(ft),
-                    open_idx,
-                );
-            }
-        }
-        for (key, val, owner_entry) in &tbl.entries {
-            let key_idx = self.idx;
-            let kflags = if key.is_ascii() {
-                tape_flags::PURE_ASCII
-            } else {
-                0
-            };
-            let r =
-                self.sink
-                    .on_scalar_bytes(self.regs, key.as_bytes(), NK::String, NR::Key, kflags);
-            self.step(r)?;
-            self.prov.push(TapeProvenance::Direct(ChildId::node(
-                owner_entry.unwrap_or(tbl.cst_node),
-            )?));
-            self.idx += 1;
-            if let Some(en) = *owner_entry {
-                if let Some(ft) = self.tree.first_token(en) {
-                    record_comments(
-                        self.tree,
-                        &mut self.facts,
-                        self.tree.leading_trivia(ft),
-                        key_idx,
-                    );
-                }
-                if let Some(lt) = self.tree.last_token(en) {
-                    record_comments(
-                        self.tree,
-                        &mut self.facts,
-                        self.tree.trailing_trivia(lt),
-                        self.idx,
-                    );
-                }
-            }
-            self.emit_value(val)?;
-        }
-        let r = self.sink.on_close(self.regs, 0, NK::Object);
+        Ok(oi)
+    }
+    fn close_node(&mut self, nk: NK) -> Result<(), EditError> {
+        let r = self.sink.on_close(self.regs, 0, nk);
         self.step(r)
     }
 
-    fn emit_value(&mut self, val: &DomValue) -> Result<(), EditError> {
-        match val {
-            DomValue::Table(t) => self.emit_table(t, false),
-            DomValue::ArrayOfTables { header_node, elems } => {
-                let arr_idx = self.idx;
-                let r = self.sink.on_open(self.regs, 0, NK::Array, NR::Value);
-                self.step(r)?;
-                self.prov
-                    .push(TapeProvenance::Direct(ChildId::node(*header_node)?));
-                self.facts.push(arr_idx, FK::Style(FS::Block));
-                self.idx += 1;
-                for elem in elems {
-                    self.emit_table(elem, false)?;
-                }
-                let r = self.sink.on_close(self.regs, 0, NK::Array);
-                self.step(r)
+    fn open_tbl(&mut self, tid: usize, is_root: bool) -> Result<(), EditError> {
+        let tbl = &self.arena.tables[tid];
+        let st = (!is_root).then_some(match tbl.mode {
+            TableMode::InlineSealed => FS::Flow,
+            TableMode::DottedDefined => FS::Dotted,
+            TableMode::ImplicitSuper => FS::Implicit,
+            TableMode::ExplicitHeader => FS::Block,
+        });
+        let oi = self.open_node(NK::Object, tbl.cst_node, st)?;
+        if !is_root
+            && tbl.mode == TableMode::ExplicitHeader
+            && let Some(ft) = self.tree.first_token(tbl.cst_node)
+        {
+            record_comments(self.tree, &mut self.facts, self.tree.leading_trivia(ft), oi);
+        }
+        Ok(())
+    }
+
+    fn emit_val(
+        &mut self,
+        val: &DomVal,
+        pe: Option<(usize, usize)>,
+        st: &mut Vec<EmitFrame>,
+    ) -> Result<(), EditError> {
+        match *val {
+            DomVal::Table(t) => {
+                self.open_tbl(t, false)?;
+                st.push(EmitFrame::Tbl(t, 0));
+                Ok(())
             }
-            DomValue::StaticArray { cst_node, elems } => {
-                let arr_idx = self.idx;
-                let r = self.sink.on_open(self.regs, 0, NK::Array, NR::Value);
-                self.step(r)?;
-                self.prov
-                    .push(TapeProvenance::Direct(ChildId::node(*cst_node)?));
-                self.facts.push(arr_idx, FK::Style(FS::Flow));
-                self.idx += 1;
-                for elem in elems {
-                    self.emit_value(elem)?;
-                }
-                let r = self.sink.on_close(self.regs, 0, NK::Array);
-                self.step(r)
+            DomVal::Aot(hdr, _) => {
+                let (ti, ei) = pe.ok_or(EditError::InvalidResult)?;
+                self.open_node(NK::Array, hdr, Some(FS::Block))?;
+                st.push(EmitFrame::Aot(ti, ei, 0));
+                Ok(())
             }
-            DomValue::Scalar { cst_node, token } => self.emit_scalar(*cst_node, *token),
+            DomVal::Array(cst, ai) => {
+                self.open_node(NK::Array, cst, Some(FS::Flow))?;
+                st.push(EmitFrame::Arr(ai, 0));
+                Ok(())
+            }
+            DomVal::Scalar(cst, tok) => self.emit_scalar(cst, tok),
         }
     }
 
-    fn emit_scalar(&mut self, cst_node: NodeId, token: TokenId) -> Result<(), EditError> {
+    fn emit_root(&mut self, root_tbl: usize) -> Result<(), EditError> {
+        self.open_tbl(root_tbl, true)?;
+        let mut st = vec![EmitFrame::Tbl(root_tbl, 0)];
+        while let Some(top) = st.last_mut() {
+            match top {
+                EmitFrame::Tbl(tid, next) => {
+                    let (ti, ei) = (*tid, *next);
+                    if ei < self.arena.tables[ti].entries.len() {
+                        *next += 1;
+                        let e = &self.arena.tables[ti].entries[ei];
+                        let (kidx, kf) = (
+                            self.idx,
+                            if e.key.is_ascii() {
+                                tape_flags::PURE_ASCII
+                            } else {
+                                0
+                            },
+                        );
+                        let r = self.sink.on_scalar_bytes(
+                            self.regs,
+                            e.key.as_bytes(),
+                            NK::String,
+                            NR::Key,
+                            kf,
+                        );
+                        self.step(r)?;
+                        let own = e.owner.unwrap_or(self.arena.tables[ti].cst_node);
+                        self.prov.push(TapeProvenance::Direct(ChildId::node(own)?));
+                        self.idx += 1;
+                        if let Some(en) = e.owner
+                            && self.tree.kind_of(en) == Some(SK::ENTRY)
+                        {
+                            if let Some(ft) = self.tree.first_token(en) {
+                                record_comments(
+                                    self.tree,
+                                    &mut self.facts,
+                                    self.tree.leading_trivia(ft),
+                                    kidx,
+                                );
+                            }
+                            if let Some(lt) = self.tree.last_token(en) {
+                                record_comments(
+                                    self.tree,
+                                    &mut self.facts,
+                                    self.tree.trailing_trivia(lt),
+                                    self.idx,
+                                );
+                            }
+                        }
+                        self.emit_val(&e.val, Some((ti, ei)), &mut st)?;
+                    } else {
+                        st.pop();
+                        self.close_node(NK::Object)?;
+                    }
+                }
+                EmitFrame::Aot(ti, ei, next) => {
+                    let DomVal::Aot(_, elems) = &self.arena.tables[*ti].entries[*ei].val else {
+                        return Err(EditError::InvalidResult);
+                    };
+                    if *next < elems.len() {
+                        let et = elems[*next];
+                        *next += 1;
+                        self.open_tbl(et, false)?;
+                        st.push(EmitFrame::Tbl(et, 0));
+                    } else {
+                        st.pop();
+                        self.close_node(NK::Array)?;
+                    }
+                }
+                EmitFrame::Arr(ai, next) => {
+                    let (a, i) = (*ai, *next);
+                    if i < self.arena.arrays[a].len() {
+                        *next += 1;
+                        self.emit_val(&self.arena.arrays[a][i], None, &mut st)?;
+                    } else {
+                        st.pop();
+                        self.close_node(NK::Array)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_scalar(&mut self, cst: NodeId, token: TokenId) -> Result<(), EditError> {
         let tok = self.tree.token(token).ok_or(EditError::InvalidTarget)?;
-        let raw = self.tree.token_bytes(token);
-        let idx = self.idx;
+        let (raw, idx) = (self.tree.token_bytes(token), self.idx);
         let res = match tok.token_kind() {
             TK::BOOL => {
-                let nk = if raw == b"true" { NK::True } else { NK::False };
-                self.sink.on_scalar(self.regs, 0, 0, nk, NR::Value, 0)
+                let k = if raw == b"true" { NK::True } else { NK::False };
+                self.sink.on_scalar(self.regs, 0, 0, k, NR::Value, 0)
             }
             TK::NUMBER => match parse_toml_number(raw)? {
-                TomlNumber::Int(v, style) => {
-                    if let Some(st) = style {
-                        self.facts.push(idx, FK::Style(st));
+                TomlNumber::Int(v, st) => {
+                    if let Some(s) = st {
+                        self.facts.push(idx, FK::Style(s));
                     }
                     self.sink
                         .on_typed_scalar(self.regs, v as u64, 0, NK::Int, NR::Value, 0)
@@ -513,14 +639,14 @@ impl<'t> Projector<'t> {
                     (false, false) => FS::Double,
                 };
                 self.facts.push(idx, FK::Style(st));
-                let decoded = decode_toml_string(raw, self.spec)?;
-                let fl = if decoded.is_ascii() {
+                let dec = decode_toml_string(raw, self.spec)?;
+                let fl = if dec.is_ascii() {
                     tape_flags::PURE_ASCII
                 } else {
                     0
                 };
                 self.sink
-                    .on_scalar_bytes(self.regs, decoded.as_bytes(), NK::String, NR::Value, fl)
+                    .on_scalar_bytes(self.regs, dec.as_bytes(), NK::String, NR::Value, fl)
             }
             TK_DATETIME if tok.has_flag(TF_TEMPORAL) => {
                 let dt = parse_toml_datetime(raw, self.spec)?;
@@ -563,8 +689,7 @@ impl<'t> Projector<'t> {
             self.tree.leading_trivia(token),
             idx,
         );
-        self.prov
-            .push(TapeProvenance::Direct(ChildId::node(cst_node)?));
+        self.prov.push(TapeProvenance::Direct(ChildId::node(cst)?));
         self.idx += 1;
         Ok(())
     }
@@ -579,22 +704,23 @@ pub fn project_toml_tape(
     } else {
         TomlSpec::V1_0
     };
-    let dom = DomBuilder::new(tree, spec, TomlLimits::default()).build()?;
+    let (arena, root_tbl) = DomBuilder::new(tree, spec, TomlLimits::default()).build()?;
     let src = tree.source().as_bytes();
     let mut sink = TapeSink::new(src);
     let regs = sink.init_regs();
     let mut p = Projector {
         tree,
         spec,
+        arena: &arena,
         sink,
         regs,
         facts: TreeFacts::new(),
         prov: Vec::new(),
         idx: 0,
     };
-    p.emit_table(&dom, true)?;
-    if let Some(eof_tok) = tree.last_child_token(tree.root()) {
-        record_comments(tree, &mut p.facts, tree.leading_trivia(eof_tok), 0);
+    p.emit_root(root_tbl)?;
+    if let Some(eof) = tree.last_child_token(tree.root()) {
+        record_comments(tree, &mut p.facts, tree.leading_trivia(eof), 0);
     }
     p.sink.finish_regs(p.regs);
     let tape = p
@@ -602,8 +728,7 @@ pub fn project_toml_tape(
         .finish(src.len() as u64)
         .map_err(|_| EditError::InvalidResult)?;
     p.facts.finalize();
-    let opt_facts = (!p.facts.is_empty()).then_some(p.facts);
-    Ok((tape, opt_facts, p.prov))
+    Ok((tape, (!p.facts.is_empty()).then_some(p.facts), p.prov))
 }
 
 fn record_comments(tree: &CstTree, facts: &mut TreeFacts, pieces: &[TriviaPiece], node_idx: u32) {

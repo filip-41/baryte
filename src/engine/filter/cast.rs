@@ -1,13 +1,13 @@
 //! Vectorized `CAST` evaluation with exact `TimeUnit` temporal conversion and decimal parsing.
 
 use alloc::boxed::Box;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::columnar::{
     BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, TimeUnit,
-    ValidityBitmap,
+    ValidityBitmap, VariantColumn, VariantRef, decode_variant_framed, promote_flat_to_variant,
 };
 
 use super::super::EngineError;
@@ -15,9 +15,42 @@ use super::super::eval_ops::{decimal_to_f64, format_decimal128_str, rescale_deci
 use super::super::row_store::{append_arena_view, flush_arena_chunk};
 use super::super::stdlib::{mark_null, parse_iso_date32, parse_iso_timestamp_us, scalar_to_string};
 use super::{
-    ErrorMask, ErrorPolicy, EvalErrorCode, materialize_flat_if_needed, null_const_col,
-    propagate_arg_errors,
+    ErrorMask, ErrorPolicy, EvalErrorCode, RowKind, col_row_as_variant_ref, col_row_kind,
+    materialize_flat_if_needed, null_const_col, propagate_arg_errors, push_col_row_as_variant,
 };
+
+#[inline]
+fn format_ts_cast(ticks: i64, unit: TimeUnit, tz_id: u16) -> String {
+    let mut s = scalar_to_string(&ScalarValue::Timestamp64 { ticks, tz_id, unit });
+    if tz_id != 0 {
+        s.push('Z');
+    }
+    s
+}
+
+#[inline]
+fn variant_row_scalar(flat: &ColumnVector<'_>, row: usize) -> ScalarValue {
+    match flat.slice_row_typed_scalar(row) {
+        ScalarValue::Variant(raw) => decode_variant_framed(&raw)
+            .and_then(|(m, v)| VariantRef::decode(m, v).map(|vr| vr.to_scalar(v, true)))
+            .unwrap_or(ScalarValue::Null),
+        other => other,
+    }
+}
+
+#[inline]
+fn parse_bool_bytes(b: &[u8]) -> Option<u8> {
+    match core::str::from_utf8(b)
+        .ok()?
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "true" | "1" | "t" => Some(1),
+        "false" | "0" | "f" => Some(0),
+        _ => None,
+    }
+}
 
 #[inline]
 fn decimal_scale_to_int(raw: i128, scale: i8) -> Option<i128> {
@@ -128,7 +161,7 @@ impl CastCtx<'_, '_, '_> {
         mut f: impl FnMut(ScalarValue) -> Option<T>,
     ) -> Result<ColumnVector<'src>, EngineError> {
         let flat = self.flat;
-        let out = self.rows(zero, |i| f(flat.slice_row_typed_scalar(i)))?;
+        let out = self.rows(zero, |i| f(variant_row_scalar(flat, i)))?;
         Ok(self.finish(wrap(out)))
     }
 
@@ -156,6 +189,18 @@ impl CastCtx<'_, '_, '_> {
                     ColumnData::StringView { views, buffers } => self.rows(zero, |i| {
                         core::str::from_utf8(views[i].as_bytes(buffers)).ok()?.trim().parse::<T>().ok()
                     })?,
+                    ColumnData::Variant(_) | ColumnData::Constant { value: ScalarValue::Variant(_), .. } => {
+                        let flat = self.flat;
+                        self.rows(zero, |i| match variant_row_scalar(flat, i) {
+                            ScalarValue::Int32(x) => from_int(i128::from(x)),
+                            ScalarValue::Int64(x) => from_int(i128::from(x)),
+                            ScalarValue::Float64(x) => from_f64(x),
+                            ScalarValue::Bool(b) => from_int(i128::from(b)),
+                            ScalarValue::Decimal128 { value, scale, .. } => from_dec(value, scale),
+                            ScalarValue::Utf8(s) => s.trim().parse::<T>().ok(),
+                            _ => None,
+                        })?
+                    }
                     ColumnData::Constant { value, .. } if value.is_null_or_absent() => vec![zero; self.len],
                     ColumnData::Constant { value: ScalarValue::Utf8(s), .. } => match s.trim().parse::<T>() {
                         Ok(p) => vec![p; self.len],
@@ -195,6 +240,22 @@ pub(super) fn eval_cast<'src>(
         val_bm = Some(ValidityBitmap::all_null(len));
         if value.is_absent() {
             abs_bm = Some(Box::new(ValidityBitmap::all_valid(len)));
+        }
+    } else if matches!(
+        &flat.data,
+        ColumnData::Variant(_)
+            | ColumnData::Constant {
+                value: ScalarValue::Variant(_),
+                ..
+            }
+    ) {
+        for i in 0..len {
+            if val_bm.as_ref().is_none_or(|bm| bm.is_valid(i))
+                && (col_row_kind(&flat, i) != RowKind::Valid
+                    || matches!(col_row_as_variant_ref(&flat, i), VariantRef::Null))
+            {
+                mark_null(&mut val_bm, len, i);
+            }
         }
     }
     propagate_arg_errors(src_err, len, &mut val_bm, &mut abs_bm, &mut policy)?;
@@ -287,12 +348,19 @@ pub(super) fn eval_cast<'src>(
                 $(ColumnData::$v(v) => v.iter().map(|&x| u8::from(x != $z)).collect(),)+
                 ColumnData::Constant { value, .. } if value.is_null_or_absent() => vec![0; len],
                 ColumnData::StringView { views, buffers } => ctx.rows(0u8, |i| {
-                    match core::str::from_utf8(views[i].as_bytes(buffers)).ok()?.trim().to_ascii_lowercase().as_str() {
-                        "true" | "1" | "t" => Some(1),
-                        "false" | "0" | "f" => Some(0),
-                        _ => None,
-                    }
+                    parse_bool_bytes(views[i].as_bytes(buffers))
                 })?,
+                ColumnData::Variant(_) | ColumnData::Constant { value: ScalarValue::Variant(_), .. } => {
+                    ctx.rows(0u8, |i| match variant_row_scalar(&flat, i) {
+                        ScalarValue::Bool(b) => Some(u8::from(b)),
+                        ScalarValue::Int32(x) => Some(u8::from(x != 0)),
+                        ScalarValue::Int64(x) => Some(u8::from(x != 0)),
+                        ScalarValue::Float64(f) => Some(u8::from(f != 0.0)),
+                        ScalarValue::Decimal128 { value, .. } => Some(u8::from(value != 0)),
+                        ScalarValue::Utf8(s) => parse_bool_bytes(s.as_bytes()),
+                        _ => None,
+                    })?
+                }
                 _ => ctx.fail_all(0u8)?,
             }};}
             let out = nz!(FlatI64: 0, FlatU64: 0, FlatI32: 0, FlatI128: 0, FlatF64: 0.0);
@@ -301,12 +369,24 @@ pub(super) fn eval_cast<'src>(
         LogicalType::Utf8 => {
             if let ColumnData::StringView { views, buffers } = &flat.data {
                 let mut out_views = views.clone();
-                if let Some(bm) = &ctx.val_bm {
-                    out_views.iter_mut().enumerate().for_each(|(i, sv)| {
-                        if !bm.is_valid(i) {
+                if flat.logical_type == LogicalType::Utf8 {
+                    if let Some(bm) = &ctx.val_bm {
+                        out_views.iter_mut().enumerate().for_each(|(i, sv)| {
+                            if !bm.is_valid(i) {
+                                *sv = StringView::EMPTY;
+                            }
+                        });
+                    }
+                } else {
+                    for (i, sv) in out_views.iter_mut().enumerate() {
+                        if ctx.val_bm.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
+                            *sv = StringView::EMPTY;
+                        } else if !crate::kern::utf8::validate_utf8(sv.as_bytes(buffers)) {
+                            ctx.policy.record(i, EvalErrorCode::InvalidCast)?;
+                            mark_null(&mut ctx.val_bm, len, i);
                             *sv = StringView::EMPTY;
                         }
-                    });
+                    }
                 }
                 return Ok(ctx.finish(ColumnData::StringView {
                     views: out_views,
@@ -332,12 +412,8 @@ pub(super) fn eval_cast<'src>(
                             Some(scalar_to_string(&ScalarValue::Date32(v[$i])))
                         }
                         ColumnData::FlatI64(v) => Some(
-                            if let LogicalType::Timestamp64 { unit, .. } = flat.logical_type {
-                                scalar_to_string(&ScalarValue::Timestamp64 {
-                                    ticks: v[$i],
-                                    tz_id: 0,
-                                    unit,
-                                })
+                            if let LogicalType::Timestamp64 { unit, tz_id } = flat.logical_type {
+                                format_ts_cast(v[$i], unit, tz_id)
                             } else {
                                 fmt_dec_or(i128::from(v[$i]))
                             },
@@ -349,10 +425,39 @@ pub(super) fn eval_cast<'src>(
                         ColumnData::FlatBool(v) => {
                             Some((if v[$i] != 0 { "true" } else { "false" }).into())
                         }
+                        ColumnData::Variant(_)
+                        | ColumnData::Constant {
+                            value: ScalarValue::Variant(_),
+                            ..
+                        } => match variant_row_scalar(&flat, $i) {
+                            ScalarValue::Null | ScalarValue::Absent => None,
+                            ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
+                                Some(format_ts_cast(ticks, unit, tz_id))
+                            }
+                            ScalarValue::Binary(b) => String::from_utf8(b).ok(),
+                            ScalarValue::Variant(_) => {
+                                let mut bytes = Vec::new();
+                                let mut sink =
+                                    crate::model::write::JsonSink::compact_direct(&mut bytes);
+                                crate::model::write::write_variant_ref_json(
+                                    col_row_as_variant_ref(&flat, $i),
+                                    0,
+                                    &mut sink,
+                                )
+                                .ok()
+                                .and_then(|()| sink.flush_buf().ok())
+                                .and_then(|()| String::from_utf8(bytes).ok())
+                            }
+                            other => Some(scalar_to_string(&other)),
+                        },
                         ColumnData::Constant {
                             value: ScalarValue::Utf8(s),
                             ..
                         } => Some(s.clone()),
+                        ColumnData::Constant {
+                            value: ScalarValue::Binary(b),
+                            ..
+                        } => core::str::from_utf8(b).ok().map(String::from),
                         _ => None,
                     }
                 };
@@ -378,6 +483,52 @@ pub(super) fn eval_cast<'src>(
                 views,
                 buffers: extra.into_owned(),
             }))
+        }
+        LogicalType::Variant => {
+            if matches!(
+                &flat.data,
+                ColumnData::Dictionary { values, .. } if matches!(values.data, ColumnData::Variant(_))
+            ) {
+                let (mut out_vc, mut owned, mut buffers, mut raw) = (
+                    VariantColumn::with_capacity(len),
+                    Vec::new(),
+                    BufferBackingList::Empty,
+                    Vec::with_capacity(32),
+                );
+                for i in 0..len {
+                    if ctx.val_bm.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
+                        out_vc.push_null_row();
+                    } else {
+                        push_col_row_as_variant(
+                            &mut out_vc,
+                            &flat,
+                            i,
+                            &mut owned,
+                            &mut buffers,
+                            &mut raw,
+                        )?;
+                    }
+                }
+                flush_arena_chunk(&mut owned, &mut buffers, None)?;
+                out_vc.buffers = buffers.into_owned();
+                return Ok(ctx.finish(ColumnData::Variant(Box::new(out_vc))));
+            }
+            let (val_bm, abs_bm) = (ctx.val_bm.take(), ctx.abs_bm.take());
+            let mut promoted = flat.clone();
+            if let ColumnData::Variant(ref mut vc) = promoted.data {
+                if let Some(ref bm) = val_bm {
+                    for i in 0..len {
+                        if !bm.is_valid(i) {
+                            vc.values[i] = VariantColumn::null_view();
+                        }
+                    }
+                }
+                promoted.set_validity_and_absent(val_bm, abs_bm);
+            } else {
+                promoted.set_validity_and_absent(val_bm, abs_bm);
+                promote_flat_to_variant(&mut promoted, usize::MAX);
+            }
+            Ok(promoted)
         }
         _ => {
             ctx.policy.record_all(len, EvalErrorCode::InvalidCast)?;

@@ -253,6 +253,32 @@ fn ini_writer_roundtrip_and_scalar() {
         w.finish(&mut buf).unwrap();
         assert_eq!(
             String::from_utf8(buf).unwrap(),
+            "g = 7\n\n[sec]\n  flag = true\n"
+        );
+
+        let mut wt = IniWriter::new(WriteOptions {
+            tab: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tbuf = Vec::new();
+        wt.write_scalar(&sv, &mut tbuf).unwrap();
+        wt.finish(&mut tbuf).unwrap();
+        assert_eq!(
+            String::from_utf8(tbuf).unwrap(),
+            "g = 7\n\n[sec]\n\tflag = true\n"
+        );
+
+        let mut wc = IniWriter::new(WriteOptions {
+            compact: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cbuf = Vec::new();
+        wc.write_scalar(&sv, &mut cbuf).unwrap();
+        wc.finish(&mut cbuf).unwrap();
+        assert_eq!(
+            String::from_utf8(cbuf).unwrap(),
             "g = 7\n\n[sec]\nflag = true\n"
         );
     }
@@ -1138,5 +1164,1290 @@ fn odin_stury_differential_parity_all_four_formats() {
             run_odin("lua", lua_case),
             "Lua parity mismatch on {lua_case:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Security, Boundary, Layout & Fact-Tracking Regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multiline_comment_edits_preserve_structure_in_ini_dotenv_and_properties() {
+    use stury::model::cst::EditError;
+
+    // INI head/footer multiline comments prefix every line (LF and bare CR); inline rejects breaks.
+    let ini = IniCstAdapter::default();
+    let mut t = ini
+        .parse(SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap())
+        .unwrap();
+    let a = ini.resolve_path(&mut t, &[EditStep::Key("a")]).unwrap();
+    assert_eq!(
+        ini.set_fact(
+            &mut t,
+            ChildId::node(a).unwrap(),
+            FactEdit::InlineComment("ok\nevil = 2".into())
+        ),
+        Err(EditError::UnspellableValue)
+    );
+    assert_eq!(
+        ini.set_fact(
+            &mut t,
+            ChildId::node(a).unwrap(),
+            FactEdit::InlineComment("ok\revil = 2".into())
+        ),
+        Err(EditError::UnspellableValue)
+    );
+    ini.set_fact(
+        &mut t,
+        ChildId::node(a).unwrap(),
+        FactEdit::HeadComment("line1\nevil = 2\r[bad]".into()),
+    )
+    .unwrap();
+    ini.set_fact(
+        &mut t,
+        ChildId::node(a).unwrap(),
+        FactEdit::FooterComment("foot1\nevil2 = 3".into()),
+    )
+    .unwrap();
+    let rendered = String::from_utf8(t.render()).unwrap();
+    assert_eq!(
+        parse_ini_json(&rendered, IniOptions::default()),
+        r#"{"a":1}"#
+    );
+
+    // Dotenv head/footer multiline comments prefix every line; inline rejects breaks.
+    let env = DotenvCstAdapter::default();
+    let mut dt = env
+        .parse(SourceBuf::from_utf8(b"A=1\n".to_vec()).unwrap())
+        .unwrap();
+    let da = env.resolve_path(&mut dt, &[EditStep::Key("A")]).unwrap();
+    assert_eq!(
+        env.set_fact(
+            &mut dt,
+            ChildId::node(da).unwrap(),
+            FactEdit::InlineComment("ok\nEVIL=2".into())
+        ),
+        Err(EditError::UnspellableValue)
+    );
+    env.set_fact(
+        &mut dt,
+        ChildId::node(da).unwrap(),
+        FactEdit::HeadComment("note\nEVIL=2\rEVIL2=3".into()),
+    )
+    .unwrap();
+    env.set_fact(
+        &mut dt,
+        ChildId::node(da).unwrap(),
+        FactEdit::FooterComment("end\nEVIL3=4".into()),
+    )
+    .unwrap();
+    let d_rendered = String::from_utf8(dt.render()).unwrap();
+    assert_eq!(
+        parse_dotenv_json(&d_rendered, DotenvOptions::default()),
+        r#"{"A":"1"}"#
+    );
+
+    // Properties head/footer multiline comments prefix every line (even without trailing newline).
+    let props = PropertiesCstAdapter::default();
+    let mut pt = props
+        .parse(SourceBuf::from_utf8(b"a=1".to_vec()).unwrap())
+        .unwrap();
+    let pa = props.resolve_path(&mut pt, &[EditStep::Key("a")]).unwrap();
+    props
+        .set_fact(
+            &mut pt,
+            ChildId::node(pa).unwrap(),
+            FactEdit::HeadComment("h1\nevil=2\revil2=3".into()),
+        )
+        .unwrap();
+    props
+        .set_fact(
+            &mut pt,
+            ChildId::node(pa).unwrap(),
+            FactEdit::FooterComment("f1\nevil3=4".into()),
+        )
+        .unwrap();
+    let p_rendered = String::from_utf8(pt.render()).unwrap();
+    assert_eq!(
+        parse_props_json(&p_rendered, PropertiesOptions::default()),
+        r#"{"a":"1"}"#
+    );
+}
+
+#[test]
+fn raw_value_replacement_rejects_injection_and_trailing_continuations() {
+    use stury::model::cst::EditError;
+
+    // Properties raw replacement: reject multi-member injection, leading ws, and odd trailing `\`.
+    let props = PropertiesCstAdapter::default();
+    let mut pt = props
+        .parse(SourceBuf::from_utf8(b"a=1\nb=2\n".to_vec()).unwrap())
+        .unwrap();
+    let pa = props.resolve_path(&mut pt, &[EditStep::Key("a")]).unwrap();
+    for bad in ["1\nevil=99", "foo\\", "foo\\\\\\", " lead", "1\n#comment"] {
+        assert_eq!(
+            props.replace_raw(&mut pt, ChildId::node(pa).unwrap(), bad),
+            Err(EditError::SyntaxError),
+            "properties replace_raw should reject {bad:?}"
+        );
+    }
+    props
+        .replace_raw(&mut pt, ChildId::node(pa).unwrap(), "foo\\\\")
+        .unwrap();
+    assert_eq!(
+        parse_props_json(
+            &String::from_utf8(pt.render()).unwrap(),
+            PropertiesOptions::default()
+        ),
+        r#"{"a":"foo\\","b":"2"}"#
+    );
+
+    // INI raw replacement: reject extra members, inline comments, and unquoted trailing `\`.
+    let ini = IniCstAdapter::default();
+    let mut it = ini
+        .parse(SourceBuf::from_utf8(b"a = 1\nb = 2\n".to_vec()).unwrap())
+        .unwrap();
+    let ia = ini.resolve_path(&mut it, &[EditStep::Key("a")]).unwrap();
+    for bad in ["2\nevil = 3", "2 ; extra", "foo\\"] {
+        assert_eq!(
+            ini.replace_raw(&mut it, ChildId::node(ia).unwrap(), bad),
+            Err(EditError::SyntaxError),
+            "INI replace_raw should reject {bad:?}"
+        );
+    }
+
+    // Dotenv raw replacement: reject extra members and inline comments.
+    let env = DotenvCstAdapter::default();
+    let mut dt = env
+        .parse(SourceBuf::from_utf8(b"A=1\nB=2\n".to_vec()).unwrap())
+        .unwrap();
+    let da = env.resolve_path(&mut dt, &[EditStep::Key("A")]).unwrap();
+    for bad in ["2\nEVIL=3", "2 # extra"] {
+        assert_eq!(
+            env.replace_raw(&mut dt, ChildId::node(da).unwrap(), bad),
+            Err(EditError::SyntaxError),
+            "Dotenv replace_raw should reject {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn dotenv_expansion_enforces_global_limits_and_single_pass_escapes() {
+    use stury::model::cst::{CstLimitError, EditError};
+
+    let exp_opts = DotenvOptions {
+        duplicates: Duplicates::Last,
+        expand: true,
+        max_nodes: 0,
+    };
+
+    // Single-pass double-quoted escape + expansion semantics.
+    assert_eq!(
+        parse_dotenv_json("B=hello\nA=\"\\\\$B\"\n", exp_opts),
+        r#"{"B":"hello","A":"\\hello"}"#
+    );
+    assert_eq!(
+        parse_dotenv_json("A=\"${UNSET:-\\$LITERAL}\"\n", exp_opts),
+        r#"{"A":"$LITERAL"}"#
+    );
+    assert_eq!(
+        parse_dotenv_json(
+            "B=world\nA=\"${UNSET:-\\\\$B}\"\nC=\"${B:+\\$KEEP}\"\n",
+            exp_opts
+        ),
+        r#"{"B":"world","A":"\\world","C":"$KEEP"}"#
+    );
+    assert_eq!(
+        expand_dotenv_vars("${UNSET:-\\$LIT}", &BTreeMap::new(), true),
+        "$LIT"
+    );
+
+    // Exponential expansion bomb must return Limit error instead of OOM or silent truncation.
+    let mut bomb = String::from("A=0123456789abcdef\n");
+    for _ in 0..24 {
+        bomb.push_str("A=$A$A\n");
+    }
+    let btree = parse_dotenv_cst(SourceBuf::from_utf8(bomb.into_bytes()).unwrap()).unwrap();
+    assert_eq!(
+        project_dotenv_tape_with_options(&btree, exp_opts).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    // Excessive nested expansion depth returns Limit error.
+    let mut deep = String::from("A=\"");
+    for _ in 0..40 {
+        deep.push_str("${UNSET:-");
+    }
+    deep.push('x');
+    for _ in 0..40 {
+        deep.push('}');
+    }
+    deep.push_str("\"\n");
+    let dtree = parse_dotenv_cst(SourceBuf::from_utf8(deep.into_bytes()).unwrap()).unwrap();
+    assert_eq!(
+        project_dotenv_tape_with_options(&dtree, exp_opts).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+}
+
+#[test]
+fn ini_empty_section_insert_root_scope_and_reopened_sections() {
+    use stury::model::cst::EditError;
+
+    let ini = IniCstAdapter::default();
+
+    // Insert into empty `[sec]` without trailing newline produces valid INI.
+    let mut t = ini
+        .parse(SourceBuf::from_utf8(b"[sec]".to_vec()).unwrap())
+        .unwrap();
+    let sec = ini.resolve_path(&mut t, &[EditStep::Key("sec")]).unwrap();
+    ini.insert(
+        &mut t,
+        ChildId::node(sec).unwrap(),
+        Position::Last,
+        InsertSpec::Member {
+            key: "a".into(),
+            value: ValueSpec::Int(1),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(t.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"sec":{"a":1}}"#
+    );
+
+    // Root `insert(Last, global)` clamps before `[sec]`; explicit after-section / bad reorder / collisions fail.
+    let mut r = ini
+        .parse(SourceBuf::from_utf8(b"[sec]\na = 1\n".to_vec()).unwrap())
+        .unwrap();
+    let root = stury::formats::ini::root_value_node(&r).unwrap();
+    let rsec = ini.resolve_path(&mut r, &[EditStep::Key("sec")]).unwrap();
+    assert_eq!(
+        ini.insert(
+            &mut r,
+            ChildId::node(root).unwrap(),
+            Position::After(ChildId::node(rsec).unwrap()),
+            InsertSpec::Member {
+                key: "bad".into(),
+                value: ValueSpec::Int(9)
+            }
+        ),
+        Err(EditError::LayoutConflict)
+    );
+    ini.insert(
+        &mut r,
+        ChildId::node(root).unwrap(),
+        Position::Last,
+        InsertSpec::Member {
+            key: "g".into(),
+            value: ValueSpec::Int(2),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(r.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"g":2,"sec":{"a":1}}"#
+    );
+    assert_eq!(
+        ini.reorder(&mut r, ChildId::node(root).unwrap(), &[1, 0]),
+        Err(EditError::LayoutConflict)
+    );
+    let g = ini.resolve_path(&mut r, &[EditStep::Key("g")]).unwrap();
+    assert_eq!(
+        ini.move_node(
+            &mut r,
+            ChildId::node(g).unwrap(),
+            ChildId::node(root).unwrap(),
+            Position::After(ChildId::node(rsec).unwrap()),
+            CommentPolicy::PreserveDetached,
+        ),
+        Err(EditError::LayoutConflict)
+    );
+    assert_eq!(
+        ini.rename(&mut r, ChildId::node(g).unwrap(), "sec"),
+        Err(EditError::BadName)
+    );
+    assert_eq!(
+        ini.rename(&mut r, ChildId::node(rsec).unwrap(), "g"),
+        Err(EditError::BadName)
+    );
+
+    // Reopened `[sec]`: preserves comments on both headers, accurate close span, full rename & delete.
+    let reopened = "; first\n[s]\na = 1\n[other]\nx = 9\n; second\n[s]\nb = 2\n";
+    let mut rt = ini
+        .parse(SourceBuf::from_utf8(reopened.as_bytes().to_vec()).unwrap())
+        .unwrap();
+    let (tape, facts, _) = project_ini_tape(&rt).unwrap();
+    let comments: Vec<_> = facts
+        .as_ref()
+        .unwrap()
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, stury::model::facts::FactKind::Comment(_)))
+        .collect();
+    assert_eq!(
+        comments.len(),
+        2,
+        "both reopened [s] header comments must be kept"
+    );
+    assert_eq!(
+        render_tape_json(&tape),
+        r#"{"s":{"a":1,"b":2},"other":{"x":9}}"#
+    );
+
+    let s_nid = ini.resolve_path(&mut rt, &[EditStep::Key("s")]).unwrap();
+    ini.rename(&mut rt, ChildId::node(s_nid).unwrap(), "renamed")
+        .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(rt.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"renamed":{"a":1,"b":2},"other":{"x":9}}"#
+    );
+    let ren_nid = ini
+        .resolve_path(&mut rt, &[EditStep::Key("renamed")])
+        .unwrap();
+    ini.delete(
+        &mut rt,
+        ChildId::node(ren_nid).unwrap(),
+        CommentPolicy::DeleteAttached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(rt.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"other":{"x":9}}"#
+    );
+}
+
+#[test]
+fn ini_and_dotenv_preserve_inline_comments_on_empty_and_raw_scalar_edits() {
+    let ini = IniCstAdapter::default();
+    let mut t1 = ini
+        .parse(SourceBuf::from_utf8(b"a = 1 #comment\n".to_vec()).unwrap())
+        .unwrap();
+    let a1 = ini.resolve_path(&mut t1, &[EditStep::Key("a")]).unwrap();
+    ini.set(
+        &mut t1,
+        ChildId::node(a1).unwrap(),
+        ValueSpec::String(String::new()),
+    )
+    .unwrap();
+    let r1 = String::from_utf8(t1.render()).unwrap();
+    assert!(r1.contains("#comment"));
+    assert_eq!(parse_ini_json(&r1, IniOptions::default()), r#"{"a":""}"#);
+
+    let mut t2 = ini
+        .parse(SourceBuf::from_utf8(b"a = \"1\"#comment\n".to_vec()).unwrap())
+        .unwrap();
+    let a2 = ini.resolve_path(&mut t2, &[EditStep::Key("a")]).unwrap();
+    ini.replace_raw(&mut t2, ChildId::node(a2).unwrap(), "2")
+        .unwrap();
+    let r2 = String::from_utf8(t2.render()).unwrap();
+    assert!(r2.contains("#comment"));
+    assert_eq!(parse_ini_json(&r2, IniOptions::default()), r#"{"a":2}"#);
+
+    let env = DotenvCstAdapter::default();
+    let mut dt = env
+        .parse(SourceBuf::from_utf8(b"A=\"1\"#comment\n".to_vec()).unwrap())
+        .unwrap();
+    let da = env.resolve_path(&mut dt, &[EditStep::Key("A")]).unwrap();
+    env.replace_raw(&mut dt, ChildId::node(da).unwrap(), "2")
+        .unwrap();
+    let dr = String::from_utf8(dt.render()).unwrap();
+    assert!(dr.contains("#comment"));
+    assert_eq!(
+        parse_dotenv_json(&dr, DotenvOptions::default()),
+        r#"{"A":"2"}"#
+    );
+}
+
+#[test]
+fn properties_space_separated_and_eof_backslash_edits() {
+    let props = PropertiesCstAdapter::default();
+
+    // Space-separated set and insert must escape leading `=` / `:`.
+    let mut t = props
+        .parse(SourceBuf::from_utf8(b"a b\n".to_vec()).unwrap())
+        .unwrap();
+    let a = props.resolve_path(&mut t, &[EditStep::Key("a")]).unwrap();
+    props
+        .set(
+            &mut t,
+            ChildId::node(a).unwrap(),
+            ValueSpec::String("=val".into()),
+        )
+        .unwrap();
+    let root = stury::formats::properties::root_value_node(&t).unwrap();
+    props
+        .insert(
+            &mut t,
+            ChildId::node(root).unwrap(),
+            Position::Last,
+            InsertSpec::Member {
+                key: "c".into(),
+                value: ValueSpec::String(":colon".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        parse_props_json(
+            &String::from_utf8(t.render()).unwrap(),
+            PropertiesOptions::default()
+        ),
+        r#"{"a":"=val","c":":colon"}"#
+    );
+
+    // Insert after EOF entry ending with dangling `\` must not swallow the new entry.
+    let mut t2 = props
+        .parse(SourceBuf::from_utf8(b"a=foo\\".to_vec()).unwrap())
+        .unwrap();
+    let r2 = stury::formats::properties::root_value_node(&t2).unwrap();
+    props
+        .insert(
+            &mut t2,
+            ChildId::node(r2).unwrap(),
+            Position::Last,
+            InsertSpec::Member {
+                key: "b".into(),
+                value: ValueSpec::String("bar".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        parse_props_json(
+            &String::from_utf8(t2.render()).unwrap(),
+            PropertiesOptions::default()
+        ),
+        r#"{"a":"foo","b":"bar"}"#
+    );
+}
+
+#[test]
+fn lua_semicolon_delimiters_move_node_preamble_comments_and_scaling() {
+    use stury::model::facts::{FactKind, FactMask};
+
+    let lua = LuaCstAdapter::default();
+
+    // Semicolon-separated tables: insert, reorder, delete all stay valid Lua.
+    let mut st = lua
+        .parse(SourceBuf::from_utf8(b"return { a = 1; b = 2 }".to_vec()).unwrap())
+        .unwrap();
+    let sroot = stury::formats::lua::root_value_node(&st).unwrap();
+    lua.insert(
+        &mut st,
+        ChildId::node(sroot).unwrap(),
+        Position::At(1),
+        InsertSpec::Member {
+            key: "c".into(),
+            value: ValueSpec::Int(3),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(st.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"a":1,"c":3,"b":2}"#
+    );
+    lua.reorder(&mut st, ChildId::node(sroot).unwrap(), &[2, 0, 1])
+        .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(st.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"b":2,"a":1,"c":3}"#
+    );
+    let c_nid = lua.resolve_path(&mut st, &[EditStep::Key("c")]).unwrap();
+    lua.delete(
+        &mut st,
+        ChildId::node(c_nid).unwrap(),
+        CommentPolicy::DeleteAttached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(st.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"b":2,"a":1}"#
+    );
+
+    // Same-container move_node rebalances commas; cross-container move strips commas for top-level.
+    let mut mt = lua
+        .parse(SourceBuf::from_utf8(b"return { a = 1, b = 2 }".to_vec()).unwrap())
+        .unwrap();
+    let mroot = stury::formats::lua::root_value_node(&mt).unwrap();
+    let ma = lua.resolve_path(&mut mt, &[EditStep::Key("a")]).unwrap();
+    let mb = lua.resolve_path(&mut mt, &[EditStep::Key("b")]).unwrap();
+    lua.move_node(
+        &mut mt,
+        ChildId::node(mb).unwrap(),
+        ChildId::node(mroot).unwrap(),
+        Position::Before(ChildId::node(ma).unwrap()),
+        CommentPolicy::PreserveDetached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(mt.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"b":2,"a":1}"#
+    );
+
+    let mut ct = lua
+        .parse(SourceBuf::from_utf8(b"x = 2\nt = { a = 1, b = 2 }\n".to_vec()).unwrap())
+        .unwrap();
+    let croot = stury::formats::lua::root_value_node(&ct).unwrap();
+    let ta = lua
+        .resolve_path(&mut ct, &[EditStep::Key("t"), EditStep::Key("a")])
+        .unwrap();
+    lua.move_node(
+        &mut ct,
+        ChildId::node(ta).unwrap(),
+        ChildId::node(croot).unwrap(),
+        Position::Last,
+        CommentPolicy::PreserveDetached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(ct.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"x":2,"t":{"b":2},"a":1}"#
+    );
+
+    // Cross-container braced->braced move preserves valid delimiters in both source and destination.
+    let mut bt = lua
+        .parse(
+            SourceBuf::from_utf8(b"return { x = { a = 1, b = 2 }, y = { c = 3 } }".to_vec())
+                .unwrap(),
+        )
+        .unwrap();
+    let xa = lua
+        .resolve_path(&mut bt, &[EditStep::Key("x"), EditStep::Key("a")])
+        .unwrap();
+    let y = lua.resolve_path(&mut bt, &[EditStep::Key("y")]).unwrap();
+    lua.move_node(
+        &mut bt,
+        ChildId::node(xa).unwrap(),
+        ChildId::node(y).unwrap(),
+        Position::Last,
+        CommentPolicy::PreserveDetached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(bt.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"x":{"b":2},"y":{"c":3,"a":1}}"#
+    );
+
+    // Top-level assignment root set to scalar inserts `return`.
+    let mut rt = lua
+        .parse(SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap())
+        .unwrap();
+    let rroot = stury::formats::lua::root_value_node(&rt).unwrap();
+    lua.set(&mut rt, ChildId::node(rroot).unwrap(), ValueSpec::Int(42))
+        .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(rt.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        "42"
+    );
+
+    // Hex float overflow matches decimal overflow (both rejected).
+    assert!(parse_lua_number(b"0x1p2000").is_err());
+    assert!(parse_lua_number(b"1e400").is_err());
+
+    // Preamble variable bindings resolve cleanly; self-referential preamble fails.
+    assert_eq!(
+        parse_lua_json("local x = { a = 1 }; return x", LuaOptions::default()),
+        r#"{"a":1}"#
+    );
+    assert_eq!(
+        parse_lua_json(
+            "local a = 1\nlocal b = { k = a }\nreturn b\n",
+            LuaOptions::default()
+        ),
+        r#"{"k":1}"#
+    );
+    assert!(validate_lua(b"local x = x; return x").is_err());
+
+    // Comment facts: no double-record on top-level root; bracketed key head + post-comma inline captured.
+    let top_t = lua
+        .parse(SourceBuf::from_utf8(b"-- top\na = 1\nb = 2 -- tail\n".to_vec()).unwrap())
+        .unwrap();
+    let (_, top_f, _) = project_lua_tape(&top_t).unwrap();
+    let top_c = top_f
+        .as_ref()
+        .unwrap()
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, FactKind::Comment(_)))
+        .count();
+    assert_eq!(top_c, 2, "top-level comments must not be recorded twice");
+
+    let brk_t = lua
+        .parse(
+            SourceBuf::from_utf8(b"return {\n  -- head\n  [\"k\"] = 1, -- inline\n}\n".to_vec())
+                .unwrap(),
+        )
+        .unwrap();
+    let (brk_tape, brk_f, _) = project_lua_tape(&brk_t).unwrap();
+    let brk_c = brk_f
+        .as_ref()
+        .unwrap()
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, FactKind::Comment(_)))
+        .count();
+    assert_eq!(
+        brk_c, 2,
+        "bracketed key head and post-comma inline comments must be captured"
+    );
+
+    // Dropped facts accurately reflect unemitted comments and preserved style.
+    let mut lw = LuaWriter::new(WriteOptions::default()).unwrap();
+    let mut out = Vec::new();
+    let rep = lw.write_tree(&brk_tape, brk_f.as_ref(), &mut out).unwrap();
+    assert!(rep.dropped_facts.contains(FactMask::COMMENT));
+    assert!(!rep.dropped_facts.contains(FactMask::STYLE));
+
+    // Mixed indent insert produces valid trivia & Lua.
+    let mut mi = lua
+        .parse(SourceBuf::from_utf8(b"return {\n\t  a = 1,\n}\n".to_vec()).unwrap())
+        .unwrap();
+    let mi_root = stury::formats::lua::root_value_node(&mi).unwrap();
+    lua.insert(
+        &mut mi,
+        ChildId::node(mi_root).unwrap(),
+        Position::Last,
+        InsertSpec::Member {
+            key: "b".into(),
+            value: ValueSpec::Int(2),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(mi.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"a":1,"b":2}"#
+    );
+
+    // Long-bracket level selection stays linear on adversarial `]=^k]` input.
+    let mut adv = String::new();
+    for k in 0..400 {
+        adv.push(']');
+        for _ in 0..k {
+            adv.push('=');
+        }
+        adv.push(']');
+    }
+    let eq_pad = "=".repeat(401);
+    let valid_lit = format!("return [{eq_pad}[\n{adv}]{eq_pad}]");
+    let at = lua
+        .parse(SourceBuf::from_utf8(valid_lit.into_bytes()).unwrap())
+        .unwrap();
+    let (atape, afacts, _) = project_lua_tape(&at).unwrap();
+    let rendered = write_with(
+        LuaWriter::new(WriteOptions::default()).unwrap(),
+        &atape,
+        afacts.as_ref(),
+    );
+    let rt2 = lua
+        .parse(SourceBuf::from_utf8(rendered.into_bytes()).unwrap())
+        .unwrap();
+    let (rtape2, _, _) = project_lua_tape(&rt2).unwrap();
+    assert_eq!(render_tape_json(&rtape2), render_tape_json(&atape));
+}
+
+#[test]
+fn lua_preamble_byte_budget_and_lexical_scoping() {
+    use stury::model::cst::{CstLimitError, EditError};
+
+    // DAG byte-amplification bomb (11,111 nodes * 10 KiB string) must fail with NodeLimitExceeded.
+    let big = "x".repeat(10_000);
+    let bomb = format!(
+        "local s = \"{big}\"\n\
+         local a = {{s,s,s,s,s,s,s,s,s,s}}\n\
+         local b = {{a,a,a,a,a,a,a,a,a,a}}\n\
+         local c = {{b,b,b,b,b,b,b,b,b,b}}\n\
+         local d = {{c,c,c,c,c,c,c,c,c,c}}\n\
+         return d\n"
+    );
+    let tree = parse_lua_cst(SourceBuf::from_utf8(bomb.into_bytes()).unwrap()).unwrap();
+    assert_eq!(
+        project_lua_tape(&tree).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    // Lexical scoping: rebinding `a` later must not corrupt earlier `b`, and self-shadowing works.
+    assert_eq!(
+        parse_lua_json(
+            "local a = 1; local b = { x = a }; local a = 2; return b",
+            LuaOptions::default()
+        ),
+        r#"{"x":1}"#
+    );
+    assert_eq!(
+        parse_lua_json(
+            "local x = 1; local x = { a = x }; return x",
+            LuaOptions::default()
+        ),
+        r#"{"a":1}"#
+    );
+    assert_eq!(
+        parse_lua_json("local a = 1; local a = 2; return a", LuaOptions::default()),
+        "2"
+    );
+    assert_eq!(
+        parse_lua_json("local x = 1; local x = x; return x", LuaOptions::default()),
+        "1"
+    );
+}
+
+#[test]
+fn reorder_and_move_preserve_line_boundaries_without_trailing_newline() {
+    // INI reorder & move_node without trailing newline (including empty section & trailing `\`).
+    let ini = IniCstAdapter::default();
+    let mut t = ini
+        .parse(SourceBuf::from_utf8(b"a = 1\nb = 2".to_vec()).unwrap())
+        .unwrap();
+    let r = stury::formats::ini::root_value_node(&t).unwrap();
+    ini.reorder(&mut t, ChildId::node(r).unwrap(), &[1, 0])
+        .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(t.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"b":2,"a":1}"#
+    );
+
+    let mut t = ini
+        .parse(SourceBuf::from_utf8(b"[s1]\na = 1\n[s2]".to_vec()).unwrap())
+        .unwrap();
+    let r = stury::formats::ini::root_value_node(&t).unwrap();
+    ini.reorder(&mut t, ChildId::node(r).unwrap(), &[1, 0])
+        .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(t.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"s2":{},"s1":{"a":1}}"#
+    );
+
+    let mut t = ini
+        .parse(SourceBuf::from_utf8(b"[s1]\na = 1\n[s2]\nb = 2".to_vec()).unwrap())
+        .unwrap();
+    let s1 = ini.resolve_path(&mut t, &[EditStep::Key("s1")]).unwrap();
+    let b = ini
+        .resolve_path(&mut t, &[EditStep::Key("s2"), EditStep::Key("b")])
+        .unwrap();
+    ini.move_node(
+        &mut t,
+        ChildId::node(b).unwrap(),
+        ChildId::node(s1).unwrap(),
+        Position::First,
+        CommentPolicy::DeleteAttached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(t.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"s1":{"b":2,"a":1},"s2":{}}"#
+    );
+
+    let mut t = ini
+        .parse(SourceBuf::from_utf8(b"[sec]\na = 1".to_vec()).unwrap())
+        .unwrap();
+    let r = stury::formats::ini::root_value_node(&t).unwrap();
+    let a = ini
+        .resolve_path(&mut t, &[EditStep::Key("sec"), EditStep::Key("a")])
+        .unwrap();
+    ini.move_node(
+        &mut t,
+        ChildId::node(a).unwrap(),
+        ChildId::node(r).unwrap(),
+        Position::Last,
+        CommentPolicy::DeleteAttached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(t.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"a":1,"sec":{}}"#
+    );
+
+    // Move EOF entry into an earlier empty section before another section.
+    let mut t = ini
+        .parse(SourceBuf::from_utf8(b"[s1]\n[s2]\na = 1".to_vec()).unwrap())
+        .unwrap();
+    let s1 = ini.resolve_path(&mut t, &[EditStep::Key("s1")]).unwrap();
+    let a = ini
+        .resolve_path(&mut t, &[EditStep::Key("s2"), EditStep::Key("a")])
+        .unwrap();
+    ini.move_node(
+        &mut t,
+        ChildId::node(a).unwrap(),
+        ChildId::node(s1).unwrap(),
+        Position::First,
+        CommentPolicy::DeleteAttached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(t.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"s1":{"a":1},"s2":{}}"#
+    );
+
+    // Dotenv reorder without trailing newline (including inline comment).
+    let env = DotenvCstAdapter::default();
+    let mut dt = env
+        .parse(SourceBuf::from_utf8(b"A=1\nB=2 # comment".to_vec()).unwrap())
+        .unwrap();
+    let dr = stury::formats::dotenv::root_value_node(&dt).unwrap();
+    env.reorder(&mut dt, ChildId::node(dr).unwrap(), &[1, 0])
+        .unwrap();
+    assert_eq!(
+        parse_dotenv_json(
+            &String::from_utf8(dt.render()).unwrap(),
+            DotenvOptions::default()
+        ),
+        r#"{"B":"2","A":"1"}"#
+    );
+
+    // Properties reorder without trailing newline (including EOF `\`).
+    let props = PropertiesCstAdapter::default();
+    let mut pt = props
+        .parse(SourceBuf::from_utf8(b"a=1\nb=foo\\".to_vec()).unwrap())
+        .unwrap();
+    let pr = stury::formats::properties::root_value_node(&pt).unwrap();
+    props
+        .reorder(&mut pt, ChildId::node(pr).unwrap(), &[1, 0])
+        .unwrap();
+    assert_eq!(
+        parse_props_json(
+            &String::from_utf8(pt.render()).unwrap(),
+            PropertiesOptions::default()
+        ),
+        r#"{"b":"foo","a":"1"}"#
+    );
+
+    // Lua top-level reorder & move_node without trailing newline (including inline comment).
+    let lua = LuaCstAdapter::default();
+    let mut lt = lua
+        .parse(SourceBuf::from_utf8(b"a = 1\nb = 2".to_vec()).unwrap())
+        .unwrap();
+    let lr = stury::formats::lua::root_value_node(&lt).unwrap();
+    lua.reorder(&mut lt, ChildId::node(lr).unwrap(), &[1, 0])
+        .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(lt.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"b":2,"a":1}"#
+    );
+
+    let mut lt2 = lua
+        .parse(SourceBuf::from_utf8(b"a = 1\nb = 2 -- note".to_vec()).unwrap())
+        .unwrap();
+    let lr2 = stury::formats::lua::root_value_node(&lt2).unwrap();
+    let lb = lua.resolve_path(&mut lt2, &[EditStep::Key("b")]).unwrap();
+    lua.move_node(
+        &mut lt2,
+        ChildId::node(lb).unwrap(),
+        ChildId::node(lr2).unwrap(),
+        Position::First,
+        CommentPolicy::DeleteAttached,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(lt2.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"b":2,"a":1}"#
+    );
+}
+
+#[test]
+fn raw_value_crlf_dotenv_space_footer_backslash_and_ini_cont_quote() {
+    use stury::model::cst::EditError;
+
+    // P1 #2: Properties & INI reject trailing `\r`/`\n` in replace_raw.
+    let props = PropertiesCstAdapter::default();
+    let mut pt = props
+        .parse(SourceBuf::from_utf8(b"a=1\nb=2\n".to_vec()).unwrap())
+        .unwrap();
+    let pa = props.resolve_path(&mut pt, &[EditStep::Key("a")]).unwrap();
+    for bad in ["foo\\\r", "foo\\\n", "foo\\\r\n", "1\r"] {
+        assert_eq!(
+            props.replace_raw(&mut pt, ChildId::node(pa).unwrap(), bad),
+            Err(EditError::SyntaxError),
+            "properties replace_raw must reject {bad:?}"
+        );
+    }
+
+    let ini = IniCstAdapter::default();
+    let mut it = ini
+        .parse(SourceBuf::from_utf8(b"a = 1\nb = 2\n".to_vec()).unwrap())
+        .unwrap();
+    let ia = ini.resolve_path(&mut it, &[EditStep::Key("a")]).unwrap();
+    for bad in ["foo\\\r", "foo\\\n", "foo\\\r\n", "1\r"] {
+        assert_eq!(
+            ini.replace_raw(&mut it, ChildId::node(ia).unwrap(), bad),
+            Err(EditError::SyntaxError),
+            "INI replace_raw must reject {bad:?}"
+        );
+    }
+
+    // P1 #2: Dotenv rejects bare `#...` when `=` has trailing whitespace, allows quoted or no-ws.
+    let env = DotenvCstAdapter::default();
+    let mut dt = env
+        .parse(SourceBuf::from_utf8(b"A = 1\n".to_vec()).unwrap())
+        .unwrap();
+    let da = env.resolve_path(&mut dt, &[EditStep::Key("A")]).unwrap();
+    assert_eq!(
+        env.replace_raw(&mut dt, ChildId::node(da).unwrap(), "#ff0000"),
+        Err(EditError::SyntaxError)
+    );
+    env.replace_raw(&mut dt, ChildId::node(da).unwrap(), "\"#ff0000\"")
+        .unwrap();
+    assert_eq!(
+        parse_dotenv_json(
+            &String::from_utf8(dt.render()).unwrap(),
+            DotenvOptions::default()
+        ),
+        r##"{"A":"#ff0000"}"##
+    );
+    let mut dt_nows = env
+        .parse(SourceBuf::from_utf8(b"A=1\n".to_vec()).unwrap())
+        .unwrap();
+    let da2 = env
+        .resolve_path(&mut dt_nows, &[EditStep::Key("A")])
+        .unwrap();
+    env.replace_raw(&mut dt_nows, ChildId::node(da2).unwrap(), "#ff0000")
+        .unwrap();
+    assert_eq!(
+        parse_dotenv_json(
+            &String::from_utf8(dt_nows.render()).unwrap(),
+            DotenvOptions::default()
+        ),
+        r##"{"A":"#ff0000"}"##
+    );
+
+    // P1 #3: Properties & INI FooterComment on EOF entry ending with `\`.
+    let mut pft = props
+        .parse(SourceBuf::from_utf8(b"a=foo\\".to_vec()).unwrap())
+        .unwrap();
+    let pfa = props.resolve_path(&mut pft, &[EditStep::Key("a")]).unwrap();
+    props
+        .set_fact(
+            &mut pft,
+            ChildId::node(pfa).unwrap(),
+            FactEdit::FooterComment("note".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        parse_props_json(
+            &String::from_utf8(pft.render()).unwrap(),
+            PropertiesOptions::default()
+        ),
+        r#"{"a":"foo"}"#
+    );
+
+    let mut pft2 = props
+        .parse(SourceBuf::from_utf8(b"onlykey\\".to_vec()).unwrap())
+        .unwrap();
+    let pfk = props
+        .resolve_path(&mut pft2, &[EditStep::Key("onlykey")])
+        .unwrap();
+    props
+        .set_fact(
+            &mut pft2,
+            ChildId::node(pfk).unwrap(),
+            FactEdit::FooterComment("note".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        parse_props_json(
+            &String::from_utf8(pft2.render()).unwrap(),
+            PropertiesOptions::default()
+        ),
+        r#"{"onlykey":""}"#
+    );
+
+    let mut ift = ini
+        .parse(SourceBuf::from_utf8(b"a = foo\\".to_vec()).unwrap())
+        .unwrap();
+    let ifa = ini.resolve_path(&mut ift, &[EditStep::Key("a")]).unwrap();
+    ini.set_fact(
+        &mut ift,
+        ChildId::node(ifa).unwrap(),
+        FactEdit::FooterComment("note".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(ift.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"a":"foo\\"}"#
+    );
+
+    // P1 #4: INI ensure_prev_nl decodes continuation value before quoting.
+    let mut ic = ini
+        .parse(SourceBuf::from_utf8(b"a = foo\\\n  bar\\".to_vec()).unwrap())
+        .unwrap();
+    let ic_root = stury::formats::ini::root_value_node(&ic).unwrap();
+    ini.insert(
+        &mut ic,
+        ChildId::node(ic_root).unwrap(),
+        Position::Last,
+        InsertSpec::Member {
+            key: "b".into(),
+            value: ValueSpec::Int(1),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        parse_ini_json(
+            &String::from_utf8(ic.render()).unwrap(),
+            IniOptions::default()
+        ),
+        r#"{"a":"foobar\\","b":1}"#
+    );
+
+    // P2: Lua replace_raw rejects trailing `;`, comments, and extra whitespace.
+    let lua = LuaCstAdapter::default();
+    let mut lt = lua
+        .parse(SourceBuf::from_utf8(b"return { a = 1 }".to_vec()).unwrap())
+        .unwrap();
+    let la = lua.resolve_path(&mut lt, &[EditStep::Key("a")]).unwrap();
+    for bad in ["2; -- evil", "2;", "2 -- evil", " 2", "2 ", "-- evil\n2"] {
+        assert_eq!(
+            lua.replace_raw(&mut lt, ChildId::node(la).unwrap(), bad),
+            Err(EditError::SyntaxError),
+            "Lua replace_raw must reject {bad:?}"
+        );
+    }
+    lua.replace_raw(&mut lt, ChildId::node(la).unwrap(), "0x10")
+        .unwrap();
+    assert_eq!(
+        parse_lua_json(
+            &String::from_utf8(lt.render()).unwrap(),
+            LuaOptions::default()
+        ),
+        r#"{"a":16}"#
+    );
+}
+
+#[test]
+fn file_prefix_bom_and_shebang_stay_at_byte_zero_across_edits() {
+    // Dotenv BOM on insert(First), reorder, move_node, delete.
+    let env = DotenvCstAdapter::default();
+    let mut dt = env
+        .parse(SourceBuf::from_utf8("\u{FEFF}A=1\n".as_bytes().to_vec()).unwrap())
+        .unwrap();
+    let dr = stury::formats::dotenv::root_value_node(&dt).unwrap();
+    env.insert(
+        &mut dt,
+        ChildId::node(dr).unwrap(),
+        Position::First,
+        InsertSpec::Member {
+            key: "Z".into(),
+            value: ValueSpec::Int(0),
+        },
+    )
+    .unwrap();
+    let out = String::from_utf8(dt.render()).unwrap();
+    assert!(out.starts_with('\u{FEFF}'), "Dotenv BOM displaced: {out:?}");
+    assert_eq!(
+        parse_dotenv_json(&out, DotenvOptions::default()),
+        r#"{"Z":"0","A":"1"}"#
+    );
+    env.reorder(&mut dt, ChildId::node(dr).unwrap(), &[1, 0])
+        .unwrap();
+    let out = String::from_utf8(dt.render()).unwrap();
+    assert!(out.starts_with('\u{FEFF}'), "Dotenv BOM displaced: {out:?}");
+    assert_eq!(
+        parse_dotenv_json(&out, DotenvOptions::default()),
+        r#"{"A":"1","Z":"0"}"#
+    );
+
+    // INI BOM on insert(First) & reorder.
+    let ini = IniCstAdapter::default();
+    let mut it = ini
+        .parse(SourceBuf::from_utf8("\u{FEFF}a = 1\n".as_bytes().to_vec()).unwrap())
+        .unwrap();
+    let ir = stury::formats::ini::root_value_node(&it).unwrap();
+    ini.insert(
+        &mut it,
+        ChildId::node(ir).unwrap(),
+        Position::First,
+        InsertSpec::Member {
+            key: "z".into(),
+            value: ValueSpec::Int(0),
+        },
+    )
+    .unwrap();
+    let out = String::from_utf8(it.render()).unwrap();
+    assert!(out.starts_with('\u{FEFF}'), "INI BOM displaced: {out:?}");
+    assert_eq!(
+        parse_ini_json(&out, IniOptions::default()),
+        r#"{"z":0,"a":1}"#
+    );
+    ini.reorder(&mut it, ChildId::node(ir).unwrap(), &[1, 0])
+        .unwrap();
+    let out = String::from_utf8(it.render()).unwrap();
+    assert!(out.starts_with('\u{FEFF}'), "INI BOM displaced: {out:?}");
+    assert_eq!(
+        parse_ini_json(&out, IniOptions::default()),
+        r#"{"a":1,"z":0}"#
+    );
+
+    // Properties BOM on insert(First) & reorder.
+    let props = PropertiesCstAdapter::default();
+    let mut pt = props
+        .parse(SourceBuf::from_utf8("\u{FEFF}a=1\n".as_bytes().to_vec()).unwrap())
+        .unwrap();
+    let pr = stury::formats::properties::root_value_node(&pt).unwrap();
+    props
+        .insert(
+            &mut pt,
+            ChildId::node(pr).unwrap(),
+            Position::First,
+            InsertSpec::Member {
+                key: "z".into(),
+                value: ValueSpec::Int(0),
+            },
+        )
+        .unwrap();
+    let out = String::from_utf8(pt.render()).unwrap();
+    assert!(
+        out.starts_with('\u{FEFF}'),
+        "Properties BOM displaced: {out:?}"
+    );
+    assert_eq!(
+        parse_props_json(&out, PropertiesOptions::default()),
+        r#"{"z":"0","a":"1"}"#
+    );
+    props
+        .reorder(&mut pt, ChildId::node(pr).unwrap(), &[1, 0])
+        .unwrap();
+    let out = String::from_utf8(pt.render()).unwrap();
+    assert!(
+        out.starts_with('\u{FEFF}'),
+        "Properties BOM displaced: {out:?}"
+    );
+    assert_eq!(
+        parse_props_json(&out, PropertiesOptions::default()),
+        r#"{"a":"1","z":"0"}"#
+    );
+
+    // Lua BOM and `#!` shebang on insert(First), reorder, move_node, delete.
+    let lua = LuaCstAdapter::default();
+    for prefix in [
+        "\u{FEFF}",
+        "#!/usr/bin/env lua\n",
+        "\u{FEFF}#!/usr/bin/env lua\n",
+    ] {
+        let src = format!("{prefix}a = 1\n");
+        let mut lt = lua
+            .parse(SourceBuf::from_utf8(src.into_bytes()).unwrap())
+            .unwrap();
+        let lr = stury::formats::lua::root_value_node(&lt).unwrap();
+        lua.insert(
+            &mut lt,
+            ChildId::node(lr).unwrap(),
+            Position::First,
+            InsertSpec::Member {
+                key: "z".into(),
+                value: ValueSpec::Int(0),
+            },
+        )
+        .unwrap();
+        let out = String::from_utf8(lt.render()).unwrap();
+        assert!(
+            out.starts_with(prefix),
+            "Lua prefix {prefix:?} displaced on insert: {out:?}"
+        );
+        assert_eq!(
+            parse_lua_json(&out, LuaOptions::default()),
+            r#"{"z":0,"a":1}"#
+        );
+
+        lua.reorder(&mut lt, ChildId::node(lr).unwrap(), &[1, 0])
+            .unwrap();
+        let out = String::from_utf8(lt.render()).unwrap();
+        assert!(
+            out.starts_with(prefix),
+            "Lua prefix {prefix:?} displaced on reorder: {out:?}"
+        );
+        assert_eq!(
+            parse_lua_json(&out, LuaOptions::default()),
+            r#"{"a":1,"z":0}"#
+        );
+
+        let lz = lua.resolve_path(&mut lt, &[EditStep::Key("z")]).unwrap();
+        lua.move_node(
+            &mut lt,
+            ChildId::node(lz).unwrap(),
+            ChildId::node(lr).unwrap(),
+            Position::First,
+            CommentPolicy::DeleteAttached,
+        )
+        .unwrap();
+        let out = String::from_utf8(lt.render()).unwrap();
+        assert!(
+            out.starts_with(prefix),
+            "Lua prefix {prefix:?} displaced on move_node: {out:?}"
+        );
+        assert_eq!(
+            parse_lua_json(&out, LuaOptions::default()),
+            r#"{"z":0,"a":1}"#
+        );
+
+        let lz2 = lua.resolve_path(&mut lt, &[EditStep::Key("z")]).unwrap();
+        lua.delete(
+            &mut lt,
+            ChildId::node(lz2).unwrap(),
+            CommentPolicy::DeleteAttached,
+        )
+        .unwrap();
+        let out = String::from_utf8(lt.render()).unwrap();
+        assert!(
+            out.starts_with(prefix),
+            "Lua prefix {prefix:?} lost on delete: {out:?}"
+        );
+        assert_eq!(parse_lua_json(&out, LuaOptions::default()), r#"{"a":1}"#);
     }
 }

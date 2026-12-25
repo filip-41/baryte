@@ -1,8 +1,16 @@
 //! Parsers, stream processors, and streaming writers for supported structured data formats.
 
+/// Zero-dependency Apache Arrow IPC (File & Stream) reader and streaming batch writer.
+#[cfg(feature = "fmt-arrow")]
+pub mod arrow;
+/// RFC 8949 CBOR streaming reader (`TreeTape` + `TreeFacts`) and deterministic writer.
+#[cfg(feature = "fmt-cbor")]
+pub mod cbor;
 /// Parallel SIMD CSV/TSV reader, schema sniffer, and streaming writer.
 #[cfg(feature = "fmt-csv")]
 pub mod csv;
+/// Non-draining multi-format binary, compression, archive, and text stream sniffer.
+pub mod detect;
 /// Dotenv (`.env`) lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and
 /// streaming writer.
 #[cfg(feature = "fmt-dotenv")]
@@ -25,6 +33,9 @@ pub mod json;
 /// and streaming writer.
 #[cfg(feature = "fmt-lua")]
 pub mod lua;
+/// MessagePack streaming reader (`TreeTape` + `TreeFacts`) and writer.
+#[cfg(feature = "fmt-msgpack")]
+pub mod msgpack;
 /// Native parallel Apache Parquet reader with Page Index pruning and dictionary pushdown.
 #[cfg(feature = "fmt-parquet")]
 pub mod parquet;
@@ -92,6 +103,10 @@ pub fn make_tree_writer(
         FormatId::Properties => Ok(Box::new(properties::write::PropertiesWriter::new(opts)?)),
         #[cfg(feature = "fmt-lua")]
         FormatId::Lua => Ok(Box::new(lua::write::LuaWriter::new(opts)?)),
+        #[cfg(feature = "fmt-cbor")]
+        FormatId::Cbor => Ok(Box::new(cbor::CborWriter::from_write_options(opts)?)),
+        #[cfg(feature = "fmt-msgpack")]
+        FormatId::MsgPack => Ok(Box::new(msgpack::MsgPackWriter::from_write_options(opts)?)),
         _ => Err(WriteError::BadOption(
             "tree output writer feature is not enabled for this format",
         )),
@@ -129,6 +144,8 @@ pub fn make_batch_writer(
         FormatId::Xml => Ok(Box::new(xml::write::XmlBatchWriter::new(opts)?)),
         #[cfg(feature = "fmt-parquet")]
         FormatId::Parquet => Ok(Box::new(parquet::write::ParquetBatchWriter::new(opts)?)),
+        #[cfg(feature = "fmt-arrow")]
+        FormatId::ArrowIpc => Ok(Box::new(arrow::ArrowBatchWriter::from_write_options(opts)?)),
         _ => Err(WriteError::BadOption(
             "batch output writer feature is not enabled for this format",
         )),

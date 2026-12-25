@@ -3,15 +3,17 @@
 
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
-use core::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 
 use crate::engine::eval_ops::decimal_to_f64;
-use crate::engine::stdlib::civil_from_days;
 use crate::host::CancelToken;
 use crate::model::columnar::{TimeUnit, VariantRef, decode_variant_framed};
+use crate::model::write::{
+    AsciiSink, write_date32_bytes, write_f64_json_bytes as write_f64_model, write_i64_bytes,
+    write_json_escaped_str, write_json_escaped_str_sink, write_u64_bytes,
+};
 use crate::model::{NodeKind as NK, node_flags};
 
 use super::super::store::{MAX_JSON_DEPTH, TapeView, VmStore, tape_next_sibling};
@@ -20,21 +22,9 @@ use super::{arena_kind, check_work};
 
 const FAST_REC_DEPTH: usize = 32;
 
-trait JsonOut {
+trait JsonOut: AsciiSink {
     fn byte_len(&self) -> usize;
-    fn push_ascii(&mut self, b: u8);
     fn push_str(&mut self, s: &str);
-    fn push_raw_utf8(&mut self, b: &[u8]);
-    fn write_fmt_val(&mut self, args: core::fmt::Arguments<'_>);
-}
-
-struct ByteFmt<'a>(&'a mut Vec<u8>);
-impl core::fmt::Write for ByteFmt<'_> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
 }
 
 impl JsonOut for String {
@@ -43,22 +33,8 @@ impl JsonOut for String {
         self.len()
     }
     #[inline(always)]
-    fn push_ascii(&mut self, b: u8) {
-        self.push(b as char);
-    }
-    #[inline(always)]
     fn push_str(&mut self, s: &str) {
         String::push_str(self, s);
-    }
-    #[inline(always)]
-    fn push_raw_utf8(&mut self, b: &[u8]) {
-        if let Ok(s) = core::str::from_utf8(b) {
-            String::push_str(self, s);
-        }
-    }
-    #[inline(always)]
-    fn write_fmt_val(&mut self, args: core::fmt::Arguments<'_>) {
-        let _ = self.write_fmt(args);
     }
 }
 
@@ -68,20 +44,8 @@ impl JsonOut for Vec<u8> {
         self.len()
     }
     #[inline(always)]
-    fn push_ascii(&mut self, b: u8) {
-        self.push(b);
-    }
-    #[inline(always)]
     fn push_str(&mut self, s: &str) {
         self.extend_from_slice(s.as_bytes());
-    }
-    #[inline(always)]
-    fn push_raw_utf8(&mut self, b: &[u8]) {
-        self.extend_from_slice(b);
-    }
-    #[inline(always)]
-    fn write_fmt_val(&mut self, args: core::fmt::Arguments<'_>) {
-        let _ = ByteFmt(self).write_fmt(args);
     }
 }
 
@@ -89,144 +53,33 @@ impl JsonOut for Vec<u8> {
 #[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
 #[inline]
 pub(crate) fn write_u64_fast(n: u64, out: &mut Vec<u8>) {
-    write_u64_out(n, out);
+    write_u64_bytes(n, out);
 }
 
 /// Fast signed integer formatter shared by VM JSON serialization and hybrid emit.
 #[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
 #[inline]
 pub(crate) fn write_i64_fast(v: i64, out: &mut Vec<u8>) {
-    write_i64_out(v, out);
-}
-
-#[inline]
-fn write_u64_out(mut v: u64, out: &mut impl JsonOut) {
-    const DIGITS: &[u8; 200] = b"\
-        0001020304050607080910111213141516171819\
-        2021222324252627282930313233343536373839\
-        4041424344454647484950515253545556575859\
-        6061626364656667686970717273747576777879\
-        8081828384858687888990919293949596979899";
-    let mut tmp = [0u8; 20];
-    let mut pos = 20usize;
-    while v >= 100 {
-        let d = ((v % 100) as usize) * 2;
-        v /= 100;
-        pos -= 2;
-        tmp[pos] = DIGITS[d];
-        tmp[pos + 1] = DIGITS[d + 1];
-    }
-    if v < 10 {
-        pos -= 1;
-        tmp[pos] = b'0' + (v as u8);
-    } else {
-        let d = (v as usize) * 2;
-        pos -= 2;
-        tmp[pos] = DIGITS[d];
-        tmp[pos + 1] = DIGITS[d + 1];
-    }
-    out.push_raw_utf8(&tmp[pos..]);
-}
-
-#[inline]
-fn write_i64_out(v: i64, out: &mut impl JsonOut) {
-    if v < 0 {
-        out.push_ascii(b'-');
-    }
-    write_u64_out(v.unsigned_abs(), out);
+    write_i64_bytes(v, out);
 }
 
 #[inline]
 fn write_json_str_out(s: &[u8], out: &mut impl JsonOut) {
-    out.push_ascii(b'"');
-    let mut start = 0usize;
-    for (i, &c) in s.iter().enumerate() {
-        if c >= 0x20 && c != 0x7f && c != b'"' && c != b'\\' {
-            continue;
-        }
-        if start < i {
-            out.push_raw_utf8(&s[start..i]);
-        }
-        match c {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x08 => out.push_str("\\b"),
-            0x0c => out.push_str("\\f"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            _ => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let esc = [
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[(c >> 4) as usize],
-                    HEX[(c & 0xF) as usize],
-                ];
-                out.push_raw_utf8(&esc);
-            }
-        }
-        start = i + 1;
-    }
-    if start < s.len() {
-        out.push_raw_utf8(&s[start..]);
-    }
-    out.push_ascii(b'"');
+    write_json_escaped_str_sink(s, false, out);
 }
 
-/// Fast JSON-escaped string writer directly into `Vec<u8>`.
+/// Fast SIMD JSON-escaped string writer directly into `Vec<u8>`.
 #[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
 #[inline]
 pub(crate) fn write_json_str_bytes(s: &[u8], out: &mut Vec<u8>) {
-    write_json_str_out(s, out);
-}
-
-#[inline]
-fn write_f64_out(f: f64, out: &mut impl JsonOut) {
-    if !f.is_finite() {
-        out.push_str("null");
-    } else if f == 0.0 {
-        out.push_ascii(b'0');
-    } else {
-        let abs = libm::fabs(f);
-        if abs < 9_007_199_254_740_992.0 && libm::trunc(f) == f {
-            write_i64_out(f as i64, out);
-        } else if !(1e-4..1e21).contains(&abs) {
-            struct StackBuf([u8; 40], usize);
-            impl core::fmt::Write for StackBuf {
-                fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                    let b = s.as_bytes();
-                    let n = b.len().min(self.0.len() - self.1);
-                    self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
-                    self.1 += n;
-                    Ok(())
-                }
-            }
-            let mut sb = StackBuf([0; 40], 0);
-            let _ = write!(&mut sb, "{f:e}");
-            let slice = &sb.0[..sb.1];
-            if let Some(ep) = slice.iter().position(|&b| b == b'e') {
-                out.push_raw_utf8(&slice[..=ep]);
-                if slice.get(ep + 1).is_some_and(|&b| b != b'-') {
-                    out.push_ascii(b'+');
-                }
-                out.push_raw_utf8(&slice[ep + 1..]);
-            } else {
-                out.push_raw_utf8(slice);
-            }
-        } else {
-            out.write_fmt_val(format_args!("{f}"));
-        }
-    }
+    write_json_escaped_str(s, false, out);
 }
 
 /// Fast jq-compatible `f64` JSON writer directly into `Vec<u8>`.
 #[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
 #[inline]
 pub(crate) fn write_f64_json_bytes(f: f64, out: &mut Vec<u8>) {
-    write_f64_out(f, out);
+    write_f64_model(f, out);
 }
 
 /// Converts a [`ValueHandle`] to canonical jq JSON text (iterative, stack-safe up to 10,000 depth).
@@ -308,12 +161,12 @@ fn write_scalar_handle_out(
         } else {
             "false"
         }),
-        VT::Int => write_i64_out(h.as_i64().unwrap_or(0), out),
-        VT::UInt => write_u64_out(h.as_u64().unwrap_or(0), out),
-        VT::Float => write_f64_out(h.as_f64().unwrap_or(0.0), out),
+        VT::Int => write_i64_bytes(h.as_i64().unwrap_or(0), out),
+        VT::UInt => write_u64_bytes(h.as_u64().unwrap_or(0), out),
+        VT::Float => write_f64_model(h.as_f64().unwrap_or(0.0), out),
         VT::Decimal64 => {
             let (v, _, s) = h.as_decimal64().unwrap_or((0, 18, 0));
-            write_f64_out(decimal_to_f64(i128::from(v), s), out);
+            write_f64_model(decimal_to_f64(i128::from(v), s), out);
         }
         VT::StrInline | VT::StrSpan => write_json_str_out(store.str_bytes(&h), out),
         VT::BytesInline | VT::BytesSpan => {
@@ -327,17 +180,18 @@ fn write_scalar_handle_out(
         },
         VT::ArenaDecimal128 => match arena_kind(h, store) {
             Some(&ASK::Decimal128 { value, scale, .. }) => {
-                write_f64_out(decimal_to_f64(value, scale), out)
+                write_f64_model(decimal_to_f64(value, scale), out)
             }
             _ => out.push_ascii(b'0'),
         },
         VT::Date32 => {
-            let (y, m, d) = civil_from_days(h.as_date32().unwrap_or(0));
-            out.write_fmt_val(format_args!("\"{y:04}-{m:02}-{d:02}\""));
+            out.push_ascii(b'"');
+            write_date32_bytes(h.as_date32().unwrap_or(0), out);
+            out.push_ascii(b'"');
         }
         VT::Timestamp64 => {
             let (t, _, _) = h.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-            write_i64_out(t, out);
+            write_i64_bytes(t, out);
         }
         _ => out.push_str("null"),
     }
@@ -692,14 +546,14 @@ fn write_node_iter(
                         } else if let Some(f) =
                             crate::model::columnar::parse_num::parse_f64_fast(s.as_bytes())
                         {
-                            write_f64_out(f, out);
+                            write_f64_model(f, out);
                         } else {
                             out.push_str("null");
                         }
                     }
                     UnpackedNode::Bytes(b) => write_json_str_out(B64_STD.encode(b).as_bytes(), out),
                     UnpackedNode::Str(k) => write_json_str_out(k.as_bytes(store, &mut tmp), out),
-                    UnpackedNode::Decimal16(v, s) => write_f64_out(decimal_to_f64(v, s), out),
+                    UnpackedNode::Decimal16(v, s) => write_f64_model(decimal_to_f64(v, s), out),
                     UnpackedNode::Array(kids) => {
                         if max_out_bytes >= 256
                             && out.byte_len().saturating_add(kids.len()) > max_out_bytes

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::model::cst::TokenKind as TK;
 use crate::model::cst::driver::ValueSpec;
-use crate::model::cst::layout::EditError;
+use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::tree::{CstToken, token_flags as TF};
 use crate::model::facts::FactStyle;
 use crate::model::write::{write_f64_display_bytes, write_i64_bytes};
@@ -54,231 +54,126 @@ pub struct TomlDateTime {
     pub tz_id: u16,
 }
 
-/// Returns `true` if `b` is a valid TOML bare key byte (`A-Za-z0-9_-`).
-#[inline]
-#[must_use]
-pub const fn is_bare_key_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+macro_rules! fns {
+    ($($(#[$m:meta])* $vis:vis fn $name:ident ($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => {$(
+        $(#[$m])* $vis fn $name ($($a)*) $(-> $r)? { $b }
+    )*};
 }
 
-/// Returns `true` if `s` is a valid non-empty TOML bare key.
-#[inline]
-#[must_use]
-pub fn is_valid_bare_key(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_bare_key_byte)
+macro_rules! const_fns {
+    ($($(#[$m:meta])* $vis:vis const fn $name:ident ($($a:tt)*) -> $r:ty = $b:expr;)*) => {$(
+        $(#[$m])* $vis const fn $name ($($a)*) -> $r { $b }
+    )*};
 }
 
-/// Returns `true` if `b` is a valid TOML value terminator byte.
-#[inline]
-#[must_use]
-pub const fn is_value_terminator(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}')
-}
+const_fns!(
+    /// Returns `true` if `b` is a valid TOML bare key byte (`A-Za-z0-9_-`).
+    #[inline] #[must_use] pub const fn is_bare_key_byte(b: u8) -> bool = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    /// Returns `true` if `b` is a valid TOML value terminator byte.
+    #[inline] #[must_use] pub const fn is_value_terminator(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}');
+    /// Returns `true` if `b` is a permitted unescaped ASCII byte inside TOML comments/strings.
+    #[inline] #[must_use] pub const fn is_plain_toml_ascii(b: u8) -> bool = (b >= 0x20 && b != 0x7F) || b == b'\t';
+    #[inline] const fn hex_val(b: u8) -> Option<u8> = match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None };
+    #[inline] const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 = { let y = if month <= 2 { year - 1 } else { year }; let era = if y >= 0 { y } else { y - 399 } / 400; let (yoe, m) = ((y - era * 400) as u64, month as u64); let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1; era * 146_097 + ((yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64) - 719_468 };
+    #[inline] const fn days_in_month(y: u32, m: u32) -> u32 = { let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400); match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => 28 + leap as u32, _ => 0 } };
+);
 
-/// Returns `true` if `b` is a permitted unescaped ASCII byte inside TOML comments/strings.
-#[inline]
-#[must_use]
-pub const fn is_plain_toml_ascii(b: u8) -> bool {
-    (b >= 0x20 && b != 0x7F) || b == b'\t'
-}
+fns!(
+    /// Returns `true` if `s` is a valid non-empty TOML bare key.
+    #[inline] #[must_use] pub fn is_valid_bare_key(s: &str) -> bool = !s.is_empty() && s.bytes().all(is_bare_key_byte);
+    /// Decodes one UTF-8 scalar value at `src[i..]` in O(1) time (inspecting at most 4 bytes).
+    #[inline] pub(crate) fn next_utf8_char(src: &[u8], i: usize) -> Option<char> = match core::str::from_utf8(&src[i..(i + 4).min(src.len())]) { Ok(s) => s.chars().next(), Err(e) if e.valid_up_to() > 0 => core::str::from_utf8(&src[i..i + e.valid_up_to()]).ok()?.chars().next(), Err(_) => None };
+    /// Validates a TOML comment body (excluding `#`), forbidding bare `\r` and ASCII controls != `\t`.
+    pub(crate) fn validate_comment_bytes(b: &[u8]) -> Result<(), EE> = if core::str::from_utf8(b).is_err() || b.iter().any(|&x| x < 0x80 && !is_plain_toml_ascii(x)) { Err(EE::SyntaxError) } else { Ok(()) };
+    /// Decodes a TOML key token (bare key, single-quoted key, or double-quoted key).
+    pub fn decode_toml_key(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EE> = match raw.first() { None => Err(EE::SyntaxError), Some(b'"' | b'\'') => decode_toml_string(raw, spec), Some(_) => { let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?; is_valid_bare_key(s).then_some(Cow::Borrowed(s)).ok_or(EE::SyntaxError) } };
+    /// Parses an entire slice as a TOML RFC 3339 date, time, or datetime.
+    pub fn parse_toml_datetime(raw: &[u8], spec: TomlSpec) -> Result<TomlDateTime, EE> = { let (end, dt) = scan_toml_datetime(raw, 0, spec)?; (end == raw.len()).then_some(dt).ok_or(EE::SyntaxError) };
+    #[inline] pub(crate) fn looks_like_datetime(src: &[u8], s: usize) -> bool = { let r = &src[s..]; (r.len() >= 5 && r[2] == b':' && r[0..2].iter().all(u8::is_ascii_digit) && r[3..5].iter().all(u8::is_ascii_digit)) || (r.len() >= 10 && r[4] == b'-' && r[7] == b'-' && r[0..4].iter().all(u8::is_ascii_digit)) };
+    #[inline] pub(crate) fn can_single_quote(s: &str, ascii: bool) -> bool = s.bytes().all(|b| if b >= 0x80 { !ascii } else { b != b'\'' && is_plain_toml_ascii(b) });
+    fn parse_hex_scalar(src: &[u8], s: usize, n: usize) -> Result<char, EE> = { let mut v = 0u32; for &b in src.get(s..s + n).ok_or(EE::SyntaxError)? { v = (v << 4) | u32::from(hex_val(b).ok_or(EE::SyntaxError)?); } char::from_u32(v).ok_or(EE::SyntaxError) };
+    fn parse_u32(s: &[u8]) -> Option<u32> = { let mut v = 0u32; for &b in s { if !b.is_ascii_digit() { return None; } v = v * 10 + u32::from(b - b'0'); } Some(v) };
+    fn write_u_esc(cp: u32, out: &mut Vec<u8>) = { const H: &[u8; 16] = b"0123456789ABCDEF"; let (p, n) = if cp <= 0xFFFF { (b'u', 4) } else { (b'U', 8) }; out.extend_from_slice(&[b'\\', p]); for sh in (0..n).rev() { out.push(H[((cp >> (sh * 4)) & 0xF) as usize]); } };
+    /// Formats a TOML `f64` value (always includes `.0` or exponent, or `inf`/`-inf`/`nan`).
+    pub(crate) fn write_toml_f64(f: f64, out: &mut Vec<u8>) = if f.is_nan() { out.extend_from_slice(b"nan"); } else if f.is_infinite() { out.extend_from_slice(if f.is_sign_negative() { b"-inf" } else { b"inf" }); } else { let s = out.len(); write_f64_display_bytes(f, out); if !out[s..].iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) { out.extend_from_slice(b".0"); } };
+    /// Formats a TOML key segment, emitting bare when valid or inheriting quoting style.
+    pub(crate) fn format_toml_key(key: &str, ex: Option<&CstToken>, ascii: bool, out: &mut Vec<u8>) -> (TK, u8) = {
+        if ex.is_some_and(|t| t.has_flag(TF::SINGLE_QUOTED)) && can_single_quote(key, ascii) { out.push(b'\''); out.extend_from_slice(key.as_bytes()); out.push(b'\''); return (TK::STRING, TF::SINGLE_QUOTED); }
+        if !ex.is_some_and(|t| t.has_flag(TF::DOUBLE_QUOTED)) && is_valid_bare_key(key) { out.extend_from_slice(key.as_bytes()); return (TK::IDENT, 0); }
+        write_toml_basic_string(key.as_bytes(), ascii, out); (TK::STRING, TF::DOUBLE_QUOTED)
+    };
+);
 
-#[inline]
-pub(crate) const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Validates a TOML comment body (excluding `#`), forbidding bare `\r` and ASCII controls
-/// other than `\t`.
-pub(crate) fn validate_comment_bytes(bytes: &[u8]) -> Result<(), EditError> {
-    if core::str::from_utf8(bytes).is_err()
-        || bytes.iter().any(|&b| b < 0x80 && !is_plain_toml_ascii(b))
-    {
-        return Err(EditError::SyntaxError);
-    }
-    Ok(())
-}
-
-fn step_utf8(src: &[u8], i: usize) -> Result<usize, EditError> {
-    let s = core::str::from_utf8(&src[i..]).map_err(|_| EditError::SyntaxError)?;
-    let ch = s.chars().next().ok_or(EditError::SyntaxError)?;
-    Ok(i + ch.len_utf8())
-}
-
-/// Scans a TOML basic (`"..."`) or literal (`'...'`) single-line string starting at `src[start]`.
-pub(crate) fn scan_single_line_string(
+/// Scans a TOML single-line or multiline basic/literal string starting at `src[start]`.
+pub(crate) fn scan_toml_string(
     src: &[u8],
     start: usize,
-    literal: bool,
+    lit: bool,
+    multi: bool,
     spec: TomlSpec,
-) -> Result<(usize, bool), EditError> {
-    let quote = if literal { b'\'' } else { b'"' };
-    let (mut i, mut escaped) = (start + 1, false);
+) -> Result<usize, EE> {
+    let q = if lit { b'\'' } else { b'"' };
+    let mut i = start + if multi { 3 } else { 1 };
     while i < src.len() {
         let b = src[i];
-        if b == quote {
-            return Ok((i + 1, escaped));
-        }
-        if b == b'\\' && !literal {
-            escaped = true;
-            i = scan_escape(src, i, spec)?;
-        } else if b >= 0x80 {
-            i = step_utf8(src, i)?;
-        } else if is_plain_toml_ascii(b) {
-            i += 1;
-        } else {
-            return Err(EditError::SyntaxError);
-        }
-    }
-    Err(EditError::SyntaxError)
-}
-
-/// Scans a TOML multiline basic (`"""..."""`) or literal (`'''...'''`) string from `src[start]`.
-pub(crate) fn scan_multiline_string(
-    src: &[u8],
-    start: usize,
-    literal: bool,
-    spec: TomlSpec,
-) -> Result<(usize, bool), EditError> {
-    let quote = if literal { b'\'' } else { b'"' };
-    let (mut i, mut escaped) = (start + 3, false);
-    while i < src.len() {
-        let b = src[i];
-        if b == quote {
+        if b == q {
+            if !multi {
+                return Ok(i + 1);
+            }
             let mut run = 0;
-            while i + run < src.len() && src[i + run] == quote {
+            while i + run < src.len() && src[i + run] == q {
                 run += 1;
             }
             if run >= 3 {
-                return if run > 5 {
-                    Err(EditError::SyntaxError)
-                } else {
-                    Ok((i + run, escaped))
-                };
+                return (run <= 5).then_some(i + run).ok_or(EE::SyntaxError);
             }
             i += run;
-        } else if b == b'\\' && !literal {
-            escaped = true;
-            let mut j = i + 1;
-            while j < src.len() && matches!(src[j], b' ' | b'\t') {
-                j += 1;
-            }
-            if j < src.len() && matches!(src[j], b'\n' | b'\r') {
-                i = j;
-                while i < src.len() {
-                    match src[i] {
-                        b' ' | b'\t' | b'\n' => i += 1,
-                        b'\r' if src.get(i + 1) == Some(&b'\n') => i += 2,
-                        b'\r' => return Err(EditError::SyntaxError),
-                        _ => break,
-                    }
-                }
+        } else if b == b'\\' && !lit {
+            i = if multi && let Some(n) = skip_le_bs(src, i, true)? {
+                n
             } else {
-                i = scan_escape(src, i, spec)?;
-            }
-        } else if b == b'\n' {
+                decode_esc(src, i, spec)?.1
+            };
+        } else if multi && b == b'\n' {
             i += 1;
-        } else if b == b'\r' {
+        } else if multi && b == b'\r' {
             if src.get(i + 1) != Some(&b'\n') {
-                return Err(EditError::SyntaxError);
+                return Err(EE::SyntaxError);
             }
             i += 2;
         } else if b >= 0x80 {
-            i = step_utf8(src, i)?;
+            i += next_utf8_char(src, i).ok_or(EE::SyntaxError)?.len_utf8();
         } else if is_plain_toml_ascii(b) {
             i += 1;
         } else {
-            return Err(EditError::SyntaxError);
+            return Err(EE::SyntaxError);
         }
     }
-    Err(EditError::SyntaxError)
+    Err(EE::SyntaxError)
 }
 
-fn scan_escape(src: &[u8], i: usize, spec: TomlSpec) -> Result<usize, EditError> {
-    let c = *src.get(i + 1).ok_or(EditError::SyntaxError)?;
-    match c {
-        b'b' | b't' | b'n' | b'f' | b'r' | b'"' | b'\\' => Ok(i + 2),
-        b'e' if spec.is_v11() => Ok(i + 2),
-        b'x' if spec.is_v11() => parse_hex_scalar(src, i + 2, 2).map(|_| i + 4),
-        b'u' => parse_hex_scalar(src, i + 2, 4).map(|_| i + 6),
-        b'U' => parse_hex_scalar(src, i + 2, 8).map(|_| i + 10),
-        _ => Err(EditError::SyntaxError),
+fn skip_le_bs(src: &[u8], i: usize, strict_cr: bool) -> Result<Option<usize>, EE> {
+    let mut j = i + 1;
+    while j < src.len() && matches!(src[j], b' ' | b'\t') {
+        j += 1;
     }
-}
-
-fn parse_hex_scalar(src: &[u8], start: usize, count: usize) -> Result<char, EditError> {
-    let slice = src
-        .get(start..start + count)
-        .ok_or(EditError::SyntaxError)?;
-    let mut val = 0u32;
-    for &b in slice {
-        val = (val << 4) | u32::from(hex_val(b).ok_or(EditError::SyntaxError)?);
+    if !matches!(src.get(j), Some(b'\n' | b'\r')) {
+        return Ok(None);
     }
-    char::from_u32(val).ok_or(EditError::SyntaxError)
-}
-
-/// Decodes a validated TOML string literal token into UTF-8.
-pub fn decode_toml_string(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EditError> {
-    let (body, is_basic, multiline) =
-        if raw.len() >= 6 && raw.starts_with(b"\"\"\"") && raw.ends_with(b"\"\"\"") {
-            (strip_leading_eol(&raw[3..raw.len() - 3]), true, true)
-        } else if raw.len() >= 6 && raw.starts_with(b"'''") && raw.ends_with(b"'''") {
-            (strip_leading_eol(&raw[3..raw.len() - 3]), false, true)
-        } else if raw.len() >= 2 && raw[0] == b'\'' && raw[raw.len() - 1] == b'\'' {
-            (&raw[1..raw.len() - 1], false, false)
-        } else if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
-            (&raw[1..raw.len() - 1], true, false)
-        } else {
-            return Err(EditError::SyntaxError);
-        };
-    if !is_basic || !body.contains(&b'\\') {
-        return core::str::from_utf8(body)
-            .map(Cow::Borrowed)
-            .map_err(|_| EditError::SyntaxError);
-    }
-    let mut out = String::with_capacity(body.len());
-    let mut i = 0;
-    while i < body.len() {
-        if body[i] == b'\\' {
-            if multiline {
-                let mut j = i + 1;
-                while j < body.len() && matches!(body[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                if j < body.len() && matches!(body[j], b'\n' | b'\r') {
-                    i = j;
-                    while i < body.len() && matches!(body[i], b' ' | b'\t' | b'\n' | b'\r') {
-                        i += 1;
-                    }
-                    continue;
-                }
-            }
-            let (ch, next) = decode_escape(body, i, spec)?;
-            out.push(ch);
-            i = next;
-        } else {
-            let s = core::str::from_utf8(&body[i..]).map_err(|_| EditError::SyntaxError)?;
-            let ch = s.chars().next().ok_or(EditError::SyntaxError)?;
-            out.push(ch);
-            i += ch.len_utf8();
+    while j < src.len() {
+        match src[j] {
+            b' ' | b'\t' | b'\n' => j += 1,
+            b'\r' if src.get(j + 1) == Some(&b'\n') => j += 2,
+            b'\r' if strict_cr => return Err(EE::SyntaxError),
+            b'\r' => j += 1,
+            _ => break,
         }
     }
-    Ok(Cow::Owned(out))
+    Ok(Some(j))
 }
 
-#[inline]
-fn strip_leading_eol(b: &[u8]) -> &[u8] {
-    b.strip_prefix(b"\r\n")
-        .or_else(|| b.strip_prefix(b"\n"))
-        .unwrap_or(b)
-}
-
-fn decode_escape(body: &[u8], i: usize, spec: TomlSpec) -> Result<(char, usize), EditError> {
-    match *body.get(i + 1).ok_or(EditError::SyntaxError)? {
+fn decode_esc(body: &[u8], i: usize, spec: TomlSpec) -> Result<(char, usize), EE> {
+    match *body.get(i + 1).ok_or(EE::SyntaxError)? {
         b'b' => Ok(('\u{0008}', i + 2)),
         b't' => Ok(('\t', i + 2)),
         b'n' => Ok(('\n', i + 2)),
@@ -290,34 +185,65 @@ fn decode_escape(body: &[u8], i: usize, spec: TomlSpec) -> Result<(char, usize),
         b'x' if spec.is_v11() => Ok((parse_hex_scalar(body, i + 2, 2)?, i + 4)),
         b'u' => Ok((parse_hex_scalar(body, i + 2, 4)?, i + 6)),
         b'U' => Ok((parse_hex_scalar(body, i + 2, 8)?, i + 10)),
-        _ => Err(EditError::SyntaxError),
+        _ => Err(EE::SyntaxError),
     }
 }
 
-/// Decodes a TOML key token (bare key, single-quoted key, or double-quoted key).
-pub fn decode_toml_key(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EditError> {
-    match raw.first() {
-        None => Err(EditError::SyntaxError),
-        Some(b'"' | b'\'') => decode_toml_string(raw, spec),
-        Some(_) => {
-            let s = core::str::from_utf8(raw).map_err(|_| EditError::SyntaxError)?;
-            is_valid_bare_key(s)
-                .then_some(Cow::Borrowed(s))
-                .ok_or(EditError::SyntaxError)
+/// Decodes a validated TOML string literal token into UTF-8.
+pub fn decode_toml_string(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EE> {
+    fn strip_eol(b: &[u8]) -> &[u8] {
+        b.strip_prefix(b"\r\n")
+            .or_else(|| b.strip_prefix(b"\n"))
+            .unwrap_or(b)
+    }
+    let (body, basic, multi) =
+        if raw.len() >= 6 && raw.starts_with(b"\"\"\"") && raw.ends_with(b"\"\"\"") {
+            (strip_eol(&raw[3..raw.len() - 3]), true, true)
+        } else if raw.len() >= 6 && raw.starts_with(b"'''") && raw.ends_with(b"'''") {
+            (strip_eol(&raw[3..raw.len() - 3]), false, true)
+        } else if raw.len() >= 2 && raw[0] == b'\'' && raw[raw.len() - 1] == b'\'' {
+            (&raw[1..raw.len() - 1], false, false)
+        } else if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
+            (&raw[1..raw.len() - 1], true, false)
+        } else {
+            return Err(EE::SyntaxError);
+        };
+    let bs = core::str::from_utf8(body).map_err(|_| EE::SyntaxError)?;
+    if !basic || !body.contains(&b'\\') {
+        return Ok(Cow::Borrowed(bs));
+    }
+    let (mut out, mut i) = (String::with_capacity(body.len()), 0);
+    while i < body.len() {
+        if body[i] == b'\\' {
+            if multi && let Some(n) = skip_le_bs(body, i, false)? {
+                i = n;
+                continue;
+            }
+            let (ch, n) = decode_esc(body, i, spec)?;
+            out.push(ch);
+            i = n;
+        } else {
+            let n = body[i..]
+                .iter()
+                .position(|&b| b == b'\\')
+                .map_or(body.len(), |r| i + r);
+            out.push_str(&bs[i..n]);
+            i = n;
         }
     }
+    Ok(Cow::Owned(out))
 }
 
 /// Validates and parses a TOML number literal (`i64` in dec/hex/oct/bin or `f64` incl. `inf`/`nan`).
-pub fn parse_toml_number(raw: &[u8]) -> Result<TomlNumber, EditError> {
+pub fn parse_toml_number(raw: &[u8]) -> Result<TomlNumber, EE> {
     let (sign, rest) = match raw.first() {
         Some(b'+') => (1i8, &raw[1..]),
         Some(b'-') => (-1i8, &raw[1..]),
         Some(_) => (0i8, raw),
-        None => return Err(EditError::SyntaxError),
+        None => return Err(EE::SyntaxError),
     };
     match rest {
-        b"" => return Err(EditError::SyntaxError),
+        b"" => return Err(EE::SyntaxError),
         b"inf" => {
             return Ok(TomlNumber::Float(if sign < 0 {
                 f64::NEG_INFINITY
@@ -334,63 +260,62 @@ pub fn parse_toml_number(raw: &[u8]) -> Result<TomlNumber, EditError> {
         }
         _ => {}
     }
-    if sign == 0 && rest.len() >= 2 && rest[0] == b'0' {
-        let radix = match rest[1] {
-            b'x' => Some((16u64, FactStyle::Hex)),
-            b'o' => Some((8u64, FactStyle::Octal)),
-            b'b' => Some((2u64, FactStyle::Binary)),
+    if sign == 0
+        && rest.len() >= 2
+        && rest[0] == b'0'
+        && let Some((base, st)) = match rest[1] {
+            b'x' => Some((16, FactStyle::Hex)),
+            b'o' => Some((8, FactStyle::Octal)),
+            b'b' => Some((2, FactStyle::Binary)),
             _ => None,
-        };
-        if let Some((base, style)) = radix {
-            let val = parse_radix_digits(&rest[2..], base)?;
-            let iv = i64::try_from(val).map_err(|_| EditError::SyntaxError)?;
-            return Ok(TomlNumber::Int(iv, Some(style)));
         }
+    {
+        return Ok(TomlNumber::Int(
+            i64::try_from(parse_radix(&rest[2..], base)?).map_err(|_| EE::SyntaxError)?,
+            Some(st),
+        ));
     }
     if rest[0] == b'0' && rest.len() > 1 && !matches!(rest[1], b'.' | b'e' | b'E') {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     }
-    let mut i = scan_dec_group(rest, 0)?;
+    let mut i = scan_dec(rest, 0)?;
     if i == 0 {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     }
-    let (mut has_frac, mut has_exp) = (false, false);
+    let (mut frac, mut exp) = (false, false);
     if i < rest.len() && rest[i] == b'.' {
-        has_frac = true;
+        frac = true;
         i += 1;
-        let fend = scan_dec_group(rest, i)?;
-        if fend == i {
-            return Err(EditError::SyntaxError);
+        let e = scan_dec(rest, i)?;
+        if e == i {
+            return Err(EE::SyntaxError);
         }
-        i = fend;
+        i = e;
     }
     if i < rest.len() && matches!(rest[i], b'e' | b'E') {
-        has_exp = true;
-        i += 1;
-        if i < rest.len() && matches!(rest[i], b'+' | b'-') {
-            i += 1;
+        exp = true;
+        i += 1 + usize::from(matches!(rest.get(i + 1), Some(b'+' | b'-')));
+        let e = scan_dec(rest, i)?;
+        if e == i {
+            return Err(EE::SyntaxError);
         }
-        let eend = scan_dec_group(rest, i)?;
-        if eend == i {
-            return Err(EditError::SyntaxError);
-        }
-        i = eend;
+        i = e;
     }
     if i != rest.len() {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     }
-    if !has_frac && !has_exp {
-        let val = parse_radix_digits(rest, 10)?;
+    if !frac && !exp {
+        let v = parse_radix(rest, 10)?;
         let iv = if sign < 0 {
-            if val == (1u64 << 63) {
+            if v == (1u64 << 63) {
                 i64::MIN
-            } else if val < (1u64 << 63) {
-                -(val as i64)
+            } else if v < (1u64 << 63) {
+                -(v as i64)
             } else {
-                return Err(EditError::SyntaxError);
+                return Err(EE::SyntaxError);
             }
         } else {
-            i64::try_from(val).map_err(|_| EditError::SyntaxError)?
+            i64::try_from(v).map_err(|_| EE::SyntaxError)?
         };
         return Ok(TomlNumber::Int(iv, None));
     }
@@ -404,11 +329,11 @@ pub fn parse_toml_number(raw: &[u8]) -> Result<TomlNumber, EditError> {
         }
     }
     Ok(TomlNumber::Float(
-        clean.parse::<f64>().map_err(|_| EditError::SyntaxError)?,
+        clean.parse::<f64>().map_err(|_| EE::SyntaxError)?,
     ))
 }
 
-fn scan_dec_group(s: &[u8], start: usize) -> Result<usize, EditError> {
+fn scan_dec(s: &[u8], start: usize) -> Result<usize, EE> {
     let mut i = start;
     if !s.get(i).is_some_and(u8::is_ascii_digit) {
         return Ok(start);
@@ -419,7 +344,7 @@ fn scan_dec_group(s: &[u8], start: usize) -> Result<usize, EditError> {
             i += 1;
         } else if s[i] == b'_' {
             if !s.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                return Err(EditError::SyntaxError);
+                return Err(EE::SyntaxError);
             }
             i += 2;
         } else {
@@ -429,70 +354,30 @@ fn scan_dec_group(s: &[u8], start: usize) -> Result<usize, EditError> {
     Ok(i)
 }
 
-fn parse_radix_digits(digits: &[u8], base: u64) -> Result<u64, EditError> {
+fn parse_radix(digits: &[u8], base: u64) -> Result<u64, EE> {
     if digits.is_empty() {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     }
-    let (mut val, mut prev_us) = (0u64, false);
+    let (mut val, mut prev) = (0u64, false);
     for (idx, &b) in digits.iter().enumerate() {
         if b == b'_' {
-            if idx == 0 || idx + 1 == digits.len() || prev_us {
-                return Err(EditError::SyntaxError);
+            if idx == 0 || idx + 1 == digits.len() || prev {
+                return Err(EE::SyntaxError);
             }
-            prev_us = true;
+            prev = true;
             continue;
         }
-        prev_us = false;
-        let d = u64::from(hex_val(b).ok_or(EditError::SyntaxError)?);
+        prev = false;
+        let d = u64::from(hex_val(b).ok_or(EE::SyntaxError)?);
         if d >= base {
-            return Err(EditError::SyntaxError);
+            return Err(EE::SyntaxError);
         }
         val = val
             .checked_mul(base)
             .and_then(|v| v.checked_add(d))
-            .ok_or(EditError::SyntaxError)?;
+            .ok_or(EE::SyntaxError)?;
     }
     Ok(val)
-}
-
-/// Howard Hinnant `days_from_civil` in pure `no_std`.
-#[inline]
-pub(crate) const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
-#[inline]
-const fn days_in_month(year: u32, month: u32) -> u32 {
-    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-fn parse_digits_u32(s: &[u8]) -> Option<u32> {
-    let mut v = 0u32;
-    for &b in s {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        v = v * 10 + u32::from(b - b'0');
-    }
-    Some(v)
 }
 
 /// Scans a TOML RFC 3339 date, time, or datetime starting at `src[start]`.
@@ -500,16 +385,18 @@ pub(crate) fn scan_toml_datetime(
     src: &[u8],
     start: usize,
     spec: TomlSpec,
-) -> Result<(usize, TomlDateTime), EditError> {
+) -> Result<(usize, TomlDateTime), EE> {
     let rem = &src[start..];
+    let term = |e: usize| {
+        (e >= src.len() || is_value_terminator(src[e]))
+            .then_some(())
+            .ok_or(EE::SyntaxError)
+    };
     if rem.len() >= 5 && rem[2] == b':' {
-        let (tlen, ..) = parse_time_prefix(rem, spec)?;
-        let end = start + tlen;
-        if end < src.len() && !is_value_terminator(src[end]) {
-            return Err(EditError::SyntaxError);
-        }
+        let e = start + parse_time(rem, spec)?.0;
+        term(e)?;
         return Ok((
-            end,
+            e,
             TomlDateTime {
                 kind: TomlDateTimeKind::LocalTime,
                 days: 0,
@@ -520,25 +407,24 @@ pub(crate) fn scan_toml_datetime(
         ));
     }
     if rem.len() < 10 || rem[4] != b'-' || rem[7] != b'-' {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     }
-    let year = parse_digits_u32(&rem[0..4]).ok_or(EditError::SyntaxError)?;
-    let month = parse_digits_u32(&rem[5..7]).ok_or(EditError::SyntaxError)?;
-    let day = parse_digits_u32(&rem[8..10]).ok_or(EditError::SyntaxError)?;
-    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
-        return Err(EditError::SyntaxError);
+    let (y, mo, d) = (
+        parse_u32(&rem[0..4]).ok_or(EE::SyntaxError)?,
+        parse_u32(&rem[5..7]).ok_or(EE::SyntaxError)?,
+        parse_u32(&rem[8..10]).ok_or(EE::SyntaxError)?,
+    );
+    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
+        return Err(EE::SyntaxError);
     }
-    let days = days_from_civil(i64::from(year), month, day);
+    let days = days_from_civil(i64::from(y), mo, d);
     let mut pos = 10;
-    let has_time = matches!(rem.get(pos), Some(b'T' | b't'))
+    let has_t = matches!(rem.get(pos), Some(b'T' | b't'))
         || (rem.get(pos) == Some(&b' ') && rem.get(pos + 1).is_some_and(u8::is_ascii_digit));
-    if !has_time {
-        let end = start + pos;
-        if end < src.len() && !is_value_terminator(src[end]) {
-            return Err(EditError::SyntaxError);
-        }
+    if !has_t {
+        term(start + pos)?;
         return Ok((
-            end,
+            start + pos,
             TomlDateTime {
                 kind: TomlDateTimeKind::LocalDate,
                 days: days as i32,
@@ -549,48 +435,62 @@ pub(crate) fn scan_toml_datetime(
         ));
     }
     pos += 1;
-    let (tlen, hour, min, sec, frac_ns, frac_digits) = parse_time_prefix(&rem[pos..], spec)?;
-    pos += tlen;
-    let mut offset_secs = None;
-    match rem.get(pos) {
+    let (tl, h, mi, s, ns, digs) = parse_time(&rem[pos..], spec)?;
+    pos += tl;
+    let off = match rem.get(pos) {
         Some(b'Z' | b'z') => {
-            offset_secs = Some(0i64);
             pos += 1;
+            Some(0i64)
         }
         Some(&ob @ (b'+' | b'-')) => {
             if rem.len() < pos + 6 || rem[pos + 3] != b':' {
-                return Err(EditError::SyntaxError);
+                return Err(EE::SyntaxError);
             }
-            let oh = parse_digits_u32(&rem[pos + 1..pos + 3]).ok_or(EditError::SyntaxError)?;
-            let om = parse_digits_u32(&rem[pos + 4..pos + 6]).ok_or(EditError::SyntaxError)?;
+            let (oh, om) = (
+                parse_u32(&rem[pos + 1..pos + 3]).ok_or(EE::SyntaxError)?,
+                parse_u32(&rem[pos + 4..pos + 6]).ok_or(EE::SyntaxError)?,
+            );
             if oh > 23 || om > 59 {
-                return Err(EditError::SyntaxError);
+                return Err(EE::SyntaxError);
             }
-            let mag = i64::from(oh) * 3600 + i64::from(om) * 60;
-            offset_secs = Some(if ob == b'-' { -mag } else { mag });
             pos += 6;
+            let mag = i64::from(oh) * 3600 + i64::from(om) * 60;
+            Some(if ob == b'-' { -mag } else { mag })
         }
-        _ => {}
-    }
-    let end = start + pos;
-    if end < src.len() && !is_value_terminator(src[end]) {
-        return Err(EditError::SyntaxError);
-    }
-    let wall_secs = i128::from(days) * 86_400
-        + i128::from(hour) * 3600
-        + i128::from(min) * 60
-        + i128::from(sec);
-    let (kind, total_secs, tz_id) = match offset_secs {
-        Some(off) => (
-            TomlDateTimeKind::OffsetDateTime,
-            wall_secs - i128::from(off),
-            1u16,
-        ),
-        None => (TomlDateTimeKind::LocalDateTime, wall_secs, 0u16),
+        _ => None,
     };
-    let (ticks, unit) = encode_timestamp_ticks(total_secs, frac_ns, frac_digits);
+    term(start + pos)?;
+    let wall =
+        i128::from(days) * 86_400 + i128::from(h) * 3600 + i128::from(mi) * 60 + i128::from(s);
+    let (kind, secs, tz_id) = match off {
+        Some(o) => (TomlDateTimeKind::OffsetDateTime, wall - i128::from(o), 1),
+        None => (TomlDateTimeKind::LocalDateTime, wall, 0),
+    };
+    let (ticks, unit) = if (digs == 0 || ns == 0)
+        && let Ok(v) = i64::try_from(secs)
+    {
+        (v, 0)
+    } else if digs <= 3
+        && ns.is_multiple_of(1_000_000)
+        && let Ok(v) = i64::try_from(secs * 1_000 + i128::from(ns / 1_000_000))
+    {
+        (v, 1)
+    } else if digs <= 6
+        && ns.is_multiple_of(1_000)
+        && let Ok(v) = i64::try_from(secs * 1_000_000 + i128::from(ns / 1_000))
+    {
+        (v, 2)
+    } else if let Ok(v) = i64::try_from(secs * 1_000_000_000 + i128::from(ns)) {
+        (v, 3)
+    } else {
+        (
+            (secs * 1_000_000 + i128::from(ns / 1_000))
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            2,
+        )
+    };
     Ok((
-        end,
+        start + pos,
         TomlDateTime {
             kind,
             days: days as i32,
@@ -601,97 +501,47 @@ pub(crate) fn scan_toml_datetime(
     ))
 }
 
-fn encode_timestamp_ticks(total_secs: i128, frac_ns: u32, frac_digits: usize) -> (i64, u8) {
-    if (frac_digits == 0 || frac_ns == 0)
-        && let Ok(s) = i64::try_from(total_secs)
-    {
-        return (s, 0);
-    }
-    if frac_digits <= 3
-        && frac_ns.is_multiple_of(1_000_000)
-        && let Ok(t) = i64::try_from(total_secs * 1_000 + i128::from(frac_ns / 1_000_000))
-    {
-        return (t, 1);
-    }
-    if frac_digits <= 6
-        && frac_ns.is_multiple_of(1_000)
-        && let Ok(t) = i64::try_from(total_secs * 1_000_000 + i128::from(frac_ns / 1_000))
-    {
-        return (t, 2);
-    }
-    if let Ok(t) = i64::try_from(total_secs * 1_000_000_000 + i128::from(frac_ns)) {
-        return (t, 3);
-    }
-    let us = total_secs * 1_000_000 + i128::from(frac_ns / 1_000);
-    (
-        us.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
-        2,
-    )
-}
-
-fn parse_time_prefix(
-    rem: &[u8],
-    spec: TomlSpec,
-) -> Result<(usize, u32, u32, u32, u32, usize), EditError> {
+fn parse_time(rem: &[u8], spec: TomlSpec) -> Result<(usize, u32, u32, u32, u32, usize), EE> {
     if rem.len() < 5 || rem[2] != b':' {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     }
-    let hour = parse_digits_u32(&rem[0..2]).ok_or(EditError::SyntaxError)?;
-    let min = parse_digits_u32(&rem[3..5]).ok_or(EditError::SyntaxError)?;
-    if hour > 23 || min > 59 {
-        return Err(EditError::SyntaxError);
+    let (h, mi) = (
+        parse_u32(&rem[0..2]).ok_or(EE::SyntaxError)?,
+        parse_u32(&rem[3..5]).ok_or(EE::SyntaxError)?,
+    );
+    if h > 23 || mi > 59 {
+        return Err(EE::SyntaxError);
     }
-    let (mut pos, mut frac_ns, mut frac_digits) = (5, 0u32, 0usize);
-    let sec = if rem.get(pos) == Some(&b':') {
-        let s = rem
+    let (mut pos, mut ns, mut digs) = (5, 0u32, 0usize);
+    let s = if rem.get(pos) == Some(&b':') {
+        let sv = rem
             .get(pos + 1..pos + 3)
-            .and_then(parse_digits_u32)
+            .and_then(parse_u32)
             .filter(|&v| v <= 59)
-            .ok_or(EditError::SyntaxError)?;
+            .ok_or(EE::SyntaxError)?;
         pos += 3;
         if rem.get(pos) == Some(&b'.') {
             pos += 1;
-            let (fstart, mut scale) = (pos, 100_000_000u32);
+            let (fs, mut sc) = (pos, 100_000_000u32);
             while pos < rem.len() && rem[pos].is_ascii_digit() {
-                if scale > 0 {
-                    frac_ns += u32::from(rem[pos] - b'0') * scale;
-                    scale /= 10;
+                if sc > 0 {
+                    ns += u32::from(rem[pos] - b'0') * sc;
+                    sc /= 10;
                 }
                 pos += 1;
             }
-            frac_digits = pos - fstart;
-            if frac_digits == 0 {
-                return Err(EditError::SyntaxError);
+            digs = pos - fs;
+            if digs == 0 {
+                return Err(EE::SyntaxError);
             }
         }
-        s
+        sv
     } else if spec.is_v11() {
         0
     } else {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     };
-    Ok((pos, hour, min, sec, frac_ns, frac_digits))
-}
-
-/// Parses an entire slice as a TOML RFC 3339 date, time, or datetime.
-pub fn parse_toml_datetime(raw: &[u8], spec: TomlSpec) -> Result<TomlDateTime, EditError> {
-    let (end, dt) = scan_toml_datetime(raw, 0, spec)?;
-    (end == raw.len())
-        .then_some(dt)
-        .ok_or(EditError::SyntaxError)
-}
-
-#[inline]
-pub(crate) fn looks_like_datetime(src: &[u8], start: usize) -> bool {
-    let rem = &src[start..];
-    (rem.len() >= 5
-        && rem[2] == b':'
-        && rem[0..2].iter().all(u8::is_ascii_digit)
-        && rem[3..5].iter().all(u8::is_ascii_digit))
-        || (rem.len() >= 10
-            && rem[4] == b'-'
-            && rem[7] == b'-'
-            && rem[0..4].iter().all(u8::is_ascii_digit))
+    Ok((pos, h, mi, s, ns, digs))
 }
 
 /// Formats a TOML basic double-quoted string into `out`.
@@ -707,21 +557,19 @@ pub(crate) fn write_toml_basic_string(s: &[u8], ascii: bool, out: &mut Vec<u8>) 
             b'\n' => out.extend_from_slice(b"\\n"),
             0x0C => out.extend_from_slice(b"\\f"),
             b'\r' => out.extend_from_slice(b"\\r"),
-            b @ (0x00..=0x1F | 0x7F) => write_unicode_escape(u32::from(b), out),
+            b @ (0x00..=0x1F | 0x7F) => write_u_esc(u32::from(b), out),
             b @ 0x20..=0x7E => out.push(b),
             b => {
-                if let Ok(tail) = core::str::from_utf8(&s[i..])
-                    && let Some(ch) = tail.chars().next()
-                {
+                if let Some(ch) = next_utf8_char(s, i) {
                     if ascii {
-                        write_unicode_escape(ch as u32, out);
+                        write_u_esc(ch as u32, out);
                     } else {
                         out.extend_from_slice(&s[i..i + ch.len_utf8()]);
                     }
                     i += ch.len_utf8();
                     continue;
                 }
-                write_unicode_escape(u32::from(b), out);
+                write_u_esc(u32::from(b), out);
             }
         }
         i += 1;
@@ -729,96 +577,28 @@ pub(crate) fn write_toml_basic_string(s: &[u8], ascii: bool, out: &mut Vec<u8>) 
     out.push(b'"');
 }
 
-fn write_unicode_escape(cp: u32, out: &mut Vec<u8>) {
-    const H: &[u8; 16] = b"0123456789ABCDEF";
-    let (prefix, n) = if cp <= 0xFFFF { (b'u', 4) } else { (b'U', 8) };
-    out.push(b'\\');
-    out.push(prefix);
-    for shift in (0..n).rev() {
-        out.push(H[((cp >> (shift * 4)) & 0xF) as usize]);
-    }
-}
-
-/// Formats a TOML key segment, emitting bare when valid or inheriting quoting style.
-pub(crate) fn format_toml_key(
-    key: &str,
-    existing_tok: Option<&CstToken>,
-    ascii: bool,
-    out: &mut Vec<u8>,
-) -> (TK, u8) {
-    let want_single = existing_tok.is_some_and(|t| t.has_flag(TF::SINGLE_QUOTED));
-    let want_double = existing_tok.is_some_and(|t| t.has_flag(TF::DOUBLE_QUOTED));
-    if !want_single && !want_double && is_valid_bare_key(key) {
-        out.extend_from_slice(key.as_bytes());
-        return (TK::IDENT, 0);
-    }
-    if want_single && can_single_quote(key, ascii) {
-        out.push(b'\'');
-        out.extend_from_slice(key.as_bytes());
-        out.push(b'\'');
-        return (TK::STRING, TF::SINGLE_QUOTED);
-    }
-    if !want_double && is_valid_bare_key(key) {
-        out.extend_from_slice(key.as_bytes());
-        return (TK::IDENT, 0);
-    }
-    write_toml_basic_string(key.as_bytes(), ascii, out);
-    (TK::STRING, TF::DOUBLE_QUOTED)
-}
-
-#[inline]
-pub(crate) fn can_single_quote(s: &str, ascii: bool) -> bool {
-    s.bytes().all(|b| {
-        if b >= 0x80 {
-            !ascii
-        } else {
-            b != b'\'' && is_plain_toml_ascii(b)
-        }
-    })
-}
-
-/// Formats a TOML `f64` value (always includes `.0` or exponent, or `inf`/`-inf`/`nan`).
-pub(crate) fn write_toml_f64(f: f64, out: &mut Vec<u8>) {
-    if f.is_nan() {
-        out.extend_from_slice(b"nan");
-    } else if f.is_infinite() {
-        out.extend_from_slice(if f.is_sign_negative() {
-            b"-inf"
-        } else {
-            b"inf"
-        });
-    } else {
-        let start = out.len();
-        write_f64_display_bytes(f, out);
-        if !out[start..]
-            .iter()
-            .any(|&b| matches!(b, b'.' | b'e' | b'E'))
-        {
-            out.extend_from_slice(b".0");
-        }
-    }
-}
-
 /// Formats a primitive [`ValueSpec`] as a TOML CST token, inheriting quote/radix style.
 pub(crate) fn format_toml_scalar(
     val: &ValueSpec,
-    existing_tok: Option<&CstToken>,
-    existing_bytes: Option<&[u8]>,
-) -> Result<(TK, u8, Vec<u8>), EditError> {
+    ex: Option<&CstToken>,
+    ex_b: Option<&[u8]>,
+) -> Result<(TK, u8, Vec<u8>), EE> {
+    let mut out = Vec::new();
     match val {
-        ValueSpec::Null => Err(EditError::UnspellableValue),
+        ValueSpec::Null => Err(EE::UnspellableValue),
         ValueSpec::Bool(b) => Ok((
             TK::BOOL,
             0,
             if *b {
-                b"true".to_vec()
+                b"true".as_slice()
             } else {
-                b"false".to_vec()
-            },
+                b"false".as_slice()
+            }
+            .to_vec(),
         )),
         ValueSpec::Int(v) => {
             if *v >= 0
-                && let Some(raw) = existing_bytes
+                && let Some(raw) = ex_b
             {
                 if raw.starts_with(b"0x") {
                     let s = if raw[2..].iter().any(|b| matches!(b, b'A'..=b'F')) {
@@ -835,19 +615,15 @@ pub(crate) fn format_toml_scalar(
                     return Ok((TK::NUMBER, 0, format!("0b{v:b}").into_bytes()));
                 }
             }
-            let mut out = Vec::new();
             write_i64_bytes(*v, &mut out);
             Ok((TK::NUMBER, 0, out))
         }
         ValueSpec::Float(f) => {
-            let mut out = Vec::new();
             write_toml_f64(*f, &mut out);
             Ok((TK::NUMBER, 0, out))
         }
         ValueSpec::String(s) => {
-            let mut out = Vec::new();
-            if existing_tok
-                .is_some_and(|t| t.has_flag(TF::SINGLE_QUOTED) && !t.has_flag(TF_MULTILINE))
+            if ex.is_some_and(|t| t.has_flag(TF::SINGLE_QUOTED) && !t.has_flag(TF_MULTILINE))
                 && can_single_quote(s, false)
             {
                 out.push(b'\'');
@@ -858,6 +634,6 @@ pub(crate) fn format_toml_scalar(
             write_toml_basic_string(s.as_bytes(), false, &mut out);
             Ok((TK::STRING, TF::DOUBLE_QUOTED, out))
         }
-        _ => Err(EditError::InvalidTarget),
+        _ => Err(EE::InvalidTarget),
     }
 }
