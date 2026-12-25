@@ -496,10 +496,82 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
 
     let (out_fmt, wopts) = build_write_options(opts);
     let mut out = OutWriter::new(opts.unbuffered);
-    let mut formatter = super::render::HandleFormatter::new(out_fmt, wopts)
-        .map_err(|e| CliError::usage(format!("stury: {e}")))?;
     let run_cfg = make_jq_run_config(opts);
     let clock = MonotonicClock::new();
+
+    #[cfg(feature = "fmt-json")]
+    if !opts.null_input
+        && !opts.raw_input
+        && !opts.slurp
+        && opts.files.len() == 1
+        && compiled
+            .hybrid
+            .as_ref()
+            .is_some_and(|h| !h.prefix.iterates_root && h.residual_tail.is_none())
+        && matches!(out_fmt, FormatId::Json | FormatId::Ndjson)
+        && wopts.compact
+        && !wopts.color
+        && !wopts.sort_keys
+        && !wopts.ascii
+        && !wopts.raw_output
+        && !wopts.join_output
+        && !wopts.nul_terminated
+        && wopts.framing.is_none()
+        && !opts.unbuffered
+        && opts.max_depth.is_none()
+    {
+        let fpath = Some(opts.files[0].as_str());
+        if let Ok(InputSource::Random { reader, name, len }) = open_input(fpath) {
+            let head = peek_read_at(reader.as_ref(), 8192).unwrap_or_default();
+            if detect_format(opts.from, fpath, &head) == FormatId::Ndjson
+                && let Ok(tbl) =
+                    stury::ops::query::NdjsonTableSource::from_read_at(Arc::clone(&reader))
+            {
+                let exec = lazy_exec.select(Some(len));
+                let hybrid_eng = make_query_engine(opts).with_primary(Arc::new(tbl));
+                match hybrid_eng.query_jq_table_into_json(
+                    &compiled,
+                    run_cfg,
+                    exec,
+                    &NeverCancel,
+                    &clock,
+                    &mut out,
+                ) {
+                    Ok(outcome) => {
+                        if outcome.broken_pipe {
+                            return Ok(RunExit::BrokenPipe);
+                        }
+                        if outcome.halted {
+                            if let Some(err) = outcome.error
+                                && !err.message.is_empty()
+                            {
+                                let mut stderr = io::stderr().lock();
+                                let _ = writeln!(stderr, "{err}");
+                            }
+                            let _ = out.flush_final();
+                            return Ok(RunExit::Code(outcome.exit_code as u8));
+                        }
+                        if let Some(err) = outcome.error {
+                            let _ = out.flush_final();
+                            return Err(CliError::with_code(err.exit_code as u8, format!("{err}")));
+                        }
+                        if let Err(e) = out.flush_final() {
+                            return map_write_err(WriteError::Io(e));
+                        }
+                        return Ok(RunExit::Code(outcome.exit_code as u8));
+                    }
+                    Err(QueryError::Engine(EngineError::Source(_))) => {}
+                    Err(e) => {
+                        let _ = out.flush_final();
+                        return Err(CliError::runtime(format!("stury: {name}: {e}")));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut formatter = super::render::HandleFormatter::new(out_fmt, wopts)
+        .map_err(|e| CliError::usage(format!("stury: {e}")))?;
     let chunk_yield = if opts.unbuffered { 1 } else { 64 };
 
     let needs_env = compiled.program.globals.iter().any(|g| g == "ENV");

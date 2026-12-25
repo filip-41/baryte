@@ -2403,3 +2403,375 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
         );
     }
 }
+
+#[test]
+fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
+    use stury::engine::{BudgetPool, EngineConfig, EngineError};
+    use stury::host::{ByteWrite, IoError, ThreadPoolExecutor};
+    use stury::ir::PlanOp;
+    use stury::ops::query::{NdjsonTableSource, QueryError, QueryOptions};
+
+    struct VecByteWrite(Vec<u8>);
+    impl ByteWrite for VecByteWrite {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> Result<(), IoError> {
+            Ok(())
+        }
+    }
+
+    struct BrokenPipeWriter;
+    impl ByteWrite for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> Result<usize, IoError> {
+            Err(IoError::BrokenPipe)
+        }
+        fn flush(&mut self) -> Result<(), IoError> {
+            Ok(())
+        }
+    }
+
+    // 1. Column projection drops unreferenced `msg` in `PlanOp::Scan` and matches pure VM byte-for-byte
+    //    across multi-threaded NDJSON execution.
+    let mut ndjson = Vec::new();
+    for i in 0..5_000i64 {
+        let cat = i % 100;
+        let val = ((i * 37) % 50000) as f64 / 100.0;
+        let line = format!(
+            "{{\"id\":{i},\"cat\":{cat},\"tag\":\"tag_{cat:02}\",\"val\":{val},\"msg\":\"unused_payload_padding_0123456789abcdef_{i}\"}}\n"
+        );
+        ndjson.extend_from_slice(line.as_bytes());
+    }
+    let filter = r#"select(.cat < 20 and .val > 100) | {id, tag, score: (.val + 1)}"#;
+    let compiled_hybrid = compile_jq(filter).unwrap();
+    let compiled_pure = compile_jq_with_options(
+        filter,
+        &JqCompileOptions {
+            enable_hybrid_split: false,
+            ..JqCompileOptions::default()
+        },
+    )
+    .unwrap();
+    let src_cols = vec![
+        ("id".into(), LogicalType::Int64),
+        ("cat".into(), LogicalType::Int64),
+        ("tag".into(), LogicalType::Utf8),
+        ("val".into(), LogicalType::Float64),
+        ("msg".into(), LogicalType::Utf8),
+    ];
+    let (plan, _, _, is_obj) = compiled_hybrid
+        .hybrid
+        .as_ref()
+        .unwrap()
+        .prefix
+        .build_plan_arena(&src_cols)
+        .unwrap();
+    assert!(is_obj);
+    assert!(matches!(
+        &plan.nodes()[0].op,
+        PlanOp::Scan {
+            projection: Some(cols),
+            ..
+        } if cols == &[0, 1, 2, 3]
+    ));
+
+    let src = Arc::new(NdjsonTableSource::from_bytes(ndjson).unwrap());
+    let eng = QueryEngine::new().with_primary(src);
+    let pool = ThreadPoolExecutor::new(4);
+
+    let mut json_par = VecByteWrite(Vec::new());
+    let out_par = eng
+        .query_jq_table_into_json(
+            &compiled_hybrid,
+            JqRunConfig::default(),
+            &pool,
+            &NeverCancel,
+            &NoopClock,
+            &mut json_par,
+        )
+        .unwrap();
+    assert!(out_par.used_hybrid_prefix);
+    assert!(out_par.error.is_none());
+
+    let mut json_pure = VecByteWrite(Vec::new());
+    let out_pure = eng
+        .query_jq_table_into_json(
+            &compiled_pure,
+            JqRunConfig::default(),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut json_pure,
+        )
+        .unwrap();
+    assert!(!out_pure.used_hybrid_prefix);
+    assert_eq!(out_par.emitted, out_pure.emitted);
+    assert_eq!(json_par.0, json_pure.0);
+
+    // `query_jq_table` also matches pure VM with parallel projected execution.
+    let tbl_par = eng
+        .query_jq_table(
+            &compiled_hybrid,
+            JqRunConfig::default(),
+            &pool,
+            &NeverCancel,
+            &NoopClock,
+        )
+        .unwrap();
+    let tbl_pure = eng
+        .query_jq_table(
+            &compiled_pure,
+            JqRunConfig::default(),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+        )
+        .unwrap();
+    assert!(tbl_par.used_hybrid_prefix);
+    assert_eq!(tbl_par.values, tbl_pure.values);
+
+    // 2. Multi-batch overflow on batch 1 after clean batch 0: zero partial output corruption,
+    //    transparent VM BigInt fallback.
+    let ovf_schema = TableSchema::from_pairs([("x", LogicalType::Int64)]);
+    let b0 = OwnedBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![10]),
+        )],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let b1 = OwnedBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![i64::MAX]),
+        )],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 1,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let ovf_eng = QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(
+        ovf_schema,
+        vec![b1.clone(), b0.clone()],
+    )));
+    let c_add = compile_jq("{a: (.x + 1)}").unwrap();
+    let mut ovf_out = VecByteWrite(Vec::new());
+    let ovf_res = ovf_eng
+        .query_jq_table_into_json(
+            &c_add,
+            JqRunConfig::default(),
+            &pool,
+            &NeverCancel,
+            &NoopClock,
+            &mut ovf_out,
+        )
+        .unwrap();
+    assert!(!ovf_res.used_hybrid_prefix);
+    assert!(ovf_res.error.is_none());
+    assert_eq!(
+        String::from_utf8(ovf_out.0).unwrap(),
+        "{\"a\":11}\n{\"a\":9223372036854775808}\n"
+    );
+
+    // 3. Outlier drift on later batch falls back cleanly with zero partial bytes leaked.
+    let mut b1_drift = b1;
+    b1_drift.columns[0] = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![42]));
+    b1_drift.outlier_mask = Some(ValidityBitmap::all_valid(1));
+    let drift_eng = QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(
+        TableSchema::from_pairs([("x", LogicalType::Int64)]),
+        vec![b0, b1_drift],
+    )));
+    let mut drift_out = VecByteWrite(Vec::new());
+    let drift_res = drift_eng
+        .query_jq_table_into_json(
+            &c_add,
+            JqRunConfig::default(),
+            &pool,
+            &NeverCancel,
+            &NoopClock,
+            &mut drift_out,
+        )
+        .unwrap();
+    assert!(!drift_res.used_hybrid_prefix);
+    assert_eq!(
+        String::from_utf8(drift_out.0).unwrap(),
+        "{\"a\":11}\n{\"a\":43}\n"
+    );
+
+    // 4. Special values (-0.0, NaN, Infinity, escaping, null + 1, scalar exit_status, residual_tail).
+    let special_schema = TableSchema::from_pairs([
+        ("f", LogicalType::Float64),
+        ("s", LogicalType::Utf8),
+        ("b", LogicalType::Bool),
+        ("n", LogicalType::Int64),
+    ]);
+    let special_rows = vec![
+        vec![
+            ScalarValue::Float64(-0.0),
+            ScalarValue::Utf8("a\"b\\c\n\t\r\x08\x0c\x01é".into()),
+            ScalarValue::Bool(true),
+            ScalarValue::Null,
+        ],
+        vec![
+            ScalarValue::Float64(f64::NAN),
+            ScalarValue::Utf8("inf".into()),
+            ScalarValue::Bool(false),
+            ScalarValue::Int64(5),
+        ],
+        vec![
+            ScalarValue::Float64(f64::INFINITY),
+            ScalarValue::Utf8("int".into()),
+            ScalarValue::Bool(false),
+            ScalarValue::Int64(3),
+        ],
+    ];
+    let sp_eng = QueryEngine::new().with_primary(Arc::new(
+        BatchTableSource::from_rows(special_schema, &special_rows).unwrap(),
+    ));
+    let c_sp = compile_jq(r#"{f, s, b, plus: (.n + 1)}"#).unwrap();
+    let mut sp_out = VecByteWrite(Vec::new());
+    let sp_res = sp_eng
+        .query_jq_table_into_json(
+            &c_sp,
+            JqRunConfig::default(),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut sp_out,
+        )
+        .unwrap();
+    assert!(sp_res.used_hybrid_prefix);
+    assert_eq!(
+        String::from_utf8(sp_out.0).unwrap(),
+        concat!(
+            "{\"f\":0,\"s\":\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001é\",\"b\":true,\"plus\":1}\n",
+            "{\"f\":null,\"s\":\"inf\",\"b\":false,\"plus\":6}\n",
+            "{\"f\":null,\"s\":\"int\",\"b\":false,\"plus\":4}\n",
+        )
+    );
+
+    // Bare scalar projection exit_status: last value is `false` -> exit code 1; empty -> exit code 4.
+    let c_bool = compile_jq(".b").unwrap();
+    let mut b_out = VecByteWrite(Vec::new());
+    let b_res = sp_eng
+        .query_jq_table_into_json(
+            &c_bool,
+            JqRunConfig {
+                exit_status: true,
+                ..JqRunConfig::default()
+            },
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut b_out,
+        )
+        .unwrap();
+    assert!(b_res.used_hybrid_prefix);
+    assert_eq!(b_res.exit_code, 1);
+    assert_eq!(String::from_utf8(b_out.0).unwrap(), "true\nfalse\nfalse\n");
+
+    let c_empty = compile_jq("select(.n > 999) | .b").unwrap();
+    let mut e_out = VecByteWrite(Vec::new());
+    let e_res = sp_eng
+        .query_jq_table_into_json(
+            &c_empty,
+            JqRunConfig {
+                exit_status: true,
+                ..JqRunConfig::default()
+            },
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut e_out,
+        )
+        .unwrap();
+    assert!(e_res.used_hybrid_prefix);
+    assert_eq!(e_res.exit_code, 4);
+    assert!(e_out.0.is_empty());
+
+    // Residual tail streaming via `query_jq_table_into_json`.
+    let c_tail = compile_jq("select(.n > 0) | {n} | (.n * 10)").unwrap();
+    let mut tail_out = VecByteWrite(Vec::new());
+    let tail_res = sp_eng
+        .query_jq_table_into_json(
+            &c_tail,
+            JqRunConfig::default(),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut tail_out,
+        )
+        .unwrap();
+    assert!(tail_res.used_hybrid_prefix);
+    assert_eq!(String::from_utf8(tail_out.0).unwrap(), "50\n30\n");
+
+    // 5. BrokenPipe, CancelToken, and BudgetPool enforcement.
+    let bp_res = sp_eng
+        .query_jq_table_into_json(
+            &c_sp,
+            JqRunConfig::default(),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut BrokenPipeWriter,
+        )
+        .unwrap();
+    assert!(bp_res.broken_pipe);
+    assert!(bp_res.halted);
+
+    let cancel = AtomicCancelToken::new();
+    cancel.cancel();
+    let mut c_out = VecByteWrite(Vec::new());
+    let c_err = sp_eng.query_jq_table_into_json(
+        &c_sp,
+        JqRunConfig::default(),
+        &InlineExecutor,
+        &cancel,
+        &NoopClock,
+        &mut c_out,
+    );
+    assert!(matches!(
+        c_err,
+        Err(QueryError::Engine(EngineError::Cancelled))
+    ));
+
+    let tiny_pool = Arc::new(BudgetPool::new(16, None));
+    let mut qopts = QueryOptions::default();
+    qopts.engine = EngineConfig {
+        budget_pool: Some(tiny_pool),
+        memory_limit: 16,
+        ..qopts.engine
+    };
+    let budget_eng = QueryEngine::new()
+        .with_options(qopts)
+        .with_primary(Arc::new(
+            BatchTableSource::from_rows(
+                TableSchema::from_pairs([("s", LogicalType::Utf8)]),
+                &[vec![ScalarValue::Utf8(
+                    "payload_exceeding_sixteen_bytes_budget_limit".into(),
+                )]],
+            )
+            .unwrap(),
+        ));
+    let mut bud_out = VecByteWrite(Vec::new());
+    let bud_err = budget_eng.query_jq_table_into_json(
+        &compile_jq("{s}").unwrap(),
+        JqRunConfig::default(),
+        &InlineExecutor,
+        &NeverCancel,
+        &NoopClock,
+        &mut bud_out,
+    );
+    assert!(matches!(
+        bud_err,
+        Err(QueryError::Engine(EngineError::OutOfMemory))
+    ));
+}

@@ -80,7 +80,7 @@ impl ColumnarPrefix {
         source_cols: &[(String, LogicalType)],
     ) -> Option<(PlanArena, Vec<String>, Vec<LogicalType>, bool)> {
         // Step 2 runtime schema drift guard: map each referenced field to a concrete source column.
-        let mut col_remap: Vec<usize> = Vec::with_capacity(self.referenced_cols.len());
+        let mut src_indices: Vec<usize> = Vec::with_capacity(self.referenced_cols.len());
         for name in &self.referenced_cols {
             let idx = source_cols.iter().position(|(n, _)| n == name)?;
             let ty = &source_cols[idx].1;
@@ -105,46 +105,83 @@ impl ColumnarPrefix {
             {
                 return None;
             }
-            col_remap.push(idx);
+            src_indices.push(idx);
         }
 
+        // Column projection is sound whenever the prefix ends with a `Project` stage (replacing
+        // the row with only its projected columns, so downstream stages never observe unprojected
+        // source fields). Without a `Project`, callers or `residual_tail` require the full row.
+        let has_project = self
+            .ops
+            .iter()
+            .any(|op| matches!(op, PrefixOp::Project { .. }));
+        let (scan_projection, scan_names, scan_types, mut col_remap) = if has_project {
+            let mut proj_cols = src_indices.clone();
+            proj_cols.sort_unstable();
+            proj_cols.dedup();
+            let names: Vec<String> = proj_cols
+                .iter()
+                .map(|&idx| source_cols[idx].0.clone())
+                .collect();
+            let types: Vec<LogicalType> = proj_cols
+                .iter()
+                .map(|&idx| source_cols[idx].1.clone())
+                .collect();
+            let remap: Vec<usize> = src_indices
+                .iter()
+                .map(|idx| proj_cols.binary_search(idx).unwrap_or(0))
+                .collect();
+            (Some(proj_cols), names, types, remap)
+        } else {
+            let names: Vec<String> = source_cols.iter().map(|(n, _)| n.clone()).collect();
+            let types: Vec<LogicalType> = source_cols.iter().map(|(_, t)| t.clone()).collect();
+            (None, names, types, src_indices)
+        };
+
         let mut plan = PlanArena::new();
-        let all_names: Vec<String> = source_cols.iter().map(|(n, _)| n.clone()).collect();
-        let all_types: Vec<LogicalType> = source_cols.iter().map(|(_, t)| t.clone()).collect();
         let mut cur: PlanId = plan.add_named_node(
             EvalDialect::Jq2vl,
             PlanOp::Scan {
                 source: ScanSourceId::Input(0),
-                projection: None,
+                projection: scan_projection,
                 pushed_predicates: Vec::new(),
             },
-            all_types.clone(),
-            all_names.clone(),
+            scan_types.clone(),
+            scan_names.clone(),
         );
-        let mut cur_names = all_names;
-        let mut cur_types = all_types;
+        let mut cur_names = scan_names;
+        let mut cur_types = scan_types;
         let mut is_object_out = true;
 
+        // Combine consecutive `Filter` stages into a single left-to-right `And` predicate so
+        // `PipelineStage` evaluates all filters in one parallel pass preserving short-circuit order.
+        let mut pending_filter: Option<IrExpr> = None;
         for op in &self.ops {
             match op {
                 PrefixOp::Filter { predicate } => {
                     let remapped = remap_expr_cols(predicate, &col_remap);
-                    let pid = plan.exprs_mut().lower_expr(&remapped);
-                    cur = plan.add_named_node(
-                        EvalDialect::Jq2vl,
-                        PlanOp::Filter {
-                            input: cur,
-                            predicate: pid,
-                        },
-                        cur_types.clone(),
-                        cur_names.clone(),
-                    );
+                    pending_filter = Some(match pending_filter {
+                        None => remapped,
+                        Some(prev) => IrExpr::binary(BinaryOp::And, prev, remapped),
+                    });
                 }
                 PrefixOp::Project {
                     names,
                     exprs,
                     is_object,
                 } => {
+                    if let Some(pred) = pending_filter.take() {
+                        let pid = plan.exprs_mut().lower_expr(&pred);
+                        cur = plan.add_named_node(
+                            EvalDialect::Jq2vl,
+                            PlanOp::Filter {
+                                input: cur,
+                                predicate: pid,
+                            },
+                            cur_types.clone(),
+                            cur_names.clone(),
+                        );
+                    }
                     let mut ids = Vec::with_capacity(exprs.len());
                     let mut out_types = Vec::with_capacity(exprs.len());
                     for ex in exprs {
@@ -168,6 +205,18 @@ impl ColumnarPrefix {
                     col_remap = (0..cur_names.len()).collect();
                 }
             }
+        }
+        if let Some(pred) = pending_filter {
+            let pid = plan.exprs_mut().lower_expr(&pred);
+            cur = plan.add_named_node(
+                EvalDialect::Jq2vl,
+                PlanOp::Filter {
+                    input: cur,
+                    predicate: pid,
+                },
+                cur_types.clone(),
+                cur_names.clone(),
+            );
         }
         plan.set_root(cur);
         Some((plan, cur_names, cur_types, is_object_out))
