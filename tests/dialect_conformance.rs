@@ -1613,6 +1613,7 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
         .with_sink(Sink::HashAggregate(AggregateSpec {
             group_by: vec![2],
             aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
+            grouping_sets: Vec::new(),
         }));
     let (out_mem, _) = pipe
         .execute(&src_mem, &InlineExecutor, &NeverCancel, &NoopClock)
@@ -2630,6 +2631,7 @@ fn topk_absent_preservation_and_ungrouped_variant_null_count() {
     let spec = AggregateSpec {
         group_by: Vec::new(),
         aggs: vec![AggOp::CountStar, AggOp::Count(0)],
+        grouping_sets: Vec::new(),
     };
     let budget = BudgetPool::new(1 << 20, None);
     let (agg_out, _) = aggregate_batches(
@@ -2980,6 +2982,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
         &AggregateSpec {
             group_by: Vec::new(),
             aggs: vec![AggOp::Min(0), AggOp::Max(0)],
+            grouping_sets: Vec::new(),
         },
         &budget,
         7,
@@ -3720,6 +3723,7 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         .with_sink(Sink::HashAggregate(AggregateSpec {
             group_by: vec![0],
             aggs: vec![AggOp::CountStar, AggOp::Count(2), AggOp::Sum(1)],
+            grouping_sets: Vec::new(),
         }))
         .execute(
             &BatchSliceSource::from_batches(&mixed_batches),

@@ -3,6 +3,7 @@
 
 mod bytecode;
 mod expr;
+pub mod nav;
 mod plan;
 
 pub use bytecode::{ACC_STEP_BACKTRACK, Instr, JqProgram, Op, on_backtrack};
@@ -13,8 +14,9 @@ pub use expr::{
     extract_scan_predicates, extract_scan_predicates_for,
 };
 pub use plan::{
-    AggOp, AggregateSpec, FrameBound, FrameKind, PlanArena, PlanId, PlanNode, PlanOp, ScanSourceId,
-    SortKey, WindowFrame, WindowOp, WindowSpec,
+    AggOp, AggregateSpec, DynamicFilterPushdown, FrameBound, FrameExclude, FrameInterval,
+    FrameKind, JoinKind, JoinSpec, NullTreatment, PlanArena, PlanId, PlanNode, PlanOp,
+    ScanSourceId, SortKey, WindowFrame, WindowOp, WindowSpec,
 };
 
 /// Evaluation semantics governing boolean logic, null propagation, and division edge cases.

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::sync::atomic::AtomicU64;
 
-use crate::host::{IoError, SpillFile, SpillIo};
+use crate::host::{CancelToken, Executor, IoError, SpillFile, SpillIo, SyncLock};
 use crate::ir::{CmpMode, SortKey};
 use crate::model::columnar::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
@@ -232,6 +232,18 @@ impl RowLayout {
         self.slots_per_block
     }
 
+    /// Returns `true` when every column in this layout fits inside the fixed-stride row slot.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_fixed_only(&self) -> bool {
+        self.slots.iter().all(|s| {
+            !matches!(
+                s,
+                SlotKind::VarBytes | SlotKind::VarVariant | SlotKind::VarNested
+            )
+        })
+    }
+
     #[inline(always)]
     fn get_state(row: &[u8], col_idx: usize) -> u8 {
         let bp = col_idx * 2;
@@ -254,6 +266,7 @@ pub struct RowBlockStore {
     heap_block_bytes: usize,
     nested_scratch: Vec<u8>,
     col_variant_meta: Vec<VariantMeta>,
+    col_has_nulls: Vec<bool>,
     len: usize,
     heap_bytes: usize,
 }
@@ -268,9 +281,8 @@ impl RowBlockStore {
     /// Creates an empty [`RowBlockStore`] targeting `heap_block_bytes` per variable-width heap block.
     #[must_use]
     pub(crate) fn with_heap_block_bytes(layout: RowLayout, heap_block_bytes: usize) -> Self {
-        let col_variant_meta = (0..layout.types.len())
-            .map(|_| VariantMeta::empty())
-            .collect();
+        let ncols = layout.types.len();
+        let col_variant_meta = (0..ncols).map(|_| VariantMeta::empty()).collect();
         Self {
             layout,
             blocks: Vec::new(),
@@ -278,9 +290,207 @@ impl RowBlockStore {
             heap_block_bytes: heap_block_bytes.max(64),
             nested_scratch: Vec::new(),
             col_variant_meta,
+            col_has_nulls: vec![false; ncols],
             len: 0,
             heap_bytes: 0,
         }
+    }
+
+    /// Builds a [`RowBlockStore`] from `batches` in deterministic order, populating disjoint
+    /// 64 KiB fixed-stride blocks in parallel when the schema is fixed-width and large enough.
+    pub(crate) fn from_batches_parallel(
+        layout: RowLayout,
+        batches: &[&VectorBatch<'_>],
+        exec: Option<&dyn Executor>,
+        cancel: Option<&dyn CancelToken>,
+        mut on_reserve: impl FnMut(usize) -> Result<(), EngineError>,
+    ) -> Result<Self, EngineError> {
+        let mut total_rows = 0usize;
+        let mut bases = Vec::with_capacity(batches.len());
+        for b in batches {
+            bases.push(total_rows);
+            total_rows = total_rows.saturating_add(b.len());
+        }
+        if total_rows == 0 {
+            return Ok(Self::new(layout));
+        }
+        let _ = u32::try_from(total_rows).map_err(|_| EngineError::Overflow)?;
+
+        let direct_fixed_ok = layout.is_fixed_only()
+            && total_rows >= 8_192
+            && exec.is_some_and(|e| e.parallelism() > 1)
+            && batches.iter().all(|b| {
+                b.columns.len() >= layout.slots.len()
+                    && layout.slots.iter().enumerate().all(|(c, &sk)| {
+                        matches!(
+                            (sk, &b.columns[c].data),
+                            (SlotKind::Bool, ColumnData::FlatBool(_))
+                                | (SlotKind::I32, ColumnData::FlatI32(_))
+                                | (SlotKind::I64, ColumnData::FlatI64(_))
+                                | (SlotKind::U64, ColumnData::FlatU64(_))
+                                | (SlotKind::I128, ColumnData::FlatI128(_))
+                                | (SlotKind::F64, ColumnData::FlatF64(_))
+                        )
+                    })
+            });
+
+        if !direct_fixed_ok {
+            let mut store = Self::new(layout);
+            for b in batches {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(EngineError::Cancelled);
+                }
+                let sel = b.sel.as_deref();
+                for i in 0..b.len() {
+                    let _ = store.append_row(b, sel.map_or(i, |s| s[i] as usize))?;
+                }
+                on_reserve(store.estimated_bytes())?;
+            }
+            return Ok(store);
+        }
+
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(EngineError::Cancelled);
+        }
+        let ex = exec.unwrap();
+        let spb = layout.slots_per_block;
+        let stride = layout.stride;
+        let num_blocks = total_rows.div_ceil(spb);
+        let block_bytes = spb.checked_mul(stride).ok_or(EngineError::Overflow)?;
+        let total_bytes = num_blocks
+            .checked_mul(block_bytes)
+            .ok_or(EngineError::Overflow)?;
+        on_reserve(total_bytes)?;
+
+        let ncols = layout.types.len();
+        let block_slots: Vec<SyncLock<Vec<u8>>> =
+            (0..num_blocks).map(|_| SyncLock::new(Vec::new())).collect();
+        let global_nulls = SyncLock::new(vec![false; ncols]);
+        let workers = ex.parallelism().min(num_blocks).max(1);
+
+        ex.run_parallel(workers, &|wid, active| {
+            let mut local_nulls = vec![false; ncols];
+            let mut blk = wid;
+            while blk < num_blocks {
+                let row_start = blk * spb;
+                let row_end = (row_start + spb).min(total_rows);
+                let mut buf = vec![0u8; block_bytes];
+
+                let mut bi = bases
+                    .partition_point(|&base| base <= row_start)
+                    .saturating_sub(1);
+                let mut cur_row = row_start;
+                while cur_row < row_end && bi < batches.len() {
+                    let b = batches[bi];
+                    let b_base = bases[bi];
+                    let b_len = b.len();
+                    if b_base + b_len <= cur_row {
+                        bi += 1;
+                        continue;
+                    }
+                    let take_start = cur_row - b_base;
+                    let take_end = (row_end - b_base).min(b_len);
+                    let take_n = take_end - take_start;
+                    let slot_base = cur_row - row_start;
+                    let sel = b.sel.as_deref();
+
+                    for (c, local_null) in local_nulls.iter_mut().enumerate().take(ncols) {
+                        let col = &b.columns[c];
+                        let off = layout.offsets[c];
+                        let all_valid = col.is_fast_all_valid() && col.absent().is_none();
+                        macro_rules! encode_fixed {
+                            ($vals:expr, $to_bytes:expr) => {
+                                if all_valid {
+                                    match sel {
+                                        None => {
+                                            for k in 0..take_n {
+                                                let pos = (slot_base + k) * stride + off;
+                                                write_le(
+                                                    &mut buf,
+                                                    pos,
+                                                    $to_bytes($vals[take_start + k]),
+                                                );
+                                            }
+                                        }
+                                        Some(s) => {
+                                            for k in 0..take_n {
+                                                let pos = (slot_base + k) * stride + off;
+                                                write_le(
+                                                    &mut buf,
+                                                    pos,
+                                                    $to_bytes($vals[s[take_start + k] as usize]),
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for k in 0..take_n {
+                                        let phys = sel
+                                            .map_or(take_start + k, |s| s[take_start + k] as usize);
+                                        let rbase = (slot_base + k) * stride;
+                                        if !col.is_valid(phys) {
+                                            *local_null = true;
+                                            RowLayout::set_state(
+                                                &mut buf[rbase..rbase + stride],
+                                                c,
+                                                if col.is_absent(phys) { 2 } else { 1 },
+                                            );
+                                        } else {
+                                            write_le(&mut buf, rbase + off, $to_bytes($vals[phys]));
+                                        }
+                                    }
+                                }
+                            };
+                        }
+                        match (layout.slots[c], &col.data) {
+                            (SlotKind::Bool, ColumnData::FlatBool(v)) => {
+                                encode_fixed!(v, |x: u8| [u8::from(x != 0)]);
+                            }
+                            (SlotKind::I32, ColumnData::FlatI32(v)) => {
+                                encode_fixed!(v, i32::to_le_bytes);
+                            }
+                            (SlotKind::I64, ColumnData::FlatI64(v)) => {
+                                encode_fixed!(v, i64::to_le_bytes);
+                            }
+                            (SlotKind::U64, ColumnData::FlatU64(v)) => {
+                                encode_fixed!(v, u64::to_le_bytes);
+                            }
+                            (SlotKind::I128, ColumnData::FlatI128(v)) => {
+                                encode_fixed!(v, i128::to_le_bytes);
+                            }
+                            (SlotKind::F64, ColumnData::FlatF64(v)) => {
+                                encode_fixed!(v, f64::to_le_bytes);
+                            }
+                            _ => unreachable!("checked direct_fixed_ok"),
+                        }
+                    }
+
+                    cur_row += take_n;
+                    bi += 1;
+                }
+                block_slots[blk].with(|dst| *dst = buf);
+                blk += active;
+            }
+            global_nulls.with(|gn| {
+                for (d, &s) in gn.iter_mut().zip(&local_nulls) {
+                    *d |= s;
+                }
+            });
+        });
+
+        let blocks: Vec<Vec<u8>> = block_slots.into_iter().map(SyncLock::into_inner).collect();
+        let col_variant_meta = (0..ncols).map(|_| VariantMeta::empty()).collect();
+        Ok(Self {
+            layout,
+            blocks,
+            heap_blocks: Vec::new(),
+            heap_block_bytes: ROW_BLOCK_BYTES,
+            nested_scratch: Vec::new(),
+            col_variant_meta,
+            col_has_nulls: global_nulls.into_inner(),
+            len: total_rows,
+            heap_bytes: 0,
+        })
     }
 
     /// Returns total rows currently stored.
@@ -288,6 +498,12 @@ impl RowBlockStore {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
+    }
+    /// Returns the logical column schema of stored rows.
+    #[inline]
+    #[must_use]
+    pub fn schema(&self) -> &[LogicalType] {
+        &self.layout.types
     }
     /// Returns `true` if zero rows are stored.
     #[inline]
@@ -319,6 +535,7 @@ impl RowBlockStore {
         for m in &mut self.col_variant_meta {
             *m = VariantMeta::empty();
         }
+        self.col_has_nulls.fill(false);
         self.len = 0;
         self.heap_bytes = 0;
     }
@@ -370,6 +587,7 @@ impl RowBlockStore {
         row_idx: usize,
         state: u8,
     ) {
+        self.col_has_nulls[c_idx] = true;
         RowLayout::set_state(
             &mut self.blocks[b_idx][byte_off..byte_off + self.layout.stride],
             c_idx,
@@ -745,6 +963,248 @@ impl RowBlockStore {
         }
     }
 
+    /// Probes key equality between stored row `row_id` (columns `row_cols`) and physical row
+    /// `phys` of `batch` (columns `batch_cols`), respecting per-key `null_eq` (`IS NOT DISTINCT FROM`).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub(crate) fn eq_row_vs_batch_mapped(
+        &self,
+        row_id: RowId,
+        batch: &VectorBatch<'_>,
+        phys: usize,
+        row_cols: &[usize],
+        batch_cols: &[usize],
+        null_eq: &[bool],
+        default_null_eq: bool,
+    ) -> bool {
+        let row = self.row_slice(row_id);
+        for (i, (&rc, &bc)) in row_cols.iter().zip(batch_cols).enumerate() {
+            let row_null = RowLayout::get_state(row, rc) != 0;
+            let col = &batch.columns[bc];
+            let batch_null = col_row_is_null(col, phys);
+            if row_null || batch_null {
+                let neq = null_eq.get(i).copied().unwrap_or(default_null_eq);
+                if !(neq && row_null && batch_null) {
+                    return false;
+                }
+            } else if !self.eq_valid_col(row, row_id, rc, col, phys) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Probes key equality between two stored rows on `cols`, respecting `null_eq`.
+    #[must_use]
+    pub(crate) fn eq_stored_rows(
+        &self,
+        a: RowId,
+        b: RowId,
+        cols: &[usize],
+        null_eq: &[bool],
+        default_null_eq: bool,
+    ) -> bool {
+        let (ra, rb) = (self.row_slice(a), self.row_slice(b));
+        for (i, &c) in cols.iter().enumerate() {
+            let (na, nb) = (
+                RowLayout::get_state(ra, c) != 0,
+                RowLayout::get_state(rb, c) != 0,
+            );
+            if na || nb {
+                let neq = null_eq.get(i).copied().unwrap_or(default_null_eq);
+                if !(neq && na && nb) {
+                    return false;
+                }
+                continue;
+            }
+            let off = self.layout.offsets[c];
+            let eq = match self.layout.slots[c] {
+                SlotKind::NullOnly => true,
+                SlotKind::Bool => ra[off] == rb[off],
+                SlotKind::I32 => read_le::<4>(ra, off) == read_le::<4>(rb, off),
+                SlotKind::I64 | SlotKind::U64 => read_le::<8>(ra, off) == read_le::<8>(rb, off),
+                SlotKind::I128 => read_le::<16>(ra, off) == read_le::<16>(rb, off),
+                SlotKind::F64 => {
+                    crate::model::columnar::hash::f64_to_sortable_u64(f64::from_le_bytes(read_le(
+                        ra, off,
+                    ))) == crate::model::columnar::hash::f64_to_sortable_u64(f64::from_le_bytes(
+                        read_le(rb, off),
+                    ))
+                }
+                SlotKind::VarBytes => {
+                    let (sa, sb) = (read_sv(ra, off), read_sv(rb, off));
+                    sa.head_u64() == sb.head_u64()
+                        && if sa.is_inline() {
+                            sa.raw_tail() == sb.raw_tail()
+                        } else {
+                            self.heap_slice(&sa) == self.heap_slice(&sb)
+                        }
+                }
+                SlotKind::VarVariant => {
+                    let (sa, sb) = (read_sv(ra, off), read_sv(rb, off));
+                    let va = VariantRef::decode(
+                        self.col_variant_meta[c].meta_for_row(a.0 as usize),
+                        self.heap_slice(&sa),
+                    )
+                    .unwrap_or(VariantRef::Null);
+                    let vb = VariantRef::decode(
+                        self.col_variant_meta[c].meta_for_row(b.0 as usize),
+                        self.heap_slice(&sb),
+                    )
+                    .unwrap_or(VariantRef::Null);
+                    va.cmp_jq_total(&vb) == Ordering::Equal
+                }
+                SlotKind::VarNested => {
+                    let sa = self.read_nested_scalar(ra, c).unwrap_or(ScalarValue::Null);
+                    let sb = self.read_nested_scalar(rb, c).unwrap_or(ScalarValue::Null);
+                    super::eval_ops::cmp_scalars(&sa, &sb, &SortKey::asc(0), CmpMode::JqTotalOrder)
+                        == Ordering::Equal
+                }
+            };
+            if !eq {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reads an `i64`-representable value from stored row `id`, column `c`, returning `None` if
+    /// null or non-integral.
+    #[inline]
+    #[must_use]
+    pub(crate) fn read_i64_col(&self, id: RowId, c: usize) -> Option<i64> {
+        let row = self.row_slice(id);
+        if RowLayout::get_state(row, c) != 0 {
+            return None;
+        }
+        let off = self.layout.offsets[c];
+        match self.layout.slots[c] {
+            SlotKind::I32 => Some(i64::from(i32::from_le_bytes(read_le(row, off)))),
+            SlotKind::I64 => Some(i64::from_le_bytes(read_le(row, off))),
+            _ => None,
+        }
+    }
+
+    /// Reads a [`ScalarValue`] from stored row `id`, column `c`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn read_scalar_col(&self, id: RowId, c: usize) -> ScalarValue {
+        let row = self.row_slice(id);
+        match RowLayout::get_state(row, c) {
+            0 => self.read_row_col_scalar(row, id, c),
+            2 => ScalarValue::Absent,
+            _ => ScalarValue::Null,
+        }
+    }
+
+    /// Returns `true` if column `c` of stored row `id` is null or absent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_null_col(&self, id: RowId, c: usize) -> bool {
+        RowLayout::get_state(self.row_slice(id), c) != 0
+    }
+
+    /// Computes the unified 64-bit hash of `cols` for stored row `id` matching `hash_batch_key_cols`.
+    #[must_use]
+    pub(crate) fn hash_row_cols(&self, id: RowId, cols: &[usize], seed: u64) -> u64 {
+        let row = self.row_slice(id);
+        let hash_one = |c: usize| -> u64 {
+            if RowLayout::get_state(row, c) != 0 {
+                return crate::model::columnar::hash::hash_null_key(seed);
+            }
+            let off = self.layout.offsets[c];
+            let scale = match self.layout.types[c] {
+                LogicalType::Decimal { scale, .. } => Some(scale),
+                _ => None,
+            };
+            match self.layout.slots[c] {
+                SlotKind::NullOnly => crate::model::columnar::hash::hash_null_key(seed),
+                SlotKind::Bool => crate::model::columnar::hash::hash_bool(row[off] != 0, seed),
+                SlotKind::I32 => {
+                    let v = i64::from(i32::from_le_bytes(read_le(row, off)));
+                    scale.map_or_else(
+                        || crate::model::columnar::hash::hash_numeric_i64(v, seed),
+                        |s| {
+                            crate::model::columnar::hash::hash_numeric_decimal128(
+                                i128::from(v),
+                                s,
+                                seed,
+                            )
+                        },
+                    )
+                }
+                SlotKind::I64 => {
+                    let v = i64::from_le_bytes(read_le(row, off));
+                    match self.layout.types[c] {
+                        LogicalType::Timestamp64 { unit, .. } => {
+                            crate::model::columnar::hash::hash_numeric_decimal128(
+                                crate::model::columnar::timestamp_to_nanos(v, unit),
+                                0,
+                                seed,
+                            )
+                        }
+                        _ => scale.map_or_else(
+                            || crate::model::columnar::hash::hash_numeric_i64(v, seed),
+                            |s| {
+                                crate::model::columnar::hash::hash_numeric_decimal128(
+                                    i128::from(v),
+                                    s,
+                                    seed,
+                                )
+                            },
+                        ),
+                    }
+                }
+                SlotKind::U64 => crate::model::columnar::hash::hash_numeric_u64(
+                    u64::from_le_bytes(read_le(row, off)),
+                    seed,
+                ),
+                SlotKind::I128 => crate::model::columnar::hash::hash_numeric_decimal128(
+                    i128::from_le_bytes(read_le(row, off)),
+                    scale.unwrap_or(0),
+                    seed,
+                ),
+                SlotKind::F64 => crate::model::columnar::hash::hash_numeric_f64(
+                    f64::from_le_bytes(read_le(row, off)),
+                    seed,
+                ),
+                SlotKind::VarBytes => {
+                    let sv = read_sv(row, off);
+                    if sv.is_inline() {
+                        let (lo, hi) = sv.words_u64();
+                        crate::model::columnar::hash::hash_inline_words(lo, hi, seed)
+                    } else {
+                        crate::model::columnar::hash::hash_bytes_long(self.heap_slice(&sv), seed)
+                    }
+                }
+                SlotKind::VarVariant => {
+                    let sv = read_sv(row, off);
+                    VariantRef::decode(
+                        self.col_variant_meta[c].meta_for_row(id.0 as usize),
+                        self.heap_slice(&sv),
+                    )
+                    .map_or_else(
+                        || crate::model::columnar::hash::hash_null_key(seed),
+                        |v| v.hash(seed),
+                    )
+                }
+                SlotKind::VarNested => crate::model::columnar::hash::hash_scalar(
+                    &self.read_nested_scalar(row, c).unwrap_or(ScalarValue::Null),
+                    seed,
+                ),
+            }
+        };
+        if cols.len() == 1 {
+            return hash_one(cols[0]);
+        }
+        let mut h = seed;
+        for &c in cols {
+            let vh = hash_one(c);
+            h = crate::model::columnar::hash::mix64(h ^ vh.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        }
+        h
+    }
+
     /// Probes key equality between stored row `row_id` and physical row `phys` of `batch` across
     /// `key_cols` without decoding a full row.
     #[must_use]
@@ -777,11 +1237,41 @@ impl RowBlockStore {
         col: &ColumnVector<'_>,
         phys: usize,
     ) -> bool {
+        if let ColumnData::Dictionary { keys, values } = &col.data {
+            return self.eq_valid_col(row, id, c, values, keys.get(phys));
+        }
+        let types_fast_compat = match (&self.layout.types[c], &col.logical_type) {
+            (LogicalType::Date32, LogicalType::Date32) => true,
+            (LogicalType::Date32, _) | (_, LogicalType::Date32) => false,
+            (
+                LogicalType::Timestamp64 { unit: ua, .. },
+                LogicalType::Timestamp64 { unit: ub, .. },
+            ) => ua == ub,
+            (LogicalType::Timestamp64 { .. }, _) | (_, LogicalType::Timestamp64 { .. }) => false,
+            (LogicalType::Decimal { scale: sa, .. }, LogicalType::Decimal { scale: sb, .. }) => {
+                sa == sb
+            }
+            (LogicalType::Decimal { scale: 0, .. }, LogicalType::Int32 | LogicalType::Int64)
+            | (LogicalType::Int32 | LogicalType::Int64, LogicalType::Decimal { scale: 0, .. }) => {
+                true
+            }
+            (LogicalType::Decimal { .. }, _) | (_, LogicalType::Decimal { .. }) => false,
+            (LogicalType::Utf8, LogicalType::Binary) | (LogicalType::Binary, LogicalType::Utf8) => {
+                false
+            }
+            _ => true,
+        };
+        if !types_fast_compat {
+            let stored = self.read_row_col_scalar(row, id, c);
+            return super::eval_ops::cmp_scalars(
+                &stored,
+                &col.slice_row_typed_scalar(phys),
+                &SortKey::asc(0),
+                CmpMode::JqTotalOrder,
+            ) == Ordering::Equal;
+        }
         let off = self.layout.offsets[c];
         match (self.layout.slots[c], &col.data) {
-            (_, ColumnData::Dictionary { keys, values }) => {
-                self.eq_valid_col(row, id, c, values, keys.get(phys))
-            }
             (SlotKind::NullOnly, _) => true,
             (SlotKind::Bool, ColumnData::FlatBool(v)) => (row[off] != 0) == (v[phys] != 0),
             (SlotKind::I32, ColumnData::FlatI32(v)) => {
@@ -955,6 +1445,62 @@ impl RowBlockStore {
         Ordering::Equal
     }
 
+    /// Scans stored rows `start..end` for an `I32`/`I64` column `c`, hoisting `SlotKind`,
+    /// block stride, and null-absence out of the inner loop.
+    #[inline]
+    pub(crate) fn scan_i64_col_range(
+        &self,
+        c: usize,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(RowId, Option<i64>),
+    ) {
+        let blocks = &self.blocks;
+        let (shift, mask, stride, off) = (
+            self.layout.slot_shift,
+            self.layout.slot_mask,
+            self.layout.stride,
+            self.layout.offsets[c],
+        );
+        let has_nulls = self.col_has_nulls[c];
+        let sk = self.layout.slots[c];
+        let mut r = start;
+        while r < end {
+            let blk = &blocks[r >> shift];
+            let slot_start = r & mask;
+            let count = (self.layout.slots_per_block - slot_start).min(end - r);
+            if !has_nulls {
+                match sk {
+                    SlotKind::I64 => {
+                        for k in 0..count {
+                            let pos = (slot_start + k) * stride + off;
+                            let v = i64::from_le_bytes(read_le(blk, pos));
+                            f(RowId((r + k) as u32), Some(v));
+                        }
+                    }
+                    SlotKind::I32 => {
+                        for k in 0..count {
+                            let pos = (slot_start + k) * stride + off;
+                            let v = i64::from(i32::from_le_bytes(read_le(blk, pos)));
+                            f(RowId((r + k) as u32), Some(v));
+                        }
+                    }
+                    _ => {
+                        for k in 0..count {
+                            f(RowId((r + k) as u32), None);
+                        }
+                    }
+                }
+            } else {
+                for k in 0..count {
+                    let rid = RowId((r + k) as u32);
+                    f(rid, self.read_i64_col(rid, c));
+                }
+            }
+            r += count;
+        }
+    }
+
     /// Vectorized column-at-a-time gather of `ids` into a dense, budget-tracked [`OwnedBatch`].
     pub fn gather_to_batch(
         &self,
@@ -964,80 +1510,269 @@ impl RowBlockStore {
     ) -> Result<OwnedBatch, EngineError> {
         let n = ids.len();
         let mut batch = VectorBatch::new_with_schema(&self.layout.types, n);
-        let mut valids: Vec<Option<ValidityBitmap>> = vec![None; self.layout.types.len()];
-        let mut absents: Vec<Option<Box<ValidityBitmap>>> = vec![None; self.layout.types.len()];
-
+        let blocks = &self.blocks;
+        let (shift, mask, stride) = (
+            self.layout.slot_shift,
+            self.layout.slot_mask,
+            self.layout.stride,
+        );
+        // Fused 2-column fixed non-null gather: 1 cache-line fetch per RowId instead of 2.
+        if self.layout.slots.len() == 2 && !self.col_has_nulls[0] && !self.col_has_nulls[1] {
+            let (off0, off1) = (self.layout.offsets[0], self.layout.offsets[1]);
+            if let [c0, c1] = batch.columns.as_mut_slice() {
+                match (
+                    self.layout.slots[0],
+                    self.layout.slots[1],
+                    &mut c0.data,
+                    &mut c1.data,
+                ) {
+                    (
+                        SlotKind::I64,
+                        SlotKind::F64,
+                        ColumnData::FlatI64(v0),
+                        ColumnData::FlatF64(v1),
+                    ) => {
+                        for &id in ids {
+                            let b = &blocks[(id.0 as usize) >> shift];
+                            let rbase = ((id.0 as usize) & mask) * stride;
+                            v0.push(i64::from_le_bytes(read_le(b, rbase + off0)));
+                            v1.push(f64::from_le_bytes(read_le(b, rbase + off1)));
+                        }
+                        batch.raw_len = n;
+                        batch.batch_seq = batch_seq;
+                        return Ok(batch);
+                    }
+                    (
+                        SlotKind::I64,
+                        SlotKind::I64,
+                        ColumnData::FlatI64(v0),
+                        ColumnData::FlatI64(v1),
+                    ) => {
+                        for &id in ids {
+                            let b = &blocks[(id.0 as usize) >> shift];
+                            let rbase = ((id.0 as usize) & mask) * stride;
+                            v0.push(i64::from_le_bytes(read_le(b, rbase + off0)));
+                            v1.push(i64::from_le_bytes(read_le(b, rbase + off1)));
+                        }
+                        batch.raw_len = n;
+                        batch.batch_seq = batch_seq;
+                        return Ok(batch);
+                    }
+                    _ => {}
+                }
+            }
+        }
         for (c_idx, &sk) in self.layout.slots.iter().enumerate() {
             let off = self.layout.offsets[c_idx];
-            let mut arena = Vec::new();
-            for (r, &id) in ids.iter().enumerate() {
-                let row = self.row_slice(id);
-                let state = RowLayout::get_state(row, c_idx);
-                if state != 0 {
-                    valids[c_idx]
-                        .get_or_insert_with(|| ValidityBitmap::all_valid(n))
-                        .set_null(r);
-                    if state == 2 {
-                        absents[c_idx]
-                            .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(n)))
-                            .set_valid(r);
-                    }
-                    push_default_slot(&mut batch.columns[c_idx].data);
-                    continue;
-                }
-                macro_rules! push_nums {
-                    ($($sk:ident, $var:ident => $ty:ty),+) => {
+            if !self.col_has_nulls[c_idx] {
+                macro_rules! gather_fast {
+                    ($($sk_pat:ident, $var:ident => $ty:ty),+) => {
                         match (sk, &mut batch.columns[c_idx].data) {
-                            $((SlotKind::$sk, ColumnData::$var(v)) => v.push(<$ty>::from_le_bytes(read_le(row, off))),)+
-                            (SlotKind::NullOnly, ColumnData::Constant { len, .. }) => *len += 1,
-                            (SlotKind::Bool, ColumnData::FlatBool(v)) => v.push(row[off]),
-                            (SlotKind::VarBytes, ColumnData::StringView { views, buffers }) => {
-                                views.push(append_arena_view(
-                                    self.heap_slice(&read_sv(row, off)),
-                                    &mut arena,
-                                    buffers,
-                                    budget,
-                                )?);
+                            $((SlotKind::$sk_pat, ColumnData::$var(v)) => {
+                                for &id in ids {
+                                    let b = &blocks[(id.0 as usize) >> shift];
+                                    let pos = ((id.0 as usize) & mask) * stride + off;
+                                    v.push(<$ty>::from_le_bytes(read_le(b, pos)));
+                                }
+                                continue;
+                            })+
+                            (SlotKind::Bool, ColumnData::FlatBool(v)) => {
+                                for &id in ids {
+                                    let b = &blocks[(id.0 as usize) >> shift];
+                                    let pos = ((id.0 as usize) & mask) * stride + off;
+                                    v.push(b[pos]);
+                                }
+                                continue;
                             }
-                            (SlotKind::VarVariant, ColumnData::Variant(vc)) => {
-                                vc.metadata.push_row_meta(
-                                    r,
-                                    self.col_variant_meta[c_idx].meta_for_row(id.0 as usize),
-                                );
-                                vc.values.push(append_arena_view(
-                                    self.heap_slice(&read_sv(row, off)),
-                                    &mut arena,
-                                    &mut vc.buffers,
-                                    budget,
-                                )?);
-                            }
-                            (SlotKind::VarNested, dst) => {
-                                push_scalar_into_col_data(
-                                    &self.read_nested_scalar(row, c_idx)?,
-                                    dst,
-                                    &mut arena,
-                                );
-                            }
-                            _ => push_default_slot(&mut batch.columns[c_idx].data),
+                            _ => {}
                         }
                     };
                 }
-                push_nums!(I32, FlatI32 => i32, I64, FlatI64 => i64, U64, FlatU64 => u64, I128, FlatI128 => i128, F64, FlatF64 => f64);
+                gather_fast!(I64, FlatI64 => i64, F64, FlatF64 => f64, I32, FlatI32 => i32, U64, FlatU64 => u64, I128, FlatI128 => i128);
             }
-            match &mut batch.columns[c_idx].data {
-                ColumnData::StringView { buffers, .. } => {
-                    flush_arena_chunk(&mut arena, buffers, budget)?
-                }
-                ColumnData::Variant(vc) => flush_arena_chunk(&mut arena, &mut vc.buffers, budget)?,
-                _ => {}
-            }
-        }
-        for (c_idx, (bm, ab)) in valids.into_iter().zip(absents).enumerate() {
-            batch.columns[c_idx].set_validity_and_absent(bm, ab);
+            self.gather_col_slow(
+                c_idx,
+                sk,
+                n,
+                |r| Some(ids[r]),
+                &mut batch.columns[c_idx],
+                budget,
+            )?;
         }
         batch.raw_len = n;
         batch.batch_seq = batch_seq;
         Ok(batch)
+    }
+
+    /// Vectorized column-at-a-time gather of `ids` (where `None` yields a SQL `NULL` row) into a
+    /// dense, budget-tracked [`OwnedBatch`].
+    pub(crate) fn gather_optional_to_batch(
+        &self,
+        ids: &[Option<RowId>],
+        batch_seq: u64,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<OwnedBatch, EngineError> {
+        let n = ids.len();
+        let mut batch = VectorBatch::new_with_schema(&self.layout.types, n);
+        let blocks = &self.blocks;
+        let (shift, mask, stride) = (
+            self.layout.slot_shift,
+            self.layout.slot_mask,
+            self.layout.stride,
+        );
+        if self.layout.slots.len() == 2
+            && !self.col_has_nulls[0]
+            && !self.col_has_nulls[1]
+            && self.layout.slots[0] == SlotKind::I64
+            && self.layout.slots[1] == SlotKind::F64
+            && let [c0, c1] = batch.columns.as_mut_slice()
+            && let (ColumnData::FlatI64(v0), ColumnData::FlatF64(v1)) = (&mut c0.data, &mut c1.data)
+        {
+            let (off0, off1) = (self.layout.offsets[0], self.layout.offsets[1]);
+            let mut bm: Option<ValidityBitmap> = None;
+            for (r, &id_opt) in ids.iter().enumerate() {
+                if let Some(id) = id_opt {
+                    let b = &blocks[(id.0 as usize) >> shift];
+                    let rbase = ((id.0 as usize) & mask) * stride;
+                    v0.push(i64::from_le_bytes(read_le(b, rbase + off0)));
+                    v1.push(f64::from_le_bytes(read_le(b, rbase + off1)));
+                } else {
+                    bm.get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                        .set_null(r);
+                    v0.push(0);
+                    v1.push(0.0);
+                }
+            }
+            c0.set_validity_and_absent(bm.clone(), None);
+            c1.set_validity_and_absent(bm, None);
+            batch.raw_len = n;
+            batch.batch_seq = batch_seq;
+            return Ok(batch);
+        }
+        for (c_idx, &sk) in self.layout.slots.iter().enumerate() {
+            let off = self.layout.offsets[c_idx];
+            if !self.col_has_nulls[c_idx] {
+                macro_rules! gather_opt_fast {
+                    ($($sk_pat:ident, $var:ident, $def:expr => $ty:ty),+) => {
+                        match (sk, &mut batch.columns[c_idx].data) {
+                            $((SlotKind::$sk_pat, ColumnData::$var(v)) => {
+                                let mut bm: Option<ValidityBitmap> = None;
+                                for (r, &id_opt) in ids.iter().enumerate() {
+                                    if let Some(id) = id_opt {
+                                        let b = &blocks[(id.0 as usize) >> shift];
+                                        let pos = ((id.0 as usize) & mask) * stride + off;
+                                        v.push(<$ty>::from_le_bytes(read_le(b, pos)));
+                                    } else {
+                                        bm.get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                                            .set_null(r);
+                                        v.push($def);
+                                    }
+                                }
+                                batch.columns[c_idx].set_validity_and_absent(bm, None);
+                                continue;
+                            })+
+                            _ => {}
+                        }
+                    };
+                }
+                gather_opt_fast!(
+                    I64, FlatI64, 0i64 => i64,
+                    F64, FlatF64, 0.0f64 => f64,
+                    I32, FlatI32, 0i32 => i32,
+                    U64, FlatU64, 0u64 => u64,
+                    I128, FlatI128, 0i128 => i128
+                );
+            }
+            self.gather_col_slow(c_idx, sk, n, |r| ids[r], &mut batch.columns[c_idx], budget)?;
+        }
+        batch.raw_len = n;
+        batch.batch_seq = batch_seq;
+        Ok(batch)
+    }
+
+    fn gather_col_slow(
+        &self,
+        c_idx: usize,
+        sk: SlotKind,
+        n: usize,
+        id_at: impl Fn(usize) -> Option<RowId>,
+        col: &mut ColumnVector<'static>,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), EngineError> {
+        let off = self.layout.offsets[c_idx];
+        let mut valid: Option<ValidityBitmap> = None;
+        let mut absent: Option<Box<ValidityBitmap>> = None;
+        let mut arena = Vec::new();
+        for r in 0..n {
+            let Some(id) = id_at(r) else {
+                valid
+                    .get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                    .set_null(r);
+                push_default_slot(&mut col.data);
+                continue;
+            };
+            let row = self.row_slice(id);
+            let state = RowLayout::get_state(row, c_idx);
+            if state != 0 {
+                valid
+                    .get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                    .set_null(r);
+                if state == 2 {
+                    absent
+                        .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(n)))
+                        .set_valid(r);
+                }
+                push_default_slot(&mut col.data);
+                continue;
+            }
+            macro_rules! push_nums {
+                ($($sk_p:ident, $var:ident => $ty:ty),+) => {
+                    match (sk, &mut col.data) {
+                        $((SlotKind::$sk_p, ColumnData::$var(v)) => v.push(<$ty>::from_le_bytes(read_le(row, off))),)+
+                        (SlotKind::NullOnly, ColumnData::Constant { len, .. }) => *len += 1,
+                        (SlotKind::Bool, ColumnData::FlatBool(v)) => v.push(row[off]),
+                        (SlotKind::VarBytes, ColumnData::StringView { views, buffers }) => {
+                            views.push(append_arena_view(
+                                self.heap_slice(&read_sv(row, off)),
+                                &mut arena,
+                                buffers,
+                                budget,
+                            )?);
+                        }
+                        (SlotKind::VarVariant, ColumnData::Variant(vc)) => {
+                            vc.metadata.push_row_meta(
+                                r,
+                                self.col_variant_meta[c_idx].meta_for_row(id.0 as usize),
+                            );
+                            vc.values.push(append_arena_view(
+                                self.heap_slice(&read_sv(row, off)),
+                                &mut arena,
+                                &mut vc.buffers,
+                                budget,
+                            )?);
+                        }
+                        (SlotKind::VarNested, dst) => {
+                            push_scalar_into_col_data(
+                                &self.read_nested_scalar(row, c_idx)?,
+                                dst,
+                                &mut arena,
+                            );
+                        }
+                        _ => push_default_slot(&mut col.data),
+                    }
+                };
+            }
+            push_nums!(I32, FlatI32 => i32, I64, FlatI64 => i64, U64, FlatU64 => u64, I128, FlatI128 => i128, F64, FlatF64 => f64);
+        }
+        match &mut col.data {
+            ColumnData::StringView { buffers, .. } => {
+                flush_arena_chunk(&mut arena, buffers, budget)?
+            }
+            ColumnData::Variant(vc) => flush_arena_chunk(&mut arena, &mut vc.buffers, budget)?,
+            _ => {}
+        }
+        col.set_validity_and_absent(valid, absent);
+        Ok(())
     }
 
     /// Gathers all stored rows in insertion order into an [`OwnedBatch`] and clears the store.

@@ -23,8 +23,9 @@ use stury::host::{
     ThreadPoolExecutor,
 };
 use stury::model::columnar::{
-    BudgetAccount, CmpOp, ColumnData, LogicalType, OwnedBatch, PredicateOp, ScalarValue,
-    ScanPredicate, TimeUnit,
+    BATCH_SIZE, BudgetAccount, CmpOp, ColumnData, ColumnPredicate, DynamicFilter,
+    DynamicFilterConfig, DynamicFilterSlot, LogicalType, OwnedBatch, PredicateOp, ScalarValue,
+    ScanPredicate, TimeUnit, VectorBatch,
 };
 
 fn duckdb_bin() -> Option<PathBuf> {
@@ -2165,4 +2166,468 @@ fn data_page_v2_does_not_blindly_trust_num_nulls_zero_when_def_levels_present() 
     )
     .unwrap_err();
     assert!(matches!(err2, ParquetError::Corrupt(_)));
+}
+
+#[test]
+fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
+    // 1. Dictionary-encoded UTF-8 column ["a", "b", "c"] (3 rows: codes 0, 1, 2) with BOTH
+    //    a static predicate (`s >= "a"`) and a `DynamicFilterSlot::publish` predicate (`s == "b"`)
+    //    published before `init_morsel`.
+    let dict_entries: [&[u8]; 3] = [b"a", b"b", b"c"];
+    let mut dict_file = Vec::new();
+    dict_file.extend_from_slice(b"PAR1");
+    let dict_off = dict_file.len() as i64;
+    let mut dict_payload = Vec::new();
+    for &e in &dict_entries {
+        dict_payload.extend_from_slice(&(e.len() as u32).to_le_bytes());
+        dict_payload.extend_from_slice(e);
+    }
+    let mut dh = ThriftWriter::new();
+    let mut dl = 0i16;
+    dh.field_i32(&mut dl, 1, 2); // DICTIONARY_PAGE
+    dh.field_i32(&mut dl, 2, dict_payload.len() as i32);
+    dh.field_i32(&mut dl, 3, dict_payload.len() as i32);
+    dh.field(&mut dl, 7, 12);
+    {
+        let mut inner = 0i16;
+        dh.field_i32(&mut inner, 1, dict_entries.len() as i32);
+        dh.field_i32(&mut inner, 2, 0); // PLAIN
+        dh.stop();
+    }
+    dh.stop();
+    dict_file.extend_from_slice(&dh.0);
+    dict_file.extend_from_slice(&dict_payload);
+
+    // RLE_DICTIONARY data page: bit_width=2, 1 bit-packed group of 8 values [0, 1, 2, 0, ...]:
+    // header = (1 << 1) | 1 = 3; packed 2-bit codes for [0, 1, 2, 0] = 0b00_10_01_00 = 0x24, 0x00.
+    let data_off = dict_file.len() as i64;
+    let data_payload = [2u8, 3u8, 0x24u8, 0x00u8];
+    let mut dph = ThriftWriter::new();
+    let mut pl = 0i16;
+    dph.field_i32(&mut pl, 1, 0); // DATA_PAGE
+    dph.field_i32(&mut pl, 2, data_payload.len() as i32);
+    dph.field_i32(&mut pl, 3, data_payload.len() as i32);
+    dph.field(&mut pl, 5, 12);
+    {
+        let mut inner = 0i16;
+        dph.field_i32(&mut inner, 1, 3);
+        dph.field_i32(&mut inner, 2, 8); // RLE_DICTIONARY
+        dph.field_i32(&mut inner, 3, 3);
+        dph.field_i32(&mut inner, 4, 3);
+        dph.stop();
+    }
+    dph.stop();
+    dict_file.extend_from_slice(&dph.0);
+    dict_file.extend_from_slice(&data_payload);
+    let total = dict_file.len() as i64 - dict_off;
+
+    let mut fm = ThriftWriter::new();
+    let mut fl = 0i16;
+    fm.field_i32(&mut fl, 1, 2);
+    fm.field(&mut fl, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 6); // BYTE_ARRAY
+        fm.field_i32(&mut sl, 3, 0); // REQUIRED
+        fm.field_bytes(&mut sl, 4, b"s");
+        fm.field_i32(&mut sl, 6, 0); // UTF8
+        fm.stop();
+    }
+    fm.field_i64(&mut fl, 3, 3);
+    fm.field(&mut fl, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, dict_off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 6);
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(8);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(1);
+                fm.0.push(b's');
+                fm.field_i32(&mut ml, 4, 0);
+                fm.field_i64(&mut ml, 5, 3);
+                fm.field_i64(&mut ml, 6, total);
+                fm.field_i64(&mut ml, 7, total);
+                fm.field_i64(&mut ml, 9, data_off);
+                fm.field_i64(&mut ml, 11, dict_off);
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, total);
+        fm.field_i64(&mut rgl, 3, 3);
+        fm.stop();
+    }
+    fm.stop();
+    let flen = fm.0.len() as u32;
+    dict_file.extend_from_slice(&fm.0);
+    dict_file.extend_from_slice(&flen.to_le_bytes());
+    dict_file.extend_from_slice(b"PAR1");
+
+    let slot = Arc::new(DynamicFilterSlot::new());
+    slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
+        col: 0,
+        op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8("b".into())),
+    }])));
+    let src = ParquetSource::with_options(
+        Arc::new(OwnedReadAt::from_vec(dict_file.clone())),
+        ParquetReadOptions {
+            predicates: vec![ScanPredicate {
+                col: 0,
+                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Utf8("a".into())),
+            }],
+            dynamic_filter: Some(Arc::clone(&slot)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut state = src.new_worker_state();
+    let mut out = VectorBatch::new_with_schema(&src.logical_schema(), BATCH_SIZE);
+    let mut morsel = src.claim_morsel().unwrap();
+    let mut got = Vec::new();
+    while src.next_batch(&mut morsel, &mut state, &mut out).unwrap() {
+        for r in 0..out.len() {
+            got.push(out.columns[0].slice_row_typed_scalar(r));
+        }
+    }
+    assert_eq!(got, vec![ScalarValue::Utf8("b".into())]);
+
+    // 2. Float64 column with [1.0, NaN, 5.0] and Parquet stats min=1.0, max=5.0, null_count=0:
+    //    `Between { lo: 0.0, hi: 10.0 }` must NOT be treated as tautological, so NaN is filtered.
+    let mut dbl_file = Vec::new();
+    dbl_file.extend_from_slice(b"PAR1");
+    let dbl_off = dbl_file.len() as i64;
+    let mut dbl_payload = Vec::new();
+    for v in [1.0f64, f64::NAN, 5.0f64] {
+        dbl_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut ph = ThriftWriter::new();
+    let mut l = 0i16;
+    ph.field_i32(&mut l, 1, 0);
+    ph.field_i32(&mut l, 2, dbl_payload.len() as i32);
+    ph.field_i32(&mut l, 3, dbl_payload.len() as i32);
+    ph.field(&mut l, 5, 12);
+    {
+        let mut inner = 0i16;
+        ph.field_i32(&mut inner, 1, 3);
+        ph.field_i32(&mut inner, 2, 0); // PLAIN
+        ph.field_i32(&mut inner, 3, 3);
+        ph.field_i32(&mut inner, 4, 3);
+        ph.stop();
+    }
+    ph.stop();
+    dbl_file.extend_from_slice(&ph.0);
+    dbl_file.extend_from_slice(&dbl_payload);
+    let dbl_total = dbl_file.len() as i64 - dbl_off;
+
+    let mut fm = ThriftWriter::new();
+    let mut fl = 0i16;
+    fm.field_i32(&mut fl, 1, 2);
+    fm.field(&mut fl, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 5); // DOUBLE
+        fm.field_i32(&mut sl, 3, 0); // REQUIRED
+        fm.field_bytes(&mut sl, 4, b"x");
+        fm.stop();
+    }
+    fm.field_i64(&mut fl, 3, 3);
+    fm.field(&mut fl, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, dbl_off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 5); // DOUBLE
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(0);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(1);
+                fm.0.push(b'x');
+                fm.field_i32(&mut ml, 4, 0);
+                fm.field_i64(&mut ml, 5, 3);
+                fm.field_i64(&mut ml, 6, dbl_total);
+                fm.field_i64(&mut ml, 7, dbl_total);
+                fm.field_i64(&mut ml, 9, dbl_off);
+                fm.field(&mut ml, 12, 12);
+                {
+                    let mut stl = 0i16;
+                    fm.field_i64(&mut stl, 3, 0); // null_count = 0
+                    fm.field_bytes(&mut stl, 5, &5.0f64.to_le_bytes()); // max_value = 5.0
+                    fm.field_bytes(&mut stl, 6, &1.0f64.to_le_bytes()); // min_value = 1.0
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, dbl_total);
+        fm.field_i64(&mut rgl, 3, 3);
+        fm.stop();
+    }
+    fm.stop();
+    let flen = fm.0.len() as u32;
+    dbl_file.extend_from_slice(&fm.0);
+    dbl_file.extend_from_slice(&flen.to_le_bytes());
+    dbl_file.extend_from_slice(b"PAR1");
+
+    let batches = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(dbl_file)),
+        None,
+        vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Between {
+                lo: ScalarValue::Float64(0.0),
+                hi: ScalarValue::Float64(10.0),
+                lo_inclusive: true,
+                hi_inclusive: true,
+            },
+        }],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        collect_rows(&batches),
+        vec![
+            vec![ScalarValue::Float64(1.0)],
+            vec![ScalarValue::Float64(5.0)],
+        ]
+    );
+
+    // 3. Mid-morsel `DynamicFilterSlot::publish_filters` applies cleanly to subsequent batches
+    //    even on a dict-encoded column that already had a static predicate.
+    let mid_slot = Arc::new(DynamicFilterSlot::new());
+    let mid_src = ParquetSource::with_options(
+        Arc::new(OwnedReadAt::from_vec(dict_file)),
+        ParquetReadOptions {
+            predicates: vec![ScanPredicate {
+                col: 0,
+                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Utf8("a".into())),
+            }],
+            dynamic_filter: Some(Arc::clone(&mid_slot)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut mid_state = mid_src.new_worker_state();
+    let mut mid_out = VectorBatch::new_with_schema(&mid_src.logical_schema(), BATCH_SIZE);
+    let mut mid_morsel = mid_src.claim_morsel().unwrap();
+    // Publish after claim_morsel (still before init_morsel) with BOTH filters + predicate.
+    let df_c = Arc::new(DynamicFilter::build_from_hashes(
+        0,
+        vec![stury::model::columnar::hash::hash_bytes(b"c", 7)],
+        Some((ScalarValue::Utf8("c".into()), ScalarValue::Utf8("c".into()))),
+        Some(vec![ScalarValue::Utf8("c".into())]),
+        7,
+        DynamicFilterConfig::default(),
+        None,
+    ));
+    mid_slot.publish_filters(vec![df_c]);
+    let mut mid_rows = Vec::new();
+    while mid_src
+        .next_batch(&mut mid_morsel, &mut mid_state, &mut mid_out)
+        .unwrap()
+    {
+        for r in 0..mid_out.len() {
+            mid_rows.push(mid_out.columns[0].slice_row_typed_scalar(r));
+        }
+    }
+    assert_eq!(mid_rows, vec![ScalarValue::Utf8("c".into())]);
+
+    // 4. Stale gen-1 baked DF in `DictPredicateFilter` must NOT be reused after a gen-2 update
+    //    changes the dynamic filter mid-morsel across multiple batches.
+    let mut dict2_file = Vec::new();
+    dict2_file.extend_from_slice(b"PAR1");
+    let d2_off = dict2_file.len() as i64;
+    let mut d2_payload = Vec::new();
+    for s in [b"a", b"b"] {
+        d2_payload.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        d2_payload.extend_from_slice(s);
+    }
+    let mut dh2 = ThriftWriter::new();
+    let mut dl2 = 0i16;
+    dh2.field_i32(&mut dl2, 1, 2); // DICTIONARY_PAGE
+    dh2.field_i32(&mut dl2, 2, d2_payload.len() as i32);
+    dh2.field_i32(&mut dl2, 3, d2_payload.len() as i32);
+    dh2.field(&mut dl2, 7, 12);
+    {
+        let mut inner = 0i16;
+        dh2.field_i32(&mut inner, 1, 2);
+        dh2.field_i32(&mut inner, 2, 0);
+        dh2.stop();
+    }
+    dh2.stop();
+    dict2_file.extend_from_slice(&dh2.0);
+    dict2_file.extend_from_slice(&d2_payload);
+
+    // RLE_DICTIONARY data page with 2048 x 0 ("a") followed by 2048 x 1 ("b") = 4096 rows.
+    let data2_off = dict2_file.len() as i64;
+    let mut data2_payload = vec![1u8]; // bit_width = 1
+    // RLE run header = (count << 1) | 0 = 4096 = 0x1000 -> uleb128 [0x80, 0x20], value byte.
+    data2_payload.extend_from_slice(&[0x80, 0x20, 0x00]); // 2048 x 0 ("a")
+    data2_payload.extend_from_slice(&[0x80, 0x20, 0x01]); // 2048 x 1 ("b")
+    let mut dph2 = ThriftWriter::new();
+    let mut pl2 = 0i16;
+    dph2.field_i32(&mut pl2, 1, 0); // DATA_PAGE
+    dph2.field_i32(&mut pl2, 2, data2_payload.len() as i32);
+    dph2.field_i32(&mut pl2, 3, data2_payload.len() as i32);
+    dph2.field(&mut pl2, 5, 12);
+    {
+        let mut inner = 0i16;
+        dph2.field_i32(&mut inner, 1, 4096);
+        dph2.field_i32(&mut inner, 2, 8); // RLE_DICTIONARY
+        dph2.field_i32(&mut inner, 3, 3);
+        dph2.field_i32(&mut inner, 4, 3);
+        dph2.stop();
+    }
+    dph2.stop();
+    dict2_file.extend_from_slice(&dph2.0);
+    dict2_file.extend_from_slice(&data2_payload);
+    let total2 = dict2_file.len() as i64 - d2_off;
+
+    let mut fm2 = ThriftWriter::new();
+    let mut fl2 = 0i16;
+    fm2.field_i32(&mut fl2, 1, 2);
+    fm2.field(&mut fl2, 2, 9);
+    fm2.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm2.field_bytes(&mut sl, 4, b"schema");
+        fm2.field_i32(&mut sl, 5, 1);
+        fm2.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm2.field_i32(&mut sl, 1, 6);
+        fm2.field_i32(&mut sl, 3, 0);
+        fm2.field_bytes(&mut sl, 4, b"s");
+        fm2.field_i32(&mut sl, 6, 0);
+        fm2.stop();
+    }
+    fm2.field_i64(&mut fl2, 3, 4096);
+    fm2.field(&mut fl2, 4, 9);
+    fm2.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm2.field(&mut rgl, 1, 9);
+        fm2.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm2.field_i64(&mut ccl, 2, d2_off);
+            fm2.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm2.field_i32(&mut ml, 1, 6);
+                fm2.field(&mut ml, 2, 9);
+                fm2.list_hdr(5, 1);
+                fm2.zigzag_i32(8);
+                fm2.field(&mut ml, 3, 9);
+                fm2.list_hdr(8, 1);
+                fm2.uleb(1);
+                fm2.0.push(b's');
+                fm2.field_i32(&mut ml, 4, 0);
+                fm2.field_i64(&mut ml, 5, 4096);
+                fm2.field_i64(&mut ml, 6, total2);
+                fm2.field_i64(&mut ml, 7, total2);
+                fm2.field_i64(&mut ml, 9, data2_off);
+                fm2.field_i64(&mut ml, 11, d2_off);
+                fm2.stop();
+            }
+            fm2.stop();
+        }
+        fm2.field_i64(&mut rgl, 2, total2);
+        fm2.field_i64(&mut rgl, 3, 4096);
+        fm2.stop();
+    }
+    fm2.stop();
+    let flen2 = fm2.0.len() as u32;
+    dict2_file.extend_from_slice(&fm2.0);
+    dict2_file.extend_from_slice(&flen2.to_le_bytes());
+    dict2_file.extend_from_slice(b"PAR1");
+
+    let gen_slot = Arc::new(DynamicFilterSlot::new());
+    let df_a = Arc::new(DynamicFilter::build_from_hashes(
+        0,
+        vec![stury::model::columnar::hash::hash_bytes(b"a", 7)],
+        Some((ScalarValue::Utf8("a".into()), ScalarValue::Utf8("a".into()))),
+        Some(vec![ScalarValue::Utf8("a".into())]),
+        7,
+        DynamicFilterConfig::default(),
+        None,
+    ));
+    let df_b = Arc::new(DynamicFilter::build_from_hashes(
+        0,
+        vec![stury::model::columnar::hash::hash_bytes(b"b", 7)],
+        Some((ScalarValue::Utf8("b".into()), ScalarValue::Utf8("b".into()))),
+        Some(vec![ScalarValue::Utf8("b".into())]),
+        7,
+        DynamicFilterConfig::default(),
+        None,
+    ));
+    // Gen 1: baked into `DictPredicateFilter` during `init_morsel` (excludes "b").
+    gen_slot.publish_filters(vec![df_a]);
+    let gen_src = ParquetSource::with_options(
+        Arc::new(OwnedReadAt::from_vec(dict2_file)),
+        ParquetReadOptions {
+            predicates: vec![ScanPredicate {
+                col: 0,
+                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Utf8("a".into())),
+            }],
+            dynamic_filter: Some(Arc::clone(&gen_slot)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gs = gen_src.new_worker_state();
+    let mut go = VectorBatch::new_with_schema(&gen_src.logical_schema(), BATCH_SIZE);
+    let mut gm = gen_src.claim_morsel().unwrap();
+    assert!(gen_src.next_batch(&mut gm, &mut gs, &mut go).unwrap());
+    assert_eq!(go.len(), 2048);
+    assert_eq!(
+        go.columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Utf8("a".into())
+    );
+
+    // Gen 2: switches filter to "b" mid-morsel; stale gen-1 dict bitset MUST NOT drop "b"!
+    gen_slot.publish_filters(vec![df_b]);
+    assert!(gen_src.next_batch(&mut gm, &mut gs, &mut go).unwrap());
+    assert_eq!(go.len(), 2048);
+    assert_eq!(
+        go.columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Utf8("b".into())
+    );
+    assert!(!gen_src.next_batch(&mut gm, &mut gs, &mut go).unwrap());
 }

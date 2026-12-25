@@ -6,7 +6,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::ir::{CmpMode, FrameKind, WindowOp};
+use crate::ir::{CmpMode, FrameExclude, FrameKind, NullTreatment, WindowOp};
 use crate::model::columnar::hash::{f64_to_minmax_u64, f64_to_sortable_u64};
 use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap, VariantRef,
@@ -18,7 +18,8 @@ use super::super::sort::{
     push_scalar_into_col_data, record_null_absent,
 };
 use super::super::{EngineError, unwrap_dict_type};
-use super::segtree::{MinMaxRowMonoid, SegmentTree, SumF64Monoid};
+use super::frame::excluded_subranges;
+use super::segtree::{MinMaxRowMonoid, SegmentTree, SumF64Monoid, WindowMonoid};
 use super::sum_output_type;
 
 /// Validates and coerces a `LAG`/`LEAD` default scalar against the target column's [`LogicalType`].
@@ -150,8 +151,10 @@ pub(super) fn eval_op_on_partition(
     batch: &OwnedBatch,
     order: &[u32],
     peer_start: &[usize],
+    peer_end: &[usize],
     bounds: &[(usize, usize)],
     frame_kind: FrameKind,
+    exclude: FrameExclude,
     cmp_mode: CmpMode,
     op: &WindowOp,
 ) -> Result<ColumnVector<'static>, EngineError> {
@@ -180,25 +183,87 @@ pub(super) fn eval_op_on_partition(
             col,
             offset,
             default,
+            null_treatment,
         }
         | WindowOp::Lead {
             col,
             offset,
             default,
-        } => eval_lag_lead_slice(
+            null_treatment,
+        } => {
+            if *null_treatment == NullTreatment::IgnoreNulls {
+                eval_lag_lead_ignore_nulls(
+                    &batch.columns[*col],
+                    order,
+                    *offset,
+                    matches!(op, WindowOp::Lag { .. }),
+                    default.as_ref(),
+                )
+            } else {
+                eval_lag_lead_slice(
+                    &batch.columns[*col],
+                    Some(order),
+                    n,
+                    0,
+                    n,
+                    *offset,
+                    matches!(op, WindowOp::Lag { .. }),
+                    default.as_ref(),
+                )
+            }
+        }
+        WindowOp::FirstValue {
+            col,
+            null_treatment,
+        } => eval_framed_value_op(
             &batch.columns[*col],
-            Some(order),
-            n,
-            0,
-            n,
-            *offset,
-            matches!(op, WindowOp::Lag { .. }),
-            default.as_ref(),
+            order,
+            peer_start,
+            peer_end,
+            bounds,
+            exclude,
+            *null_treatment,
+            ValuePos::First,
+        ),
+        WindowOp::LastValue {
+            col,
+            null_treatment,
+        } => eval_framed_value_op(
+            &batch.columns[*col],
+            order,
+            peer_start,
+            peer_end,
+            bounds,
+            exclude,
+            *null_treatment,
+            ValuePos::Last,
+        ),
+        WindowOp::NthValue {
+            col,
+            n: nth,
+            null_treatment,
+        } => eval_framed_value_op(
+            &batch.columns[*col],
+            order,
+            peer_start,
+            peer_end,
+            bounds,
+            exclude,
+            *null_treatment,
+            ValuePos::Nth(*nth),
         ),
         WindowOp::CountStar => i64_col(
             bounds
                 .iter()
-                .map(|&(lo, hi)| if lo > hi { 0 } else { (hi - lo + 1) as i64 })
+                .enumerate()
+                .map(|(i, &(lo, hi))| {
+                    let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
+                    let mut cnt = 0i64;
+                    for &(a, b) in &subs[..k] {
+                        cnt += (b - a + 1) as i64;
+                    }
+                    cnt
+                })
                 .collect(),
         ),
         WindowOp::Count(col_idx) => {
@@ -213,12 +278,15 @@ pub(super) fn eval_op_on_partition(
             i64_col(
                 bounds
                     .iter()
-                    .map(|&(lo, hi)| {
-                        if lo > hi {
-                            0
-                        } else {
-                            prefix[hi + 1] - prefix[lo]
+                    .enumerate()
+                    .map(|(i, &(lo, hi))| {
+                        let (subs, k) =
+                            excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
+                        let mut cnt = 0i64;
+                        for &(a, b) in &subs[..k] {
+                            cnt += prefix[b + 1] - prefix[a];
                         }
+                        cnt
                     })
                     .collect(),
             )
@@ -226,19 +294,208 @@ pub(super) fn eval_op_on_partition(
         WindowOp::Sum(col_idx) | WindowOp::Avg(col_idx) => eval_framed_sum_or_avg(
             &batch.columns[*col_idx],
             order,
+            peer_start,
+            peer_end,
             bounds,
             frame_kind,
+            exclude,
             matches!(op, WindowOp::Avg(_)),
         ),
         WindowOp::Min(col_idx) | WindowOp::Max(col_idx) => eval_framed_minmax(
             &batch.columns[*col_idx],
             order,
+            peer_start,
+            peer_end,
             bounds,
             frame_kind,
+            exclude,
             cmp_mode,
             matches!(op, WindowOp::Max(_)),
         ),
     }
+}
+
+#[derive(Clone, Copy)]
+enum ValuePos {
+    First,
+    Last,
+    Nth(usize),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_framed_value_op(
+    col: &ColumnVector<'_>,
+    order: &[u32],
+    peer_start: &[usize],
+    peer_end: &[usize],
+    bounds: &[(usize, usize)],
+    exclude: FrameExclude,
+    null_treatment: NullTreatment,
+    pos: ValuePos,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let n = order.len();
+    let ty = unwrap_dict_type(&col.logical_type);
+    let mut dst = ColumnVector::new_empty(ty, n);
+    let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
+
+    let (nn_pos, nn_prefix) = if null_treatment == NullTreatment::IgnoreNulls {
+        let mut p = Vec::new();
+        let mut pref = Vec::with_capacity(n + 1);
+        pref.push(0usize);
+        for (i, &r) in order.iter().enumerate() {
+            if !col_row_is_null(col, r as usize) {
+                p.push(i);
+            }
+            pref.push(p.len());
+        }
+        (p, pref)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    for (i, &(lo, hi)) in bounds.iter().enumerate() {
+        let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
+        let picked_ord_idx: Option<usize> = if k == 0 {
+            None
+        } else if null_treatment == NullTreatment::RespectNulls {
+            match pos {
+                ValuePos::First => Some(subs[0].0),
+                ValuePos::Last => Some(subs[k - 1].1),
+                ValuePos::Nth(0) => None,
+                ValuePos::Nth(nth) => {
+                    let mut rem = nth - 1;
+                    let mut found = None;
+                    for &(a, b) in &subs[..k] {
+                        let len = b - a + 1;
+                        if rem < len {
+                            found = Some(a + rem);
+                            break;
+                        }
+                        rem -= len;
+                    }
+                    found
+                }
+            }
+        } else {
+            match pos {
+                ValuePos::First => subs[..k].iter().find_map(|&(a, b)| {
+                    let c = nn_prefix[b + 1] - nn_prefix[a];
+                    (c > 0).then(|| nn_pos[nn_prefix[a]])
+                }),
+                ValuePos::Last => subs[..k].iter().rev().find_map(|&(a, b)| {
+                    let c = nn_prefix[b + 1] - nn_prefix[a];
+                    (c > 0).then(|| nn_pos[nn_prefix[b + 1] - 1])
+                }),
+                ValuePos::Nth(0) => None,
+                ValuePos::Nth(nth) => {
+                    let mut rem = nth - 1;
+                    let mut found = None;
+                    for &(a, b) in &subs[..k] {
+                        let c = nn_prefix[b + 1] - nn_prefix[a];
+                        if rem < c {
+                            found = Some(nn_pos[nn_prefix[a] + rem]);
+                            break;
+                        }
+                        rem -= c;
+                    }
+                    found
+                }
+            }
+        };
+
+        match picked_ord_idx {
+            Some(oi) => {
+                let phys = order[oi] as usize;
+                if col_row_is_null(col, phys) {
+                    record_null_absent(col, phys, i, n, &mut bm, &mut ab);
+                    push_default_slot(&mut dst.data);
+                } else {
+                    copy_non_null_row(col, phys, &mut dst.data, &mut arena);
+                }
+            }
+            None => {
+                bm.get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                    .set_null(i);
+                push_default_slot(&mut dst.data);
+            }
+        }
+    }
+
+    let _ = flush_col_arena(&mut dst.data, &mut arena, None);
+    dst.set_validity_and_absent(
+        bm.filter(|b| !b.all_are_valid()),
+        ab.filter(|b| b.count_valid() > 0),
+    );
+    Ok(dst)
+}
+
+fn eval_lag_lead_ignore_nulls(
+    col: &ColumnVector<'_>,
+    order: &[u32],
+    offset: usize,
+    is_lag: bool,
+    default: Option<&ScalarValue>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let n = order.len();
+    let ty = unwrap_dict_type(&col.logical_type);
+    let coerced_default = default
+        .map(|def| coerce_lag_lead_default(&ty, def))
+        .transpose()?;
+    let mut nn_pos = Vec::new();
+    let mut nn_prefix = Vec::with_capacity(n + 1);
+    nn_prefix.push(0usize);
+    for (i, &r) in order.iter().enumerate() {
+        if !col_row_is_null(col, r as usize) {
+            nn_pos.push(i);
+        }
+        nn_prefix.push(nn_pos.len());
+    }
+
+    let mut dst = ColumnVector::new_empty(ty, n);
+    let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
+    for i in 0..n {
+        let target_ord = if offset == 0 {
+            Some(i)
+        } else if is_lag {
+            let before = nn_prefix[i];
+            before.checked_sub(offset).map(|k| nn_pos[k])
+        } else {
+            let after_start = nn_prefix[i + 1];
+            let k = after_start.saturating_add(offset - 1);
+            (k < nn_pos.len()).then(|| nn_pos[k])
+        };
+        match target_ord {
+            Some(ti) => {
+                let phys = order[ti] as usize;
+                if col_row_is_null(col, phys) {
+                    record_null_absent(col, phys, i, n, &mut bm, &mut ab);
+                    push_default_slot(&mut dst.data);
+                } else {
+                    copy_non_null_row(col, phys, &mut dst.data, &mut arena);
+                }
+            }
+            None => match coerced_default.as_ref() {
+                Some(def) if !def.is_null_or_absent() => {
+                    push_scalar_into_col_data(def, &mut dst.data, &mut arena);
+                }
+                def_opt => {
+                    bm.get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                        .set_null(i);
+                    if def_opt.is_some_and(ScalarValue::is_absent) {
+                        ab.get_or_insert_with(|| Box::new(ValidityBitmap::all_null(n)))
+                            .set_valid(i);
+                    }
+                    push_default_slot(&mut dst.data);
+                }
+            },
+        }
+    }
+    let _ = flush_col_arena(&mut dst.data, &mut arena, None);
+    dst.set_validity_and_absent(
+        bm.filter(|b| !b.all_are_valid()),
+        ab.filter(|b| b.count_valid() > 0),
+    );
+    Ok(dst)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,13 +558,17 @@ pub(super) fn eval_lag_lead_slice(
     Ok(dst)
 }
 
-/// Unified exact prefix-sum integer `SUM`/`AVG`, Segment-Tree `RANGE` float `SUM`/`AVG`, or
-/// Two-Stack SWAG `ROWS` floating-point `SUM`/`AVG`.
+/// Unified exact prefix-sum integer `SUM`/`AVG`, Segment-Tree `RANGE`/`GROUPS`/excluded float
+/// `SUM`/`AVG`, or Two-Stack SWAG `ROWS` floating-point `SUM`/`AVG`.
+#[allow(clippy::too_many_arguments)]
 fn eval_framed_sum_or_avg(
     col: &ColumnVector<'_>,
     order: &[u32],
+    peer_start: &[usize],
+    peer_end: &[usize],
     bounds: &[(usize, usize)],
     frame_kind: FrameKind,
+    exclude: FrameExclude,
     is_avg: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
     let n = order.len();
@@ -327,7 +588,7 @@ fn eval_framed_sum_or_avg(
                     out.push(if is_avg { s / cnt as f64 } else { s });
                 }
             };
-        if frame_kind == FrameKind::Range {
+        if frame_kind != FrameKind::Rows || exclude != FrameExclude::NoOthers {
             let tree = SegmentTree::build(
                 SumF64Monoid,
                 order.iter().map(|&r| {
@@ -338,9 +599,14 @@ fn eval_framed_sum_or_avg(
                         .map_or((0.0, 0), |v| (v, 1))
                 }),
             );
-            for &(lo, hi) in bounds {
-                let (s, cnt) = tree.query(lo, hi);
-                push_agg(s, cnt, &mut out, &mut bm, &mut any_null);
+            for (i, &(lo, hi)) in bounds.iter().enumerate() {
+                let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
+                let mut acc = (0.0f64, 0u64);
+                for &(a, b) in &subs[..k] {
+                    let q = tree.query(a, b);
+                    acc = SumF64Monoid.combine(&acc, &q);
+                }
+                push_agg(acc.0, acc.1, &mut out, &mut bm, &mut any_null);
             }
         } else {
             let mut swag = FloatSwag::new();
@@ -399,17 +665,17 @@ fn eval_framed_sum_or_avg(
         ($ty:expr, $var:ident, $zero:expr, |$sum:ident, $cnt:ident| $val:expr) => {{
             let mut out = Vec::with_capacity(n);
             for (i, &(lo, hi)) in bounds.iter().enumerate() {
-                let $cnt = if lo > hi {
-                    0
-                } else {
-                    pref_cnt[hi + 1] - pref_cnt[lo]
-                };
+                let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
+                let (mut $sum, mut $cnt) = (0i128, 0u64);
+                for &(a, b) in &subs[..k] {
+                    $sum = $sum.wrapping_add(pref_sum[b + 1].wrapping_sub(pref_sum[a]));
+                    $cnt += pref_cnt[b + 1] - pref_cnt[a];
+                }
                 if $cnt == 0 {
                     bm.set_null(i);
                     any_null = true;
                     out.push($zero);
                 } else {
-                    let $sum = pref_sum[hi + 1].wrapping_sub(pref_sum[lo]);
                     out.push($val);
                 }
             }
@@ -433,13 +699,16 @@ fn eval_framed_sum_or_avg(
     }
 }
 
-/// Segment-Tree `RANGE` `MIN`/`MAX` or monotonic deque `ROWS` `MIN`/`MAX`.
+/// Segment-Tree `RANGE`/`GROUPS`/excluded `MIN`/`MAX` or monotonic deque `ROWS` `MIN`/`MAX`.
 #[allow(clippy::too_many_arguments)]
 fn eval_framed_minmax(
     col: &ColumnVector<'_>,
     order: &[u32],
+    peer_start: &[usize],
+    peer_end: &[usize],
     bounds: &[(usize, usize)],
     frame_kind: FrameKind,
+    exclude: FrameExclude,
     cmp_mode: CmpMode,
     is_max: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
@@ -457,7 +726,12 @@ fn eval_framed_minmax(
         }
     };
 
-    if frame_kind == FrameKind::Range {
+    if frame_kind != FrameKind::Rows || exclude != FrameExclude::NoOthers {
+        let monoid = MinMaxRowMonoid {
+            col,
+            cmp_mode,
+            is_max,
+        };
         let tree = SegmentTree::build(
             MinMaxRowMonoid {
                 col,
@@ -469,7 +743,13 @@ fn eval_framed_minmax(
                 .map(|&r| (!col_row_is_null(col, r as usize)).then_some(r)),
         );
         for (i, &(lo, hi)) in bounds.iter().enumerate() {
-            emit_best(i, tree.query(lo, hi).map(|p| p as usize));
+            let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
+            let mut best = None;
+            for &(a, b) in &subs[..k] {
+                let q = tree.query(a, b);
+                best = monoid.combine(&best, &q);
+            }
+            emit_best(i, best.map(|p| p as usize));
         }
     } else {
         let mut deq: VecDeque<(usize, usize)> = VecDeque::new();

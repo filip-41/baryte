@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 
 use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
-    BudgetAccount, ColumnData, ColumnVector, DictKeys, LogicalType, ScanPredicate, ValidityBitmap,
+    BudgetAccount, ColumnData, ColumnVector, DictKeys, DynamicFilter, LogicalType, ScanPredicate,
+    ValidityBitmap,
 };
 
 use super::super::ParquetError;
@@ -65,6 +66,7 @@ impl ColumnCursor {
         row_ranges: &[RowRange],
         view: &MorselBytes<'_>,
         col_preds: &[&ScanPredicate],
+        col_dyn_filters: &[&DynamicFilter],
         decompress_scratch: &mut Vec<u8>,
         decompressor: &mut BlockDecompressor,
         budget: &Option<Arc<dyn BudgetAccount>>,
@@ -100,6 +102,7 @@ impl ColumnCursor {
                         &hdr,
                         payload,
                         col_preds,
+                        col_dyn_filters,
                         decompress_scratch,
                         decompressor,
                         budget,
@@ -157,6 +160,7 @@ impl ColumnCursor {
                             &hdr,
                             payload,
                             col_preds,
+                            col_dyn_filters,
                             decompress_scratch,
                             decompressor,
                             budget,

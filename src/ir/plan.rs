@@ -4,11 +4,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{EvalDialect, ExprArena, ExprId, JqProgram};
+use super::{EvalDialect, Expr, ExprArena, ExprId, JqProgram};
 use crate::model::columnar::{LogicalType, ScalarValue, ScanPredicate};
 
 /// Aggregate reduction operation over a group or full relation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum AggOp {
     /// Total row count including nulls (`COUNT(*)`).
@@ -23,15 +23,237 @@ pub enum AggOp {
     Max(usize),
     /// Arithmetic mean of non-null values in column `col` (`AVG(col)`).
     Avg(usize),
+    /// Approximate distinct non-null count via UltraLogLog + FGRA estimator.
+    ApproxCountDistinct(usize),
+    /// Approximate quantile `q` in `[0.0, 1.0]` via deterministic KLL sketch (`K = 200`).
+    ApproxQuantile {
+        /// Zero-based source column index.
+        col: usize,
+        /// Target quantile fraction in `[0.0, 1.0]`.
+        q: f64,
+    },
+    /// Approximate relative-error quantile `q` in `[0.0, 1.0]` with relative accuracy `alpha`
+    /// via bounded DDSketch.
+    ApproxQuantileRel {
+        /// Zero-based source column index.
+        col: usize,
+        /// Target quantile fraction in `[0.0, 1.0]`.
+        q: f64,
+        /// Relative accuracy parameter (`alpha > 0`, e.g. `0.01`).
+        alpha: f64,
+    },
+    /// SQL `GROUPING(...)` bitmask column for `ROLLUP` / `CUBE` / `GROUPING SETS`.
+    ///
+    /// Bit `i` in `mask` selects `group_by[i]`; output bits are `1` when the corresponding column
+    /// is aggregated (NULL-padded) in the active grouping set and `0` when grouped.
+    Grouping(u64),
 }
 
-/// Specification for grouped or ungrouped hash aggregation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Specification for grouped, ungrouped, or multi-set (`ROLLUP`/`CUBE`/`GROUPING SETS`) hash
+/// aggregation.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AggregateSpec {
     /// Zero-based group key column indices (empty for ungrouped global aggregation).
     pub group_by: Vec<usize>,
     /// Ordered list of aggregate operations to compute.
     pub aggs: Vec<AggOp>,
+    /// Optional grouping sets (each entry lists active column indices from [`Self::group_by`]).
+    ///
+    /// Empty means a single standard `group_by` set with zero overhead on normal queries.
+    pub grouping_sets: Vec<Vec<usize>>,
+}
+
+impl AggregateSpec {
+    /// Creates a standard single-set [`AggregateSpec`] with empty `grouping_sets`.
+    #[inline]
+    #[must_use]
+    pub const fn new(group_by: Vec<usize>, aggs: Vec<AggOp>) -> Self {
+        Self {
+            group_by,
+            aggs,
+            grouping_sets: Vec::new(),
+        }
+    }
+
+    /// Creates a `GROUPING SETS` specification over `group_by`.
+    #[inline]
+    #[must_use]
+    pub const fn with_grouping_sets(
+        group_by: Vec<usize>,
+        aggs: Vec<AggOp>,
+        grouping_sets: Vec<Vec<usize>>,
+    ) -> Self {
+        Self {
+            group_by,
+            aggs,
+            grouping_sets,
+        }
+    }
+
+    /// Creates a `ROLLUP(group_by...)` specification emitting all `group_by.len() + 1` prefixes
+    /// from full detail down to the grand total `()`.
+    #[must_use]
+    pub fn rollup(group_by: Vec<usize>, aggs: Vec<AggOp>) -> Self {
+        let mut sets = Vec::with_capacity(group_by.len() + 1);
+        for len in (0..=group_by.len()).rev() {
+            sets.push(group_by[..len].to_vec());
+        }
+        Self {
+            group_by,
+            aggs,
+            grouping_sets: sets,
+        }
+    }
+
+    /// Creates a `CUBE(group_by...)` specification emitting all `2^k` subsets of `group_by`.
+    ///
+    /// # Panics
+    /// Panics if `group_by.len() > 20`.
+    #[must_use]
+    pub fn cube(group_by: Vec<usize>, aggs: Vec<AggOp>) -> Self {
+        assert!(group_by.len() <= 20, "CUBE supports at most 20 columns");
+        let n = group_by.len();
+        let total = 1usize << n;
+        let mut sets = Vec::with_capacity(total);
+        for mask in (0..total).rev() {
+            let mut s = Vec::new();
+            for (i, &col) in group_by.iter().enumerate() {
+                if (mask & (1usize << (n - 1 - i))) != 0 {
+                    s.push(col);
+                }
+            }
+            sets.push(s);
+        }
+        Self {
+            group_by,
+            aggs,
+            grouping_sets: sets,
+        }
+    }
+}
+
+/// Relational join semantics supported by hash join and sort-merge join operators.
+///
+/// Throughout the engine, the **left** input is the probe side and the **right** input is the
+/// build side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JoinKind {
+    /// Standard inner join emitting matching `(left, right)` pairs.
+    Inner,
+    /// Left outer join preserving unmatched left rows with NULL-padded right columns.
+    Left,
+    /// Right outer join preserving unmatched right rows with NULL-padded left columns.
+    Right,
+    /// Full outer join preserving unmatched rows from both sides.
+    Full,
+    /// Left semi-join emitting each left row that has at least one matching right row.
+    Semi,
+    /// Left anti-join emitting each left row that has zero matching right rows.
+    Anti,
+    /// SQL 3VL mark join appending a nullable `Bool` mark column (`TRUE`/`FALSE`/`NULL`) to
+    /// every left row.
+    Mark,
+    /// Scalar-subquery single join emitting `(left, right)` for 1 match, `(left, NULL)` for 0
+    /// matches, and raising [`crate::engine::EngineError::CardinalityViolation`] on `> 1` matches.
+    Single,
+    /// Left duplicate-eliminating join (`delta(L) join_{IS NOT DISTINCT FROM} R`) for
+    /// decorrelated subquery execution.
+    LeftDelim,
+    /// Right duplicate-eliminating join (`L join_{IS NOT DISTINCT FROM} delta(R)`) for
+    /// decorrelated subquery execution.
+    RightDelim,
+}
+
+/// Runtime dynamic-filter pushdown configuration for hash join build stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DynamicFilterPushdown {
+    /// When `true`, the build stage constructs and publishes a 4-tier `DynamicFilter`.
+    pub enabled: bool,
+    /// When `true`, prefers higher-precision `BinaryFuse16` pushdown for Parquet/CSV scans.
+    pub high_penalty_pushdown: bool,
+}
+
+/// Complete specification for a relational join (`HashJoin` or `SortMergeJoin`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinSpec {
+    /// Join semantics (`Inner`, `Left`, `Right`, `Full`, `Semi`, `Anti`, `Mark`, `Single`,
+    /// `LeftDelim`, `RightDelim`).
+    pub kind: JoinKind,
+    /// Zero-based equality key column indices on the left (probe) input.
+    pub left_keys: Vec<usize>,
+    /// Zero-based equality key column indices on the right (build) input.
+    pub right_keys: Vec<usize>,
+    /// Per-key `IS NOT DISTINCT FROM` flags (`true` matches `NULL == NULL`; empty defaults to
+    /// all `false`, except `LeftDelim`/`RightDelim` which default to `IS NOT DISTINCT FROM`).
+    pub null_eq: Vec<bool>,
+    /// Optional standalone residual predicate [`Expr`] evaluated over concatenated
+    /// `[left_cols..., right_cols...]`.
+    pub residual_expr: Option<Expr>,
+    /// Evaluation dialect governing residual predicate and 3VL mark semantics.
+    pub dialect: EvalDialect,
+    /// Runtime dynamic-filter pushdown configuration.
+    pub dynamic_filter: DynamicFilterPushdown,
+}
+
+impl JoinSpec {
+    /// Creates an equi-join [`JoinSpec`] with SQL 3VL semantics and standard `NULL != NULL`.
+    #[inline]
+    #[must_use]
+    pub fn new(kind: JoinKind, left_keys: Vec<usize>, right_keys: Vec<usize>) -> Self {
+        Self {
+            kind,
+            left_keys,
+            right_keys,
+            null_eq: Vec::new(),
+            residual_expr: None,
+            dialect: EvalDialect::Sql3vl,
+            dynamic_filter: DynamicFilterPushdown::default(),
+        }
+    }
+
+    /// Configures per-key `IS NOT DISTINCT FROM` null equality flags.
+    #[inline]
+    #[must_use]
+    pub fn with_null_eq(mut self, null_eq: Vec<bool>) -> Self {
+        self.null_eq = null_eq;
+        self
+    }
+
+    /// Attaches a standalone residual predicate [`Expr`] over `[left_cols..., right_cols...]`.
+    #[inline]
+    #[must_use]
+    pub fn with_residual_expr(mut self, expr: Expr) -> Self {
+        self.residual_expr = Some(expr);
+        self
+    }
+
+    /// Sets the evaluation dialect for residual and 3VL mark evaluation.
+    #[inline]
+    #[must_use]
+    pub const fn with_dialect(mut self, dialect: EvalDialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    /// Enables or configures dynamic-filter publishing from the build side.
+    #[inline]
+    #[must_use]
+    pub const fn with_dynamic_filter(mut self, cfg: DynamicFilterPushdown) -> Self {
+        self.dynamic_filter = cfg;
+        self
+    }
+
+    /// Returns whether key position `i` treats `NULL` as equal (`IS NOT DISTINCT FROM`).
+    #[inline]
+    #[must_use]
+    pub fn key_null_eq(&self, i: usize) -> bool {
+        if let Some(&v) = self.null_eq.get(i) {
+            v
+        } else {
+            matches!(self.kind, JoinKind::LeftDelim | JoinKind::RightDelim)
+        }
+    }
 }
 
 /// Sort key specification for `ORDER BY`, `TopK`, and window ordering.
@@ -69,6 +291,18 @@ impl SortKey {
     }
 }
 
+/// Null-handling mode for value/navigation window functions (`FIRST_VALUE`, `LAST_VALUE`,
+/// `NTH_VALUE`, `LAG`, `LEAD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum NullTreatment {
+    /// Preserve null values in positional indexing (SQL default).
+    #[default]
+    RespectNulls,
+    /// Skip null values when resolving positional values (`IGNORE NULLS`).
+    IgnoreNulls,
+}
+
 /// Window function evaluated over a partitioned and ordered relation.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -87,6 +321,8 @@ pub enum WindowOp {
         offset: usize,
         /// Fallback value when out of partition bounds (`None` yields `NULL`).
         default: Option<ScalarValue>,
+        /// Null handling (`RESPECT NULLS` vs `IGNORE NULLS`).
+        null_treatment: NullTreatment,
     },
     /// Value from `offset` rows following the current row (`LEAD(col, offset, default)`).
     Lead {
@@ -96,6 +332,31 @@ pub enum WindowOp {
         offset: usize,
         /// Fallback value when out of partition bounds (`None` yields `NULL`).
         default: Option<ScalarValue>,
+        /// Null handling (`RESPECT NULLS` vs `IGNORE NULLS`).
+        null_treatment: NullTreatment,
+    },
+    /// First value in the active window frame (`FIRST_VALUE(col)`).
+    FirstValue {
+        /// Zero-based source column index.
+        col: usize,
+        /// Null handling (`RESPECT NULLS` vs `IGNORE NULLS`).
+        null_treatment: NullTreatment,
+    },
+    /// Last value in the active window frame (`LAST_VALUE(col)`).
+    LastValue {
+        /// Zero-based source column index.
+        col: usize,
+        /// Null handling (`RESPECT NULLS` vs `IGNORE NULLS`).
+        null_treatment: NullTreatment,
+    },
+    /// 1-based `n`-th value in the active window frame (`NTH_VALUE(col, n)`).
+    NthValue {
+        /// Zero-based source column index.
+        col: usize,
+        /// 1-based ordinal position inside the active frame (`0` yields `NULL`).
+        n: usize,
+        /// Null handling (`RESPECT NULLS` vs `IGNORE NULLS`).
+        null_treatment: NullTreatment,
     },
     /// Framed sum over column `col` (`SUM(col) OVER (...)`).
     Sum(usize),
@@ -119,6 +380,83 @@ pub enum FrameKind {
     Rows,
     /// Logical value/peer-range frame (`RANGE BETWEEN ...`).
     Range,
+    /// Peer-group counting frame (`GROUPS BETWEEN ...`).
+    Groups,
+}
+
+/// Frame exclusion clause removing rows relative to the current row / peer group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum FrameExclude {
+    /// Include all rows in the frame (`EXCLUDE NO OTHERS`, SQL default).
+    #[default]
+    NoOthers,
+    /// Exclude the current row (`EXCLUDE CURRENT ROW`).
+    CurrentRow,
+    /// Exclude the entire current peer group (`EXCLUDE GROUP`).
+    Group,
+    /// Exclude all peers of the current row except the current row itself (`EXCLUDE TIES`).
+    Ties,
+}
+
+/// Calendar and fixed-duration interval offset for temporal `RANGE` window frames over
+/// [`LogicalType::Date32`] and [`LogicalType::Timestamp64`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FrameInterval {
+    /// Calendar months component (must be non-negative for frame bounds).
+    pub months: i32,
+    /// Whole calendar days component (must be non-negative for frame bounds).
+    pub days: i32,
+    /// Fixed nanosecond component (must be non-negative for frame bounds).
+    pub nanos: i64,
+}
+
+impl FrameInterval {
+    /// Creates a [`FrameInterval`] from `(months, days, nanos)`.
+    #[inline]
+    #[must_use]
+    pub const fn new(months: i32, days: i32, nanos: i64) -> Self {
+        Self {
+            months,
+            days,
+            nanos,
+        }
+    }
+
+    /// Creates a [`FrameInterval`] of `months` calendar months.
+    #[inline]
+    #[must_use]
+    pub const fn from_months(months: i32) -> Self {
+        Self::new(months, 0, 0)
+    }
+
+    /// Creates a [`FrameInterval`] of `days` whole days.
+    #[inline]
+    #[must_use]
+    pub const fn from_days(days: i32) -> Self {
+        Self::new(0, days, 0)
+    }
+
+    /// Creates a [`FrameInterval`] of `nanos` nanoseconds.
+    #[inline]
+    #[must_use]
+    pub const fn from_nanos(nanos: i64) -> Self {
+        Self::new(0, 0, nanos)
+    }
+
+    /// Returns `true` if all components are zero.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.months == 0 && self.days == 0 && self.nanos == 0
+    }
+
+    /// Returns `true` if any component is negative.
+    #[inline]
+    #[must_use]
+    pub const fn is_negative(self) -> bool {
+        self.months < 0 || self.days < 0 || self.nanos < 0
+    }
 }
 
 /// Endpoint of a [`WindowFrame`].
@@ -129,10 +467,14 @@ pub enum FrameBound {
     UnboundedPreceding,
     /// Relative preceding offset (`n PRECEDING`).
     Preceding(i64),
+    /// Temporal interval preceding offset (`INTERVAL ... PRECEDING`).
+    PrecedingInterval(FrameInterval),
     /// Current row or current peer group (`CURRENT ROW`).
     CurrentRow,
     /// Relative following offset (`n FOLLOWING`).
     Following(i64),
+    /// Temporal interval following offset (`INTERVAL ... FOLLOWING`).
+    FollowingInterval(FrameInterval),
     /// End of the partition (`UNBOUNDED FOLLOWING`).
     UnboundedFollowing,
 }
@@ -140,12 +482,36 @@ pub enum FrameBound {
 /// Window frame clause specifying which rows contribute to framed window aggregates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowFrame {
-    /// Physical `ROWS` or value-based `RANGE` semantics.
+    /// Physical `ROWS`, value-based `RANGE`, or peer-group `GROUPS` semantics.
     pub kind: FrameKind,
     /// Lower frame boundary.
     pub start: FrameBound,
     /// Upper frame boundary.
     pub end: FrameBound,
+    /// Optional frame exclusion mode (`EXCLUDE NO OTHERS` by default).
+    pub exclude: FrameExclude,
+}
+
+impl WindowFrame {
+    /// Creates a [`WindowFrame`] with [`FrameExclude::NoOthers`].
+    #[inline]
+    #[must_use]
+    pub const fn new(kind: FrameKind, start: FrameBound, end: FrameBound) -> Self {
+        Self {
+            kind,
+            start,
+            end,
+            exclude: FrameExclude::NoOthers,
+        }
+    }
+
+    /// Returns this frame with `exclude` applied.
+    #[inline]
+    #[must_use]
+    pub const fn with_exclude(mut self, exclude: FrameExclude) -> Self {
+        self.exclude = exclude;
+        self
+    }
 }
 
 impl Default for WindowFrame {
@@ -155,6 +521,7 @@ impl Default for WindowFrame {
             kind: FrameKind::Range,
             start: FrameBound::UnboundedPreceding,
             end: FrameBound::CurrentRow,
+            exclude: FrameExclude::NoOthers,
         }
     }
 }

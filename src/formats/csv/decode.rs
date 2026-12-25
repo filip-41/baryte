@@ -11,9 +11,9 @@ use crate::model::columnar::parse_num::{
     parse_bool, parse_date32_ymd, parse_f64_fast, parse_i64_fast,
 };
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, BufferBacking, ColumnData, ColumnPredicate, LogicalType,
-    PredicateOp, ScalarValue, ScanPredicate, StringView, TrackedBuf, ValidityBitmap, VectorBatch,
-    eval_column_predicate,
+    BATCH_SIZE, BudgetAccount, BufferBacking, ColumnData, ColumnPredicate, DynamicFilter,
+    DynamicFilterSlot, LogicalType, PredicateOp, ScalarValue, ScanPredicate, SelectivityGate,
+    StringView, TrackedBuf, ValidityBitmap, VectorBatch, eval_column_predicate,
 };
 
 use super::scan::{
@@ -160,6 +160,9 @@ pub struct CsvWorkerState {
     pub(super) col_unescape: Vec<u8>,
     pub(super) dyn_filter_gen: u64,
     pub(super) dyn_filter_cache: Option<Arc<ColumnPredicate>>,
+    pub(super) dyn_filters_cache: Option<Arc<[Arc<DynamicFilter>]>>,
+    pub(super) dyn_always_false: bool,
+    pub(super) dyn_gates: Vec<SelectivityGate>,
 }
 
 /// Shared scan plan and SIMD row/batch decoder used by [`super::CsvSource`] and
@@ -320,6 +323,9 @@ impl CsvScanPlan {
             col_unescape: Vec::new(),
             dyn_filter_gen: 0,
             dyn_filter_cache: None,
+            dyn_filters_cache: None,
+            dyn_always_false: false,
+            dyn_gates: Vec::new(),
         }
     }
 
@@ -329,6 +335,7 @@ impl CsvScanPlan {
         &self,
         mut input: ChunkInput<'out, '_>,
         budget: Option<&Arc<dyn BudgetAccount>>,
+        dynamic_filter: Option<&Arc<DynamicFilterSlot>>,
         cursor: &mut usize,
         end: usize,
         has_quotes: bool,
@@ -344,6 +351,21 @@ impl CsvScanPlan {
         }
         if out.columns.len() != self.proj_types.len() {
             *out = self.new_batch();
+        }
+        if let Some(slot) = dynamic_filter
+            && slot.refresh_all(
+                &mut state.dyn_filter_gen,
+                &mut state.dyn_filter_cache,
+                &mut state.dyn_filters_cache,
+                &mut state.dyn_always_false,
+            )
+        {
+            state.dyn_gates.clear();
+        }
+        if state.dyn_always_false && !self.opts.reject_errors {
+            *cursor = end;
+            out.clear_for_reuse();
+            return Ok(false);
         }
 
         while *cursor < end {
@@ -367,6 +389,26 @@ impl CsvScanPlan {
                     continue;
                 }
                 use_initial_sel = state.sel_a.len() < row_count;
+            }
+            let mut deferred_dyn_indices: Vec<usize> = Vec::new();
+            if let Some(dfs) = &state.dyn_filters_cache {
+                if self.opts.reject_errors {
+                    deferred_dyn_indices.extend(0..dfs.len());
+                } else {
+                    let raw_kept = self.eval_raw_dynamic_filters(
+                        input.as_slice(),
+                        row_count,
+                        use_initial_sel,
+                        state,
+                        &mut deferred_dyn_indices,
+                    );
+                    if !raw_kept {
+                        continue;
+                    }
+                    if state.sel_a.len() < row_count {
+                        use_initial_sel = true;
+                    }
+                }
             }
 
             let batch_window_ok = batch_end - batch_start <= i32::MAX as usize;
@@ -503,6 +545,48 @@ impl CsvScanPlan {
 
             out.raw_len = cur_rows;
             out.sel = None;
+            if state.dyn_always_false {
+                continue;
+            }
+            if !deferred_dyn_indices.is_empty()
+                && let Some(dfs) = state.dyn_filters_cache.clone()
+            {
+                if state.dyn_gates.len() != dfs.len() {
+                    state.dyn_gates.resize(dfs.len(), SelectivityGate::new());
+                }
+                for di in deferred_dyn_indices {
+                    let df = &dfs[di];
+                    if df.is_always_false() {
+                        out.sel = Some(Vec::new());
+                        break;
+                    }
+                    if let Some(col) = out.columns.get(df.col()) {
+                        df.eval_column(
+                            col,
+                            out.sel.as_deref(),
+                            out.raw_len,
+                            &mut state.sel_b,
+                            Some(&mut state.dyn_gates[di]),
+                        );
+                        if state.sel_b.is_empty() {
+                            out.sel = Some(Vec::new());
+                            break;
+                        }
+                        out.sel = Some(state.sel_b.clone());
+                    }
+                }
+                if out.is_empty() {
+                    continue;
+                }
+                out.compact();
+            }
+            if let Some(pred) = &state.dyn_filter_cache {
+                pred.apply_to_batch(out, &mut state.sel_b);
+                if out.is_empty() {
+                    continue;
+                }
+                out.compact();
+            }
             out.batch_seq = morsel_seq | u64::from(*sub_batch);
             *sub_batch = sub_batch.wrapping_add(1);
             return Ok(true);
@@ -510,6 +594,144 @@ impl CsvScanPlan {
 
         out.clear_for_reuse();
         Ok(false)
+    }
+
+    /// Raw-slice pre-parse probe for 4-tier [`DynamicFilter`]s before parsing payload columns.
+    ///
+    /// Returns `false` if every row in the batch was rejected.
+    fn eval_raw_dynamic_filters(
+        &self,
+        src: &[u8],
+        row_count: usize,
+        mut has_sel: bool,
+        state: &mut CsvWorkerState,
+        deferred: &mut Vec<usize>,
+    ) -> bool {
+        let Some(dfs) = state.dyn_filters_cache.clone() else {
+            return true;
+        };
+        if state.dyn_gates.len() != dfs.len() {
+            state.dyn_gates.resize(dfs.len(), SelectivityGate::new());
+        }
+        let (quote, num_needed) = (self.schema.quote, self.num_needed);
+        for (di, df) in dfs.iter().enumerate() {
+            if df.is_always_false() {
+                state.sel_a.clear();
+                return false;
+            }
+            let pcol = df.col();
+            let Some(col_ty) = self.proj_types.get(pcol) else {
+                continue;
+            };
+            if !df.is_exact() && state.dyn_gates[di].is_bypassed() {
+                continue;
+            }
+            if !matches!(
+                col_ty,
+                LogicalType::Int32
+                    | LogicalType::Int64
+                    | LogicalType::UInt64
+                    | LogicalType::Utf8
+                    | LogicalType::Binary
+            ) {
+                deferred.push(di);
+                continue;
+            }
+            let slot = self.proj_to_slot[pcol];
+            let in_len = if has_sel {
+                state.sel_a.len()
+            } else {
+                row_count
+            };
+            let need_defer = if matches!(col_ty, LogicalType::Int64 | LogicalType::Int32) {
+                let is_i32 = matches!(col_ty, LogicalType::Int32);
+                let spans = &state.spans;
+                let unescape_tmp = &mut state.unescape_tmp;
+                !df.eval_raw_csv_int(
+                    row_count,
+                    has_sel.then_some(state.sel_a.as_slice()),
+                    &mut state.sel_b,
+                    |r| {
+                        let sp = spans[r * num_needed + slot];
+                        if (sp.flags & SPAN_MISSING) != 0 || sp.len == 0 {
+                            return Some(None);
+                        }
+                        let raw = &src[sp.start..sp.start + sp.len as usize];
+                        let f = if (sp.flags & SPAN_HAS_DOUBLED_QUOTE) != 0 {
+                            unescape_doubled_quote(raw, quote, unescape_tmp);
+                            unescape_tmp.as_slice()
+                        } else {
+                            raw
+                        };
+                        let v = parse_i64_fast(f)?;
+                        if is_i32 && i32::try_from(v).is_err() {
+                            return None;
+                        }
+                        Some(Some(v))
+                    },
+                )
+            } else {
+                state.sel_b.clear();
+                let mut defer = false;
+                if has_sel {
+                    for &r_u32 in &state.sel_a {
+                        let field = raw_prefilter_field(
+                            src,
+                            state.spans[r_u32 as usize * num_needed + slot],
+                            quote,
+                            &mut state.unescape_tmp,
+                        );
+                        match field
+                            .map_or(Some(false), |f| df.try_may_match_raw_csv_field(f, col_ty))
+                        {
+                            Some(true) => state.sel_b.push(r_u32),
+                            Some(false) => {}
+                            None => {
+                                defer = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for r in 0..row_count {
+                        let field = raw_prefilter_field(
+                            src,
+                            state.spans[r * num_needed + slot],
+                            quote,
+                            &mut state.unescape_tmp,
+                        );
+                        match field
+                            .map_or(Some(false), |f| df.try_may_match_raw_csv_field(f, col_ty))
+                        {
+                            Some(true) => state.sel_b.push(r as u32),
+                            Some(false) => {}
+                            None => {
+                                defer = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                defer
+            };
+            if need_defer {
+                deferred.push(di);
+                continue;
+            }
+            if !df.is_exact() {
+                state.dyn_gates[di].record_batch(in_len as u32, state.sel_b.len() as u32);
+            }
+            core::mem::swap(&mut state.sel_a, &mut state.sel_b);
+            has_sel = true;
+            if state.sel_a.is_empty() {
+                return false;
+            }
+        }
+        if !has_sel {
+            state.sel_a.clear();
+            state.sel_a.extend(0..row_count as u32);
+        }
+        true
     }
 
     fn eval_raw_prefilters(&self, src: &[u8], row_count: usize, state: &mut CsvWorkerState) {

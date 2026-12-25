@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
-use crate::ir::{CmpMode, FrameBound, FrameKind, WindowOp, WindowSpec};
+use crate::ir::{
+    CmpMode, FrameBound, FrameExclude, FrameKind, NullTreatment, WindowOp, WindowSpec,
+};
 use crate::model::columnar::{
     BATCH_SIZE, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap,
     VectorBatch,
@@ -218,20 +220,35 @@ pub(super) fn eval_single_partition_parallel(
     let bounded_rows = bounded_rows_offsets(spec.frame);
     let small_bounded_rows =
         bounded_rows.filter(|&(p, f)| p.saturating_add(f) <= BOUNDED_BLOCK_ROWS);
-    let unbounded_prefix_rows = matches!(
-        (spec.frame.kind, spec.frame.start, spec.frame.end),
-        (
-            FrameKind::Rows,
-            FrameBound::UnboundedPreceding,
-            FrameBound::CurrentRow
+    let unbounded_prefix_rows = spec.frame.exclude == FrameExclude::NoOthers
+        && (matches!(
+            (spec.frame.kind, spec.frame.start, spec.frame.end),
+            (
+                FrameKind::Rows,
+                FrameBound::UnboundedPreceding,
+                FrameBound::CurrentRow
+            )
+        ) || matches!(bounded_rows, Some((p, 0)) if p >= n));
+    let has_non_par_ops = spec.funcs.iter().any(|op| {
+        matches!(
+            op,
+            WindowOp::Rank
+                | WindowOp::DenseRank
+                | WindowOp::FirstValue { .. }
+                | WindowOp::LastValue { .. }
+                | WindowOp::NthValue { .. }
+                | WindowOp::Lag {
+                    null_treatment: NullTreatment::IgnoreNulls,
+                    ..
+                }
+                | WindowOp::Lead {
+                    null_treatment: NullTreatment::IgnoreNulls,
+                    ..
+                }
         )
-    ) || matches!(bounded_rows, Some((p, 0)) if p >= n);
-    let has_rank_ops = spec
-        .funcs
-        .iter()
-        .any(|op| matches!(op, WindowOp::Rank | WindowOp::DenseRank));
+    });
 
-    if workers <= 1 || has_rank_ops || (small_bounded_rows.is_none() && !unbounded_prefix_rows) {
+    if workers <= 1 || has_non_par_ops || (small_bounded_rows.is_none() && !unbounded_prefix_rows) {
         return build_partition_batches_auto(combined, order, spec, cmp_mode, None);
     }
 
@@ -340,11 +357,13 @@ fn eval_bounded_win_cols(
                 col,
                 offset,
                 default,
+                ..
             }
             | WindowOp::Lead {
                 col,
                 offset,
                 default,
+                ..
             } => eval_lag_lead_slice(
                 &combined.columns[*col],
                 full_order,
@@ -381,8 +400,10 @@ fn eval_bounded_win_cols(
                     combined,
                     sub_order,
                     &[],
+                    &[],
                     sub_bounds,
                     FrameKind::Rows,
+                    FrameExclude::NoOthers,
                     cmp_mode,
                     other,
                 )?;
@@ -711,11 +732,13 @@ fn eval_unbounded_prefix_parallel(
                 col,
                 offset,
                 default,
+                ..
             }
             | WindowOp::Lead {
                 col,
                 offset,
                 default,
+                ..
             } => {
                 let is_lag = matches!(op, WindowOp::Lag { .. });
                 (0..num_blocks)
@@ -733,7 +756,11 @@ fn eval_unbounded_prefix_parallel(
                     })
                     .collect::<Result<Vec<_>, EngineError>>()?
             }
-            WindowOp::Rank | WindowOp::DenseRank => unreachable!(),
+            WindowOp::Rank
+            | WindowOp::DenseRank
+            | WindowOp::FirstValue { .. }
+            | WindowOp::LastValue { .. }
+            | WindowOp::NthValue { .. } => unreachable!(),
         };
         per_func_blocks.push(blocks);
     }

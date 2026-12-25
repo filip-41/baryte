@@ -25,7 +25,7 @@ path = "examples/find_first_key.rs"
 required-features = ["std", "fmt-json"]
 
 [features]
-default = ["std", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-xml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec"]
+default = ["std", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-xml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec", "engine-nav", "lang-nav"]
 std = []
 cst = []
 io-gzip = ["dep:miniz_oxide", "dep:zlib-rs"]
@@ -38,6 +38,8 @@ fmt-xml = ["cst"]
 fmt-parquet = ["io-gzip", "io-zstd"]
 fmt-parquet-zstd-c = ["std", "fmt-parquet", "io-zstd-c"]
 engine-vec = []
+engine-nav = []
+lang-nav = []
 
 [dependencies]
 memchr = { version = "2", default-features = false }

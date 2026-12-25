@@ -226,34 +226,19 @@ impl<'src> CsvSource<'src> {
                 .validate_chunk_utf8(&self.src[morsel.cursor..morsel.end]);
             morsel.utf8_checked = true;
         }
-        loop {
-            let has = self.plan.decode_next_batch(
-                ChunkInput::Borrowed(self.src),
-                None,
-                &mut morsel.cursor,
-                morsel.end,
-                morsel.has_quotes,
-                morsel.chunk_valid_utf8,
-                morsel.morsel_seq,
-                &mut morsel.sub_batch,
-                state,
-                out,
-            )?;
-            if !has {
-                return Ok(false);
-            }
-            if let Some(slot) = &self.dynamic_filter {
-                slot.refresh_cached(&mut state.dyn_filter_gen, &mut state.dyn_filter_cache);
-                if let Some(pred) = &state.dyn_filter_cache {
-                    pred.apply_to_batch(out, &mut state.sel_b);
-                    if out.is_empty() {
-                        continue;
-                    }
-                    out.compact();
-                }
-            }
-            return Ok(true);
-        }
+        self.plan.decode_next_batch(
+            ChunkInput::Borrowed(self.src),
+            None,
+            self.dynamic_filter.as_ref(),
+            &mut morsel.cursor,
+            morsel.end,
+            morsel.has_quotes,
+            morsel.chunk_valid_utf8,
+            morsel.morsel_seq,
+            &mut morsel.sub_batch,
+            state,
+            out,
+        )
     }
 }
 
@@ -499,6 +484,7 @@ pub struct CsvReadAtSource {
     reader: Arc<dyn ReadAt>,
     plan: CsvScanPlan,
     budget: Option<Arc<dyn BudgetAccount>>,
+    dynamic_filter: Option<Arc<DynamicFilterSlot>>,
     eff_chunk: usize,
     mode: ReadAtMode,
     next_chunk: AtomicUsize,
@@ -598,10 +584,19 @@ impl CsvReadAtSource {
             reader,
             plan,
             budget: None,
+            dynamic_filter: None,
             eff_chunk,
             mode,
             next_chunk: AtomicUsize::new(0),
         })
+    }
+
+    /// Attaches a runtime [`DynamicFilterSlot`] polled for raw-slice pre-parse pushdown.
+    #[inline]
+    #[must_use]
+    pub fn with_dynamic_filter(mut self, slot: Arc<DynamicFilterSlot>) -> Self {
+        self.dynamic_filter = Some(slot);
+        self
     }
 
     /// Attaches a [`BudgetAccount`] for pooled chunk slabs, tail extensions, and string buffers.
@@ -933,6 +928,7 @@ impl CsvReadAtSource {
                 let spec_res = self.plan.decode_next_batch(
                     ChunkInput::Plain(raw_slice),
                     self.budget.as_ref(),
+                    self.dynamic_filter.as_ref(),
                     &mut spec_cursor,
                     safe_end,
                     false,
@@ -1010,6 +1006,7 @@ impl CsvReadAtSource {
         let res = self.plan.decode_next_batch(
             input,
             self.budget.as_ref(),
+            self.dynamic_filter.as_ref(),
             &mut morsel.local_cursor,
             morsel.local_end,
             morsel.has_quotes,

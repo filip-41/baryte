@@ -42,13 +42,15 @@ compile_error!("stury requires a little-endian target");
 
 extern crate alloc;
 
-#[cfg(feature = "engine-vec")]
+#[cfg(any(feature = "engine-vec", feature = "engine-nav"))]
 pub mod engine;
 pub mod formats;
 pub mod host;
 pub mod io;
 pub mod ir;
 pub mod kern;
+#[cfg(feature = "lang-nav")]
+pub mod lang;
 pub mod model;
 #[cfg(feature = "cst")]
 pub mod ops;

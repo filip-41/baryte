@@ -8,7 +8,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::columnar::{
-    LogicalType, PredicateOp, ScalarValue, ScanPredicate, eval_stats_may_match,
+    LogicalType, PredicateOp, ScalarValue, ScanPredicate, eval_between_is_tautology,
+    eval_stats_may_match,
 };
 
 use super::encoding::decode_be_decimal_i128;
@@ -222,6 +223,44 @@ pub(crate) fn extract_min_max(
         return (decode_stat_scalar(lo, col), decode_stat_scalar(hi, col));
     }
     (None, None)
+}
+
+/// Returns `true` when RowGroup statistics prove a `Between` predicate is tautologically TRUE
+/// for every row in `rg` (`null_count == 0`, `[rg_min, rg_max]` fully inside `[lo, hi]`).
+pub(crate) fn row_group_between_is_tautology(
+    rg: &RowGroup,
+    file_schema: &[ColumnMeta],
+    projection: &[usize],
+    pred: &ScanPredicate,
+) -> bool {
+    if rg.num_rows <= 0 || !matches!(pred.op, PredicateOp::Between { .. }) {
+        return false;
+    }
+    let Some(&file_col) = projection.get(pred.col) else {
+        return false;
+    };
+    let Some(col_meta) = file_schema.get(file_col) else {
+        return false;
+    };
+    if matches!(
+        col_meta.physical_type,
+        PhysicalType::Float | PhysicalType::Double
+    ) {
+        return false;
+    }
+    let Some(meta) = rg.columns.get(file_col).and_then(|c| c.meta_data.as_ref()) else {
+        return false;
+    };
+    let Some(stats) = &meta.statistics else {
+        return false;
+    };
+    let Some(nc) = stats.null_count.and_then(|c| u64::try_from(c).ok()) else {
+        return false;
+    };
+    let (Some(min_v), Some(max_v)) = extract_min_max(stats, col_meta) else {
+        return false;
+    };
+    eval_between_is_tautology(pred, &min_v, &max_v, nc, rg.num_rows as u64)
 }
 
 /// Evaluates all pushed [`ScanPredicate`]s against a [`RowGroup`]'s column statistics.

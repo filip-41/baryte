@@ -426,6 +426,24 @@ impl RadixPartitionStore {
         &mut self,
         spilled_counter: Option<&AtomicU64>,
     ) -> Result<(), EngineError> {
+        self.flush_selected_to_spill(None, spilled_counter)
+    }
+
+    /// Flushes in-memory chunks of buckets selected by `mask` (or all buckets when `mask` is
+    /// `None`) into ONE multiplexed [`SpillFile`] (1 FD), keeping unselected buckets resident.
+    pub(crate) fn flush_selected_to_spill(
+        &mut self,
+        mask: Option<&[bool]>,
+        spilled_counter: Option<&AtomicU64>,
+    ) -> Result<(), EngineError> {
+        let any_to_flush = self
+            .buckets
+            .iter()
+            .enumerate()
+            .any(|(i, b)| mask.is_none_or(|m| m[i]) && b.has_in_memory());
+        if !any_to_flush {
+            return Ok(());
+        }
         let spill_io = self
             .reservation
             .pool()
@@ -438,7 +456,7 @@ impl RadixPartitionStore {
                 .append_with_writer(&spill_io, spilled_counter, |w| {
                     let mut ranges = Vec::new();
                     for (b_idx, bucket) in buckets.iter_mut().enumerate() {
-                        if bucket.has_in_memory() {
+                        if mask.is_none_or(|m| m[b_idx]) && bucket.has_in_memory() {
                             let (off, len) = bucket.write_in_memory_to_writer(schema, w)?;
                             if len > 0 {
                                 ranges.push((b_idx, off, len));
@@ -454,8 +472,12 @@ impl RadixPartitionStore {
                 len,
             });
         }
-        self.staged_bytes = 0;
-        self.reservation.set_usage(0)?;
+        self.staged_bytes = self
+            .buckets
+            .iter()
+            .map(RadixBucket::in_memory_bytes)
+            .fold(0usize, usize::saturating_add);
+        let _ = self.reservation.set_usage(self.staged_bytes);
         Ok(())
     }
 }

@@ -216,6 +216,7 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
             AggOp::Min(2),
             AggOp::Max(2),
         ],
+        grouping_sets: Vec::new(),
     };
 
     let pipe = PipelineGraph::new()
@@ -353,6 +354,7 @@ fn q2_low_cardinality_group_by_nulls_and_string_view_csv_and_parquet() {
             AggOp::Min(1),
             AggOp::Max(1),
         ],
+        grouping_sets: Vec::new(),
     };
     let pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(spec));
     let clock = MonotonicClock::new();
@@ -507,10 +509,12 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
             AggOp::Min(2),
             AggOp::Max(2),
         ],
+        grouping_sets: Vec::new(),
     };
     let spec_str = AggregateSpec {
         group_by: vec![1],
         aggs: vec![AggOp::CountStar, AggOp::Sum(2)],
+        grouping_sets: Vec::new(),
     };
 
     let pipe_int = PipelineGraph::new().with_sink(Sink::HashAggregate(spec_int));
@@ -716,6 +720,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
             kind: FrameKind::Rows,
             start: FrameBound::Preceding(10),
             end: FrameBound::CurrentRow,
+            exclude: stury::ir::FrameExclude::NoOthers,
         },
         vec![
             WindowOp::RowNumber,
@@ -725,11 +730,13 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
                 col: 3,
                 offset: 2,
                 default: None,
+                null_treatment: stury::ir::NullTreatment::RespectNulls,
             },
             WindowOp::Lead {
                 col: 3,
                 offset: 2,
                 default: None,
+                null_treatment: stury::ir::NullTreatment::RespectNulls,
             },
             WindowOp::Sum(3),
             WindowOp::Avg(3),
@@ -842,6 +849,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
             kind: FrameKind::Range,
             start: FrameBound::Preceding(3),
             end: FrameBound::CurrentRow,
+            exclude: stury::ir::FrameExclude::NoOthers,
         },
         vec![
             WindowOp::Rank,
@@ -911,11 +919,13 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
             kind: FrameKind::Rows,
             start: FrameBound::Preceding(10),
             end: FrameBound::CurrentRow,
+            exclude: stury::ir::FrameExclude::NoOthers,
         },
         WindowFrame {
             kind: FrameKind::Rows,
             start: FrameBound::UnboundedPreceding,
             end: FrameBound::CurrentRow,
+            exclude: stury::ir::FrameExclude::NoOthers,
         },
     ] {
         let spec_single = WindowSpec::new(
@@ -932,6 +942,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
                     col: 1,
                     offset: 3,
                     default: Some(ScalarValue::Float64(-1.0)),
+                    null_treatment: stury::ir::NullTreatment::RespectNulls,
                 },
             ],
         );
@@ -1137,6 +1148,7 @@ fn shared_budget_pool_between_parquet_source_and_hash_aggregate() {
     let spec = AggregateSpec {
         group_by: vec![0],
         aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
+        grouping_sets: Vec::new(),
     };
     let (agg_out, _) = aggregate_batches(
         &batches,
@@ -1512,6 +1524,7 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
             AggOp::Min(2),
             AggOp::Max(2),
         ],
+        grouping_sets: Vec::new(),
     };
     let pipe = PipelineGraph::new()
         .with_optional_filter(residual)
@@ -1639,6 +1652,7 @@ fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
         let pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(AggregateSpec {
             group_by,
             aggs: vec![AggOp::CountStar, AggOp::Sum(3)],
+            grouping_sets: Vec::new(),
         }));
         let src1 = BatchSliceSource::new(schema.clone(), &batches);
         let (o1, _) = pipe
@@ -1686,11 +1700,13 @@ fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
             kind: FrameKind::Rows,
             start: FrameBound::Preceding(5),
             end: FrameBound::CurrentRow,
+            exclude: stury::ir::FrameExclude::NoOthers,
         },
         WindowFrame {
             kind: FrameKind::Range,
             start: FrameBound::Preceding(6),
             end: FrameBound::CurrentRow,
+            exclude: stury::ir::FrameExclude::NoOthers,
         },
     ] {
         let spec = WindowSpec::new(
@@ -1738,6 +1754,7 @@ fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
             kind: FrameKind::Rows,
             start: FrameBound::Preceding(10),
             end: FrameBound::CurrentRow,
+            exclude: stury::ir::FrameExclude::NoOthers,
         },
         vec![WindowOp::RowNumber, WindowOp::Sum(1), WindowOp::Max(1)],
     );

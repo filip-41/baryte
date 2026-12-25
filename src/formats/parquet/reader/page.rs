@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 
 use crate::io::compress::{BlockDecompressor, Codec};
 use crate::model::columnar::{
-    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
-    PredicateOp, ScanPredicate, StringView, TrackedBuf, ValidityBitmap, eval_column_predicate,
+    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DynamicFilter,
+    LogicalType, PredicateOp, ScanPredicate, StringView, TrackedBuf, ValidityBitmap,
+    eval_column_predicate, intersect_dict_bitset,
 };
 
 use super::super::ParquetError;
@@ -359,6 +360,7 @@ pub(super) fn decode_dictionary_page(
     hdr: &PageHeader,
     compressed_payload: &[u8],
     col_preds: &[&ScanPredicate],
+    col_dyn_filters: &[&DynamicFilter],
     decompress_scratch: &mut Vec<u8>,
     decompressor: &mut BlockDecompressor,
     budget: &Option<Arc<dyn BudgetAccount>>,
@@ -430,7 +432,8 @@ pub(super) fn decode_dictionary_page(
     {
         let _ = buffers.push(BufferBacking::from_tracked(Arc::clone(arc)));
     }
-    let filter = (!col_preds.is_empty()).then(|| build_dict_filter(&dict_vec, col_preds));
+    let filter = (!col_preds.is_empty() || !col_dyn_filters.is_empty())
+        .then(|| build_dict_filter(&dict_vec, col_preds, col_dyn_filters));
     Ok(DictionaryState {
         values: Arc::new(dict_vec),
         filter,
@@ -454,6 +457,7 @@ fn try_reserve_col_vec(col: &mut ColumnVector<'_>, n: usize) -> Result<(), Parqu
 fn build_dict_filter(
     dict_vec: &ColumnVector<'_>,
     col_preds: &[&ScanPredicate],
+    col_dyn_filters: &[&DynamicFilter],
 ) -> DictPredicateFilter {
     let dict_len = dict_vec.len();
     let n_words = dict_len.div_ceil(64);
@@ -480,6 +484,14 @@ fn build_dict_filter(
                     *dst &= src;
                 }
             }
+        }
+    }
+    for df in col_dyn_filters {
+        req_not_null = true;
+        if df.is_always_false() {
+            match_bits.fill(0);
+        } else {
+            intersect_dict_bitset(&mut match_bits, df, dict_vec);
         }
     }
     let always_false = req_null && req_not_null;

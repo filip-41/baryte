@@ -7,6 +7,7 @@
 
 mod batch;
 mod bitmap;
+mod dynamic_filter;
 pub mod hash;
 pub(crate) mod parse_num;
 mod predicate;
@@ -24,6 +25,13 @@ use core::ops::Range;
 
 pub use batch::{BatchSeq, OutlierRows, OwnedBatch, VectorBatch};
 pub use bitmap::ValidityBitmap;
+#[cfg(feature = "engine-vec")]
+pub(crate) use dynamic_filter::ln_f64;
+pub use dynamic_filter::{
+    DynamicFilter, DynamicFilterConfig, DynamicFilterTier, SELECTIVITY_WINDOW, Sbbf256,
+    SelectivityGate, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS, TIER3_MAX_KEYS,
+    apply_dynamic_filters_to_batch, eval_between_is_tautology, intersect_dict_bitset,
+};
 pub use hash::{
     MERSENNE_P, cmp_i64_f64, cmp_u64_f64, hash_numeric_decimal128, hash_numeric_f64,
     hash_numeric_i64, hash_numeric_u64, mersenne_residue_decimal128, mersenne_residue_f64,

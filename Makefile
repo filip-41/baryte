@@ -15,6 +15,7 @@ test:
 	cargo test --lib --no-default-features --features fmt-json
 	cargo test --lib --no-default-features --features cst
 	cargo test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
+	cargo test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,engine-nav,lang-nav
 	cargo test --lib --no-default-features --features engine-vec
 	cargo test --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec
 
@@ -25,6 +26,7 @@ lint:
 	cargo clippy --lib --no-default-features --features fmt-json -- -D warnings
 	cargo clippy --lib --no-default-features --features cst -- -D warnings
 	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml -- -D warnings
+	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,engine-nav,lang-nav -- -D warnings
 	cargo clippy --lib --no-default-features --features engine-vec -- -D warnings
 	cargo clippy --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec -- -D warnings
 	RUSTFLAGS="-D missing-docs" cargo check --lib
@@ -35,6 +37,7 @@ wasm:
 	cargo check --lib --no-default-features --features fmt-json --target wasm32-unknown-unknown
 	RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features fmt-json --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,engine-nav,lang-nav --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec --target wasm32-unknown-unknown
 	RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec --target wasm32-unknown-unknown
 	cargo check --target wasm32-wasip1

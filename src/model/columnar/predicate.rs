@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::host::SyncLock;
 
+use super::dynamic_filter::DynamicFilter;
 use super::hash::cmp_i64_f64;
 use super::{
     BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, VectorBatch,
@@ -123,10 +124,18 @@ impl ColumnPredicate {
     }
 }
 
-/// Lock-free generation-versioned slot publishing runtime [`ColumnPredicate`]s across stages.
+struct DynamicFilterSlotInner {
+    predicate: Option<Arc<ColumnPredicate>>,
+    filters: Option<Arc<[Arc<DynamicFilter>]>>,
+    always_false: bool,
+    pred_from_filters: bool,
+}
+
+/// Lock-free generation-versioned slot publishing runtime [`ColumnPredicate`]s and 4-tier
+/// [`DynamicFilter`]s across pipeline stages.
 pub struct DynamicFilterSlot {
     generation: AtomicU64,
-    inner: SyncLock<Option<Arc<ColumnPredicate>>>,
+    inner: SyncLock<DynamicFilterSlotInner>,
 }
 
 const _: () = {
@@ -156,29 +165,79 @@ impl DynamicFilterSlot {
     pub fn new() -> Self {
         Self {
             generation: AtomicU64::new(0),
-            inner: SyncLock::new(None),
+            inner: SyncLock::new(DynamicFilterSlotInner {
+                predicate: None,
+                filters: None,
+                always_false: false,
+                pred_from_filters: false,
+            }),
         }
     }
+
     /// Publishes `predicate` into this slot, bumping and returning the new generation (`>= 1`).
     #[inline]
     pub fn publish(&self, predicate: Arc<ColumnPredicate>) -> u64 {
-        self.inner.with(|slot| *slot = Some(predicate));
+        self.inner.with(|slot| {
+            slot.predicate = Some(predicate);
+            slot.pred_from_filters = false;
+        });
         self.generation.fetch_add(1, AtomicOrdering::Release) + 1
     }
+
+    /// Publishes 4-tier [`DynamicFilter`]s into this slot and synthesizes their `[min, max]` /
+    /// exact [`ColumnPredicate`]s for RowGroup and PageIndex pruning.
+    pub fn publish_filters(&self, filters: Vec<Arc<DynamicFilter>>) -> u64 {
+        let always_false = filters.iter().any(|f| f.is_always_false());
+        let mut preds = Vec::new();
+        for f in &filters {
+            preds.extend(f.to_scan_predicates());
+        }
+        let pred_arc = (!preds.is_empty()).then(|| Arc::new(ColumnPredicate::new(preds)));
+        let filters_arc: Option<Arc<[Arc<DynamicFilter>]>> =
+            (!filters.is_empty()).then(|| Arc::from(filters));
+        self.inner.with(|slot| {
+            slot.always_false = always_false;
+            slot.filters = filters_arc;
+            if let Some(p) = pred_arc {
+                slot.predicate = Some(p);
+                slot.pred_from_filters = true;
+            }
+        });
+        self.generation.fetch_add(1, AtomicOrdering::Release) + 1
+    }
+
+    /// Returns `true` if any published [`DynamicFilter`] is Tier 0 (`AlwaysFalse`).
+    #[inline]
+    #[must_use]
+    pub fn is_always_false(&self) -> bool {
+        self.generation() != 0 && self.inner.with(|s| s.always_false)
+    }
+
     /// Returns the current publication generation (`0` before the first [`Self::publish`]).
     #[inline]
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation.load(AtomicOrdering::Acquire)
     }
+
     /// Returns a cloned snapshot of the currently published [`ColumnPredicate`], if any.
     #[inline]
     #[must_use]
     pub fn snapshot(&self) -> Option<Arc<ColumnPredicate>> {
         (self.generation() != 0)
-            .then(|| self.inner.with(|s| s.clone()))
+            .then(|| self.inner.with(|s| s.predicate.clone()))
             .flatten()
     }
+
+    /// Returns a cloned snapshot of the currently published 4-tier [`DynamicFilter`]s, if any.
+    #[inline]
+    #[must_use]
+    pub fn filters_snapshot(&self) -> Option<Arc<[Arc<DynamicFilter>]>> {
+        (self.generation() != 0)
+            .then(|| self.inner.with(|s| s.filters.clone()))
+            .flatten()
+    }
+
     /// Refreshes `cached` if [`Self::generation`] exceeds `*seen_gen`.
     #[inline]
     pub fn refresh_cached(
@@ -188,7 +247,53 @@ impl DynamicFilterSlot {
     ) -> bool {
         let cur = self.generation();
         if cur != *seen_gen {
-            *cached = self.inner.with(|s| s.clone());
+            *cached = self.inner.with(|s| s.predicate.clone());
+            *seen_gen = cur;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Refreshes both cached [`ColumnPredicate`] and 4-tier [`DynamicFilter`]s when generation
+    /// advances, returning `true` if updated.
+    #[inline]
+    pub fn refresh_all(
+        &self,
+        seen_gen: &mut u64,
+        cached_pred: &mut Option<Arc<ColumnPredicate>>,
+        cached_filters: &mut Option<Arc<[Arc<DynamicFilter>]>>,
+        cached_always_false: &mut bool,
+    ) -> bool {
+        let mut _ignored = false;
+        self.refresh_all_with_origin(
+            seen_gen,
+            cached_pred,
+            cached_filters,
+            cached_always_false,
+            &mut _ignored,
+        )
+    }
+
+    /// Like [`Self::refresh_all`], also reporting whether `cached_pred` was synthesized directly
+    /// from `cached_filters` via [`Self::publish_filters`].
+    #[inline]
+    pub(crate) fn refresh_all_with_origin(
+        &self,
+        seen_gen: &mut u64,
+        cached_pred: &mut Option<Arc<ColumnPredicate>>,
+        cached_filters: &mut Option<Arc<[Arc<DynamicFilter>]>>,
+        cached_always_false: &mut bool,
+        cached_pred_from_filters: &mut bool,
+    ) -> bool {
+        let cur = self.generation();
+        if cur != *seen_gen {
+            self.inner.with(|s| {
+                *cached_pred = s.predicate.clone();
+                *cached_filters = s.filters.clone();
+                *cached_always_false = s.always_false;
+                *cached_pred_from_filters = s.pred_from_filters;
+            });
             *seen_gen = cur;
             true
         } else {
@@ -291,6 +396,10 @@ pub(crate) fn cmp_decimal128_exact(a: i128, sa: i8, b: i128, sb: i8) -> Ordering
     } else {
         scale_cmp(b, a, (i32::from(sa) - i32::from(sb)) as u32).reverse()
     }
+}
+
+pub(super) fn cmp_stats_scalars_pub(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
+    cmp_stats_scalars(a, b)
 }
 
 fn cmp_stats_scalars(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {

@@ -28,8 +28,9 @@ use super::budget::{
 use super::coalesce::CoalesceBatches;
 use super::filter::{apply_filter, apply_filter_arena};
 use super::hash_agg::{
-    LOCAL_HT_LIMIT, UngroupedState, WorkerGroupedState, aggregate_output_schema,
-    merge_grouped_workers_into_sink,
+    LOCAL_HT_LIMIT, UngroupedState, WorkerGroupedState, WorkerGroupingSetsState,
+    aggregate_output_schema, merge_grouped_workers_into_sink,
+    merge_grouping_sets_workers_into_sink,
 };
 use super::profile::{OperatorProfile, QueryProfile};
 use super::project::{apply_project, apply_project_arena, project_schema};
@@ -68,6 +69,17 @@ pub trait PushOperator: Send {
         &mut self,
         _batch: &mut VectorBatch<'_>,
     ) -> Option<Result<(), EngineError>> {
+        None
+    }
+
+    /// Optional zero-copy execution directly on a borrowed scan batch, avoiding scan-batch
+    /// reallocation and cloning when the operator gathers its own output batches.
+    fn try_execute_borrowed(
+        &mut self,
+        _batch: &VectorBatch<'_>,
+        _output: &mut Option<OwnedBatch>,
+        _cancel: &dyn CancelToken,
+    ) -> Option<Result<OpStatus, EngineError>> {
         None
     }
 
@@ -997,6 +1009,7 @@ enum BuiltInWorker {
     },
     UngroupedAgg(UngroupedState),
     GroupedAgg(Box<WorkerGroupedState>, AggregateSpec),
+    GroupingSetsAgg(Box<WorkerGroupingSetsState>),
     Sort(Box<SortCollector>),
     TopK(TopKCollector),
     WindowPart(Box<WindowPartitionCollector>),
@@ -1035,6 +1048,10 @@ impl WorkerSink for BuiltInWorker {
             }
             Self::GroupedAgg(st, spec) => {
                 st.consume_batch(batch, spec, ctx.hash_seed, ctx.spilled_bytes)?;
+                Ok(false)
+            }
+            Self::GroupingSetsAgg(st) => {
+                st.consume_batch(batch, ctx.hash_seed, ctx.spilled_bytes)?;
                 Ok(false)
             }
             Self::Sort(c) => {
@@ -1229,6 +1246,19 @@ impl PipelineSink for Sink {
                 ctx.cmp_mode,
                 ctx.budget.register_reservation(0),
             )?),
+            Self::HashAggregate(spec) if !spec.grouping_sets.is_empty() => {
+                BuiltInWorker::GroupingSetsAgg(Box::new(WorkerGroupingSetsState::new(
+                    spec,
+                    schema,
+                    ctx.hash_seed,
+                    if ctx.workers <= 1 {
+                        usize::MAX
+                    } else {
+                        LOCAL_HT_LIMIT
+                    },
+                    ctx.budget,
+                )?))
+            }
             Self::HashAggregate(spec) if spec.group_by.is_empty() => {
                 BuiltInWorker::UngroupedAgg(UngroupedState::new(&spec.aggs, schema)?)
             }
@@ -1285,7 +1315,22 @@ impl PipelineSink for Sink {
             }
             Self::HashAggregate(spec) => {
                 let out_schema = aggregate_output_schema(schema, spec)?;
-                if spec.group_by.is_empty() {
+                if !spec.grouping_sets.is_empty() {
+                    let gs_workers: Vec<WorkerGroupingSetsState> =
+                        take_builtin!(BuiltInWorker::GroupingSetsAgg(st) => *st);
+                    merge_grouping_sets_workers_into_sink(
+                        gs_workers,
+                        spec,
+                        schema,
+                        &out_schema,
+                        ctx.hash_seed,
+                        ctx.budget,
+                        ctx.spilled_bytes,
+                        exec,
+                        cancel,
+                        out_sink,
+                    )?;
+                } else if spec.group_by.is_empty() {
                     let mut combined = UngroupedState::new(&spec.aggs, schema)?;
                     let parts: Vec<UngroupedState> =
                         take_builtin!(BuiltInWorker::UngroupedAgg(st) => st);
@@ -1761,6 +1806,10 @@ impl PipelineGraph {
                     let _ = artifacts.take(dep);
                 }
             }
+            let has_custom = custom_artifact.is_some();
+            if let Some(custom) = custom_artifact {
+                artifacts.insert(sid, custom);
+            }
             if direct {
                 continue;
             }
@@ -1774,10 +1823,6 @@ impl PipelineGraph {
                 {
                     slot.publish(Arc::new(pred));
                 }
-            }
-            let has_custom = custom_artifact.is_some();
-            if let Some(custom) = custom_artifact {
-                artifacts.insert(sid, custom);
             }
             if is_output {
                 if has_consumers && !has_custom {
@@ -1965,6 +2010,42 @@ fn drive_ops_on_borrowed(
             return Ok(false);
         }
         start_idx += 1;
+    }
+    if start_idx < ops.len() {
+        let rows_in = batch.len() as u64;
+        let mut out = None;
+        let t0 = clock.now_ns();
+        if let Some(res) = ops[start_idx].try_execute_borrowed(batch, &mut out, cancel) {
+            profiles[start_idx].rows_in += rows_in;
+            profiles[start_idx].batches += 1;
+            profiles[start_idx].time_ns += clock.now_ns().saturating_sub(t0);
+            let mut status = res?;
+            loop {
+                if let Some(produced) = out.take() {
+                    profiles[start_idx].rows_out += produced.len() as u64;
+                    if drive_from(
+                        ops,
+                        profiles,
+                        start_idx + 1,
+                        produced,
+                        bridge,
+                        cancel,
+                        clock,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+                match status {
+                    OpStatus::NeedMoreInput => return Ok(false),
+                    OpStatus::Finished => return Ok(true),
+                    OpStatus::HaveMoreOutput => {
+                        let t1 = clock.now_ns();
+                        status = ops[start_idx].execute_with_cancel(None, &mut out, cancel)?;
+                        profiles[start_idx].time_ns += clock.now_ns().saturating_sub(t1);
+                    }
+                }
+            }
+        }
     }
     let taken = core::mem::replace(batch, VectorBatch::new_with_schema(schema, BATCH_SIZE));
     drive_from(
@@ -2366,6 +2447,7 @@ mod tests {
         let agg = AggregateSpec {
             group_by: vec![0],
             aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
+            grouping_sets: Vec::new(),
         };
 
         let pipe = PipelineGraph::new()
@@ -2504,6 +2586,7 @@ mod tests {
             .with_sink(Sink::HashAggregate(AggregateSpec {
                 group_by: vec![0],
                 aggs: vec![AggOp::Sum(1)],
+                grouping_sets: Vec::new(),
             }))
             .with_barrier_hook(Arc::new(move |batches| {
                 barrier_rows_hook.store(
@@ -2579,6 +2662,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::RowNumber],
         );

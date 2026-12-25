@@ -22,7 +22,7 @@ use core::cmp::Ordering;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
-use crate::ir::{CmpMode, FrameKind, SortKey, WindowOp, WindowSpec};
+use crate::ir::{CmpMode, FrameExclude, FrameKind, NullTreatment, SortKey, WindowOp, WindowSpec};
 use crate::model::columnar::hash::hash_i64;
 use crate::model::columnar::{ColumnData, LogicalType, OwnedBatch, VectorBatch};
 
@@ -85,7 +85,11 @@ pub fn window_output_schema(
                 check_col(c, n)?;
                 sum_output_type(&input_schema[c])?
             }
-            WindowOp::Min(c) | WindowOp::Max(c) => {
+            WindowOp::Min(c)
+            | WindowOp::Max(c)
+            | WindowOp::FirstValue { col: c, .. }
+            | WindowOp::LastValue { col: c, .. }
+            | WindowOp::NthValue { col: c, .. } => {
                 check_col(c, n)?;
                 unwrap_dict_type(&input_schema[c])
             }
@@ -143,12 +147,15 @@ pub(super) fn partition_rows_equal(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_partition_batch(
     combined: &OwnedBatch,
     order: &[u32],
     peer_start: &[usize],
+    peer_end: &[usize],
     bounds: &[(usize, usize)],
     frame_kind: FrameKind,
+    exclude: FrameExclude,
     cmp_mode: CmpMode,
     funcs: &[WindowOp],
 ) -> Result<OwnedBatch, EngineError> {
@@ -158,7 +165,7 @@ fn build_partition_batch(
 
     for op in funcs {
         out_cols.push(eval_op_on_partition(
-            combined, order, peer_start, bounds, frame_kind, cmp_mode, op,
+            combined, order, peer_start, peer_end, bounds, frame_kind, exclude, cmp_mode, op,
         )?);
     }
 
@@ -190,12 +197,23 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let has_rank_ops = spec
-        .funcs
-        .iter()
-        .any(|op| matches!(op, WindowOp::Rank | WindowOp::DenseRank));
+    let needs_full_partition_ops = spec.funcs.iter().any(|op| {
+        matches!(
+            op,
+            WindowOp::Rank
+                | WindowOp::DenseRank
+                | WindowOp::Lag {
+                    null_treatment: NullTreatment::IgnoreNulls,
+                    ..
+                }
+                | WindowOp::Lead {
+                    null_treatment: NullTreatment::IgnoreNulls,
+                    ..
+                }
+        )
+    });
     let mut out_batches = if let Some((prec, foll)) = bounded_rows_offsets(spec.frame)
-        && !has_rank_ops
+        && !needs_full_partition_ops
     {
         if prec.saturating_add(foll) <= BOUNDED_BLOCK_ROWS {
             let mut batches = Vec::with_capacity(n.div_ceil(crate::model::columnar::BATCH_SIZE));
@@ -244,7 +262,13 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
                 &owned_order
             }
         };
-        let (ps, pe) = if spec.frame.kind == FrameKind::Range || has_rank_ops {
+        let needs_peers = matches!(spec.frame.kind, FrameKind::Range | FrameKind::Groups)
+            || matches!(spec.frame.exclude, FrameExclude::Group | FrameExclude::Ties)
+            || spec
+                .funcs
+                .iter()
+                .any(|op| matches!(op, WindowOp::Rank | WindowOp::DenseRank));
+        let (ps, pe) = if needs_peers {
             compute_peer_bounds(combined, ord_slice, &spec.order_by, cmp_mode)
         } else {
             (Vec::new(), Vec::new())
@@ -255,8 +279,10 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
             combined,
             ord_slice,
             &ps,
+            &pe,
             &bounds,
             spec.frame.kind,
+            spec.frame.exclude,
             cmp_mode,
             &spec.funcs,
         )?;
@@ -636,6 +662,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![
                 WindowOp::Sum(1),
@@ -694,6 +721,7 @@ mod tests {
                 kind: FrameKind::Range,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![
                 WindowOp::RowNumber,
@@ -704,11 +732,13 @@ mod tests {
                     col: 1,
                     offset: 1,
                     default: Some(ScalarValue::Int64(-1)),
+                    null_treatment: crate::ir::NullTreatment::RespectNulls,
                 },
                 WindowOp::Lead {
                     col: 1,
                     offset: 1,
                     default: None,
+                    null_treatment: crate::ir::NullTreatment::RespectNulls,
                 },
             ],
         );
@@ -780,6 +810,7 @@ mod tests {
                     kind: FrameKind::Rows,
                     start: FrameBound::Preceding(1),
                     end: FrameBound::CurrentRow,
+                    exclude: crate::ir::FrameExclude::NoOthers,
                 },
                 vec![WindowOp::Min(1), WindowOp::Max(1)],
             );
@@ -859,6 +890,7 @@ mod tests {
                     kind: FrameKind::Range,
                     start: FrameBound::Preceding(1),
                     end: FrameBound::Following(1),
+                    exclude: crate::ir::FrameExclude::NoOthers,
                 },
                 vec![WindowOp::CountStar, WindowOp::Sum(1)],
             );
@@ -915,6 +947,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(-1),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::CountStar],
         );
@@ -937,6 +970,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::CurrentRow,
                 end: FrameBound::Following(i64::MAX),
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::CountStar, WindowOp::Sum(0)],
         );
@@ -1011,6 +1045,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::Sum(2), WindowOp::Min(2), WindowOp::RowNumber],
         );
@@ -1155,6 +1190,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![
                 WindowOp::RowNumber,
@@ -1163,6 +1199,7 @@ mod tests {
                     col: 2,
                     offset: 1,
                     default: None,
+                    null_treatment: crate::ir::NullTreatment::RespectNulls,
                 },
             ],
         );
@@ -1227,6 +1264,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(10_000_000),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![
                 WindowOp::Sum(1),
@@ -1234,6 +1272,7 @@ mod tests {
                     col: 1,
                     offset: 1,
                     default: None,
+                    null_treatment: crate::ir::NullTreatment::RespectNulls,
                 },
             ],
         );
@@ -1273,6 +1312,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::CurrentRow,
                 end: FrameBound::Following(i64::MAX),
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::Sum(1)],
         );
@@ -1316,6 +1356,7 @@ mod tests {
                 kind: FrameKind::Range,
                 start: FrameBound::Preceding(1),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::CountStar],
         );
@@ -1376,6 +1417,7 @@ mod tests {
                 col: 0,
                 offset: 1,
                 default: Some(ScalarValue::Utf8(alloc::string::String::from("bad"))),
+                null_treatment: crate::ir::NullTreatment::RespectNulls,
             }],
         );
         assert!(matches!(
@@ -1398,6 +1440,7 @@ mod tests {
                 col: 0,
                 offset: 1,
                 default: Some(ScalarValue::Int32(-7)),
+                null_treatment: crate::ir::NullTreatment::RespectNulls,
             }],
         );
         let out = eval_window(
@@ -1431,6 +1474,7 @@ mod tests {
             .with_sink(Sink::HashAggregate(AggregateSpec {
                 group_by: Vec::new(),
                 aggs: vec![AggOp::Min(0), AggOp::Max(0)],
+                grouping_sets: Vec::new(),
             }))
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
@@ -1450,6 +1494,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::UnboundedPreceding,
                 end: FrameBound::UnboundedFollowing,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::Min(0), WindowOp::Max(0)],
         );
@@ -1526,6 +1571,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::UnboundedPreceding,
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::RowNumber, WindowOp::Sum(1)],
         );
@@ -1684,6 +1730,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(5),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::Sum(2), WindowOp::Min(2), WindowOp::RowNumber],
         );
@@ -1783,6 +1830,7 @@ mod tests {
                 kind: FrameKind::Range,
                 start: FrameBound::Preceding(3),
                 end: FrameBound::Following(1),
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![
                 WindowOp::Sum(1),
@@ -1898,6 +1946,7 @@ mod tests {
                 kind: FrameKind::Range,
                 start: FrameBound::Preceding(10),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![
                 WindowOp::Sum(0),
@@ -1908,6 +1957,7 @@ mod tests {
                     col: 2,
                     offset: 0,
                     default: None,
+                    null_treatment: crate::ir::NullTreatment::RespectNulls,
                 },
             ],
         );
@@ -1958,6 +2008,7 @@ mod tests {
                 kind: FrameKind::Range,
                 start: FrameBound::Preceding(5),
                 end: FrameBound::UnboundedPreceding,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::CountStar],
         );
@@ -2041,6 +2092,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::CurrentRow,
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::RowNumber],
         );
@@ -2213,6 +2265,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::UnboundedPreceding,
                 end: FrameBound::UnboundedFollowing,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::Min(0), WindowOp::Max(0)],
         );
@@ -2296,6 +2349,7 @@ mod tests {
                 kind: FrameKind::Range,
                 start: FrameBound::Preceding(1),
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::CountStar],
         );
@@ -2362,6 +2416,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::UnboundedPreceding,
                 end: FrameBound::UnboundedFollowing,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::Sum(0), WindowOp::Avg(0)],
         );
@@ -2406,6 +2461,7 @@ mod tests {
                 kind: FrameKind::Rows,
                 start: FrameBound::UnboundedPreceding,
                 end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::Avg(1)],
         );
