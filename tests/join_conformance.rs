@@ -3424,7 +3424,7 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
 
 #[test]
 fn grace_spill_mark_join_preserves_null_marks_with_build_null() {
-    // Bug #2: Single-key non-residual Mark join under Grace spill must mark every unmatched
+    // Single-key non-residual Mark join under Grace spill must mark every unmatched
     // non-NULL probe row as NULL (UNKNOWN) whenever ANY build partition contains a NULL key.
     let probe_keys: Vec<i64> = (0..500).map(|i| i * 2).collect();
     let probe_batch = VectorBatch {
@@ -3508,4 +3508,110 @@ fn grace_spill_mark_join_preserves_null_marks_with_build_null() {
         "expected Grace spill to engage, got stats={stats:?}"
     );
     assert_eq!(count_marks(&spill_out), (0, 0, 500));
+}
+
+#[test]
+fn join_build_parallel_handles_fallback_and_nested_active_workers() {
+    use stury::host::Executor;
+
+    struct FallbackExec {
+        reported: usize,
+        active: usize,
+    }
+    impl Executor for FallbackExec {
+        fn parallelism(&self) -> usize {
+            self.reported
+        }
+        fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+            let a = self.active.min(workers).max(1);
+            for wid in 0..a {
+                task(wid, a);
+            }
+        }
+    }
+
+    const N: usize = 20_000;
+    let schema = [LogicalType::Int64, LogicalType::Int64];
+    let pool = BudgetPool::new(usize::MAX, None);
+
+    // Dense keys (0..N) exercise `PerfectArrayTable::build_from_store_parallel` -> `parallel_range_chunks`.
+    let dense_rows: Vec<(Option<i64>, i64)> = (0..N as i64).map(|i| (Some(i), i * 3)).collect();
+    let dense_build = make_i64_pair_batch(&dense_rows);
+    let dense_probe = make_i64_pair_batch(&dense_rows);
+    let spec_perfect = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]);
+
+    // Sparse keys with `JoinKind::Right` exercise `RowBlockStore` + `UnchainedTable` -> `parallel_range_chunks`.
+    let sparse_rows: Vec<(Option<i64>, i64)> =
+        (0..N as i64).map(|i| (Some(i * 1_000), i * 5)).collect();
+    let sparse_build = make_i64_pair_batch(&sparse_rows);
+    let sparse_probe = make_i64_pair_batch(&sparse_rows);
+    let spec_unchained = JoinSpec::new(JoinKind::Right, vec![0], vec![0]);
+
+    let verify_exec = |exec: &dyn Executor| {
+        let art_perfect = JoinBuildArtifact::build_from_batches(
+            std::slice::from_ref(&dense_build),
+            &schema,
+            &spec_perfect,
+            101,
+            &pool,
+            Some(exec),
+        )
+        .unwrap();
+        assert_eq!(art_perfect.table_kind(), JoinTableKind::PerfectArray);
+        let (out_p, _) = hash_join_batches(
+            std::slice::from_ref(&dense_probe),
+            &schema,
+            std::slice::from_ref(&dense_build),
+            &schema,
+            &spec_perfect,
+            &pool,
+            101,
+            exec,
+            &NeverCancel,
+        )
+        .unwrap();
+        let matched_p: usize = out_p.iter().map(VectorBatch::len).sum();
+        assert_eq!(matched_p, N);
+
+        let art_unchained = JoinBuildArtifact::build_from_batches(
+            std::slice::from_ref(&sparse_build),
+            &schema,
+            &spec_unchained,
+            202,
+            &pool,
+            Some(exec),
+        )
+        .unwrap();
+        assert_eq!(art_unchained.table_kind(), JoinTableKind::Unchained);
+        let (out_u, _) = hash_join_batches(
+            std::slice::from_ref(&sparse_probe),
+            &schema,
+            std::slice::from_ref(&sparse_build),
+            &schema,
+            &spec_unchained,
+            &pool,
+            202,
+            exec,
+            &NeverCancel,
+        )
+        .unwrap();
+        let matched_u: usize = out_u.iter().map(VectorBatch::len).sum();
+        assert_eq!(matched_u, N);
+    };
+
+    for active in [1usize, 2] {
+        let fb = FallbackExec {
+            reported: 4,
+            active,
+        };
+        verify_exec(&fb);
+    }
+
+    // Real nested `ThreadPoolExecutor::new(4)` call triggers deterministic `active = 1` fallback.
+    let tp = ThreadPoolExecutor::new(4);
+    tp.run_parallel(4, &|wid, _| {
+        if wid == 0 {
+            verify_exec(&tp);
+        }
+    });
 }

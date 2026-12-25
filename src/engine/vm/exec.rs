@@ -11,12 +11,10 @@ use crate::model::columnar::{
     VariantMetadata, VariantRef, cmp_decimal_vs_f64, cmp_decimal128_exact, decode_variant_framed,
     timestamp_to_nanos,
 };
-use crate::model::{NodeKind as NK, TreeTape, node_flags};
+use crate::model::{NodeKind as NK, node_flags};
 
 use super::jq::{NodeKey, NodeRef, UnpackedNode as UN, unpack_node};
-use super::store::{
-    VmStore, subslice_offset, tape_key_bytes, tape_next_sibling, tree_object_pairs,
-};
+use super::store::{VmStore, subslice_offset, tape_next_sibling};
 use super::value::{
     ARENA_FLAG_SHARED, ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueHandle,
     ValueTag as VT,
@@ -162,33 +160,6 @@ pub(super) fn unbox_primitive(mut h: VH, store: &mut VmStore<'_>) -> VH {
     }
 }
 
-/// Looks up field `kb` on a `NodeKind::Object` at `obj_idx` in `tape` (last key wins, zero alloc).
-#[inline]
-pub(super) fn tree_field_node(tape: &TreeTape<'_>, obj_idx: u32, kb: &[u8]) -> Option<u32> {
-    let nodes = tape.nodes();
-    let node = *nodes.get(obj_idx as usize)?;
-    if node.kind() != Some(NK::Object) {
-        return None;
-    }
-    let end = (obj_idx as usize)
-        .saturating_add(node.n() as usize)
-        .min(nodes.len());
-    let (mut cur, mut found, mut tmp) = (obj_idx as usize + 1, None, Vec::new());
-    while cur + 1 < end {
-        let kn = nodes[cur];
-        let hit = if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-            tape.raw_bytes(kn) == Some(kb)
-        } else {
-            tape_key_bytes(tape, kn, &mut tmp) == kb
-        };
-        if hit {
-            found = Some((cur + 1) as u32);
-        }
-        cur = tape_next_sibling(nodes, cur + 1);
-    }
-    found
-}
-
 #[inline]
 pub(super) fn tree_field_lookup(
     store: &mut VmStore<'_>,
@@ -196,7 +167,7 @@ pub(super) fn tree_field_lookup(
     obj_idx: u32,
     kb: &[u8],
 ) -> Option<VH> {
-    let hit = tree_field_node(store.tape(tid)?, obj_idx, kb)?;
+    let hit = store.tape_view(tid)?.field_node(obj_idx, kb)?;
     Some(store.tree_node_to_handle(tid, hit))
 }
 
@@ -225,11 +196,11 @@ pub(super) fn promote_tree_object_shallow(
     obj_idx: u32,
 ) -> Option<u32> {
     let pairs = {
-        let tape = store.tape(tid)?;
-        if tape.nodes().get(obj_idx as usize)?.kind() != Some(NK::Object) {
+        let tv = store.tape_view(tid)?;
+        if tv.nodes.get(obj_idx as usize)?.kind() != Some(NK::Object) {
             return None;
         }
-        tree_object_pairs(tape, obj_idx as usize)
+        tv.object_pairs(obj_idx as usize)
     };
     let es = pairs
         .into_iter()
@@ -279,8 +250,8 @@ pub(super) fn iter_handle_elem(
 ) -> Option<IterStep> {
     if let Some((tid, nidx)) = h.as_tree_node() {
         let (is_obj, kidx, vidx, next_cursor, more, elem_prov) = {
-            let tape = store.tape(tid)?;
-            let nodes = tape.nodes();
+            let tv = store.tape_view(tid)?;
+            let nodes = tv.nodes;
             let c = *nodes.get(nidx as usize)?;
             let end = (nidx as usize)
                 .saturating_add(c.n() as usize)
@@ -306,10 +277,10 @@ pub(super) fn iter_handle_elem(
                     let nxt = tape_next_sibling(nodes, cur + 1);
                     let kn = nodes[cur];
                     let ep = if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-                        mix_prov_bytes(cont_prov, tape.raw_bytes(kn).unwrap_or(&[]))
+                        mix_prov_bytes(cont_prov, tv.raw_bytes(kn).unwrap_or(&[]))
                     } else {
                         let mut tmp = Vec::new();
-                        mix_prov_bytes(cont_prov, tape_key_bytes(tape, kn, &mut tmp))
+                        mix_prov_bytes(cont_prov, tv.key_bytes(kn, &mut tmp))
                     };
                     (
                         true,

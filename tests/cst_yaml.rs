@@ -2518,3 +2518,159 @@ fn yaml_rollback_explicit_indent_projection_flow_and_merge_insert() {
     let mi_txt = core::str::from_utf8(&mi_out.bytes).unwrap();
     assert!(mi_txt.contains("x: 99"), "{mi_txt}");
 }
+
+#[cfg(feature = "__columnar")]
+#[test]
+fn yaml_non_finite_float_and_null_keys_match_across_scalar_jq_and_sq() {
+    use stury::model::columnar::ScalarValue;
+
+    let yaml = ".nan: 1\n.inf: 2\n-.inf: 3\nnull: 4\n";
+    let tree = parse_yaml_cst(SourceBuf::from_utf8(yaml.as_bytes().to_vec()).unwrap()).unwrap();
+    let (tape, _, _) = project_yaml_tape(&tree).unwrap();
+    let expected_json = r#"{"NaN":1,"Infinity":2,"-Infinity":3,"null":4}"#;
+
+    // 1. `TreeTape::to_scalar` preserves non-finite float and null keys without collapsing to `""`.
+    assert_eq!(
+        tape.to_scalar(0),
+        ScalarValue::Struct(vec![
+            ("NaN".into(), ScalarValue::Int64(1)),
+            ("Infinity".into(), ScalarValue::Int64(2)),
+            ("-Infinity".into(), ScalarValue::Int64(3)),
+            ("null".into(), ScalarValue::Int64(4)),
+        ])
+    );
+
+    // Also verify `~`, bool, int, and finite float keys in `TreeTape::to_scalar`.
+    let extra_yaml = "~: 10\ntrue: 11\nfalse: 12\n42: 13\n1.5: 14\n";
+    let extra_tree =
+        parse_yaml_cst(SourceBuf::from_utf8(extra_yaml.as_bytes().to_vec()).unwrap()).unwrap();
+    let (extra_tape, _, _) = project_yaml_tape(&extra_tree).unwrap();
+    assert_eq!(
+        extra_tape.to_scalar(0),
+        ScalarValue::Struct(vec![
+            ("null".into(), ScalarValue::Int64(10)),
+            ("true".into(), ScalarValue::Int64(11)),
+            ("false".into(), ScalarValue::Int64(12)),
+            ("42".into(), ScalarValue::Int64(13)),
+            ("1.5".into(), ScalarValue::Int64(14)),
+        ])
+    );
+
+    // 2. Canonical `JsonWriter` (`write_tape_json`) baseline.
+    #[cfg(feature = "fmt-json")]
+    {
+        use stury::formats::json::write::JsonWriter;
+        use stury::host::{ByteWrite, IoError};
+        use stury::model::write::{FormatWriter, WriteOptions};
+
+        struct VecWriter(Vec<u8>);
+        impl ByteWrite for VecWriter {
+            fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<(), IoError> {
+                Ok(())
+            }
+        }
+
+        let mut writer = JsonWriter::new(
+            FormatId::Json,
+            WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        let mut out = VecWriter(Vec::new());
+        writer.write_tree(&tape, None, &mut out).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out.0).unwrap().trim_end_matches('\n'),
+            expected_json
+        );
+    }
+
+    // 3. `jq` VM over attached YAML `TreeTape` agrees 100% with `write_tape_json`.
+    #[cfg(all(feature = "lang-jq", feature = "engine-vec"))]
+    {
+        use stury::engine::vm::{
+            JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_json,
+        };
+        use stury::lang::jq::compile_jq;
+
+        let eval_jq = |filter: &str| -> String {
+            let compiled = compile_jq(filter).unwrap();
+            let mut store = VmStore::new(tape.src());
+            let tid = store.attach_tape(&tape);
+            let mut hooks = JqRuntimeHooks::default();
+            let out = eval_jq_program(
+                &compiled.program,
+                ValueHandle::from_tree_node(tid, 0),
+                &mut store,
+                JqRunConfig::default(),
+                &mut hooks,
+            );
+            assert!(out.error.is_none(), "jq `{filter}` failed: {:?}", out.error);
+            assert_eq!(out.outputs.len(), 1);
+            handle_to_json(out.outputs[0], &store)
+        };
+
+        assert_eq!(eval_jq("."), expected_json);
+        assert_eq!(eval_jq(".NaN"), "1");
+        assert_eq!(eval_jq(".Infinity"), "2");
+        assert_eq!(eval_jq(r#"."-Infinity""#), "3");
+        assert_eq!(eval_jq(".null"), "4");
+        assert_eq!(eval_jq(".\"\""), "null");
+        assert_eq!(eval_jq("keys"), r#"["-Infinity","Infinity","NaN","null"]"#);
+        assert_eq!(eval_jq(". + {}"), expected_json);
+        assert_eq!(
+            eval_jq(".[] += 10"),
+            r#"{"NaN":11,"Infinity":12,"-Infinity":13,"null":14}"#
+        );
+        assert_eq!(
+            eval_jq("to_entries"),
+            r#"[{"key":"NaN","value":1},{"key":"Infinity","value":2},{"key":"-Infinity","value":3},{"key":"null","value":4}]"#
+        );
+    }
+
+    // 4. `sq` over YAML document agrees 100% with `write_tape_json`.
+    #[cfg(all(feature = "lang-sq", feature = "ops-query"))]
+    {
+        use stury::ops::query::{QueryEngine, SqRunOptions};
+
+        let eng = QueryEngine::new();
+        let eval_sq = |src: &str| -> Vec<ScalarValue> {
+            eng.query_sq_doc(
+                src,
+                yaml.as_bytes(),
+                FormatId::Yaml,
+                &SqRunOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("sq `{src}` failed: {e}"))
+            .values
+        };
+
+        assert_eq!(
+            eval_sq("input"),
+            vec![ScalarValue::Struct(vec![
+                ("NaN".into(), ScalarValue::Int64(1)),
+                ("Infinity".into(), ScalarValue::Int64(2)),
+                ("-Infinity".into(), ScalarValue::Int64(3)),
+                ("null".into(), ScalarValue::Int64(4)),
+            ])]
+        );
+        assert_eq!(eval_sq("input.NaN"), vec![ScalarValue::Int64(1)]);
+        assert_eq!(eval_sq("input.Infinity"), vec![ScalarValue::Int64(2)]);
+        assert_eq!(
+            eval_sq(r#"input["-Infinity"]"#),
+            vec![ScalarValue::Int64(3)]
+        );
+        assert_eq!(eval_sq(r#"input["null"]"#), vec![ScalarValue::Int64(4)]);
+        assert!(eval_sq(r#"input[""]"#).is_empty());
+        assert_eq!(
+            eval_sq(r#"present(input[""])"#),
+            vec![ScalarValue::Bool(false)]
+        );
+        assert_eq!(eval_sq("present(input.NaN)"), vec![ScalarValue::Bool(true)]);
+    }
+}

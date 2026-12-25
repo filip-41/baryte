@@ -29,27 +29,46 @@ pub trait ModuleLoader: Send + Sync {
     fn load(&self, path: &str) -> Option<String>;
 }
 
-/// Validates a relative module import path, rejecting backslashes, absolute paths, and `..`
-/// parent directory traversals.
-#[cfg(feature = "lang-sq")]
+/// Validates a relative module import path, rejecting empty paths, empty components (`//` or
+/// trailing `/`), backslashes, absolute paths, Windows drive prefixes, home-directory (`~`)
+/// prefixes (including after any leading `./` segments), NUL bytes, and `..` traversals.
+#[cfg(any(feature = "lang-sq", feature = "lang-jq"))]
 pub(crate) fn validate_module_rel_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err(String::from("module path must not be empty"));
+    }
+    if path.contains('\0') {
+        return Err(alloc::format!(
+            "Modules must not contain NUL bytes ({path})"
+        ));
     }
     if path.contains('\\') {
         return Err(alloc::format!(
             "Modules must be named by relative paths using '/', not '\\' ({path})"
         ));
     }
-    if path.starts_with('/') {
+    let mut stripped = path;
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    if stripped.is_empty()
+        || stripped == "."
+        || stripped.starts_with(['/', '~'])
+        || stripped.as_bytes().get(1) == Some(&b':')
+    {
         return Err(alloc::format!(
             "Modules must be named by relative paths ({path})"
         ));
     }
-    for part in path.split('/') {
+    for part in stripped.split('/') {
         if part == ".." {
             return Err(alloc::format!(
                 "Relative paths to modules may not traverse to parent directories ({path})"
+            ));
+        }
+        if part.is_empty() {
+            return Err(alloc::format!(
+                "Modules must be named by relative paths ({path})"
             ));
         }
     }
@@ -401,4 +420,35 @@ pub(crate) const fn hex_nib(b: u8) -> Option<u8> {
 #[inline]
 pub(crate) const fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+#[cfg(all(test, feature = "lang-sq"))]
+mod tests {
+    use super::validate_module_rel_path;
+
+    #[test]
+    fn validate_module_rel_path_rejects_drive_tilde_nul_and_traversal() {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "C:/Windows/win.ini",
+            "C:foo",
+            "~/secret",
+            "a\0b",
+            "sub\\mod",
+            "../escape",
+            "a/../b",
+        ] {
+            assert!(
+                validate_module_rel_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        for good in ["foo", "sub/foo", "./foo"] {
+            assert!(
+                validate_module_rel_path(good).is_ok(),
+                "expected acceptance for {good:?}"
+            );
+        }
+    }
 }

@@ -1683,7 +1683,7 @@ fn bidirectional_embeds_relational_plan_and_budgets() {
 }
 
 // ---------------------------------------------------------------------------
-// 14. Regression Suite (`#254` P0/P1/P2 Fixes, Builtin Sync & `#252` Executor)
+// 14. Regression Suite (Plan/VM Parity, Builtin Sync & Executor Wiring)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2008,7 +2008,7 @@ fn regression_shape_validation_dos_limits_group_absent_and_visit() {
     }
     expect_compile_err(&fstr, SqErrorKind::Depth, "depth");
 
-    // 5b. Recursive `~sq{...}` enforces `MAX_EMBED_DEPTH = 16`.
+    // Recursive `~sq{...}` enforces `MAX_EMBED_DEPTH = 8`.
     let mut emb = String::from("1");
     for _ in 0..20 {
         emb = format!("~sq{{{emb}}}");
@@ -2090,7 +2090,7 @@ fn regression_shape_validation_dos_limits_group_absent_and_visit() {
 
 #[test]
 fn regression_scalar_yield_xml_loc_and_bom_utf16() {
-    // #266 #1: `yield { value: r.val }` must NOT be stripped to bare scalars (`is_scalar_yield == false`).
+    // `yield { value: r.val }` must NOT be stripped to bare scalars (`is_scalar_yield == false`).
     let schema = TableSchema::from_pairs([("val", LogicalType::Int64)]);
     let tbl = BatchTableSource::from_rows(
         schema,
@@ -2119,7 +2119,7 @@ fn regression_scalar_yield_xml_loc_and_bom_utf16() {
         .expect("compile scalar yield");
     assert!(sc_c.is_scalar_yield());
 
-    // #266 #2: XML `loc()` and `check_sq_doc` emit real source byte offset and line:col.
+    // XML `loc()` and `check_sq_doc` emit real source byte offset and line:col.
     let xml = b"<root>\n  <a>2</a>\n</root>\n";
     let loc_res = eng
         .query_sq_doc(
@@ -2145,7 +2145,7 @@ fn regression_scalar_yield_xml_loc_and_bom_utf16() {
     let fl = chk.findings[0].loc.as_ref().expect("xml finding loc");
     assert_eq!((fl.offset, fl.line, fl.column), (9, Some(2), Some(3)));
 
-    // #266 #3: UTF-8 BOM + UTF-16 LE BOM work in query_sq_doc, check_sq_doc, update_doc_sq
+    // UTF-8 BOM + UTF-16 LE BOM work in query_sq_doc, check_sq_doc, update_doc_sq
     // and pre-compiled `eval_compiled_sq_*` helpers.
     let bom_jsonc = b"\xEF\xBB\xBF// hi\n{\"a\": 1}\n";
     let q_c = eng.compile_sq("input.a").expect("compile input.a");
@@ -2178,4 +2178,252 @@ fn regression_scalar_yield_xml_loc_and_bom_utf16() {
         )
         .expect("utf16 update_doc_sq");
     assert_eq!(String::from_utf8_lossy(&u16_upd.bytes), r#"{"a": 2}"#);
+}
+
+#[test]
+fn fast_json_check_surgical_update_and_line_tape_builtins() {
+    let eng = QueryEngine::new();
+    let opts = SqRunOptions::default();
+
+    // 1. Fast JSON `check_sq_doc` (SIMD json::build + LineIndex + fused check loop) must match
+    //    CST (`FormatId::Jsonc`) byte-for-byte on offset, length, line, column, severity, message
+    //    across ASCII single-line, multiline LF/CRLF, Unicode, and fallback types (float/absent).
+    let docs: &[&[u8]] = &[
+        br#"{"depts":[{"teams":[{"items":[{"id":1,"status":"ok","latency":120},{"id":2,"status":"error","latency":1500},{"id":3,"status":"error","latency":50}]}]}]}"#,
+        b"{\r\n  \"depts\": [\r\n    {\"teams\": [\r\n      {\"items\": [\r\n        {\"id\": 10, \"status\": \"ok\", \"latency\": 1000},\r\n        {\"id\": 11, \"status\": \"error\", \"latency\": 5}\r\n      ]}\r\n    ]}\r\n  ]\r\n}\r\n",
+        "{\"note\":\"café 🦀\",\"depts\":[{\"teams\":[{\"items\":[{\"id\":7,\"status\":\"error\",\"latency\":9999}]}]}]}".as_bytes(),
+        // Floats & escaped strings trigger clean VM fallback without duplicate findings.
+        br#"{"depts":[{"teams":[{"items":[{"id":1,"status":"error","latency":1500.5},{"id":"esc\"2","status":"error","latency":20}]}]}]}"#,
+    ];
+    let check_q = r#"
+        for d in input.depts {
+            for t in d.teams {
+                for it in t.items {
+                    assert it.latency < 1000 else f"high latency {it.id}";
+                    warn on it: it.status != "error" else f"err {it.id}"
+                }
+            }
+        }
+    "#;
+    for doc in docs {
+        let fast = eng
+            .check_sq_doc(check_q, doc, FormatId::Json, &opts)
+            .expect("fast json check");
+        let cst = eng
+            .check_sq_doc(check_q, doc, FormatId::Jsonc, &opts)
+            .expect("cst jsonc check");
+        assert_eq!(fast.error_count, cst.error_count);
+        assert_eq!(fast.warning_count, cst.warning_count);
+        assert_eq!(fast.findings.len(), cst.findings.len());
+        for (a, b) in fast.findings.iter().zip(&cst.findings) {
+            assert_eq!(a.severity, b.severity);
+            assert_eq!(a.message, b.message);
+            let (la, lb) = (a.loc.as_ref().unwrap(), b.loc.as_ref().unwrap());
+            assert_eq!(
+                (la.offset, la.length, la.line, la.column),
+                (lb.offset, lb.length, lb.line, lb.column),
+                "loc mismatch on doc {}",
+                String::from_utf8_lossy(doc)
+            );
+            assert_eq!(la.format.as_deref(), Some("json"));
+        }
+    }
+
+    // Absent field in ordering comparison falls back to VM and raises the exact same error as CST.
+    let absent_doc = br#"{"depts":[{"teams":[{"items":[{"id":1,"status":"error","latency":1500},{"id":2,"status":"ok"}]}]}]}"#;
+    let fast_err = eng
+        .check_sq_doc(check_q, absent_doc, FormatId::Json, &opts)
+        .expect_err("absent ordering error");
+    let cst_err = eng
+        .check_sq_doc(check_q, absent_doc, FormatId::Jsonc, &opts)
+        .expect_err("cst absent ordering error");
+    assert_eq!(format!("{fast_err}"), format!("{cst_err}"));
+
+    // `query_sq_doc` on a `check { ... }` program still emits structured `ScalarValue` findings.
+    let q_chk = eng
+        .query_sq_doc(
+            &format!("check {{ {check_q} }}"),
+            docs[0],
+            FormatId::Json,
+            &opts,
+        )
+        .expect("query_sq_doc on check");
+    assert_eq!(q_chk.values.len(), 3);
+
+    // 2. Fast surgical JSON `update_doc_sq` must be byte-for-byte identical to CST (`verify: true`)
+    //    across scalar sets, string escaping, Unicode, rename, snapshot swap, no-op, BOM, UTF-16,
+    //    and structural CST fallback (`drop`, `insert`, `autovivify`, `merge`).
+    let edit_doc = "{\n  \"org\": \"acme\",\n  \"version\": 2,\n  \"flag\": true,\n  \"empty\": null,\n  \"old_key\": \"val\\nline\",\n  \"items\": [10, 20, 30]\n}\n";
+    let edit_programs = [
+        r#"set input.version = 3; set input.org = "acme-v2""#,
+        r#"set input.org = "a \"quoted\"\n\tline 🦀"; set input.flag = false; set input.empty = 1.5"#,
+        r#"rename input.old_key -> new_key; set input.version = -42"#,
+        r#"set input.org = input.old_key; set input.old_key = input.org"#,
+        r#"set input.version = 2"#, // no-op
+        r#"set input.items[1] = 99"#,
+        r#"set input.nested.created = true; drop input.empty; append input.items = 40"#,
+    ];
+    for prog in edit_programs {
+        let fast = eng
+            .update_doc_sq(
+                prog,
+                edit_doc.as_bytes(),
+                FormatId::Json,
+                EditOptions::default(),
+                &opts,
+            )
+            .expect("fast surgical update");
+        let cst = eng
+            .update_doc_sq(
+                prog,
+                edit_doc.as_bytes(),
+                FormatId::Json,
+                EditOptions {
+                    verify: true,
+                    ..EditOptions::default()
+                },
+                &opts,
+            )
+            .expect("cst verified update");
+        assert_eq!(fast.bytes, cst.bytes, "bytes mismatch for `{prog}`");
+        assert_eq!(fast.edits, cst.edits, "edits mismatch for `{prog}`");
+        assert_eq!(fast.encoding, cst.encoding);
+    }
+
+    // UTF-8 BOM + UTF-16 LE BOM round-trip through surgical fast path.
+    let bom_json = b"\xEF\xBB\xBF{\"org\":\"acme\",\"version\":2}\n";
+    let bom_res = eng
+        .update_doc_sq(
+            r#"set input.version = 3; set input.org = "acme-v2""#,
+            bom_json,
+            FormatId::Json,
+            EditOptions::default(),
+            &opts,
+        )
+        .expect("utf8 bom fast update");
+    assert_eq!(
+        bom_res.render_original_encoding(),
+        b"\xEF\xBB\xBF{\"org\":\"acme-v2\",\"version\":3}\n"
+    );
+
+    // 3. `sq` builtins (`loc`, `raw`, `count`, `keys`, `with`) must work on
+    //    `LINE_TAPE_ID` handles from `VmStore::parse_json_line_into_tape`.
+    {
+        use stury::engine::vm::{
+            JqRunConfig, JqRuntimeHooks, VmStore, eval_jq_program, handle_to_scalar,
+        };
+        let line = br#"{"a":42,"arr":[1,2,3],"obj":{"x":1,"y":2}}"#;
+        let run_on_line = |src: &str| -> String {
+            let compiled = eng.compile_sq(src).expect("compile sq");
+            let prog = compiled.bytecode.as_ref().expect("bytecode");
+            let mut store = VmStore::new(line);
+            let input_h = store
+                .parse_json_line_into_tape(line)
+                .expect("parse_json_line_into_tape");
+            assert_eq!(input_h.as_tree_node(), Some((u32::MAX, 0)));
+            let mut hooks = JqRuntimeHooks::default();
+            let outcome = eval_jq_program(
+                prog,
+                input_h,
+                &mut store,
+                JqRunConfig::default(),
+                &mut hooks,
+            );
+            assert!(
+                outcome.error.is_none(),
+                "sq error on `{src}`: {:?}",
+                outcome.error
+            );
+            scalar_to_json(&handle_to_scalar(outcome.outputs[0], &store))
+        };
+        assert_eq!(run_on_line("loc(input.a).offset"), "5");
+        assert_eq!(run_on_line("raw(input.a)"), r#""42""#);
+        assert_eq!(run_on_line("count(input.arr)"), "3");
+        assert_eq!(run_on_line("keys(input.obj)"), r#"["x","y"]"#);
+        assert_eq!(
+            run_on_line("loc(input.a with { @comment: 'hi' }).offset"),
+            "5"
+        );
+        assert_eq!(
+            run_on_line("raw(input.a with { @comment: 'hi' })"),
+            r#""42""#
+        );
+    }
+
+    // 4. Surgical JSON update with `verify: true` matches CST byte-for-byte.
+    let v_src = br#"{"org":"acme","version":2,"flag":true}"#;
+    let v_prog = "set input.org = 'acme-v2'; set input.version = 3";
+    let v_res = eng
+        .update_doc_sq(
+            v_prog,
+            v_src,
+            FormatId::Json,
+            EditOptions {
+                verify: true,
+                ..EditOptions::default()
+            },
+            &SqRunOptions::default(),
+        )
+        .expect("verified surgical json update");
+    assert_eq!(v_res.bytes, br#"{"org":"acme-v2","version":3,"flag":true}"#);
+
+    // 5. `eval_compiled_sq_tape` evaluates directly against a borrowed `TreeTape`.
+    let tape = stury::formats::json::build(v_src).expect("json tape");
+    let c_tape = eng
+        .compile_sq("{ o: input.org, off: loc(input.version).offset, raw: raw(input.version) }")
+        .expect("compile tape query");
+    let t_res = eng
+        .eval_compiled_sq_tape(
+            &c_tape,
+            v_src,
+            &tape,
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("eval_compiled_sq_tape");
+    assert_eq!(
+        scalar_to_json(&t_res.values[0]),
+        r#"{"o":"acme","off":24,"raw":"2"}"#
+    );
+
+    // 6. Fast check tree loop polls `CancelToken` periodically on large arrays.
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct PollLimitCancel {
+            polls: AtomicUsize,
+            limit: usize,
+        }
+        impl stury::host::CancelToken for PollLimitCancel {
+            fn is_cancelled(&self) -> bool {
+                self.polls.fetch_add(1, Ordering::Relaxed) >= self.limit
+            }
+        }
+        let mut big = String::from(r#"{"items":["#);
+        for i in 0..2000 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!(r#"{{"id":{i},"v":1}}"#));
+        }
+        big.push_str("]}");
+        let tok = PollLimitCancel {
+            polls: AtomicUsize::new(0),
+            limit: 4,
+        };
+        let cancel_opts = SqRunOptions {
+            cancel: Some(&tok),
+            ..SqRunOptions::default()
+        };
+        let err = eng.check_sq_doc(
+            "check { for x in input.items { assert x.v > 0 else 'bad' } }",
+            big.as_bytes(),
+            FormatId::Json,
+            &cancel_opts,
+        );
+        assert!(err.is_err(), "expected cancellation error on large array");
+        assert!(
+            tok.polls.load(Ordering::Relaxed) >= 4,
+            "cancel token must be polled inside fast check array loop"
+        );
+    }
 }

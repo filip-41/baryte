@@ -61,6 +61,7 @@ impl CliError {
         }
     }
 
+    #[cfg(feature = "lang-jq")]
     pub(crate) fn with_code(exit_code: u8, msg: impl Into<String>) -> Self {
         Self {
             exit_code,

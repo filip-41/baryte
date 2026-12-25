@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 #[cfg(feature = "engine-peg")]
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
@@ -48,7 +48,7 @@ use super::jq::{
     handle_to_scalar, jq_equal, type_name_of,
 };
 use super::jq_exec::JqRuntimeHooks;
-use super::store::{VmStore, tape_key_bytes, tape_next_sibling};
+use super::store::{VmStore, tape_next_sibling};
 use super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
 
 #[cfg(feature = "engine-peg")]
@@ -111,6 +111,29 @@ pub trait SqHostHook {
     fn regex_cache(&mut self) -> Option<&mut RegexCache> {
         None
     }
+
+    /// Optional cached 1-based `(line, col)` lookup for `src` at byte `offset`.
+    fn line_col(&mut self, _src: &[u8], _offset: usize) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Returns `true` when this host collects findings directly via [`Self::record_finding`].
+    fn has_finding_sink(&self) -> bool {
+        false
+    }
+
+    /// Optional direct sink for `check { ... }` findings (`loc` = `(offset, length, line, col)`).
+    /// Returns `true` when recorded directly, skipping intermediate VM `ArenaObj` construction.
+    fn record_finding(
+        &mut self,
+        _is_warning: bool,
+        _message: &str,
+        _loc: Option<(usize, usize, Option<usize>, Option<usize>)>,
+        _loc_format: Option<&str>,
+        _loc_file: Option<&str>,
+    ) -> bool {
+        false
+    }
 }
 
 impl<T: SqHostHook + ?Sized> SqHostHook for &mut T {
@@ -145,6 +168,25 @@ impl<T: SqHostHook + ?Sized> SqHostHook for &mut T {
     #[cfg(feature = "engine-peg")]
     fn regex_cache(&mut self) -> Option<&mut RegexCache> {
         (**self).regex_cache()
+    }
+
+    fn line_col(&mut self, src: &[u8], offset: usize) -> Option<(usize, usize)> {
+        (**self).line_col(src, offset)
+    }
+
+    fn has_finding_sink(&self) -> bool {
+        (**self).has_finding_sink()
+    }
+
+    fn record_finding(
+        &mut self,
+        is_warning: bool,
+        message: &str,
+        loc: Option<(usize, usize, Option<usize>, Option<usize>)>,
+        loc_format: Option<&str>,
+        loc_file: Option<&str>,
+    ) -> bool {
+        (**self).record_finding(is_warning, message, loc, loc_format, loc_file)
     }
 }
 
@@ -211,8 +253,8 @@ fn next_char_pos(s: &str, pos: usize) -> usize {
 }
 
 fn tree_array_child_idxs(tid: u32, nidx: u32, st: &VmStore<'_>) -> Option<Vec<u32>> {
-    let tape = st.tape(tid)?;
-    let nodes = tape.nodes();
+    let tv = st.tape_view(tid)?;
+    let nodes = tv.nodes;
     let node = *nodes.get(nidx as usize)?;
     if node.kind() != Some(NK::Array) {
         return None;
@@ -220,7 +262,8 @@ fn tree_array_child_idxs(tid: u32, nidx: u32, st: &VmStore<'_>) -> Option<Vec<u3
     let end = (nidx as usize)
         .saturating_add(node.n() as usize)
         .min(nodes.len());
-    let (mut idxs, mut cur) = (Vec::new(), nidx as usize + 1);
+    let cap = tv.container_len(nidx).unwrap_or(0) as usize;
+    let (mut idxs, mut cur) = (Vec::with_capacity(cap), nidx as usize + 1);
     while cur < end {
         idxs.push(cur as u32);
         cur = tape_next_sibling(nodes, cur);
@@ -234,11 +277,21 @@ fn vh_to_arr(h: VH, st: &mut VmStore<'_>) -> Result<Vec<VH>, String> {
         return Ok(Vec::new());
     }
     if let Some((tid, nidx)) = u.as_tree_node() {
-        if let Some(idxs) = tree_array_child_idxs(tid, nidx, st) {
-            return Ok(idxs
-                .into_iter()
-                .map(|i| VH::from_tree_node(tid, i))
-                .collect());
+        if let Some(tv) = st.tape_view(tid)
+            && let Some(&node) = tv.nodes.get(nidx as usize)
+            && node.kind() == Some(NK::Array)
+        {
+            let nodes = tv.nodes;
+            let end = (nidx as usize)
+                .saturating_add(node.n() as usize)
+                .min(nodes.len());
+            let cap = tv.container_len(nidx).unwrap_or(0) as usize;
+            let (mut out, mut cur) = (Vec::with_capacity(cap), nidx as usize + 1);
+            while cur < end {
+                out.push(VH::from_tree_node(tid, cur as u32));
+                cur = tape_next_sibling(nodes, cur);
+            }
+            return Ok(out);
         }
     } else if let Some(xs) = array_elements(u, st) {
         return Ok(xs);
@@ -266,18 +319,17 @@ fn vh_to_obj(h: VH, st: &mut VmStore<'_>) -> Result<Vec<(String, VH)>, String> {
             .collect());
     }
     if let Some((tid, nidx)) = u.as_tree_node()
-        && let Some(tape) = st.tape(tid)
-        && let Some(&node) = tape.nodes().get(nidx as usize)
+        && let Some(tv) = st.tape_view(tid)
+        && let Some(&node) = tv.nodes.get(nidx as usize)
         && node.kind() == Some(NK::Object)
     {
-        let nodes = tape.nodes();
+        let nodes = tv.nodes;
         let end = (nidx as usize)
             .saturating_add(node.n() as usize)
             .min(nodes.len());
         let (mut pairs, mut cur, mut buf) = (Vec::new(), nidx as usize + 1, Vec::new());
         while cur + 1 < end {
-            let k =
-                String::from_utf8_lossy(tape_key_bytes(tape, nodes[cur], &mut buf)).into_owned();
+            let k = String::from_utf8_lossy(tv.key_bytes(nodes[cur], &mut buf)).into_owned();
             let vi = cur + 1;
             pairs.push((k, VH::from_tree_node(tid, vi as u32)));
             cur = tape_next_sibling(nodes, vi);
@@ -338,99 +390,146 @@ fn parse_sort_dirs(dirs_s: &str) -> Vec<(bool, Option<bool>)> {
         .collect()
 }
 
-fn vh_display(h: VH, st: &mut VmStore<'_>) -> Result<String, String> {
+fn vh_display_into(h: VH, st: &mut VmStore<'_>, out: &mut String) -> Result<(), String> {
+    use core::fmt::Write as _;
     let u = unwrap_val(h, st);
     match u.tag() {
         VT::Absent => Err(String::from("absent value cannot be converted to string")),
-        VT::Null => Ok(String::from("null")),
-        VT::Bool => Ok(String::from(if u.as_bool().unwrap_or(false) {
-            "true"
-        } else {
-            "false"
-        })),
-        VT::Int => Ok(u.as_i64().unwrap_or(0).to_string()),
-        VT::UInt => Ok(u.as_u64().unwrap_or(0).to_string()),
+        VT::Null => {
+            out.push_str("null");
+            Ok(())
+        }
+        VT::Bool => {
+            out.push_str(if u.as_bool().unwrap_or(false) {
+                "true"
+            } else {
+                "false"
+            });
+            Ok(())
+        }
+        VT::Int => {
+            let _ = write!(out, "{}", u.as_i64().unwrap_or(0));
+            Ok(())
+        }
+        VT::UInt => {
+            let _ = write!(out, "{}", u.as_u64().unwrap_or(0));
+            Ok(())
+        }
         VT::Float => {
             let f = u.as_f64().unwrap_or(0.0);
-            Ok(if !f.is_finite() {
-                String::from("null")
+            if !f.is_finite() {
+                out.push_str("null");
             } else if f == 0.0 {
-                String::from("0")
+                out.push('0');
             } else if libm::trunc(f) == f && libm::fabs(f) < 9_007_199_254_740_992.0 {
-                (f as i64).to_string()
+                let _ = write!(out, "{}", f as i64);
             } else {
-                alloc::format!("{f}")
-            })
+                let _ = write!(out, "{f}");
+            }
+            Ok(())
         }
-        VT::StrInline | VT::StrSpan => Ok(String::from(st.str_ref(&u).unwrap_or(""))),
+        VT::StrInline | VT::StrSpan => {
+            out.push_str(st.str_ref(&u).unwrap_or(""));
+            Ok(())
+        }
         VT::Date32 => {
-            let mut s = String::with_capacity(10);
-            format_date32(u.as_i64().unwrap_or(0) as i32, &mut s);
-            Ok(s)
+            format_date32(u.as_i64().unwrap_or(0) as i32, out);
+            Ok(())
         }
         VT::Timestamp64 => {
-            let mut s = String::with_capacity(32);
-            format_timestamp64(u.as_i64().unwrap_or(0), TimeUnit::Microsecond, 0, &mut s);
-            Ok(s)
+            format_timestamp64(u.as_i64().unwrap_or(0), TimeUnit::Microsecond, 0, out);
+            Ok(())
         }
-        _ => Ok(handle_to_json(u, st)),
+        _ => {
+            out.push_str(&handle_to_json(u, st));
+            Ok(())
+        }
     }
 }
 
-fn tree_node_loc(h: VH, st: &mut VmStore<'_>, hooks: &JqRuntimeHooks<'_>) -> Option<VH> {
+fn vh_display(h: VH, st: &mut VmStore<'_>) -> Result<String, String> {
+    let mut out = String::new();
+    vh_display_into(h, st, &mut out)?;
+    Ok(out)
+}
+
+fn tree_node_loc_parts(
+    h: VH,
+    st: &VmStore<'_>,
+    hooks: &mut JqRuntimeHooks<'_>,
+) -> Option<(usize, usize, usize, usize)> {
     let (tid, nidx) = unwrap_anno(h, st).as_tree_node()?;
-    let (off, len, line, col) = {
-        let tape = st.tape(tid)?;
-        let nodes = tape.nodes();
-        let node = *nodes.get(nidx as usize)?;
-        let src = tape.src();
-        let src_len = src.len();
-        let is_elem = node.kind() == Some(NK::Element);
-        let in_arena =
-            |n: crate::model::Node| (n.flags() & crate::model::node_flags::IN_ARENA) != 0;
-        let span_off = |n: crate::model::Node| {
-            ((n.lo() & crate::model::SPAN_OFFSET_MASK) as usize).min(src_len)
-        };
-        let start = if is_elem {
-            nodes
-                .get(nidx as usize + 1)
-                .filter(|&&t| !in_arena(t))
-                .map_or(0, |&t| {
-                    let lo = span_off(t);
-                    if lo > 0 && src.get(lo - 1) == Some(&b'<') {
-                        lo - 1
-                    } else {
-                        lo
-                    }
+    let tv = st.tape_view(tid)?;
+    let nodes = tv.nodes;
+    let node = *nodes.get(nidx as usize)?;
+    let src = tv.src;
+    let src_len = src.len();
+    let is_elem = node.kind() == Some(NK::Element);
+    let in_arena = |n: crate::model::Node| (n.flags() & crate::model::node_flags::IN_ARENA) != 0;
+    let span_off =
+        |n: crate::model::Node| ((n.lo() & crate::model::SPAN_OFFSET_MASK) as usize).min(src_len);
+    let start = if is_elem {
+        nodes
+            .get(nidx as usize + 1)
+            .filter(|&&t| !in_arena(t))
+            .map_or(0, |&t| {
+                let lo = span_off(t);
+                if lo > 0 && src.get(lo - 1) == Some(&b'<') {
+                    lo - 1
+                } else {
+                    lo
+                }
+            })
+    } else if in_arena(node) {
+        0
+    } else {
+        span_off(node)
+    };
+    let is_json = hooks
+        .sq_host
+        .as_deref()
+        .and_then(SqHostHook::doc_meta)
+        .is_some_and(|(_, fmt, _)| fmt == "json");
+    let end = if node.is_container() {
+        let lim = (nidx as usize)
+            .saturating_add(node.n() as usize)
+            .min(nodes.len());
+        let mut max_end = if is_json && !is_elem {
+            nodes[nidx as usize + 1..lim]
+                .iter()
+                .rev()
+                .find(|&&n| !n.is_container() && !in_arena(n))
+                .map_or(start, |&n| {
+                    span_off(n).saturating_add(n.n() as usize).min(src_len)
                 })
-        } else if in_arena(node) {
-            0
         } else {
-            span_off(node)
-        };
-        let end = if node.is_container() {
-            let lim = (nidx as usize)
-                .saturating_add(node.n() as usize)
-                .min(nodes.len());
-            let mut max_end = nodes[nidx as usize + 1..lim]
+            nodes[nidx as usize + 1..lim]
                 .iter()
                 .filter(|&&n| !n.is_container() && !in_arena(n))
                 .map(|&n| span_off(n).saturating_add(n.n() as usize).min(src_len))
                 .max()
-                .unwrap_or(start);
-            if is_elem {
-                let tail = &src[max_end.min(src_len)..];
-                if let Some(rel) = tail.iter().position(|&b| b == b'>') {
-                    max_end = (max_end + rel + 1).min(src_len);
-                }
-            }
-            max_end.max(start)
-        } else {
-            start.saturating_add(node.n() as usize).min(src_len)
+                .unwrap_or(start)
         };
-        let (ln, cl) = offset_to_line_col(src, start);
-        (start, end.saturating_sub(start), ln, cl)
+        if is_elem {
+            let tail = &src[max_end.min(src_len)..];
+            if let Some(rel) = tail.iter().position(|&b| b == b'>') {
+                max_end = (max_end + rel + 1).min(src_len);
+            }
+        }
+        max_end.max(start)
+    } else {
+        start.saturating_add(node.n() as usize).min(src_len)
     };
+    let (ln, cl) = hooks
+        .sq_host
+        .as_deref_mut()
+        .and_then(|h| h.line_col(src, start))
+        .unwrap_or_else(|| offset_to_line_col(src, start));
+    Some((start, end.saturating_sub(start), ln, cl))
+}
+
+fn tree_node_loc(h: VH, st: &mut VmStore<'_>, hooks: &mut JqRuntimeHooks<'_>) -> Option<VH> {
+    let (off, len, line, col) = tree_node_loc_parts(h, st, hooks)?;
     let mut rec = vec![
         (String::from("offset"), VH::from_i64(off as i64)),
         (String::from("length"), VH::from_i64(len as i64)),
@@ -570,7 +669,7 @@ pub(crate) fn eval_sq_builtin(
     match name {
         // ---- Internal VM compiler helpers (`__sq_*`) ----
         "__sq_fstr" => {
-            let mut out = String::new();
+            let mut out = String::with_capacity(args.len() * 16);
             for &a in args {
                 let u = unwrap_val(a, c.st);
                 if u.tag() == VT::Absent {
@@ -578,13 +677,26 @@ pub(crate) fn eval_sq_builtin(
                         "absent value cannot be interpolated in f-string",
                     ));
                 }
-                if matches!(type_name_of(u, c.st), "array" | "object") {
-                    return Err(alloc::format!(
-                        "cannot interpolate {} in f-string; convert with to_string(...)",
-                        type_name_of(u, c.st)
-                    ));
+                if !matches!(
+                    u.tag(),
+                    VT::Null
+                        | VT::Bool
+                        | VT::Int
+                        | VT::UInt
+                        | VT::Float
+                        | VT::StrInline
+                        | VT::StrSpan
+                        | VT::Date32
+                        | VT::Timestamp64
+                ) {
+                    let tn = type_name_of(u, c.st);
+                    if matches!(tn, "array" | "object") {
+                        return Err(alloc::format!(
+                            "cannot interpolate {tn} in f-string; convert with to_string(...)"
+                        ));
+                    }
                 }
-                out.push_str(&vh_display(u, c.st)?);
+                vh_display_into(u, c.st, &mut out)?;
             }
             c.so(out.as_bytes())
         }
@@ -598,6 +710,48 @@ pub(crate) fn eval_sq_builtin(
             c.oo(es)
         }
         "__sq_iter_arr" => Ok(SqBuiltinOut::Stream(c.arr(0)?)),
+        "__sq_can_fast_iter" => {
+            let h = args[0];
+            if matches!(h.tag(), VT::Null | VT::Absent) {
+                return Ok(SqBuiltinOut::Stream(Vec::new()));
+            }
+            if h.tag() == VT::ArenaArr {
+                return one(VH::from_bool(true));
+            }
+            if let Some((tid, nidx)) = h.as_tree_node()
+                && let Some(tv) = c.st.tape_view(tid)
+                && let Some(&node) = tv.nodes.get(nidx as usize)
+                && node.kind() == Some(NK::Array)
+            {
+                let end = (nidx as usize)
+                    .saturating_add(node.n() as usize)
+                    .min(tv.nodes.len());
+                if nidx as usize + 1 >= end {
+                    return Ok(SqBuiltinOut::Stream(Vec::new()));
+                }
+                let mut cur = nidx as usize + 1;
+                let mut all_containers = true;
+                while cur < end {
+                    if !tv.nodes[cur].is_container() {
+                        all_containers = false;
+                        break;
+                    }
+                    cur = tape_next_sibling(tv.nodes, cur);
+                }
+                return one(VH::from_bool(all_containers));
+            }
+            let u = unwrap_val(h, c.st);
+            if matches!(u.tag(), VT::Null | VT::Absent) {
+                return Ok(SqBuiltinOut::Stream(Vec::new()));
+            }
+            if matches!(type_name_of(u, c.st), "array") {
+                return one(VH::from_bool(false));
+            }
+            Err(alloc::format!(
+                "expected array or sequence, got {}",
+                type_name_of(u, c.st)
+            ))
+        }
         "__sq_pack" => c.ao(args.to_vec()),
         "__sq_inputs" => Ok(SqBuiltinOut::Stream(hooks.extra_inputs.clone())),
         "__sq_pat_lit" => one(VH::from_pattern(
@@ -679,7 +833,75 @@ pub(crate) fn eval_sq_builtin(
             let out = eval_window_via_engine(&func, &spec_s, &pr, &or, &a0, &ex, c.st, hooks)?;
             c.ao(out)
         }
+        "__sq_check_tree_for" => {
+            let u1 = unwrap_val(args[1], c.st);
+            let handled = if let Some(spec_str) = c.st.str_ref(&u1) {
+                let spec_bytes = spec_str.as_bytes();
+                eval_fast_check_tree_for(args[0], spec_bytes, c.st, hooks)
+            } else {
+                false
+            };
+            one(VH::from_bool(handled))
+        }
         "__sq_finding" => {
+            let u0 = unwrap_val(args[0], c.st);
+            let is_warn =
+                c.st.str_ref(&u0)
+                    .ok_or_else(|| String::from("__sq_finding(): argument 1 must be string"))?
+                    == "warning";
+            let u1 = unwrap_val(args[1], c.st);
+            if c.st.str_ref(&u1).is_none() {
+                return Err(String::from("__sq_finding(): argument 2 must be string"));
+            }
+            if let Some((off, len, line, col)) = tree_node_loc_parts(args[2], c.st, hooks) {
+                let msg = c.st.str_ref(&u1).unwrap_or("");
+                if hooks.sq_host.as_deref_mut().is_some_and(|h| {
+                    h.record_finding(
+                        is_warn,
+                        msg,
+                        Some((off, len, Some(line), Some(col))),
+                        None,
+                        None,
+                    )
+                }) {
+                    return Ok(SqBuiltinOut::Stream(Vec::new()));
+                }
+            } else if hooks.sq_host.is_some() {
+                let msg = String::from(c.st.str_ref(&u1).unwrap_or(""));
+                let (loc_tuple, loc_fmt, loc_file) =
+                    if let Some(lh) = vh_obj_get(args[2], "loc", c.st) {
+                        let off = vh_obj_get(lh, "offset", c.st)
+                            .and_then(|v| as_i64(v, c.st))
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(0);
+                        let len = vh_obj_get(lh, "length", c.st)
+                            .and_then(|v| as_i64(v, c.st))
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(0);
+                        let ln = vh_obj_get(lh, "line", c.st)
+                            .and_then(|v| as_i64(v, c.st))
+                            .and_then(|v| usize::try_from(v).ok());
+                        let cl = vh_obj_get(lh, "column", c.st)
+                            .and_then(|v| as_i64(v, c.st))
+                            .and_then(|v| usize::try_from(v).ok());
+                        let fmt = vh_obj_get(lh, "format", c.st).and_then(|v| vh_str(v, c.st));
+                        let file = vh_obj_get(lh, "file", c.st).and_then(|v| vh_str(v, c.st));
+                        (Some((off, len, ln, cl)), fmt, file)
+                    } else {
+                        (None, None, None)
+                    };
+                if hooks.sq_host.as_deref_mut().is_some_and(|h| {
+                    h.record_finding(
+                        is_warn,
+                        &msg,
+                        loc_tuple,
+                        loc_fmt.as_deref(),
+                        loc_file.as_deref(),
+                    )
+                }) {
+                    return Ok(SqBuiltinOut::Stream(Vec::new()));
+                }
+            }
             let (sev, msg) = (c.s(0)?, c.s(1)?);
             let loc = tree_node_loc(args[2], c.st, hooks)
                 .or_else(|| vh_obj_get(args[2], "loc", c.st))
@@ -1292,13 +1514,13 @@ pub(crate) fn eval_sq_builtin(
         "loc" => one(tree_node_loc(c.a(0), c.st, hooks).unwrap_or(VH::NULL)),
         "raw" => {
             if let Some((tid, nidx)) = unwrap_anno(args[0], c.st).as_tree_node()
-                && let Some(b) = c.st.tape(tid).and_then(|t| {
+                && let Some(b) = c.st.tape_view(tid).and_then(|tv| {
                     if nidx == 0 {
-                        Some(t.src().to_vec())
+                        Some(tv.src.to_vec())
                     } else {
-                        t.nodes()
+                        tv.nodes
                             .get(nidx as usize)
-                            .and_then(|&n| t.raw_bytes(n).map(|s| s.to_vec()))
+                            .and_then(|&n| tv.raw_bytes(n).map(|s| s.to_vec()))
                     }
                 })
             {
@@ -2461,18 +2683,18 @@ fn vh_prune(v: VH, drop_empty: bool, st: &mut VmStore<'_>) -> VH {
 fn vh_extract_text(h: VH, st: &mut VmStore<'_>) -> String {
     let inner = unwrap_anno(h, st);
     if let Some((tid, nidx)) = inner.as_tree_node()
-        && let Some(tape) = st.tape(tid)
-        && let Some(&node) = tape.nodes().get(nidx as usize)
+        && let Some(tv) = st.tape_view(tid)
+        && let Some(&node) = tv.nodes.get(nidx as usize)
         && node.kind() == Some(NK::Element)
     {
-        let nodes = tape.nodes();
+        let nodes = tv.nodes;
         let end = (nidx as usize)
             .saturating_add(node.n() as usize)
             .min(nodes.len());
         let (mut out, mut buf) = (String::new(), Vec::new());
         for &cn in &nodes[nidx as usize + 1..end] {
             if cn.kind() == Some(NK::Text) {
-                out.push_str(&String::from_utf8_lossy(tape_key_bytes(tape, cn, &mut buf)));
+                out.push_str(&String::from_utf8_lossy(tv.key_bytes(cn, &mut buf)));
             }
         }
         return out;
@@ -2946,10 +3168,10 @@ fn search_text_tree(
         return search_text_slice(&s, pat, o, prog, st, hooks, hits);
     }
     if let Some((tid, nidx)) = node.as_tree_node()
-        && let Some(tape) = st.tape(tid)
-        && tape.nodes().get(nidx as usize).and_then(|n| n.kind()) == Some(NK::Object)
+        && let Some(tv) = st.tape_view(tid)
+        && tv.nodes.get(nidx as usize).and_then(|n| n.kind()) == Some(NK::Object)
     {
-        let nodes = tape.nodes();
+        let nodes = tv.nodes;
         let end = (nidx as usize)
             .saturating_add(nodes[nidx as usize].n() as usize)
             .min(nodes.len());
@@ -2961,7 +3183,7 @@ fn search_text_tree(
             {
                 for ent in tf.entries().iter().filter(|e| e.node == cur as u32) {
                     if let FactKind::Comment(sp) = ent.kind
-                        && let Some(b) = sp.resolve(tape.src(), tf.arena())
+                        && let Some(b) = sp.resolve(tv.src, tf.arena())
                     {
                         kcs.push(String::from_utf8_lossy(b).into_owned());
                     }
@@ -3354,8 +3576,8 @@ pub(crate) fn tree_markup_field(
 ) -> Option<VH> {
     let mut matches = Vec::new();
     {
-        let tape = st.tape(tid)?;
-        let nodes = tape.nodes();
+        let tv = st.tape_view(tid)?;
+        let nodes = tv.nodes;
         let node = *nodes.get(nidx as usize)?;
         let kind = node.kind()?;
         if !matches!(kind, NK::Document | NK::Element) {
@@ -3376,7 +3598,7 @@ pub(crate) fn tree_markup_field(
             let cn = nodes[cur];
             if cn.kind() == Some(NK::Element)
                 && cur + 1 < end
-                && tape_key_bytes(tape, nodes[cur + 1], &mut buf) == kb
+                && tv.key_bytes(nodes[cur + 1], &mut buf) == kb
             {
                 matches.push(cur as u32);
             }
@@ -3393,4 +3615,428 @@ pub(crate) fn tree_markup_field(
                 .collect(),
         ),
     })
+}
+
+#[inline]
+fn parse_fast_i64(b: &[u8]) -> Option<i64> {
+    let (&first, rest) = b.split_first()?;
+    let (neg, digits) = if first == b'-' {
+        (true, rest)
+    } else {
+        (false, b)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc = 0i64;
+    for &d in digits {
+        let v = d.wrapping_sub(b'0');
+        if v > 9 {
+            return None;
+        }
+        acc = acc * 10 + i64::from(v);
+    }
+    Some(if neg { -acc } else { acc })
+}
+
+fn read_usize_until(b: &[u8], pos: &mut usize, delim: u8) -> Option<usize> {
+    let start = *pos;
+    let mut val = 0usize;
+    while *pos < b.len() {
+        let ch = b[*pos];
+        if ch == delim {
+            if *pos == start {
+                return None;
+            }
+            *pos += 1;
+            return Some(val);
+        }
+        let d = ch.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(usize::from(d))?;
+        *pos += 1;
+    }
+    None
+}
+
+fn read_len_bytes<'a>(b: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = read_usize_until(b, pos, b':')?;
+    let end = pos.checked_add(len)?;
+    let slice = b.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+/// Evaluates a simple `check { for x in arr { assert/warn ... } }` directly over a [`TreeTape`]
+/// array of objects without per-element VM dispatch. Returns `false` (emitting zero findings)
+/// whenever any dynamic/error/non-object case requires full VM fallback.
+fn eval_fast_check_tree_for(
+    arr: VH,
+    spec: &[u8],
+    st: &VmStore<'_>,
+    hooks: &mut JqRuntimeHooks<'_>,
+) -> bool {
+    use crate::model::{SPAN_OFFSET_MASK, node_flags};
+
+    if !hooks
+        .sq_host
+        .as_deref()
+        .is_some_and(SqHostHook::has_finding_sink)
+    {
+        return false;
+    }
+    if hooks.cancel.is_some_and(CancelToken::is_cancelled) {
+        return false;
+    }
+    if matches!(arr.tag(), VT::Null | VT::Absent) {
+        return true;
+    }
+    let Some((tid, nidx)) = arr.as_tree_node() else {
+        return false;
+    };
+    let Some(tv) = st.tape_view(tid) else {
+        return false;
+    };
+    let nodes = tv.nodes;
+    let Some(&arr_node) = nodes.get(nidx as usize) else {
+        return false;
+    };
+    if arr_node.kind() != Some(NK::Array) {
+        return false;
+    }
+    let arr_end = (nidx as usize)
+        .saturating_add(arr_node.n() as usize)
+        .min(nodes.len());
+    if nidx as usize + 1 >= arr_end {
+        return true;
+    }
+
+    enum FastRhs<'a> {
+        Int(i64),
+        Str(&'a [u8]),
+        Bool(bool),
+    }
+    enum FastMsgPart<'a> {
+        Lit(&'a str),
+        Field(usize),
+    }
+    struct FastRule<'a> {
+        is_warn: bool,
+        cond_field: usize,
+        op: u8,
+        rhs: FastRhs<'a>,
+        on_field: Option<usize>,
+        msg: Vec<FastMsgPart<'a>>,
+    }
+
+    let mut pos = 0usize;
+    let Some(num_fields) = read_usize_until(spec, &mut pos, b';') else {
+        return false;
+    };
+    if num_fields == 0 || num_fields > 16 {
+        return false;
+    }
+    let mut fields: [&[u8]; 16] = [&[]; 16];
+    for slot in fields.iter_mut().take(num_fields) {
+        let Some(f) = read_len_bytes(spec, &mut pos) else {
+            return false;
+        };
+        *slot = f;
+    }
+    let Some(num_rules) = read_usize_until(spec, &mut pos, b';') else {
+        return false;
+    };
+    let mut rules = Vec::with_capacity(num_rules);
+    for _ in 0..num_rules {
+        let Some(&sev_b) = spec.get(pos) else {
+            return false;
+        };
+        pos += 1;
+        let is_warn = sev_b == b'W';
+        let Some(cond_field) = read_usize_until(spec, &mut pos, b';') else {
+            return false;
+        };
+        if cond_field >= num_fields {
+            return false;
+        }
+        let Some(&op) = spec.get(pos) else {
+            return false;
+        };
+        pos += 1;
+        let Some(&rk) = spec.get(pos) else {
+            return false;
+        };
+        pos += 1;
+        let rhs = match rk {
+            b'I' => {
+                let Some(ib) = read_len_bytes(spec, &mut pos) else {
+                    return false;
+                };
+                let Ok(s) = core::str::from_utf8(ib) else {
+                    return false;
+                };
+                let Ok(v) = s.parse::<i64>() else {
+                    return false;
+                };
+                FastRhs::Int(v)
+            }
+            b'S' => {
+                let Some(sb) = read_len_bytes(spec, &mut pos) else {
+                    return false;
+                };
+                FastRhs::Str(sb)
+            }
+            b'T' => FastRhs::Bool(true),
+            b'F' => FastRhs::Bool(false),
+            _ => return false,
+        };
+        let on_field = if spec.get(pos) == Some(&b'-') {
+            pos += 1;
+            None
+        } else {
+            let Some(fi) = read_usize_until(spec, &mut pos, b';') else {
+                return false;
+            };
+            if fi >= num_fields {
+                return false;
+            }
+            Some(fi)
+        };
+        let Some(num_parts) = read_usize_until(spec, &mut pos, b';') else {
+            return false;
+        };
+        let mut msg = Vec::with_capacity(num_parts);
+        for _ in 0..num_parts {
+            let Some(&pk) = spec.get(pos) else {
+                return false;
+            };
+            pos += 1;
+            match pk {
+                b'T' => {
+                    let Some(tb) = read_len_bytes(spec, &mut pos) else {
+                        return false;
+                    };
+                    let Ok(ts) = core::str::from_utf8(tb) else {
+                        return false;
+                    };
+                    msg.push(FastMsgPart::Lit(ts));
+                }
+                b'F' => {
+                    let Some(fi) = read_usize_until(spec, &mut pos, b';') else {
+                        return false;
+                    };
+                    if fi >= num_fields {
+                        return false;
+                    }
+                    msg.push(FastMsgPart::Field(fi));
+                }
+                _ => return false,
+            }
+        }
+        rules.push(FastRule {
+            is_warn,
+            cond_field,
+            op,
+            rhs,
+            on_field,
+            msg,
+        });
+    }
+
+    struct PendingFinding {
+        is_warn: bool,
+        msg: String,
+        loc: (usize, usize, usize, usize),
+    }
+
+    let src = tv.src;
+    let active_fields = &fields[..num_fields];
+    let step_budget = hooks
+        .sq_host
+        .as_deref()
+        .map_or(super::DEFAULT_MAX_STEPS, SqHostHook::max_steps);
+    let mut items_seen = 0u64;
+    let mut key_buf = Vec::new();
+    let mut val_buf = Vec::new();
+    let mut pending: Vec<PendingFinding> = Vec::new();
+
+    let mut cur = nidx as usize + 1;
+    while cur < arr_end {
+        items_seen += 1;
+        if (items_seen & 255) == 0 && hooks.cancel.is_some_and(CancelToken::is_cancelled) {
+            return false;
+        }
+        if items_seen > step_budget {
+            return false;
+        }
+        let elem = nodes[cur];
+        if elem.kind() != Some(NK::Object) {
+            return false;
+        }
+        let obj_end = cur.saturating_add(elem.n() as usize).min(nodes.len());
+        let mut found = [0u32; 16];
+        let mut p = cur + 1;
+        while p + 1 < obj_end {
+            let kn = nodes[p];
+            if (kn.flags() & (node_flags::NEEDS_DECODE | node_flags::IN_ARENA)) == 0 {
+                let klen = kn.n() as usize;
+                let koff = (kn.lo() & SPAN_OFFSET_MASK) as usize;
+                for (fi, &fname) in active_fields.iter().enumerate() {
+                    if fname.len() == klen && src.get(koff..koff + klen) == Some(fname) {
+                        found[fi] = (p + 1) as u32;
+                    }
+                }
+            } else {
+                let kb = tv.key_bytes(kn, &mut key_buf);
+                for (fi, &fname) in active_fields.iter().enumerate() {
+                    if kb == fname {
+                        found[fi] = (p + 1) as u32;
+                    }
+                }
+            }
+            p = tape_next_sibling(nodes, p + 1);
+        }
+
+        for r in &rules {
+            let vi = found[r.cond_field];
+            if vi == 0 {
+                return false;
+            }
+            let vn = nodes[vi as usize];
+            let pass = match r.rhs {
+                FastRhs::Int(rhs) => {
+                    if vn.kind() != Some(NK::Number)
+                        || (vn.flags() & node_flags::INT_FAST) == 0
+                        || (vn.flags() & node_flags::HAS_FRAC_OR_EXP) != 0
+                    {
+                        return false;
+                    }
+                    let Some(raw) = tv.raw_bytes(vn) else {
+                        return false;
+                    };
+                    let Some(lhs) = parse_fast_i64(raw) else {
+                        return false;
+                    };
+                    match r.op {
+                        b'<' => lhs < rhs,
+                        b'L' => lhs <= rhs,
+                        b'>' => lhs > rhs,
+                        b'G' => lhs >= rhs,
+                        b'=' => lhs == rhs,
+                        b'!' => lhs != rhs,
+                        _ => return false,
+                    }
+                }
+                FastRhs::Str(rhs) => {
+                    if vn.kind() != Some(NK::String) {
+                        return false;
+                    }
+                    let eq =
+                        if (vn.flags() & (node_flags::NEEDS_DECODE | node_flags::IN_ARENA)) == 0 {
+                            let vlen = vn.n() as usize;
+                            if vlen != rhs.len() {
+                                false
+                            } else {
+                                let voff = (vn.lo() & SPAN_OFFSET_MASK) as usize;
+                                src.get(voff..voff + vlen) == Some(rhs)
+                            }
+                        } else {
+                            tv.key_bytes(vn, &mut val_buf) == rhs
+                        };
+                    if r.op == b'=' { eq } else { !eq }
+                }
+                FastRhs::Bool(rhs) => {
+                    let lhs = match vn.kind() {
+                        Some(NK::True) => true,
+                        Some(NK::False) => false,
+                        _ => return false,
+                    };
+                    if r.op == b'=' { lhs == rhs } else { lhs != rhs }
+                }
+            };
+            if !pass {
+                let loc_nidx = match r.on_field {
+                    None => cur as u32,
+                    Some(fi) => {
+                        let oi = found[fi];
+                        if oi == 0 {
+                            return false;
+                        }
+                        oi
+                    }
+                };
+                let mut msg = String::with_capacity(32);
+                for part in &r.msg {
+                    match part {
+                        FastMsgPart::Lit(s) => msg.push_str(s),
+                        FastMsgPart::Field(fi) => {
+                            let mvi = found[*fi];
+                            if mvi == 0 {
+                                return false;
+                            }
+                            let mvn = nodes[mvi as usize];
+                            match mvn.kind() {
+                                Some(NK::Number)
+                                    if (mvn.flags() & node_flags::INT_FAST) != 0
+                                        && (mvn.flags() & node_flags::HAS_FRAC_OR_EXP) == 0 =>
+                                {
+                                    let Some(raw) = tv.raw_bytes(mvn) else {
+                                        return false;
+                                    };
+                                    if raw == b"-0" {
+                                        return false;
+                                    }
+                                    let Ok(s) = core::str::from_utf8(raw) else {
+                                        return false;
+                                    };
+                                    msg.push_str(s);
+                                }
+                                Some(NK::String)
+                                    if (mvn.flags() & node_flags::NEEDS_DECODE) == 0 =>
+                                {
+                                    let Some(raw) = tv.raw_bytes(mvn) else {
+                                        return false;
+                                    };
+                                    let Ok(s) = core::str::from_utf8(raw) else {
+                                        return false;
+                                    };
+                                    msg.push_str(s);
+                                }
+                                Some(NK::True) => msg.push_str("true"),
+                                Some(NK::False) => msg.push_str("false"),
+                                Some(NK::Null) => msg.push_str("null"),
+                                _ => return false,
+                            }
+                        }
+                    }
+                }
+                let Some(loc) = tree_node_loc_parts(VH::from_tree_node(tid, loc_nidx), st, hooks)
+                else {
+                    return false;
+                };
+                pending.push(PendingFinding {
+                    is_warn: r.is_warn,
+                    msg,
+                    loc,
+                });
+            }
+        }
+        cur = obj_end;
+    }
+
+    if let Some(host) = hooks.sq_host.as_deref_mut() {
+        for pf in pending {
+            let (off, len, line, col) = pf.loc;
+            let _ = host.record_finding(
+                pf.is_warn,
+                &pf.msg,
+                Some((off, len, Some(line), Some(col))),
+                None,
+                None,
+            );
+        }
+    }
+    true
 }

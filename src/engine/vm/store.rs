@@ -18,9 +18,10 @@ use crate::model::columnar::{
     VariantRef, decode_variant_framed,
 };
 #[cfg(feature = "fmt-json")]
-use crate::model::{ChildCount, DemandSink, NodeRole, SinkAction};
+use crate::model::{ChildCount, DemandSink, SinkAction};
 use crate::model::{
-    Node, NodeKind as NK, SPAN_OFFSET_MASK, TreeTape, node_flags, unescape_json_string_append,
+    Node, NodeKind as NK, NodeRole, SPAN_OFFSET_MASK, TreeTape, node_flags,
+    unescape_json_string_append,
 };
 
 use super::value::{
@@ -83,6 +84,22 @@ impl<'a> TapeView<'a> {
     where
         'a: 'b,
     {
+        if kn.kind() == Some(NK::String) {
+            if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
+                return self.raw_bytes(kn).unwrap_or(&[]);
+            }
+            tmp.clear();
+            return if let Some(raw) = self.raw_bytes(kn)
+                && unescape_json_string_append(raw, tmp).is_ok()
+            {
+                tmp.as_slice()
+            } else {
+                &[]
+            };
+        }
+        if kn.is_typed_key() {
+            return kn.format_typed_key(tmp);
+        }
         if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
             self.raw_bytes(kn).unwrap_or(&[])
         } else {
@@ -99,6 +116,19 @@ impl<'a> TapeView<'a> {
 
     #[inline]
     fn key_cow(&self, kn: Node) -> Cow<'a, [u8]> {
+        if kn.kind() == Some(NK::String) {
+            if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
+                return Cow::Borrowed(self.raw_bytes(kn).unwrap_or(&[]));
+            }
+            let mut tmp = Vec::new();
+            if let Some(raw) = self.raw_bytes(kn) {
+                let _ = unescape_json_string_append(raw, &mut tmp);
+            }
+            return Cow::Owned(tmp);
+        }
+        if let Some(typed) = kn.format_typed_key_cow() {
+            return typed;
+        }
         if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
             Cow::Borrowed(self.raw_bytes(kn).unwrap_or(&[]))
         } else {
@@ -112,7 +142,10 @@ impl<'a> TapeView<'a> {
 
     #[inline]
     fn keys_eq(&self, a: Node, b: Node, ta: &mut Vec<u8>, tb: &mut Vec<u8>) -> bool {
-        if ((a.flags() | b.flags()) & node_flags::NEEDS_DECODE) == 0 {
+        if a.kind() == Some(NK::String)
+            && b.kind() == Some(NK::String)
+            && ((a.flags() | b.flags()) & node_flags::NEEDS_DECODE) == 0
+        {
             return self.raw_bytes(a) == self.raw_bytes(b);
         }
         self.key_bytes(a, ta) == self.key_bytes(b, tb)
@@ -164,7 +197,9 @@ impl<'a> TapeView<'a> {
         let mut tmp = Vec::new();
         while cur + 1 < end {
             let kn = self.nodes[cur];
-            let hit = if (kn.flags() & (node_flags::NEEDS_DECODE | node_flags::IN_ARENA)) == 0 {
+            let hit = if kn.kind() == Some(NK::String)
+                && (kn.flags() & (node_flags::NEEDS_DECODE | node_flags::IN_ARENA)) == 0
+            {
                 if kn.n() as usize == klen {
                     let off = (kn.lo() & SPAN_OFFSET_MASK) as usize;
                     self.src.get(off..off + klen) == Some(kb)
@@ -418,11 +453,10 @@ impl<'src> AttachedTape<'src> {
 pub struct VmConstWatermark {
     arena_len: usize,
     buffers_len: usize,
-    scratch_len: usize,
-    active_scratch_id: Option<u32>,
     tapes_len: usize,
     untracked_flushed: usize,
     tracked_flushed: usize,
+    compactions_run: u64,
 }
 
 /// Persistent VM memory store unifying `Vec<BufferBacking<'src>>` + active scratch + [`ValueArena`].
@@ -466,6 +500,8 @@ pub struct VmStore<'src> {
     pub compaction_threshold_bytes: usize,
     /// Total mid-chunk copying compactions executed.
     pub compactions_run: u64,
+    pub(crate) consts_gen: u64,
+    pub(crate) row_resets: u64,
     pub(crate) num_mode: NumMode,
 }
 
@@ -556,13 +592,7 @@ pub(super) fn tape_key_bytes<'a>(
     kn: Node,
     tmp: &'a mut Vec<u8>,
 ) -> &'a [u8] {
-    if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-        tape.raw_bytes(kn).unwrap_or(&[])
-    } else if let Some(Ok(())) = tape.decode_string(kn, tmp) {
-        tmp.as_slice()
-    } else {
-        &[]
-    }
+    tape.decode_key_bytes(kn, tmp)
 }
 
 #[inline]
@@ -572,11 +602,6 @@ pub(super) fn tape_next_sibling(nodes: &[Node], idx: usize) -> usize {
     } else {
         1
     }
-}
-
-/// Deduplicated `(key_idx, val_idx)` pairs for a `TreeTape` object (first-key order, last-key wins).
-pub(super) fn tree_object_pairs(tape: &TreeTape<'_>, obj_idx: usize) -> Vec<(u32, u32)> {
-    TapeView::from_tape(tape).object_pairs(obj_idx)
 }
 
 /// Decodes scalar [`TreeTape`] nodes that fit directly into an inline [`ValueHandle`].
@@ -642,31 +667,68 @@ impl<'src> VmStore<'src> {
             has_live_containers: false,
             compaction_threshold_bytes: DEFAULT_COMPACTION_THRESHOLD_BYTES,
             compactions_run: 0,
+            consts_gen: 0,
+            row_resets: 0,
             num_mode: NumMode::JqBigInt,
         }
     }
 
-    /// Captures a [`VmConstWatermark`] marking all currently interned program constants, globals,
-    /// and backing buffers so [`Self::reset_row_keeping_consts`] can rewind per-row allocations
-    /// in O(1) across NDJSON rows.
+    /// Seals currently interned constant strings into a tight immutable owned buffer and captures
+    /// a [`VmConstWatermark`] marking all interned program constants, globals, and backing buffers
+    /// so [`Self::reset_row_keeping_consts`] can rewind per-row allocations in O(1) across NDJSON
+    /// rows.
     #[inline]
     #[must_use]
-    pub fn const_watermark(&self) -> VmConstWatermark {
+    pub fn const_watermark(&mut self) -> VmConstWatermark {
+        if !self.active_scratch.is_empty() {
+            self.active_scratch.shrink_to_fit();
+        }
+        self.flush_active_scratch();
         VmConstWatermark {
             arena_len: self.arena.len(),
             buffers_len: self.buffers.len(),
-            scratch_len: self.active_scratch.len(),
-            active_scratch_id: self.active_scratch_id,
             tapes_len: self.tapes.len(),
             untracked_flushed: self.untracked_flushed_scratch_bytes,
             tracked_flushed: self.tracked_flushed_scratch_bytes,
+            compactions_run: self.compactions_run,
+        }
+    }
+
+    #[inline]
+    fn reset_scratch_buffers(&mut self, keep_bufs: usize, untracked: usize, tracked: usize) {
+        self.untracked_flushed_scratch_bytes = untracked;
+        self.tracked_flushed_scratch_bytes = tracked;
+        let expected_sid = Some(keep_bufs as u32);
+        if self.active_scratch_id == expected_sid && self.buffers.len() == keep_bufs + 1 {
+            self.active_scratch.clear();
+            return;
+        }
+        if self.buffers.len() > keep_bufs {
+            self.buffers.truncate(keep_bufs);
+        }
+        self.active_scratch.clear();
+        let cap = self.active_scratch.capacity();
+        if cap > 0 && cap <= MAX_SCRATCH_GROW_CAP && self.buffers.len() == keep_bufs {
+            let id = self.push_buf_checked(BufferBacking::Borrowed(&[]));
+            self.active_scratch_id = Some(id);
+        } else {
+            if cap > MAX_SCRATCH_GROW_CAP {
+                self.active_scratch = Vec::new();
+                self.next_scratch_cap = MIN_SCRATCH_CAP;
+            }
+            self.active_scratch_id = None;
         }
     }
 
     /// Rewinds per-row arena slots, scratch bytes, and attached line tapes back to `wm` in O(1)
     /// while preserving all interned constants, heap capacities, and warm JSON `MemberGaps`.
+    ///
+    /// Returns `true` if interned constants survived intact at `wm`, or `false` if a mid-row
+    /// compaction invalidated `wm` (in which case the store is safely cleared and any
+    /// [`super::JqSession`] automatically re-interns constants on the next row or on a fresh
+    /// [`super::JqSession::prepare`]).
     #[inline]
-    pub fn reset_row_keeping_consts(&mut self, wm: VmConstWatermark) {
+    pub fn reset_row_keeping_consts(&mut self, wm: VmConstWatermark) -> bool {
         #[cfg(feature = "fmt-json")]
         {
             self.line_active = false;
@@ -676,26 +738,21 @@ impl<'src> VmStore<'src> {
             self.tapes.truncate(wm.tapes_len);
             self.tape_facts.truncate(wm.tapes_len);
         }
-        if self.active_scratch_id == wm.active_scratch_id {
-            if self.active_scratch.len() > wm.scratch_len {
-                self.active_scratch.truncate(wm.scratch_len);
+        self.row_resets = self.row_resets.wrapping_add(1);
+        self.allocs_since_check = 0;
+
+        if self.compactions_run != wm.compactions_run {
+            let chunk_end = (self.chunk_base_buf + self.chunk_buf_count) as usize;
+            self.reset_scratch_buffers(chunk_end, 0, 0);
+            if !self.arena.is_empty() {
+                self.arena.replace_compacted(Vec::new());
             }
-            if self.buffers.len() > wm.buffers_len {
-                self.buffers.truncate(wm.buffers_len);
-            }
-            self.untracked_flushed_scratch_bytes = wm.untracked_flushed;
-            self.tracked_flushed_scratch_bytes = wm.tracked_flushed;
-        } else {
-            // Scratch flushed mid-row: any const bytes in `wm.active_scratch_id` now live in
-            // `buffers[id]`, so truncating `buffers` to `wm.buffers_len` keeps all const spans valid.
-            if self.buffers.len() > wm.buffers_len {
-                self.buffers.truncate(wm.buffers_len);
-            }
-            self.active_scratch.clear();
-            self.active_scratch_id = None;
-            self.untracked_flushed_scratch_bytes = wm.untracked_flushed;
-            self.tracked_flushed_scratch_bytes = wm.tracked_flushed;
+            self.has_live_containers = false;
+            self.consts_gen = self.consts_gen.wrapping_add(1);
+            return false;
         }
+
+        self.reset_scratch_buffers(wm.buffers_len, wm.untracked_flushed, wm.tracked_flushed);
         if self.arena.len() > wm.arena_len {
             if wm.arena_len == 0 {
                 self.arena.replace_compacted(Vec::new());
@@ -708,7 +765,7 @@ impl<'src> VmStore<'src> {
                 self.has_live_containers = self.arena.has_live_containers;
             }
         }
-        self.allocs_since_check = 0;
+        true
     }
 
     /// Seeds [`ArenaObject`](super::ArenaObject) indices from a caller-provided [`Rng`].
@@ -999,17 +1056,24 @@ impl<'src> VmStore<'src> {
 
     #[inline]
     pub(crate) fn tree_node_to_handle(&mut self, tid: u32, nidx: u32) -> VH {
+        let mut owned_key: Option<Vec<u8>> = None;
         let chunk_span = if let Some(tv) = self.tape_view(tid) {
             let Some(&node) = tv.nodes.get(nidx as usize) else {
                 return VH::NULL;
             };
-            if node.is_container() {
+            if node.role() == Some(NodeRole::Key) && node.kind() != Some(NK::String) {
+                let mut tmp = Vec::new();
+                let kb = tv.key_bytes(node, &mut tmp);
+                if let Some(h) = VH::try_str_inline(kb) {
+                    return h;
+                }
+                owned_key = Some(kb.to_vec());
+                None
+            } else if node.is_container() {
                 return VH::from_tree_node(tid, nidx);
-            }
-            if let Some(h) = tv.decode_scalar_inline(node) {
+            } else if let Some(h) = tv.decode_scalar_inline(node) {
                 return h;
-            }
-            if node.kind() == Some(NK::String)
+            } else if node.kind() == Some(NK::String)
                 && (node.flags() & node_flags::NEEDS_DECODE) == 0
                 && !self.chunk_src.is_empty()
                 && let Some(raw) = tv.raw_bytes(node)
@@ -1023,6 +1087,9 @@ impl<'src> VmStore<'src> {
         } else {
             return VH::NULL;
         };
+        if let Some(kb) = owned_key {
+            return self.alloc_owned_str(&kb);
+        }
         if let Some((o, l)) = chunk_span {
             return self.alloc_chunk_str(o, l);
         }
@@ -1932,6 +1999,8 @@ impl<'src> VmStore<'src> {
             has_live_containers: self.has_live_containers,
             compaction_threshold_bytes: self.compaction_threshold_bytes,
             compactions_run: self.compactions_run,
+            consts_gen: self.consts_gen,
+            row_resets: self.row_resets,
             num_mode: self.num_mode,
         }
     }

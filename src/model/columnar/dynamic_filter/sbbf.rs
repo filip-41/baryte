@@ -156,9 +156,10 @@ impl Sbbf256 {
             let tile = &items[tile_start..tile_end];
             let tile_len = tile.len();
             let active_w = workers.min(tile_len.div_ceil(1_024)).max(1);
-            let chunk_len = tile_len.div_ceil(active_w);
 
-            // Phase 1: Parallel 2-pass count + scatter into `active_w` disjoint slices of `scratch`.
+            // Phase 1: Parallel 2-pass count + scatter into `actual_active` disjoint slices of `scratch`.
+            let actual_active = AtomicUsize::new(0);
+            let initialized_elems = AtomicUsize::new(0);
             {
                 let scratch_shared = DisjointBuf::from_slice(&mut scratch[..tile_len]);
                 let prehash_shared = if PREHASH {
@@ -167,15 +168,21 @@ impl Sbbf256 {
                     DisjointBuf::from_slice(&mut [])
                 };
                 let ranges_shared = DisjointBuf::from_slice(&mut worker_ranges[..active_w]);
-                ex.run_parallel(active_w, &|wid, _| {
-                    let s = wid.saturating_mul(chunk_len);
-                    let e = (s + chunk_len).min(tile_len);
+                ex.run_parallel(active_w, &|wid, active| {
+                    assert!(
+                        active >= 1 && active <= active_w && wid < active,
+                        "Executor::run_parallel violated worker bounds"
+                    );
+                    actual_active.store(active, AtomicOrdering::Relaxed);
+                    let chunk_len = tile_len.div_ceil(active);
+                    let s = wid.saturating_mul(chunk_len).min(tile_len);
+                    let e = s.saturating_add(chunk_len).min(tile_len);
                     let mut offs = [0u32; MAX_PARTS + 1];
                     if s < e {
                         let sub = &tile[s..e];
                         let sub_len = e - s;
                         let mut counts = [0u32; MAX_PARTS];
-                        // SAFETY: `[s..e]` is disjoint per worker `wid`.
+                        // SAFETY: `[s..e]` is disjoint per worker `wid` across `0..active`.
                         let dst = unsafe { scratch_shared.slice_mut(s, sub_len) };
                         if PREHASH {
                             // SAFETY: `[s..e]` is disjoint per worker `wid` and `PREHASH` sized `prehash_buf`.
@@ -224,22 +231,30 @@ impl Sbbf256 {
                                 unsafe { dst.get_unchecked_mut(idx).write(h) };
                             }
                         }
+                        initialized_elems.fetch_add(sub_len, AtomicOrdering::Release);
                     }
-                    // SAFETY: Unique slot `wid` in `worker_ranges`.
+                    // SAFETY: Unique slot `wid < active <= active_w` in `worker_ranges`.
                     unsafe {
                         *ranges_shared.get_mut(wid) = (offs, s);
                     }
                 });
             }
+            let actual_active = actual_active.load(AtomicOrdering::Acquire);
+            assert_eq!(
+                initialized_elems.load(AtomicOrdering::Acquire),
+                tile_len,
+                "Executor::run_parallel did not initialize all tile elements"
+            );
 
             // Phase 2: Zero-atomic parallel insert into disjoint 128 B-aligned block slices.
             // SAFETY: Phase 1 initialized every slot in `scratch[..tile_len]`.
             let scratch_init: &[u64] =
                 unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u64>(), tile_len) };
-            let ranges_ref = &worker_ranges[..active_w];
+            let ranges_ref = &worker_ranges[..actual_active];
             let blocks_shared =
                 DisjointBuf::from_slice(&mut blocks.spare_capacity_mut()[..num_blocks]);
             let next_part = AtomicUsize::new(0);
+            let done_parts = AtomicUsize::new(0);
             let p_workers = ex.parallelism().min(num_parts).max(1);
             ex.run_parallel(p_workers, &|_, _| loop {
                 let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
@@ -269,7 +284,13 @@ impl Sbbf256 {
                     ranges_ref,
                     p,
                 );
+                done_parts.fetch_add(1, AtomicOrdering::Release);
             });
+            assert_eq!(
+                done_parts.load(AtomicOrdering::Acquire),
+                num_parts,
+                "Executor::run_parallel did not process all SBBF partitions"
+            );
 
             first_tile = false;
             tile_start = tile_end;
@@ -356,6 +377,7 @@ impl Sbbf256 {
                 let blocks_shared =
                     DisjointBuf::from_slice(&mut blocks.spare_capacity_mut()[..num_blocks]);
                 let next_part = AtomicUsize::new(0);
+                let done_parts = AtomicUsize::new(0);
                 let workers = ex.parallelism().min(num_parts).max(1);
                 ex.run_parallel(workers, &|_, _| loop {
                     let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
@@ -385,7 +407,13 @@ impl Sbbf256 {
                         s_lo,
                         s_hi,
                     );
+                    done_parts.fetch_add(1, AtomicOrdering::Release);
                 });
+                assert_eq!(
+                    done_parts.load(AtomicOrdering::Acquire),
+                    num_parts,
+                    "Executor::run_parallel did not process all SBBF partitions"
+                );
                 // SAFETY: Every partition `0..num_parts` initialized all `blocks_per_part` elements.
                 unsafe { blocks.set_len(num_blocks) };
                 return Self::from_blocks_inner(blocks);

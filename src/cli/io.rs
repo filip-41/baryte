@@ -2,10 +2,20 @@
 //! streaming `StdRead` pipe abstraction, format magic detection, `FsModuleLoader` (`-L`),
 //! atomic same-dir `--in-place` writer, and Unix `SIGPIPE` clean termination.
 
+#[cfg(any(feature = "lang-jq", feature = "lang-sq"))]
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+#[cfg(any(feature = "cst", feature = "lang-jq", feature = "lang-sq"))]
+use std::fs;
+use std::fs::File;
+#[cfg(feature = "cst")]
+use std::fs::OpenOptions;
+use std::io;
+#[cfg(feature = "cst")]
+use std::io::Write;
+use std::path::Path;
+#[cfg(feature = "cst")]
+use std::path::PathBuf;
+#[cfg(feature = "cst")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -249,6 +259,7 @@ pub(crate) fn read_text_file(path: &str, max_memory: Option<usize>) -> Result<St
 }
 
 /// Resolves `-L` search paths, expanding `$ORIGIN` to the executable directory.
+#[cfg(any(feature = "lang-jq", feature = "lang-sq"))]
 pub(crate) fn resolve_library_paths(raw_paths: &[String]) -> Vec<String> {
     let origin = env::current_exe()
         .ok()
@@ -288,6 +299,7 @@ impl ModuleLoader for FsModuleLoader {
 
 /// Atomically rewrites `path` via a same-directory temporary file + rename.
 /// Refuses stdin (`"-"`) and symbolic links.
+#[cfg(feature = "cst")]
 pub(crate) fn write_in_place_atomic(path: &str, bytes: &[u8]) -> Result<(), CliError> {
     if path == "-" {
         return Err(CliError::usage(

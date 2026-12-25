@@ -26,6 +26,7 @@ mod tape;
 mod tape_sink;
 mod unescape;
 
+use alloc::vec::Vec;
 use core::fmt;
 
 pub use facts::NsScopeTable;
@@ -390,6 +391,57 @@ impl fmt::Display for ParseError {
 
 impl core::error::Error for ParseError {}
 
+/// Precomputed newline index for O(log lines) byte-offset to 1-based `(line, col)` lookup.
+///
+/// Matches [`offset_to_line_col`] identically across LF, CRLF, UTF-8, and clamped offsets,
+/// computing column numbers in O(1) when the indexed buffer is pure ASCII.
+#[derive(Debug, Clone)]
+pub struct LineIndex {
+    /// Byte offset immediately following each `\n` byte (so 1-based line `i + 2` starts at `line_starts[i]`).
+    line_starts: Vec<usize>,
+    /// True when the entire indexed buffer is valid 7-bit ASCII (columns = byte offset delta + 1).
+    is_ascii: bool,
+}
+
+impl LineIndex {
+    /// Builds a [`LineIndex`] over `src` in a single SIMD pass.
+    #[must_use]
+    pub fn new(src: &[u8]) -> Self {
+        let line_starts = memchr::memchr_iter(b'\n', src).map(|p| p + 1).collect();
+        let is_ascii = src.is_ascii();
+        Self {
+            line_starts,
+            is_ascii,
+        }
+    }
+
+    /// Maps a zero-based byte `offset` in `src` (the same slice passed to [`Self::new`]) to a
+    /// 1-based `(line, col)` pair, matching [`offset_to_line_col`] identically.
+    #[inline]
+    #[must_use]
+    pub fn line_col(&self, src: &[u8], offset: usize) -> (usize, usize) {
+        let end = offset.min(src.len());
+        let idx = self.line_starts.partition_point(|&start| start <= end);
+        let line = idx + 1;
+        let line_start = if idx == 0 {
+            0
+        } else {
+            self.line_starts[idx - 1]
+        };
+        let mut eff_end = end;
+        if eff_end > line_start && src[eff_end - 1] == b'\r' && src.get(end) == Some(&b'\n') {
+            eff_end -= 1;
+        }
+        let col = if self.is_ascii {
+            (eff_end - line_start) + 1
+        } else {
+            let line_slice = &src[line_start..eff_end];
+            core::str::from_utf8(line_slice).map_or(line_slice.len() + 1, |s| s.chars().count() + 1)
+        };
+        (line, col)
+    }
+}
+
 /// Maps a zero-based byte `offset` in `src` to a 1-based `(line, col)` pair.
 ///
 /// Recognizes both LF (`\n`) and CRLF (`\r\n`) line endings, clamping `offset` to `src.len()`.
@@ -541,5 +593,27 @@ mod tests {
         assert_eq!(offset_to_line_col("aé\nb".as_bytes(), 4), (2, 1));
         assert_eq!(offset_to_line_col(b"\xff\xfe\nx", 2), (1, 3));
         assert_eq!(offset_to_line_col(b"\xff\xfe\nx", 3), (2, 1));
+    }
+
+    #[test]
+    fn line_index_matches_offset_to_line_col_exhaustively() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b"single line ascii",
+            b"a\nb\nc",
+            b"ab\r\ncd\r\n",
+            "aé\nb🦀c\r\nd".as_bytes(),
+            b"\xff\xfe\nx\r\ny",
+        ];
+        for &src in samples {
+            let idx = LineIndex::new(src);
+            for off in 0..=src.len() + 2 {
+                assert_eq!(
+                    idx.line_col(src, off),
+                    offset_to_line_col(src, off),
+                    "mismatch at off={off} for {src:?}"
+                );
+            }
+        }
     }
 }

@@ -996,10 +996,10 @@ fn library_streaming_writers_and_execute_into_sink() {
 }
 
 #[test]
-fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
-    let dir = TempDir::new("wave4_regressions");
+fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
+    let dir = TempDir::new("cli_jq_hybrid_edge_cases");
 
-    // #1: Nested JSON object/array in NDJSON must not stack-overflow.
+    // Nested JSON object/array in NDJSON must not stack-overflow.
     let nested_f = dir.write("nested.ndjson", "{\"a\":1,\"n\":{\"k\":1},\"arr\":[1,2]}\n");
     let nested_out = run_cli(
         &["--jq", "-c", "select(.a == 1)", nested_f.to_str().unwrap()],
@@ -1016,7 +1016,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
         "{\"a\":1,\"n\":{\"k\":1},\"arr\":[1,2]}\n"
     );
 
-    // #2: NDJSON late fields, late type changes, and non-object rows fall back losslessly.
+    // NDJSON late fields, late type changes, and non-object rows fall back losslessly.
     let mut late_field = String::new();
     for _ in 0..200 {
         late_field.push_str("{\"a\":1}\n");
@@ -1080,7 +1080,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     let no_proj = run_cli(&["--jq", "-c", ".a", no_path.to_str().unwrap()], None);
     assert_eq!(code_of(&no_proj), 5);
 
-    // #3: Absent keys not fabricated, key order preserved, >i64::MAX integers exact.
+    // Absent keys not fabricated, key order preserved, >i64::MAX integers exact.
     let abs_f = dir.write("abs.ndjson", "{\"a\":1,\"b\":2}\n{\"a\":3}\n");
     let abs_out = run_cli(
         &["--jq", "-c", "select(.a == 3)", abs_f.to_str().unwrap()],
@@ -1108,7 +1108,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
         "18446744073709551615\n18446744073709551614\n"
     );
 
-    // #4: `--jq --from xml` and `--sql --from xml` return structured XML document.
+    // `--jq --from xml` and `--sql --from xml` return structured XML document.
     let xml_jq = run_cli(
         &["--jq", "--from", "xml", "-c", "."],
         Some(br#"<root a="1"><b>hi</b></root>"#),
@@ -1123,7 +1123,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     assert_eq!(code_of(&xml_sql), 0, "stderr={}", stderr_str(&xml_sql));
     assert_eq!(stdout_str(&xml_sql), "{\"b\":\"hi\"}\n");
 
-    // #5: `--jq -c --max-memory 262144` streams large NDJSON in O(1) RAM without OOM.
+    // `--jq -c --max-memory 262144` streams large NDJSON in O(1) RAM without OOM.
     let mut mem_ndjson = String::with_capacity(30_000 * 20);
     for _ in 0..30_000 {
         mem_ndjson.push_str("{\"a\":1234567890}\n");
@@ -1143,7 +1143,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     assert_eq!(code_of(&mem_out), 0, "stderr={}", stderr_str(&mem_out));
     assert_eq!(stdout_str(&mem_out).lines().count(), 30_000);
 
-    // #6: `input` loops over remaining unconsumed inputs matching `jq 1.8.2`.
+    // `input` loops over remaining unconsumed inputs matching `jq 1.8.2`.
     let inp_even = run_cli(&["--jq", "-c", "[., input]"], Some(b"1\n2\n3\n4\n"));
     assert_eq!(code_of(&inp_even), 0, "stderr={}", stderr_str(&inp_even));
     assert_eq!(stdout_str(&inp_even), "[1,2]\n[3,4]\n");
@@ -1159,7 +1159,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     assert_eq!(code_of(&inp_cond), 0);
     assert_eq!(stdout_str(&inp_cond), "[1,2]\n[3]\n");
 
-    // #7: `--stream` honors `-f`, `--arg`, `-L`, `-s`, and `halt_error(N)`.
+    // `--stream` honors `-f`, `--arg`, `-L`, `-s`, and `halt_error(N)`.
     let st_arg = run_cli(
         &[
             "--jq",
@@ -1199,7 +1199,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     assert_eq!(code_of(&st_file), 0, "stderr={}", stderr_str(&st_file));
     assert_eq!(stdout_str(&st_file), "[[\"b\"],2]\n");
 
-    // #12: Invalid UTF-8 in `-R` / `validate --from ndjson`, `\r` preservation, bounded `read_text_file`.
+    // Invalid UTF-8 in `-R` / `validate --from ndjson`, `\r` preservation, bounded `read_text_file`.
     let raw_bad_utf8 = run_cli(&["--jq", "-R", "-c", "."], Some(b"ok\n\xff\xfe\n"));
     assert_eq!(
         code_of(&raw_bad_utf8),
@@ -1235,7 +1235,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     );
     assert_eq!(code_of(&bounded_rf), 5);
 
-    // #13: `stury edit` handles `|` in strings, `=` in keys, and RFC 6902 numeric object keys.
+    // `stury edit` handles `|` in strings, `=` in keys, and RFC 6902 numeric object keys.
     let edit_pipe = run_cli(
         &["edit", ".a = \"foo|bar\" | .b = 2"],
         Some(b"{\"a\":\"old\",\"b\":1}"),
@@ -1302,7 +1302,7 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     );
     assert_eq!(stdout_str(&edit_num_arr), "[\"one\"]");
 
-    // #14: `--from html`, `--seq` 0x1E framing + pre-RS drop, SQL `--slurpfile` multi-doc.
+    // `--from html`, `--seq` 0x1E framing + pre-RS drop, SQL `--slurpfile` multi-doc.
     let html_css = run_cli(
         &["--css", "--from", "html", "p text{}"],
         Some(b"<div><p>hi</p></div>"),
@@ -1861,4 +1861,486 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
     let xml_out = stdout_str(&xml_ed);
     assert!(xml_out.contains("<!-- cfg -->"), "{xml_out}");
     assert!(xml_out.contains("443"), "{xml_out}");
+}
+
+#[test]
+fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
+    let dir = TempDir::new("sq_cli_edges");
+    let simple = dir.write("simple.json", r#"{"a":1,"b":"hi"}"#);
+    let ab_csv = dir.write("ab.csv", "a,b\n1,x\n2,y\n");
+
+    // 1. `stury check '<expr>' --sq <file>` and `--sq-shadowing-keywords` without `--sq`.
+    let chk_after = run_cli(
+        &[
+            "check",
+            "assert on input.a: input.a == 2 else 'bad'",
+            "--sq",
+            simple.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_after), 1, "stderr: {}", stderr_str(&chk_after));
+    assert!(
+        stderr_str(&chk_after).contains(": error: bad"),
+        "stderr: {}",
+        stderr_str(&chk_after)
+    );
+
+    let chk_shadow_err = run_cli(
+        &[
+            "check",
+            "--sq-shadowing-keywords",
+            "enforce",
+            "let lower = 1; assert input.a == lower",
+            simple.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&chk_shadow_err),
+        3,
+        "stderr: {}",
+        stderr_str(&chk_shadow_err)
+    );
+    let chk_shadow_run = run_cli(
+        &[
+            "check",
+            "--sq-shadowing-keywords",
+            "enforce",
+            "assert on input.a: input.a == 2 else 'bad'",
+            simple.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&chk_shadow_run),
+        1,
+        "stderr: {}",
+        stderr_str(&chk_shadow_run)
+    );
+    assert!(stderr_str(&chk_shadow_run).contains(": error: bad"));
+
+    // 2. Tabular `for r in input` VM fallback on CSV, NDJSON, multi-file CSV, and Parquet.
+    let csv_vm = run_cli(
+        &[
+            "-c",
+            "for r in input { yield f\"{r.a}:{r.b}\" }",
+            ab_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&csv_vm), 0, "stderr: {}", stderr_str(&csv_vm));
+    assert_eq!(stdout_str(&csv_vm), "\"1:x\"\n\"2:y\"\n");
+
+    let csv_let_vm = run_cli(
+        &[
+            "-c",
+            "let prefix = 'hi:'; for r in input { yield f\"{prefix}{r.a}\" }",
+            ab_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&csv_let_vm),
+        0,
+        "stderr: {}",
+        stderr_str(&csv_let_vm)
+    );
+    assert_eq!(stdout_str(&csv_let_vm), "\"hi:1\"\n\"hi:2\"\n");
+
+    let csv_multi = run_cli(
+        &[
+            "-c",
+            "for r in input { yield r.a }",
+            ab_csv.to_str().unwrap(),
+            ab_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&csv_multi), 0, "stderr: {}", stderr_str(&csv_multi));
+    assert_eq!(stdout_str(&csv_multi), "1\n2\n1\n2\n");
+
+    let recs_nd = dir.write("recs.ndjson", "{\"a\":1}\n{\"a\":2}\n");
+    let nd_for = run_cli(
+        &[
+            "-c",
+            "for r in input { yield f\"{r.a}\" }",
+            recs_nd.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&nd_for), 0, "stderr: {}", stderr_str(&nd_for));
+    assert_eq!(stdout_str(&nd_for), "\"1\"\n\"2\"\n");
+
+    let nd_arr = dir.write("arrs.ndjson", "[1,2]\n[3,4]\n");
+    let nd_arr_for = run_cli(
+        &[
+            "-c",
+            "for x in input { yield x * 2 }",
+            nd_arr.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&nd_arr_for),
+        0,
+        "stderr: {}",
+        stderr_str(&nd_arr_for)
+    );
+    assert_eq!(stdout_str(&nd_arr_for), "2\n4\n6\n8\n");
+
+    if Path::new("/opt/homebrew/bin/duckdb").exists() {
+        let pq_file = dir.path("vm_fallback.parquet");
+        if Command::new("/opt/homebrew/bin/duckdb")
+            .args([
+                "-c",
+                &format!(
+                    "COPY (SELECT 1 AS id, 'alice' AS name UNION ALL SELECT 2, 'bob') TO '{}' (FORMAT PARQUET)",
+                    pq_file.display()
+                ),
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let pq_vm = run_cli(
+                &[
+                    "-c",
+                    "for r in input { yield f\"{r.id}:{r.name}\" }",
+                    pq_file.to_str().unwrap(),
+                ],
+                None,
+            );
+            assert_eq!(code_of(&pq_vm), 0, "stderr: {}", stderr_str(&pq_vm));
+            assert_eq!(stdout_str(&pq_vm), "\"1:alice\"\n\"2:bob\"\n");
+        }
+    }
+
+    // 3. `sq` RFC 7464 skips JSON parse errors only, propagating runtime errors (exit 5).
+    let seq_ok = dir.write("seq.json-seq", "\x1e{\"a\":1}\n\x1e{\"a\":2}\n");
+    let seq_rt = run_cli(
+        &[
+            "--from",
+            "json-seq",
+            "input.a + \"x\"",
+            seq_ok.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&seq_rt), 5, "stderr: {}", stderr_str(&seq_rt));
+
+    let seq_corrupt = dir.write(
+        "seq_bad.json-seq",
+        "\x1e{\"a\":1}\n\x1e{bad\n\x1e{\"a\":3}\n",
+    );
+    let seq_skip = run_cli(
+        &[
+            "--from",
+            "json-seq",
+            "input.a",
+            seq_corrupt.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&seq_skip), 0, "stderr: {}", stderr_str(&seq_skip));
+    assert_eq!(stdout_str(&seq_skip), "1\n3\n");
+    assert!(stderr_str(&seq_skip).contains("skipping corrupt RFC 7464 record"));
+
+    // 4. `stury check --sq` accurate RFC 7464 line numbers and multi-doc JSON support.
+    let seq_lines = dir.write(
+        "check_lines.json-seq",
+        "\x1e{\"a\":1}\n\x1e{\"a\":2}\n\x1e{\"a\":3}\n",
+    );
+    let chk_seq = run_cli(
+        &[
+            "check",
+            "--sq",
+            "assert on input.a: input.a != 3 else 'no threes'",
+            seq_lines.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_seq), 1, "stderr: {}", stderr_str(&chk_seq));
+    assert!(
+        stderr_str(&chk_seq).contains(":3:6: error: no threes"),
+        "stderr: {}",
+        stderr_str(&chk_seq)
+    );
+
+    let multi_json = dir.write("multi.json", "{\"a\":1}\n{\"a\":2}\n");
+    let chk_multi = run_cli(
+        &[
+            "check",
+            "--sq",
+            "assert on input.a: input.a != 2 else 'no twos'",
+            multi_json.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_multi), 1, "stderr: {}", stderr_str(&chk_multi));
+    assert!(
+        stderr_str(&chk_multi).contains(":2:6: error: no twos"),
+        "stderr: {}",
+        stderr_str(&chk_multi)
+    );
+
+    // 5. Reject `--stream` without `--jq` (exit 2) while keeping `--jq --stream` working.
+    for args in [
+        &["--stream", "input", simple.to_str().unwrap()][..],
+        &["--sq", "--stream", "input", simple.to_str().unwrap()][..],
+    ] {
+        let out = run_cli(args, None);
+        assert_eq!(code_of(&out), 2, "stderr: {}", stderr_str(&out));
+        assert!(
+            stderr_str(&out).contains("--stream requires --jq"),
+            "stderr: {}",
+            stderr_str(&out)
+        );
+    }
+    let jq_stream = run_cli(
+        &["--jq", "--stream", "-c", ".", simple.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&jq_stream), 0, "stderr: {}", stderr_str(&jq_stream));
+
+    // 6. `--to csv`/`--to tsv` on `sq` VM output AND `-e` on relational `yield false` with `--to csv`.
+    let vm_csv = run_cli(&["--to", "csv", "input", simple.to_str().unwrap()], None);
+    assert_eq!(code_of(&vm_csv), 0, "stderr: {}", stderr_str(&vm_csv));
+    assert_eq!(stdout_str(&vm_csv), "a,b\n1,hi\n");
+
+    let vm_tsv = run_cli(&["--to", "tsv", "input", simple.to_str().unwrap()], None);
+    assert_eq!(code_of(&vm_tsv), 0, "stderr: {}", stderr_str(&vm_tsv));
+    assert_eq!(stdout_str(&vm_tsv), "a\tb\n1\thi\n");
+
+    let vm_tab_csv = run_cli(
+        &[
+            "--to",
+            "csv",
+            "for r in input { yield { tag: f\"{r.a}:{r.b}\" } }",
+            ab_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&vm_tab_csv),
+        0,
+        "stderr: {}",
+        stderr_str(&vm_tab_csv)
+    );
+    assert_eq!(stdout_str(&vm_tab_csv), "tag\n1:x\n2:y\n");
+
+    let rel_csv_false = run_cli(
+        &[
+            "--to",
+            "csv",
+            "-e",
+            "for r in input { yield false }",
+            ab_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&rel_csv_false),
+        1,
+        "stderr: {}",
+        stderr_str(&rel_csv_false)
+    );
+    let rel_csv_true = run_cli(
+        &[
+            "--to",
+            "csv",
+            "-e",
+            "for r in input { yield true }",
+            ab_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&rel_csv_true), 0);
+    let rel_csv_empty = run_cli(
+        &[
+            "--to",
+            "csv",
+            "-e",
+            "for r in input { where false; yield true }",
+            ab_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&rel_csv_empty), 4);
+
+    // 7. `--args` / `--jsonargs` wired into `sq` `args.positional`.
+    let sq_args = run_cli(&["-n", "-c", "--args", "args", "foo", "bar"], None);
+    assert_eq!(code_of(&sq_args), 0, "stderr: {}", stderr_str(&sq_args));
+    assert_eq!(stdout_str(&sq_args), "{\"positional\":[\"foo\",\"bar\"]}\n");
+
+    let sq_jsonargs = run_cli(
+        &[
+            "-n",
+            "-c",
+            "--jsonargs",
+            "args.positional",
+            "1",
+            "\"hi\"",
+            "true",
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&sq_jsonargs),
+        0,
+        "stderr: {}",
+        stderr_str(&sq_jsonargs)
+    );
+    assert_eq!(stdout_str(&sq_jsonargs), "[1,\"hi\",true]\n");
+
+    let sq_mixed_args = run_cli(
+        &["-n", "-c", "--arg", "k", "v", "--args", "args", "a", "b"],
+        None,
+    );
+    assert_eq!(
+        code_of(&sq_mixed_args),
+        0,
+        "stderr: {}",
+        stderr_str(&sq_mixed_args)
+    );
+    assert_eq!(
+        stdout_str(&sq_mixed_args),
+        "{\"k\":\"v\",\"positional\":[\"a\",\"b\"]}\n"
+    );
+
+    // 8. YAML non-finite float keys in `JsonWriter::write_tree` preserve distinct names.
+    let sb =
+        stury::model::cst::SourceBuf::from_utf8(b".nan: 1\n.inf: 2\n-.inf: 3\nnull: 4\n".to_vec())
+            .unwrap();
+    let tree = stury::formats::yaml::cst::parse_yaml_cst(sb).unwrap();
+    let (tape, _, _) = stury::formats::yaml::cst::project_yaml_tape(&tree).unwrap();
+    let mut jw = stury::formats::json::write::JsonWriter::new(
+        stury::model::format::FormatId::Json,
+        stury::model::write::WriteOptions {
+            compact: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut json_out = Vec::new();
+    stury::model::write::FormatWriter::write_tree(&mut jw, &tape, None, &mut json_out).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&json_out).unwrap(),
+        "{\"NaN\":1,\"Infinity\":2,\"-Infinity\":3,\"null\":4}\n"
+    );
+}
+
+#[test]
+fn cli_jq_stream_null_input_and_fused_fromstream() {
+    let arr = br#"[{"a":1,"b":"x"},{"a":2,"b":[3,4]}]"#;
+    let fused1 = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "-n",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs))",
+        ],
+        Some(arr),
+    );
+    assert_eq!(code_of(&fused1), 0, "stderr: {}", stderr_str(&fused1));
+    assert_eq!(
+        stdout_str(&fused1),
+        "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":[3,4]}\n"
+    );
+
+    // Depth 2 truncation and empty-array emission parity with jq 1.8.2.
+    let fused2 = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "-n",
+            "--stream",
+            "fromstream( 2 | truncate_stream( inputs ) )",
+        ],
+        Some(br#"[[{"a":1},{"a":2}],[{"b":3}]]"#),
+    );
+    assert_eq!(code_of(&fused2), 0, "stderr: {}", stderr_str(&fused2));
+    assert_eq!(stdout_str(&fused2), "{\"a\":1}\n{\"a\":2}\n{\"b\":3}\n");
+
+    let empty_e = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "-n",
+            "-e",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs))",
+        ],
+        Some(b"[]\n"),
+    );
+    assert_eq!(code_of(&empty_e), 4);
+    assert_eq!(stdout_str(&empty_e), "");
+
+    let top_scalar = run_cli(
+        &["--jq", "-c", "-n", "--stream", "fromstream(inputs)"],
+        Some(b"42\n"),
+    );
+    assert_eq!(
+        code_of(&top_scalar),
+        0,
+        "stderr: {}",
+        stderr_str(&top_scalar)
+    );
+    assert_eq!(stdout_str(&top_scalar), "42\n");
+
+    // Non-fused `-n --stream` with `inputs`, `input`, piped `fromstream`, and `-s`.
+    let all_inputs = run_cli(
+        &["--jq", "-c", "-n", "--stream", "[inputs]"],
+        Some(b"{\"a\":1,\"b\":[2,3]}\n"),
+    );
+    assert_eq!(
+        code_of(&all_inputs),
+        0,
+        "stderr: {}",
+        stderr_str(&all_inputs)
+    );
+    assert_eq!(
+        stdout_str(&all_inputs),
+        "[[[\"a\"],1],[[\"b\",0],2],[[\"b\",1],3],[[\"b\",1]],[[\"b\"]]]\n"
+    );
+
+    let one_input = run_cli(
+        &["--jq", "-c", "-n", "--stream", "input"],
+        Some(b"{\"a\":1,\"b\":2}\n"),
+    );
+    assert_eq!(code_of(&one_input), 0, "stderr: {}", stderr_str(&one_input));
+    assert_eq!(stdout_str(&one_input), "[[\"a\"],1]\n");
+
+    let piped_fromstream = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "-n",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | .a",
+        ],
+        Some(arr),
+    );
+    assert_eq!(
+        code_of(&piped_fromstream),
+        0,
+        "stderr: {}",
+        stderr_str(&piped_fromstream)
+    );
+    assert_eq!(stdout_str(&piped_fromstream), "1\n2\n");
+
+    let non_null_inputs = run_cli(
+        &["--jq", "-c", "--stream", "[., inputs]"],
+        Some(b"{\"a\":1,\"b\":2}\n"),
+    );
+    assert_eq!(
+        code_of(&non_null_inputs),
+        0,
+        "stderr: {}",
+        stderr_str(&non_null_inputs)
+    );
+    assert_eq!(
+        stdout_str(&non_null_inputs),
+        "[[[\"a\"],1],[[\"b\"],2],[[\"b\"]]]\n"
+    );
 }

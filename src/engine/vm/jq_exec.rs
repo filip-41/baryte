@@ -384,7 +384,10 @@ pub struct JqSession<'a> {
     globals: Vec<VH>,
     uses_globals: bool,
     uses_path: bool,
+    globals_in_wm: bool,
     inited: u8,
+    consts_gen: u64,
+    globals_reset_gen: u64,
     st: RowState,
     uuid_counter: u64,
     #[cfg(feature = "engine-peg")]
@@ -422,7 +425,10 @@ impl<'a> JqSession<'a> {
             globals: Vec::new(),
             uses_globals: false,
             uses_path: false,
+            globals_in_wm: false,
             inited: 0,
+            consts_gen: 0,
+            globals_reset_gen: 0,
             st: RowState::default(),
             uuid_counter: 0,
             #[cfg(feature = "engine-peg")]
@@ -434,7 +440,7 @@ impl<'a> JqSession<'a> {
 
     #[inline]
     pub(crate) fn init_consts(&mut self, store: &mut VmStore<'_>) {
-        if (self.inited & 1) == 0 {
+        if (self.inited & 1) == 0 || self.consts_gen != store.consts_gen {
             let p = self.program.as_ref();
             self.consts = p.consts.iter().map(|c| store.from_scalar(c)).collect();
             self.key_handles = p
@@ -442,6 +448,7 @@ impl<'a> JqSession<'a> {
                 .iter()
                 .map(|k| store.alloc_owned_str(k.as_bytes()))
                 .collect();
+            self.globals.clear();
             self.globals.resize(p.globals.len(), VH::NULL);
             self.uses_globals =
                 !p.globals.is_empty() && p.code.iter().any(|ins| ins.op == Op::LoadGlobal);
@@ -449,7 +456,9 @@ impl<'a> JqSession<'a> {
                 .code
                 .iter()
                 .any(|ins| ins.op == Op::PathBegin && ins.flags == 0);
-            self.inited |= 1;
+            self.consts_gen = store.consts_gen;
+            self.globals_in_wm = false;
+            self.inited = 1;
         }
     }
 
@@ -458,6 +467,26 @@ impl<'a> JqSession<'a> {
     #[inline]
     pub fn prepare(&mut self, store: &mut VmStore<'_>) -> VmConstWatermark {
         self.init_consts(store);
+        store.const_watermark()
+    }
+
+    /// Interns program constants, keys, and immutable session globals (`$ENV`, module data
+    /// `global_inits`) into `store` once and returns a [`VmConstWatermark`] for zero-alloc
+    /// per-row NDJSON execution via [`VmStore::reset_row_keeping_consts`].
+    #[inline]
+    pub fn prepare_with_hooks(
+        &mut self,
+        store: &mut VmStore<'_>,
+        hooks: &JqRuntimeHooks<'_>,
+    ) -> VmConstWatermark {
+        self.init_consts(store);
+        if self.uses_globals {
+            let prog = self.program.clone();
+            sync_globals(prog.as_ref(), &mut self.globals, store, hooks, true);
+            self.globals_in_wm = true;
+            self.globals_reset_gen = store.row_resets;
+        }
+        self.inited |= 2;
         store.const_watermark()
     }
 
@@ -490,14 +519,13 @@ impl<'a> JqSession<'a> {
     pub(crate) fn reset_for_row(&mut self, store: &mut VmStore<'_>, hooks: &JqRuntimeHooks<'_>) {
         self.init_consts(store);
         if self.uses_globals {
+            let init = (self.inited & 2) == 0
+                || (!self.globals_in_wm && self.globals_reset_gen != store.row_resets);
             let prog = self.program.clone();
-            sync_globals(
-                prog.as_ref(),
-                &mut self.globals,
-                store,
-                hooks,
-                (self.inited & 2) == 0,
-            );
+            sync_globals(prog.as_ref(), &mut self.globals, store, hooks, init);
+            if init {
+                self.globals_reset_gen = store.row_resets;
+            }
         }
         self.inited |= 2;
         self.clear_row_state();
@@ -1204,11 +1232,13 @@ impl JqVm<'_, '_, '_, '_, '_> {
 
     fn compact_store(&mut self, outputs: &mut [VH], row_input: &mut VH, extra_gc: &mut [VH]) {
         let s = &mut *self.s;
-        let extra = &mut self.hooks.extra_inputs[s.st.input_cursor..];
+        let vars = &mut self.hooks.vars;
+        let extra = &mut self.hooks.extra_inputs;
         self.store.compact_if_needed_with_visitor(true, |visit| {
-            visit(row_input);
             s.visit_all_roots(&mut *visit);
+            visit(row_input);
             outputs.iter_mut().for_each(&mut *visit);
+            vars.values_mut().for_each(&mut *visit);
             extra.iter_mut().for_each(&mut *visit);
             extra_gc.iter_mut().for_each(&mut *visit);
         });

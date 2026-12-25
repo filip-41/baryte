@@ -86,12 +86,14 @@ impl JsonOut for Vec<u8> {
 }
 
 /// Fast 2-digit table unsigned integer formatter shared by VM JSON serialization and hybrid emit.
+#[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
 #[inline]
 pub(crate) fn write_u64_fast(n: u64, out: &mut Vec<u8>) {
     write_u64_out(n, out);
 }
 
 /// Fast signed integer formatter shared by VM JSON serialization and hybrid emit.
+#[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
 #[inline]
 pub(crate) fn write_i64_fast(v: i64, out: &mut Vec<u8>) {
     write_i64_out(v, out);
@@ -175,6 +177,7 @@ fn write_json_str_out(s: &[u8], out: &mut impl JsonOut) {
 }
 
 /// Fast JSON-escaped string writer directly into `Vec<u8>`.
+#[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
 #[inline]
 pub(crate) fn write_json_str_bytes(s: &[u8], out: &mut Vec<u8>) {
     write_json_str_out(s, out);
@@ -220,6 +223,7 @@ fn write_f64_out(f: f64, out: &mut impl JsonOut) {
 }
 
 /// Fast jq-compatible `f64` JSON writer directly into `Vec<u8>`.
+#[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
 #[inline]
 pub(crate) fn write_f64_json_bytes(f: f64, out: &mut Vec<u8>) {
     write_f64_out(f, out);
@@ -535,21 +539,14 @@ fn write_handle_json_out(
     work_limit: usize,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<(), String> {
-    write_handle_fast(
-        {
-            while h.tag() == VT::Annotated {
-                h = store.unwrap_annotated(h);
-            }
-            h
-        },
-        0,
-        store,
-        out,
-        max_out_bytes,
-        work,
-        work_limit,
-        cancel,
-    )
+    while h.tag() == VT::Annotated {
+        h = store.unwrap_annotated(h);
+    }
+    write_handle_fast(h, 0, store, out, max_out_bytes, work, work_limit, cancel)?;
+    if out.byte_len() > max_out_bytes {
+        return Err(String::from("tojson output exceeds memory limit"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -642,7 +639,13 @@ fn write_handle_fast(
             work_limit,
             cancel,
         ),
-        _ => write_scalar_handle_out(h, store, out),
+        _ => {
+            write_scalar_handle_out(h, store, out)?;
+            if out.byte_len() > max_out_bytes {
+                return Err(String::from("tojson output exceeds memory limit"));
+            }
+            Ok(())
+        }
     }
 }
 

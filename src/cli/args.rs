@@ -143,15 +143,6 @@ pub(crate) enum ColorMode {
     Never,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum SqShadowing {
-    #[default]
-    Warn,
-    Disabled,
-    Enforce,
-    StrictEnforce,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) enum ArgBinding {
     Str(String, String),
@@ -173,7 +164,8 @@ pub(crate) struct CliOptions {
     pub(crate) show_version: bool,
     pub(crate) lang: QueryLang,
     pub(crate) explicit_lang: bool,
-    pub(crate) sq_shadowing: SqShadowing,
+    #[cfg(feature = "lang-sq")]
+    pub(crate) sq_shadowing: stury::lang::sq::ShadowingPolicy,
     pub(crate) filter: Option<String>,
     pub(crate) filter_file: Option<String>,
     pub(crate) files: Vec<String>,
@@ -198,6 +190,7 @@ pub(crate) struct CliOptions {
     pub(crate) stream_errors: bool,
     pub(crate) lib_paths: Vec<String>,
     pub(crate) bindings: Vec<ArgBinding>,
+    pub(crate) args_mode_used: bool,
     pub(crate) positional_args: Vec<String>,
     pub(crate) positional_jsonargs: Vec<String>,
     pub(crate) xpath_ns: Vec<(String, String)>,
@@ -382,18 +375,39 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
             }
             Long("sq") => set_lang(&mut opts, QueryLang::Sq)?,
             Long("sq-shadowing-keywords") => {
+                set_lang(&mut opts, QueryLang::Sq)?;
                 let v = next_str_val(&mut parser, "--sq-shadowing-keywords")?;
-                opts.sq_shadowing = match v.to_ascii_lowercase().as_str() {
-                    "warn" => SqShadowing::Warn,
-                    "disabled" => SqShadowing::Disabled,
-                    "enforce" => SqShadowing::Enforce,
-                    "strict-enforce" | "strict_enforce" => SqShadowing::StrictEnforce,
+                match v.to_ascii_lowercase().as_str() {
+                    "warn" => {
+                        #[cfg(feature = "lang-sq")]
+                        {
+                            opts.sq_shadowing = stury::lang::sq::ShadowingPolicy::Warn;
+                        }
+                    }
+                    "disabled" => {
+                        #[cfg(feature = "lang-sq")]
+                        {
+                            opts.sq_shadowing = stury::lang::sq::ShadowingPolicy::Disabled;
+                        }
+                    }
+                    "enforce" => {
+                        #[cfg(feature = "lang-sq")]
+                        {
+                            opts.sq_shadowing = stury::lang::sq::ShadowingPolicy::Enforce;
+                        }
+                    }
+                    "strict-enforce" | "strict_enforce" => {
+                        #[cfg(feature = "lang-sq")]
+                        {
+                            opts.sq_shadowing = stury::lang::sq::ShadowingPolicy::StrictEnforce;
+                        }
+                    }
                     _ => {
                         return Err(CliError::usage(format!(
                             "stury: --sq-shadowing-keywords: expected warn, disabled, enforce, or strict-enforce, got '{v}'"
                         )));
                     }
-                };
+                }
             }
             Long("jq") => set_lang(&mut opts, QueryLang::Jq)?,
             Long("sql") => set_lang(&mut opts, QueryLang::Sql)?,
@@ -484,6 +498,7 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
                 opts.bindings.push(ctor(k, v));
             }
             Long(f @ ("args" | "jsonargs")) => {
+                opts.args_mode_used = true;
                 args_mode = if f == "jsonargs" {
                     ArgsMode::Json
                 } else {
@@ -577,17 +592,7 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
                 }
                 seen_any_positional = true;
                 match opts.subcommand {
-                    Subcommand::Validate => {
-                        if opts.explicit_lang
-                            && opts.lang == QueryLang::Sq
-                            && opts.filter.is_none()
-                            && opts.filter_file.is_none()
-                        {
-                            opts.filter = Some(s);
-                        } else {
-                            opts.files.push(s);
-                        }
-                    }
+                    Subcommand::Validate => opts.files.push(s),
                     Subcommand::Query | Subcommand::Edit => {
                         if opts.filter.is_none() && opts.filter_file.is_none() {
                             opts.filter = Some(s);

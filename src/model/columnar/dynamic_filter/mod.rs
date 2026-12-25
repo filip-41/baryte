@@ -305,14 +305,18 @@ impl DynamicFilter {
             && n >= 65_536
         {
             let workers = ex.parallelism().min(n / 16_384).max(1);
-            let chunk_len = n.div_ceil(workers);
             let bounds_lock: SyncLock<(i64, i64)> = SyncLock::new((i64::MAX, i64::MIN));
-            ex.run_parallel(workers, &|wid, _| {
+            ex.run_parallel(workers, &|wid, active| {
+                let active = active.clamp(1, workers);
+                if wid >= active {
+                    return;
+                }
+                let chunk_len = n.div_ceil(active);
                 let start = wid.saturating_mul(chunk_len);
                 if start >= n {
                     return;
                 }
-                let end = (start + chunk_len).min(n);
+                let end = start.saturating_add(chunk_len).min(n);
                 let (mn, mx) = keys[start + 1..end]
                     .iter()
                     .fold((keys[start], keys[start]), |(a, b), &k| {
@@ -1622,6 +1626,131 @@ mod tests {
             assert_eq!(got, exp_f(true, None));
             df_f.eval_column(&col_nullable, Some(&sel_in), n, &mut got, None);
             assert_eq!(got, exp_f(true, Some(&sel_in)));
+        }
+    }
+
+    struct FallbackExec {
+        reported: usize,
+        active: usize,
+    }
+
+    impl Executor for FallbackExec {
+        fn parallelism(&self) -> usize {
+            self.reported
+        }
+        fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+            let a = self.active.min(workers).max(1);
+            for wid in 0..a {
+                task(wid, a);
+            }
+        }
+    }
+
+    #[test]
+    fn sbbf_parallel_handles_fallback_and_partial_active_workers() {
+        let hashes: Vec<u64> = (0u64..16_384)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x243f_6a88_85a3_08d3)
+            .collect();
+        let keys: Vec<i64> = (0i64..16_384).map(|i| i * 17 - 100_000).collect();
+        let seed = 0x517c_c1b7_2722_0a95;
+        let expected_h = Sbbf256::from_hashes(&hashes);
+        let expected_i = Sbbf256::from_i64_parallel(&keys, seed, None);
+
+        let actives: &[usize] = if cfg!(miri) { &[1] } else { &[1, 2] };
+        for &active in actives {
+            let exec = FallbackExec {
+                reported: 4,
+                active,
+            };
+            let built_h = Sbbf256::from_hashes_parallel(&hashes, Some(&exec));
+            assert_eq!(built_h, expected_h);
+            let built_i = Sbbf256::from_i64_parallel(&keys, seed, Some(&exec));
+            assert_eq!(built_i, expected_i);
+            if !cfg!(miri) {
+                for &h in &hashes {
+                    assert!(built_h.contains_hash(h));
+                }
+                for &k in &keys {
+                    assert!(built_i.contains_hash(hash_numeric_i64(k, seed)));
+                }
+            }
+        }
+
+        #[cfg(all(feature = "std", not(miri)))]
+        {
+            let pool = crate::host::ThreadPoolExecutor::new(4);
+            let nested_ok = core::sync::atomic::AtomicBool::new(true);
+            pool.run_parallel(4, &|wid, _| {
+                if wid == 0 {
+                    let built = Sbbf256::from_hashes_parallel(&hashes, Some(&pool));
+                    if built != expected_h {
+                        nested_ok.store(false, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+            assert!(nested_ok.load(core::sync::atomic::Ordering::Relaxed));
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn fuse_and_dynamic_filter_parallel_handle_fallback_active_workers() {
+        let seed = 0x9e37_79b9_7f4a_7c15;
+        let exec1 = FallbackExec {
+            reported: 4,
+            active: 1,
+        };
+        let exec2 = FallbackExec {
+            reported: 4,
+            active: 2,
+        };
+
+        // ShardedBinaryFuse parallel path (`n >= 32_768`, `parallelism > 1`).
+        let fuse_keys: Vec<i64> = (0i64..40_000).map(|i| i * 13 - 250_000).collect();
+        for exec in [&exec1, &exec2] {
+            let fuse =
+                ShardedBinaryFuse::<u8>::try_build_from_i64_slice(&fuse_keys, seed, 8, Some(exec))
+                    .expect("fallback fuse8 build");
+            for &k in &fuse_keys {
+                assert!(fuse.contains_hash(hash_numeric_i64(k, seed)));
+            }
+        }
+
+        // DynamicFilter::build_from_i64 parallel bounds (`n >= 65_536`, `parallelism > 1`).
+        let df_keys: Vec<i64> = (0i64..70_000).map(|i| i * 10).collect();
+        let cfg = DynamicFilterConfig {
+            high_penalty_pushdown: false,
+            probe_build_ratio: 15.0,
+            deduplicated: true,
+            tight_ram: false,
+        };
+        for exec in [&exec1, &exec2] {
+            let df = DynamicFilter::build_from_i64(0, df_keys.clone(), seed, cfg, Some(exec));
+            assert_eq!(
+                df.bounds(),
+                Some(&(ScalarValue::Int64(0), ScalarValue::Int64(699_990)))
+            );
+            for &k in [0i64, 174_990, 350_000, 699_990].iter() {
+                assert!(df.may_match_i64(k), "missing key {k}");
+            }
+        }
+
+        #[cfg(feature = "std")]
+        {
+            let pool = crate::host::ThreadPoolExecutor::new(4);
+            let nested_ok = core::sync::atomic::AtomicBool::new(true);
+            pool.run_parallel(4, &|wid, _| {
+                if wid == 0 {
+                    let df =
+                        DynamicFilter::build_from_i64(0, df_keys.clone(), seed, cfg, Some(&pool));
+                    if df.bounds() != Some(&(ScalarValue::Int64(0), ScalarValue::Int64(699_990)))
+                        || !df.may_match_i64(699_990)
+                    {
+                        nested_ok.store(false, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+            assert!(nested_ok.load(core::sync::atomic::Ordering::Relaxed));
         }
     }
 }

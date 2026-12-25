@@ -22,6 +22,7 @@ msrv:
 
 fmt:
 	cargo fmt --all -- --check
+	cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
 test:
 	cargo test

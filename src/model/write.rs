@@ -1083,9 +1083,20 @@ fn tape_key_bytes<'a>(
             buf.as_slice()
         }
         Some(NodeKind::Float) => {
-            buf.clear();
-            write_f64_json_bytes(f64::from_bits(kn.lo()), buf);
-            buf.as_slice()
+            let f = f64::from_bits(kn.lo());
+            if f.is_nan() {
+                b"NaN"
+            } else if f.is_infinite() {
+                if f.is_sign_negative() {
+                    b"-Infinity"
+                } else {
+                    b"Infinity"
+                }
+            } else {
+                buf.clear();
+                write_f64_json_bytes(f, buf);
+                buf.as_slice()
+            }
         }
         Some(NodeKind::Date32) => {
             buf.clear();
@@ -1873,7 +1884,7 @@ pub(crate) fn write_variant_ref_json(
     let colon = sink.colon();
     while let Some(frame) = stack.last_mut() {
         let mut child: Option<(VariantRef<'_>, usize)> = None;
-        let mut close: Option<(usize, &'static [u8], usize)> = None;
+        let mut close: Option<(usize, &'static [u8], Option<usize>)> = None;
         match frame {
             VariantFrame::Array { arr, idx, depth } => {
                 while *idx < arr.len() {
@@ -1900,7 +1911,7 @@ pub(crate) fn write_variant_ref_json(
                     }
                 }
                 if child.is_none() {
-                    close = Some((C_ARR, b"]", *depth));
+                    close = Some((C_ARR, b"]", Some(*depth)));
                 }
             }
             VariantFrame::Object {
@@ -1934,7 +1945,7 @@ pub(crate) fn write_variant_ref_json(
                     }
                 }
                 if child.is_none() {
-                    close = Some((C_OBJ, b"}", *depth));
+                    close = Some((C_OBJ, b"}", (!*first).then_some(*depth)));
                 }
             }
             VariantFrame::SortedObject { pairs, idx, depth } => {
@@ -1960,15 +1971,17 @@ pub(crate) fn write_variant_ref_json(
                     }
                 }
                 if child.is_none() {
-                    close = Some((C_OBJ, b"}", *depth));
+                    close = Some((C_OBJ, b"}", (!pairs.is_empty()).then_some(*depth)));
                 }
             }
         }
         if let Some((cv, cd)) = child {
             open_variant_frame(cv, cd, sink, &mut stack)?;
-        } else if let Some((slot, lit, d)) = close {
+        } else if let Some((slot, lit, indent_depth)) = close {
             stack.pop();
-            sink.push_indent(d)?;
+            if let Some(d) = indent_depth {
+                sink.push_indent(d)?;
+            }
             sink.push_colored(slot, lit)?;
         }
     }
@@ -2531,6 +2544,75 @@ mod tests {
                 core::str::from_utf8(&bytes).unwrap(),
                 r#"{"a":1,"arr":[1,2],"n":{"k":[1,{"z":"hi"}]}}"#
             );
+        }
+    }
+
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    #[test]
+    fn non_finite_float_keys_preserve_distinct_names() {
+        use crate::model::{Node, NodeRole};
+
+        let mut tape = TreeTape::new(b"");
+        tape.nodes = alloc::vec![
+            Node::new_raw(0, 9, NodeKind::Object, NodeRole::Value, 4),
+            Node::new_raw(f64::NAN.to_bits(), 0, NodeKind::Float, NodeRole::Key, 0),
+            Node::new_raw(1, 0, NodeKind::Int, NodeRole::Value, 0),
+            Node::new_raw(
+                f64::INFINITY.to_bits(),
+                0,
+                NodeKind::Float,
+                NodeRole::Key,
+                0,
+            ),
+            Node::new_raw(2, 0, NodeKind::Int, NodeRole::Value, 0),
+            Node::new_raw(
+                f64::NEG_INFINITY.to_bits(),
+                0,
+                NodeKind::Float,
+                NodeRole::Key,
+                0,
+            ),
+            Node::new_raw(3, 0, NodeKind::Int, NodeRole::Value, 0),
+            Node::new_raw(0, 0, NodeKind::Null, NodeRole::Key, 0),
+            Node::new_raw(4, 0, NodeKind::Int, NodeRole::Value, 0),
+        ];
+        let mut out = Vec::new();
+        let mut scratch = Vec::new();
+        let opts = WriteOptions {
+            compact: true,
+            ..WriteOptions::default()
+        };
+        let mut sink = JsonSink::new(&mut out, &opts, None, false);
+        write_tape_json(&tape, &mut sink, &mut scratch, false).unwrap();
+        sink.flush_buf().unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            r#"{"NaN":1,"Infinity":2,"-Infinity":3,"null":4}"#
+        );
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[test]
+    fn malformed_all_none_variant_object_emits_empty_braces_in_pretty_mode() {
+        use crate::model::columnar::VariantRef;
+
+        // Object header (basic_type=2, field_offset_size=1, field_id_size=1, is_large=0)
+        // with num_elements=1, field_id=99 (out of bounds for empty metadata), offset=0..0.
+        let meta = [0x01u8, 0x00, 0x00];
+        let val = [0x02u8, 0x01, 0x63, 0x00, 0x00];
+        let vref = VariantRef::decode(&meta, &val).unwrap();
+        for sort_keys in [false, true] {
+            let mut out = Vec::new();
+            let opts = WriteOptions {
+                compact: false,
+                indent: 2,
+                sort_keys,
+                ..WriteOptions::default()
+            };
+            let mut sink = JsonSink::new(&mut out, &opts, None, false);
+            write_variant_ref_json(vref, 0, &mut sink).unwrap();
+            sink.flush_buf().unwrap();
+            assert_eq!(core::str::from_utf8(&out).unwrap(), "{}");
         }
     }
 }

@@ -103,6 +103,132 @@ impl Node {
     pub const fn n(self) -> u32 {
         self.n
     }
+
+    /// Returns `true` if this node is a non-span inline scalar key (`null`, `bool`, `int`,
+    /// `uint`, `float`, `date`, `timestamp`, `decimal`) formatted by [`Self::format_typed_key`].
+    #[cfg(feature = "__columnar")]
+    #[inline]
+    pub(crate) fn is_typed_key(self) -> bool {
+        matches!(
+            self.kind(),
+            Some(
+                NodeKind::Null
+                    | NodeKind::True
+                    | NodeKind::False
+                    | NodeKind::Int
+                    | NodeKind::Uint
+                    | NodeKind::Float
+                    | NodeKind::Date32
+                    | NodeKind::Timestamp64
+                    | NodeKind::Decimal64
+            )
+        )
+    }
+
+    /// Formats a non-span inline scalar key (`null`, `bool`, `int`, `uint`, `float`, `date`,
+    /// `timestamp`, `decimal`) into canonical key bytes matching `write::tape_key_bytes`.
+    #[cfg(feature = "__columnar")]
+    #[inline]
+    pub(crate) fn format_typed_key(self, buf: &mut Vec<u8>) -> &[u8] {
+        match self.kind() {
+            Some(NodeKind::Null) => b"null",
+            Some(NodeKind::True) => b"true",
+            Some(NodeKind::False) => b"false",
+            Some(NodeKind::Int) => {
+                buf.clear();
+                super::write::write_i64_bytes(self.lo() as i64, buf);
+                buf.as_slice()
+            }
+            Some(NodeKind::Uint) => {
+                buf.clear();
+                super::write::write_u64_bytes(self.lo(), buf);
+                buf.as_slice()
+            }
+            Some(NodeKind::Float) => {
+                let f = f64::from_bits(self.lo());
+                if f.is_nan() {
+                    b"NaN"
+                } else if f.is_infinite() {
+                    if f.is_sign_negative() {
+                        b"-Infinity"
+                    } else {
+                        b"Infinity"
+                    }
+                } else {
+                    buf.clear();
+                    super::write::write_f64_json_bytes(f, buf);
+                    buf.as_slice()
+                }
+            }
+            Some(NodeKind::Date32) => {
+                buf.clear();
+                super::write::write_date32_bytes(self.lo() as i32, buf);
+                buf.as_slice()
+            }
+            Some(NodeKind::Timestamp64) => {
+                buf.clear();
+                let unit = match (self.n() >> 16) & 3 {
+                    0 => super::columnar::TimeUnit::Second,
+                    1 => super::columnar::TimeUnit::Millisecond,
+                    2 => super::columnar::TimeUnit::Microsecond,
+                    _ => super::columnar::TimeUnit::Nanosecond,
+                };
+                super::write::write_timestamp64_bytes(
+                    self.lo() as i64,
+                    unit,
+                    (self.n() & 0xFFFF) as u16,
+                    buf,
+                );
+                buf.as_slice()
+            }
+            Some(NodeKind::Decimal64) => {
+                buf.clear();
+                super::write::write_decimal128_bytes(
+                    i128::from(self.lo() as i64),
+                    ((self.n() >> 8) & 0xFF) as i8,
+                    buf,
+                );
+                buf.as_slice()
+            }
+            _ => &[],
+        }
+    }
+
+    /// Formats a non-span inline scalar key into a `Cow<'static, [u8]>`, avoiding heap allocation
+    /// for static literals (`null`, `true`, `false`, `NaN`, `Infinity`, `-Infinity`).
+    #[cfg(feature = "__columnar")]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn format_typed_key_cow(self) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+        use alloc::borrow::Cow;
+        match self.kind()? {
+            NodeKind::Null => Some(Cow::Borrowed(b"null")),
+            NodeKind::True => Some(Cow::Borrowed(b"true")),
+            NodeKind::False => Some(Cow::Borrowed(b"false")),
+            NodeKind::Float => {
+                let f = f64::from_bits(self.lo());
+                if f.is_nan() {
+                    Some(Cow::Borrowed(b"NaN"))
+                } else if f.is_infinite() {
+                    Some(Cow::Borrowed(if f.is_sign_negative() {
+                        b"-Infinity"
+                    } else {
+                        b"Infinity"
+                    }))
+                } else {
+                    let mut tmp = Vec::new();
+                    super::write::write_f64_json_bytes(f, &mut tmp);
+                    Some(Cow::Owned(tmp))
+                }
+            }
+            _ if self.is_typed_key() => {
+                let mut tmp = Vec::new();
+                let _ = self.format_typed_key(&mut tmp);
+                Some(Cow::Owned(tmp))
+            }
+            _ => None,
+        }
+    }
     /// Scalar bitflags (see [`node_flags`]) or packed inline child count for containers.
     #[inline]
     #[must_use]
@@ -449,6 +575,34 @@ impl<'src> TreeTape<'src> {
         }
     }
 
+    /// Decodes any mapping key node (string, number, or inline typed scalar such as `null`,
+    /// `bool`, `int`, `float` including `NaN`/`Infinity`/`-Infinity`) into canonical UTF-8 key
+    /// bytes matching [`super::write`].
+    #[cfg(feature = "__columnar")]
+    #[inline]
+    pub(crate) fn decode_key_bytes<'a>(&'a self, kn: Node, buf: &'a mut Vec<u8>) -> &'a [u8] {
+        if kn.kind() == Some(NodeKind::String) {
+            if (kn.flags & node_flags::NEEDS_DECODE) == 0 {
+                return self.raw_bytes(kn).unwrap_or(&[]);
+            }
+            return if matches!(self.decode_string(kn, buf), Some(Ok(()))) {
+                buf.as_slice()
+            } else {
+                &[]
+            };
+        }
+        if kn.is_typed_key() {
+            return kn.format_typed_key(buf);
+        }
+        if (kn.flags & node_flags::NEEDS_DECODE) == 0 {
+            self.raw_bytes(kn).unwrap_or(&[])
+        } else if matches!(self.decode_string(kn, buf), Some(Ok(()))) {
+            buf.as_slice()
+        } else {
+            &[]
+        }
+    }
+
     /// Materializes the subtree rooted at `idx` as an owned [`super::columnar::ScalarValue`].
     #[cfg(feature = "__columnar")]
     #[must_use]
@@ -501,9 +655,8 @@ impl<'src> TreeTape<'src> {
                 let end = idx.saturating_add(n.n() as usize).min(self.nodes.len());
                 let (mut fields, mut ki) = (Vec::new(), idx + 1);
                 while ki < end {
-                    let k = self
-                        .decode_string_lossy(self.nodes[ki], &mut buf)
-                        .into_boxed_str();
+                    let kb = self.decode_key_bytes(self.nodes[ki], &mut buf);
+                    let k = String::from_utf8_lossy(kb).into_owned().into_boxed_str();
                     let vi = self.next_sibling(ki);
                     if vi >= end {
                         break;

@@ -3,10 +3,10 @@
 //! Shared across all formats and parallel engines (`no_std + alloc`, zero mutable globals).
 
 use core::marker::PhantomData;
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
+#[cfg(feature = "fmt-json")]
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
+#[cfg(feature = "fmt-json")]
 use super::{CachePadded, CancelToken, Executor};
 
 /// Lifetime-bound disjoint mutable view over a pre-allocated buffer shared across scoped workers.
@@ -61,7 +61,7 @@ impl<'a, T> DisjointBuf<'a, T> {
 
 /// Runs `body(chunk_idx)` across `0..num_chunks` using lock-free dynamic work claiming on `exec`,
 /// polling `cancel` between batches. Returns `true` if cancelled before completing all chunks.
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
+#[cfg(feature = "fmt-json")]
 pub(crate) fn parallel_chunks<F>(
     exec: &dyn Executor,
     cancel: &dyn CancelToken,

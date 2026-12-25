@@ -2,6 +2,7 @@
 //! `formats::json::write::JsonWriter` (zero ad-hoc CLI JSON serializer duplication).
 
 use std::env;
+#[cfg(feature = "engine-nav")]
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, IsTerminal, Stdout};
 
@@ -11,16 +12,17 @@ use stury::engine::nav::{NavResult, NavValue};
 use stury::engine::vm::{
     ValueHandle, ValueTag, VmStore, handle_to_scalar, write_handle_json_checked,
 };
-#[cfg(feature = "lang-sq")]
-use stury::engine::{BatchSink, EngineError};
+use stury::engine::{BatchSink, EngineError, WriterBatchSink};
+#[cfg(any(feature = "lang-jq", feature = "lang-sq", feature = "engine-nav"))]
 use stury::formats::json::write::JsonWriter;
 use stury::host::{ByteWrite, IoError, StdWrite};
 #[cfg(feature = "engine-nav")]
 use stury::ir::nav::DisplaySuffix;
-#[cfg(feature = "lang-sq")]
 use stury::model::columnar::{OwnedBatch, ScalarValue};
 use stury::model::format::FormatId;
-use stury::model::write::{FormatWriter, WriteError, WriteOptions};
+#[cfg(any(feature = "lang-jq", feature = "lang-sq", feature = "engine-nav"))]
+use stury::model::write::FormatWriter;
+use stury::model::write::{FormatBatchWriter, WriteError, WriteOptions};
 #[cfg(feature = "engine-nav")]
 use stury::model::{NodeKind, NodeRole, TreeTape, node_flags};
 
@@ -207,17 +209,27 @@ impl HandleFormatter {
         }
         let raw = if matches!(h.tag(), ValueTag::StrInline | ValueTag::StrSpan) {
             store.str_bytes(&h)
-        } else if let Some((tid, idx)) = h.as_tree_node()
-            && let Some(tape) = store.tape(tid)
-            && let Some(&node) = tape.nodes().get(idx as usize)
-            && node.kind() == Some(stury::model::NodeKind::String)
-        {
-            if (node.flags() & stury::model::node_flags::NEEDS_DECODE) == 0 {
-                tape.raw_bytes(node).unwrap_or(&[])
-            } else {
+        } else if let Some((tid, idx)) = h.as_tree_node() {
+            if let Some(tape) = store.tape(tid) {
+                let Some(&node) = tape.nodes().get(idx as usize) else {
+                    return Ok(false);
+                };
+                if node.kind() != Some(stury::model::NodeKind::String) {
+                    return Ok(false);
+                }
+                if (node.flags() & stury::model::node_flags::NEEDS_DECODE) == 0 {
+                    tape.raw_bytes(node).unwrap_or(&[])
+                } else {
+                    self.tmp.clear();
+                    let _ = tape.decode_string(node, &mut self.tmp);
+                    self.tmp.as_slice()
+                }
+            } else if let ScalarValue::Utf8(s) = handle_to_scalar(h, store) {
                 self.tmp.clear();
-                let _ = tape.decode_string(node, &mut self.tmp);
+                self.tmp.extend_from_slice(s.as_bytes());
                 self.tmp.as_slice()
+            } else {
+                return Ok(false);
             }
         } else {
             return Ok(false);
@@ -448,80 +460,265 @@ fn render_element_xml(tape: &TreeTape<'_>, idx: usize, scratch: &mut Vec<u8>) ->
     out
 }
 
-/// Emits evaluated `sq` [`ScalarValue`]s through [`JsonWriter`], skipping top-level `Absent`
-/// and tracking emission count and jq/sq truthiness for `-e`/`--exit-status`.
+/// Output sink for evaluated `sq` VM values supporting streaming JSON/NDJSON/RFC 7464
+/// (`JsonWriter`) and tabular CSV/TSV (`CsvBatchWriter`), tracking emission count and `-e` truthiness.
 #[cfg(feature = "lang-sq")]
-pub(crate) fn write_sq_values(
-    values: &[ScalarValue],
-    writer: &mut JsonWriter,
-    out: &mut OutWriter,
-    emitted: &mut u64,
-    last_truthy: &mut Option<bool>,
-) -> Result<(), WriteError> {
-    for v in values {
-        if matches!(v, ScalarValue::Absent) {
-            continue;
+pub(crate) enum SqValueSink {
+    Json(JsonWriter),
+    #[cfg(feature = "fmt-csv")]
+    Tabular(FormatId, WriteOptions, Vec<ScalarValue>),
+}
+
+#[cfg(feature = "lang-sq")]
+impl SqValueSink {
+    pub(crate) fn new(format: FormatId, wopts: WriteOptions) -> Result<Self, WriteError> {
+        #[cfg(feature = "fmt-csv")]
+        if matches!(format, FormatId::Csv | FormatId::Tsv) {
+            let _ = stury::formats::csv::write::CsvBatchWriter::new(format, wopts.clone())?;
+            return Ok(Self::Tabular(format, wopts, Vec::new()));
         }
-        writer.write_scalar(v, out)?;
-        out.maybe_flush()?;
-        *emitted += 1;
-        *last_truthy = Some(!matches!(v, ScalarValue::Null | ScalarValue::Bool(false)));
+        Ok(Self::Json(JsonWriter::new(format, wopts)?))
     }
+
+    pub(crate) fn emit_values(
+        &mut self,
+        values: &[ScalarValue],
+        out: &mut OutWriter,
+        emitted: &mut u64,
+        last_truthy: &mut Option<bool>,
+    ) -> Result<(), WriteError> {
+        for v in values {
+            if matches!(v, ScalarValue::Absent) {
+                continue;
+            }
+            match self {
+                Self::Json(w) => {
+                    w.write_scalar(v, out)?;
+                    out.maybe_flush()?;
+                }
+                #[cfg(feature = "fmt-csv")]
+                Self::Tabular(_, _, rows) => rows.push(v.clone()),
+            }
+            *emitted += 1;
+            *last_truthy = Some(!matches!(v, ScalarValue::Null | ScalarValue::Bool(false)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, out: &mut OutWriter) -> Result<(), WriteError> {
+        match self {
+            Self::Json(_) => Ok(()),
+            #[cfg(feature = "fmt-csv")]
+            Self::Tabular(fmt, wopts, rows) => write_scalars_as_table(fmt, wopts, rows, out),
+        }
+    }
+}
+
+#[cfg(all(feature = "lang-sq", feature = "fmt-csv"))]
+fn write_scalars_as_table(
+    format: FormatId,
+    wopts: WriteOptions,
+    rows: Vec<ScalarValue>,
+    out: &mut OutWriter,
+) -> Result<(), WriteError> {
+    use stury::host::{InlineExecutor, NeverCancel};
+    use stury::lang::sql::TableSchema;
+    use stury::model::columnar::LogicalType;
+    use stury::ops::query::{BatchTableSource, TableSource};
+
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let items: Vec<ScalarValue> = match rows.as_slice() {
+        [ScalarValue::List(es)]
+            if !es.is_empty() && es.iter().all(|v| matches!(v, ScalarValue::Struct(_))) =>
+        {
+            es.clone()
+        }
+        _ => rows,
+    };
+    let mut names: Vec<String> = Vec::new();
+    let has_struct = items.iter().any(|v| matches!(v, ScalarValue::Struct(_)));
+    if has_struct {
+        for item in &items {
+            match item {
+                ScalarValue::Struct(fs) => {
+                    for (k, _) in fs {
+                        if !names.iter().any(|n| n == k.as_ref()) {
+                            names.push(k.as_ref().into());
+                        }
+                    }
+                }
+                _ if !names.iter().any(|n| n == "value") => names.push("value".into()),
+                _ => {}
+            }
+        }
+        if wopts.sort_keys {
+            names.sort();
+        }
+    }
+    if names.is_empty() {
+        names.push("value".into());
+    }
+    let table_rows: Vec<Vec<ScalarValue>> = items
+        .into_iter()
+        .map(|item| match item {
+            ScalarValue::Struct(fs) if has_struct => names
+                .iter()
+                .map(|c| {
+                    fs.iter()
+                        .find(|(k, _)| k.as_ref() == c.as_str())
+                        .map_or(ScalarValue::Null, |(_, v)| v.clone())
+                })
+                .collect(),
+            other if has_struct => names
+                .iter()
+                .map(|c| {
+                    if c == "value" {
+                        other.clone()
+                    } else {
+                        ScalarValue::Null
+                    }
+                })
+                .collect(),
+            other => vec![other],
+        })
+        .collect();
+    let tys = vec![LogicalType::Variant; names.len()];
+    let schema = TableSchema::from_pairs(names.iter().cloned().zip(tys.iter().cloned()));
+    let tbl = BatchTableSource::from_rows(schema, &table_rows)
+        .map_err(|_| WriteError::UnsupportedValue("failed to materialize tabular rows"))?;
+    let batches = tbl
+        .scan(None, &[], &InlineExecutor, &NeverCancel)
+        .map_err(|_| WriteError::UnsupportedValue("failed to scan tabular rows"))?;
+    let mut writer = stury::formats::make_batch_writer(format, wopts)?;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    writer.begin(&refs, &tys, out)?;
+    for b in &batches {
+        writer.write_batch(b, out)?;
+    }
+    let _ = writer.finish(out)?;
     Ok(())
 }
 
-/// Streaming [`BatchSink`] for single-column scalar `sq` relational queries (`yield <expr>`)
-/// emitting each non-`Absent` row value directly through [`JsonWriter`] in O(batch) RAM.
-#[cfg(feature = "lang-sq")]
-pub(crate) struct SqScalarBatchSink {
-    writer: JsonWriter,
-    out: OutWriter,
-    emitted: u64,
-    last_truthy: Option<bool>,
+/// Unified streaming [`BatchSink`] for SQL and relational `sq` queries (supports both
+/// scalar-yield JSON output and tabular CSV/TSV/JSON batch output with real `-e` truthiness).
+pub(crate) enum CliBatchSink {
+    #[cfg(feature = "lang-sq")]
+    ScalarJson {
+        writer: JsonWriter,
+        out: OutWriter,
+        emitted: u64,
+        last_truthy: Option<bool>,
+    },
+    Table {
+        inner: WriterBatchSink<Box<dyn FormatBatchWriter>, OutWriter>,
+        track_scalar: bool,
+        last_truthy: Option<bool>,
+    },
 }
 
-#[cfg(feature = "lang-sq")]
-impl SqScalarBatchSink {
-    pub(crate) fn new(writer: JsonWriter, out: OutWriter) -> Self {
-        Self {
-            writer,
-            out,
-            emitted: 0,
-            last_truthy: None,
+impl CliBatchSink {
+    pub(crate) fn new(
+        format: FormatId,
+        wopts: WriteOptions,
+        out: OutWriter,
+        column_names: Vec<String>,
+        schema: Vec<stury::model::columnar::LogicalType>,
+        is_scalar_yield: bool,
+    ) -> Result<Self, WriteError> {
+        #[cfg(feature = "lang-sq")]
+        if is_scalar_yield && !matches!(format, FormatId::Csv | FormatId::Tsv) {
+            return Ok(Self::ScalarJson {
+                writer: JsonWriter::new(format, wopts)?,
+                out,
+                emitted: 0,
+                last_truthy: None,
+            });
         }
+        let writer = stury::formats::make_batch_writer(format, wopts)?;
+        Ok(Self::Table {
+            inner: WriterBatchSink::new(writer, out, column_names, schema),
+            track_scalar: is_scalar_yield,
+            last_truthy: None,
+        })
     }
 
     pub(crate) const fn emitted(&self) -> u64 {
-        self.emitted
+        match self {
+            #[cfg(feature = "lang-sq")]
+            Self::ScalarJson { emitted, .. } => *emitted,
+            Self::Table { inner, .. } => inner.rows_written(),
+        }
     }
 
     pub(crate) const fn last_truthy(&self) -> Option<bool> {
-        self.last_truthy
+        match self {
+            #[cfg(feature = "lang-sq")]
+            Self::ScalarJson { last_truthy, .. } => *last_truthy,
+            Self::Table { last_truthy, .. } => *last_truthy,
+        }
     }
 }
 
-#[cfg(feature = "lang-sq")]
-impl BatchSink for SqScalarBatchSink {
+impl BatchSink for CliBatchSink {
     fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
-        let Some(col) = batch.columns.first() else {
-            return Ok(());
-        };
-        for r in 0..batch.len() {
-            let phys = batch.sel.as_ref().map_or(r, |s| s[r] as usize);
-            let sv = col.slice_row_typed_scalar(phys);
-            if matches!(sv, ScalarValue::Absent) {
-                continue;
+        match self {
+            #[cfg(feature = "lang-sq")]
+            Self::ScalarJson {
+                writer,
+                out,
+                emitted,
+                last_truthy,
+            } => {
+                if let Some(col) = batch.columns.first() {
+                    for r in 0..batch.len() {
+                        let phys = batch.sel.as_ref().map_or(r, |s| s[r] as usize);
+                        let sv = col.slice_row_typed_scalar(phys);
+                        if matches!(sv, ScalarValue::Absent) {
+                            continue;
+                        }
+                        writer.write_scalar(&sv, out)?;
+                        out.maybe_flush().map_err(WriteError::Io)?;
+                        *emitted += 1;
+                        *last_truthy =
+                            Some(!matches!(sv, ScalarValue::Null | ScalarValue::Bool(false)));
+                    }
+                }
+                Ok(())
             }
-            self.writer.write_scalar(&sv, &mut self.out)?;
-            self.out.maybe_flush().map_err(WriteError::Io)?;
-            self.emitted += 1;
-            self.last_truthy = Some(!matches!(sv, ScalarValue::Null | ScalarValue::Bool(false)));
+            Self::Table {
+                inner,
+                track_scalar,
+                last_truthy,
+            } => {
+                if !batch.is_empty() {
+                    if *track_scalar && let Some(col) = batch.columns.first() {
+                        for r in (0..batch.len()).rev() {
+                            let phys = batch.sel.as_ref().map_or(r, |s| s[r] as usize);
+                            let sv = col.slice_row_typed_scalar(phys);
+                            if !matches!(sv, ScalarValue::Absent) {
+                                *last_truthy = Some(!matches!(
+                                    sv,
+                                    ScalarValue::Null | ScalarValue::Bool(false)
+                                ));
+                                break;
+                            }
+                        }
+                    } else {
+                        *last_truthy = Some(true);
+                    }
+                }
+                inner.push_batch(batch)
+            }
         }
-        Ok(())
     }
 
     fn finish(&mut self) -> Result<(), EngineError> {
-        self.out.flush_final().map_err(WriteError::Io)?;
-        Ok(())
+        match self {
+            #[cfg(feature = "lang-sq")]
+            Self::ScalarJson { out, .. } => Ok(out.flush_final().map_err(WriteError::Io)?),
+            Self::Table { inner, .. } => inner.finish(),
+        }
     }
 }

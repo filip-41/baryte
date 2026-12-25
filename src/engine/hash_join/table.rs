@@ -307,12 +307,16 @@ fn parallel_range_chunks<T: Send>(
     f: impl Fn(usize, usize) -> T + Sync,
 ) -> Vec<T> {
     let workers = exec.parallelism().min(n_rows / 4_096).max(1);
-    let chunk_len = n_rows.div_ceil(workers);
     let slots: Vec<SyncLock<Option<T>>> = (0..workers).map(|_| SyncLock::new(None)).collect();
-    exec.run_parallel(workers, &|wid, _| {
+    exec.run_parallel(workers, &|wid, active| {
+        let active = active.clamp(1, workers);
+        if wid >= active {
+            return;
+        }
+        let chunk_len = n_rows.div_ceil(active);
         let start = wid.saturating_mul(chunk_len);
         if start < n_rows {
-            let val = f(start, (start + chunk_len).min(n_rows));
+            let val = f(start, start.saturating_add(chunk_len).min(n_rows));
             slots[wid].with(|dst| *dst = Some(val));
         }
     });

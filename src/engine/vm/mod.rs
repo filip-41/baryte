@@ -35,6 +35,10 @@ pub use jq::{
     parse_json_strict_to_handle, type_name_of, write_handle_json_bytes_checked,
     write_handle_json_checked, write_handle_json_into,
 };
+#[cfg_attr(
+    not(all(feature = "ops-query", feature = "lang-jq")),
+    allow(unused_imports)
+)]
 pub(crate) use jq::{write_f64_json_bytes, write_i64_fast, write_json_str_bytes, write_u64_fast};
 pub use jq_exec::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRunOutcome, JqRuntimeHooks,

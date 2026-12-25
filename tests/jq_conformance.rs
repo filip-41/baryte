@@ -3474,3 +3474,578 @@ fn hybrid_regex_leading_literal_char_class_alternation_regression() {
         assert_eq!(tbl_lines, want_lines, "query_jq_table mismatch for {pat}");
     }
 }
+
+#[test]
+fn jq_line_tape_has_and_by_builtins_regression() {
+    let cases: &[(&[u8], &str, &[&str])] = &[
+        (br#"{"a":1,"b":2}"#, r#"has("a")"#, &["true"]),
+        (br#"{"a":1,"b":2}"#, r#"has("z")"#, &["false"]),
+        (
+            br#"[{"a":3},{"a":1},{"a":2}]"#,
+            "sort_by(.a)",
+            &[r#"[{"a":1},{"a":2},{"a":3}]"#],
+        ),
+        (
+            br#"[{"a":3},{"a":1},{"a":2}]"#,
+            "min_by(.a)",
+            &[r#"{"a":1}"#],
+        ),
+        (
+            br#"[{"a":3},{"a":1},{"a":2}]"#,
+            "max_by(.a)",
+            &[r#"{"a":3}"#],
+        ),
+        (
+            br#"[{"a":2,"id":1},{"a":1,"id":2},{"a":2,"id":3}]"#,
+            "unique_by(.a)",
+            &[r#"[{"a":1,"id":2},{"a":2,"id":1}]"#],
+        ),
+        (
+            br#"[{"a":2,"id":1},{"a":1,"id":2},{"a":2,"id":3}]"#,
+            "group_by(.a)",
+            &[r#"[[{"a":1,"id":2}],[{"a":2,"id":1},{"a":2,"id":3}]]"#],
+        ),
+        (br#"{"a":1,"b":2}"#, ".a = 99", &[r#"{"a":99,"b":2}"#]),
+        (br#"{"a":1,"b":2}"#, ".[]", &["1", "2"]),
+        (br#"[10,20,30]"#, ".[]", &["10", "20", "30"]),
+    ];
+
+    for &(line, expr, want) in cases {
+        let prog = compile_jq(expr).unwrap().program;
+        // Borrow `line` from `store`'s `chunk_src` so `parse_json_line_into_tape` returns a
+        // `LINE_TAPE_ID` (`u32::MAX`) handle.
+        let mut store = VmStore::new(line);
+        let mut session = JqSession::new(&prog);
+        let wm = session.prepare(&mut store);
+        let cfg = JqRunConfig::default();
+        let mut hooks = JqRuntimeHooks::default();
+        let mut outs = Vec::new();
+        for _ in 0..2 {
+            assert!(store.reset_row_keeping_consts(wm));
+            let h = store.parse_json_line_into_tape(line).unwrap();
+            assert_eq!(h.as_tree_node(), Some((u32::MAX, 0)));
+            session
+                .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
+                .unwrap();
+            let got: Vec<String> = outs.iter().map(|&v| handle_to_json(v, &store)).collect();
+            let want_vec: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(got, want_vec, "LINE_TAPE_ID mismatch for {expr}");
+        }
+    }
+}
+
+#[test]
+fn jq_warm_reset_mid_row_compaction_preserves_consts_regression() {
+    // Repro 3b: long const key/string across 2+ rows when mid-row compaction runs on Row 1.
+    let expr_str = r#"{"long_constant_key_name": "LONG_CONST_STRING_MUST_SURVIVE"}"#;
+    let prog_str = compile_jq(expr_str).unwrap().program;
+    let mut store = VmStore::new(b"{}");
+    let mut session = JqSession::new(&prog_str);
+    let wm = session.prepare(&mut store);
+    let cfg = JqRunConfig {
+        max_mem_bytes: 16 * 1024,
+        ..JqRunConfig::default()
+    };
+    let mut hooks = JqRuntimeHooks::default();
+    let mut outs = Vec::new();
+
+    // Row 1: allocate scratch garbage so `check_mem` triggers `compact_store` mid-row.
+    assert!(store.reset_row_keeping_consts(wm));
+    let pad = "P".repeat(20 * 1024);
+    let _garbage = store.alloc_owned_str(pad.as_bytes());
+    let row1_in = store.alloc_owned_str(b"row1_input_longer_than_12_bytes");
+    session
+        .eval_row_into(row1_in, &mut store, cfg, &mut hooks, &mut outs)
+        .unwrap();
+    assert!(
+        store.compactions_run > 0,
+        "expected Row 1 to trigger mid-row compaction"
+    );
+    assert_eq!(
+        handle_to_json(outs[0], &store),
+        r#"{"long_constant_key_name":"LONG_CONST_STRING_MUST_SURVIVE"}"#
+    );
+
+    // Row 2 & Row 3 without refreshing `wm`: `reset_row_keeping_consts` returns `false`, safely
+    // clears, and `JqSession` automatically re-interns constants without corruption.
+    for row_idx in 2..=3 {
+        assert!(!store.reset_row_keeping_consts(wm));
+        let row_in = store.alloc_owned_str(format!("row{row_idx}_input_longer_than_12").as_bytes());
+        session
+            .eval_row_into(row_in, &mut store, cfg, &mut hooks, &mut outs)
+            .unwrap();
+        assert_eq!(
+            handle_to_json(outs[0], &store),
+            r#"{"long_constant_key_name":"LONG_CONST_STRING_MUST_SURVIVE"}"#,
+            "const strings corrupted on row {row_idx} after mid-row compaction"
+        );
+    }
+
+    // Refreshing `wm` after `false` restores the O(1) fast path.
+    assert!(!store.reset_row_keeping_consts(wm));
+    let wm2 = session.prepare(&mut store);
+    assert!(store.reset_row_keeping_consts(wm2));
+    let row4_in = store.parse_json_line_into_tape(b"{}").unwrap();
+    session
+        .eval_row_into(row4_in, &mut store, cfg, &mut hooks, &mut outs)
+        .unwrap();
+    assert_eq!(
+        handle_to_json(outs[0], &store),
+        r#"{"long_constant_key_name":"LONG_CONST_STRING_MUST_SURVIVE"}"#
+    );
+
+    // Repro 4: const arena container `[]` must NOT alias Row 2's arena-backed input `[9,8,7]`
+    // after mid-row compaction shifts slots on Row 1.
+    let prog_arr = compile_jq("{input: ., const_empty_arr: []}")
+        .unwrap()
+        .program;
+    let mut store = VmStore::new(b"");
+    let mut session = JqSession::new(&prog_arr);
+    let wm = session.prepare(&mut store);
+    assert!(store.reset_row_keeping_consts(wm));
+    let _garbage = store.alloc_owned_str(pad.as_bytes());
+    let arr1 = store.alloc_array(vec![
+        ValueHandle::from_i64(9),
+        ValueHandle::from_i64(8),
+        ValueHandle::from_i64(7),
+    ]);
+    session
+        .eval_row_into(arr1, &mut store, cfg, &mut hooks, &mut outs)
+        .unwrap();
+    assert!(store.compactions_run > 0);
+    assert_eq!(
+        handle_to_json(outs[0], &store),
+        r#"{"input":[9,8,7],"const_empty_arr":[]}"#
+    );
+
+    assert!(!store.reset_row_keeping_consts(wm));
+    let arr2 = store.alloc_array(vec![
+        ValueHandle::from_i64(9),
+        ValueHandle::from_i64(8),
+        ValueHandle::from_i64(7),
+    ]);
+    session
+        .eval_row_into(arr2, &mut store, cfg, &mut hooks, &mut outs)
+        .unwrap();
+    assert_eq!(
+        handle_to_json(outs[0], &store),
+        r#"{"input":[9,8,7],"const_empty_arr":[]}"#,
+        "const `[]` aliased Row 2's input array after compaction"
+    );
+}
+
+#[test]
+fn jq_warm_reset_env_and_globals_no_uaf_regression() {
+    let prog = compile_jq(r#"{fresh_obj: {leaked: "from_row_2"}, env: $ENV}"#)
+        .unwrap()
+        .program;
+    let cfg = JqRunConfig::default();
+    let mut hooks = JqRuntimeHooks::default();
+    hooks.env.insert("APP_MODE".to_string(), "prod".to_string());
+    let want = r#"{"fresh_obj":{"leaked":"from_row_2"},"env":{"APP_MODE":"prod"}}"#;
+
+    // Path A: `prepare(&mut store)` (globals initialized lazily on Row 1 above `wm`).
+    {
+        let mut store = VmStore::new(b"{}");
+        let mut session = JqSession::new(&prog);
+        let wm = session.prepare(&mut store);
+        let mut outs = Vec::new();
+        for row in 1..=3 {
+            assert!(store.reset_row_keeping_consts(wm));
+            let h = store.parse_json_line_into_tape(b"{}").unwrap();
+            session
+                .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
+                .unwrap();
+            assert_eq!(
+                handle_to_json(outs[0], &store),
+                want,
+                "prepare() $ENV UAF/aliasing on row {row}"
+            );
+        }
+    }
+
+    // Path B: `prepare_with_hooks(&mut store, &hooks)` (globals sealed below `wm`), including
+    // recovery if mid-row compaction invalidates `wm`.
+    {
+        let mut store = VmStore::new(b"{}");
+        let mut session = JqSession::new(&prog);
+        let wm = session.prepare_with_hooks(&mut store, &hooks);
+        let mut outs = Vec::new();
+        for row in 1..=3 {
+            assert!(store.reset_row_keeping_consts(wm));
+            let h = store.parse_json_line_into_tape(b"{}").unwrap();
+            session
+                .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
+                .unwrap();
+            assert_eq!(
+                handle_to_json(outs[0], &store),
+                want,
+                "prepare_with_hooks() $ENV mismatch on row {row}"
+            );
+        }
+
+        // Force mid-row compaction and verify next row still sees real `$ENV`.
+        let compact_cfg = JqRunConfig {
+            max_mem_bytes: 16 * 1024,
+            ..JqRunConfig::default()
+        };
+        assert!(store.reset_row_keeping_consts(wm));
+        let _garbage = store.alloc_owned_str("G".repeat(20 * 1024).as_bytes());
+        let h = store.parse_json_line_into_tape(b"{}").unwrap();
+        session
+            .eval_row_into(h, &mut store, compact_cfg, &mut hooks, &mut outs)
+            .unwrap();
+        assert!(store.compactions_run > 0);
+        assert_eq!(handle_to_json(outs[0], &store), want);
+
+        assert!(!store.reset_row_keeping_consts(wm));
+        let h2 = store.parse_json_line_into_tape(b"{}").unwrap();
+        session
+            .eval_row_into(h2, &mut store, cfg, &mut hooks, &mut outs)
+            .unwrap();
+        assert_eq!(handle_to_json(outs[0], &store), want);
+    }
+
+    // Path C: module data `global_inits` across Row 1..3 under both `prepare()` and
+    // `prepare_with_hooks()`.
+    {
+        let mut files = HashMap::new();
+        files.insert("/m/cfg.json".into(), r#"{"version":42}"#.into());
+        let mem = MemLoader(files);
+        let mopts = JqCompileOptions {
+            search_paths: &["/m"],
+            loader: Some(&mem),
+            ..JqCompileOptions::default()
+        };
+        let mprog = compile_jq_with_options(
+            r#"import "cfg" as $cfg; {fresh_arr: [7, 8], data: $cfg}"#,
+            &mopts,
+        )
+        .unwrap()
+        .program;
+        let mwant = r#"{"fresh_arr":[7,8],"data":[{"version":42}]}"#;
+        for use_hooks in [false, true] {
+            let mut store = VmStore::new(b"{}");
+            let mut session = JqSession::new(&mprog);
+            let wm = if use_hooks {
+                session.prepare_with_hooks(&mut store, &hooks)
+            } else {
+                session.prepare(&mut store)
+            };
+            let mut outs = Vec::new();
+            for row in 1..=3 {
+                assert!(store.reset_row_keeping_consts(wm));
+                let h = store.parse_json_line_into_tape(b"{}").unwrap();
+                session
+                    .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
+                    .unwrap();
+                assert_eq!(
+                    handle_to_json(outs[0], &store),
+                    mwant,
+                    "module global_inits UAF/aliasing on row {row} (use_hooks={use_hooks})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn jq_warm_reset_large_scratch_flush_no_leak_regression() {
+    let expr = r#"{"const_key_longer_than_12": "const_val_longer_than_12", "row": .}"#;
+    let prog = compile_jq(expr).unwrap().program;
+    let line = br#"{"n":1}"#;
+    let mut store = VmStore::new(line);
+    let mut session = JqSession::new(&prog);
+    let wm = session.prepare(&mut store);
+    let const_scratch = store.scratch_bytes();
+    let const_bufs = store.buffers.len();
+    assert!(const_scratch > 0, "expected sealed const string bytes");
+    assert_eq!(
+        store.buffers[const_bufs - 1].as_slice().len(),
+        const_scratch,
+        "const strings must live in their own tight sealed buffer"
+    );
+
+    // Row 1: allocate > 3 MB of scratch so `active_scratch` flushes past 2 MB `MAX_SCRATCH_GROW_CAP`.
+    let chunk = vec![b'x'; 100 * 1024];
+    for _ in 0..35 {
+        let _ = store.alloc_owned_str(&chunk);
+    }
+    assert!(
+        store.buffers.len() > const_bufs + 1,
+        "expected mid-row scratch flush into extra buffers"
+    );
+
+    assert!(store.reset_row_keeping_consts(wm));
+    assert_eq!(
+        store.scratch_bytes(),
+        const_scratch,
+        "reset_row_keeping_consts leaked flushed scratch bytes"
+    );
+    assert_eq!(
+        store.buffers[const_bufs - 1].as_slice().len(),
+        const_scratch,
+        "Row 1 scratch bytes leaked into sealed const buffer"
+    );
+    assert!(
+        store.buffers.len() <= const_bufs + 1,
+        "flushed per-row scratch buffers were not truncated (len={}, const_bufs={const_bufs})",
+        store.buffers.len()
+    );
+
+    // Subsequent rows reuse the single per-row scratch slab with constant `buffers.len()` and
+    // intact const strings.
+    let cfg = JqRunConfig::default();
+    let mut hooks = JqRuntimeHooks::default();
+    let mut outs = Vec::new();
+    for _ in 0..5 {
+        let _ = store.alloc_owned_str(b"per_row_scratch_string_longer_than_12");
+        let h = store.parse_json_line_into_tape(line).unwrap();
+        session
+            .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
+            .unwrap();
+        assert_eq!(
+            handle_to_json(outs[0], &store),
+            r#"{"const_key_longer_than_12":"const_val_longer_than_12","row":{"n":1}}"#
+        );
+        assert!(store.reset_row_keeping_consts(wm));
+        assert_eq!(store.scratch_bytes(), const_scratch);
+        assert_eq!(store.buffers.len(), const_bufs + 1);
+    }
+}
+
+#[test]
+fn jq_json_ser_max_out_bytes_single_entry_and_scalar_regression() {
+    use stury::engine::vm::write_handle_json_checked;
+
+    let mut store = VmStore::new(b"");
+    let big_str = store.alloc_owned_str("x".repeat(100_000).as_bytes());
+    let k = store.alloc_owned_str(b"k");
+    let obj = store.alloc_object(vec![(k, big_str)]);
+    let arr = store.alloc_array(vec![big_str]);
+
+    for (label, h) in [
+        ("single-entry object", obj),
+        ("single-entry array", arr),
+        ("top-level scalar string", big_str),
+    ] {
+        let mut out = String::new();
+        let res = write_handle_json_checked(h, &store, &mut out, 1024, usize::MAX, None);
+        assert!(
+            res.is_err(),
+            "{label} bypassed max_out_bytes=1024 (len={})",
+            out.len()
+        );
+    }
+
+    // Also verify `TreeNode` (`LINE_TAPE_ID`) top-level large string & single-entry object.
+    let big_json = format!(r#"{{"k":"{}"}}"#, "x".repeat(100_000));
+    let mut tree_store = VmStore::new(big_json.as_bytes());
+    let th = tree_store
+        .parse_json_line_into_tape(big_json.as_bytes())
+        .unwrap();
+    let mut out = String::new();
+    assert!(write_handle_json_checked(th, &tree_store, &mut out, 1024, usize::MAX, None).is_err());
+
+    // Exact boundary: `{"k":"abcd"}` is 12 bytes.
+    let small_v = store.alloc_owned_str(b"abcd");
+    let small_obj = store.alloc_object(vec![(k, small_v)]);
+    let mut ok_out = String::new();
+    assert!(
+        write_handle_json_checked(small_obj, &store, &mut ok_out, 12, usize::MAX, None).is_ok()
+    );
+    assert_eq!(ok_out, r#"{"k":"abcd"}"#);
+    let mut err_out = String::new();
+    assert!(
+        write_handle_json_checked(small_obj, &store, &mut err_out, 11, usize::MAX, None).is_err()
+    );
+}
+
+#[test]
+fn mid_row_compaction_preserves_hooks_vars_extra_inputs_and_col_keys() {
+    use stury::host::{ByteWrite, IoError};
+
+    struct VecByteWrite(Vec<u8>);
+    impl ByteWrite for VecByteWrite {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> Result<(), IoError> {
+            Ok(())
+        }
+    }
+
+    let filter = r#"(reduce range(0; 150) as $k ([]; [($k|tostring) + ("Z"*200)])) as $junk | {id: .row_identifier_col, txt: .payload_text_column, v: $myvar, o: $myobj, keys: keys}"#;
+    let compiled = compile_jq_with_options(
+        filter,
+        &JqCompileOptions {
+            variables: &["myvar", "myobj"],
+            ..JqCompileOptions::default()
+        },
+    )
+    .unwrap();
+
+    let schema = TableSchema::from_pairs([
+        ("row_identifier_col", LogicalType::Int64),
+        ("payload_text_column", LogicalType::Utf8),
+    ]);
+    let rows = vec![
+        vec![
+            ScalarValue::Int64(0),
+            ScalarValue::Utf8("row_zero_payload".into()),
+        ],
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("row_one_payload".into()),
+        ],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Utf8("row_two_payload".into()),
+        ],
+    ];
+    let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
+    let myvar_val = ScalarValue::Utf8("PARAM_STRING_MUST_SURVIVE_COMPACTION_999".into());
+    let myobj_val = ScalarValue::Struct(vec![(
+        "nested_key".into(),
+        ScalarValue::Utf8("PARAM_OBJ_MUST_SURVIVE".into()),
+    )]);
+    let eng = QueryEngine::new()
+        .with_primary(src)
+        .with_param("myvar", myvar_val.clone())
+        .with_param("myobj", myobj_val.clone());
+
+    let cfg = JqRunConfig {
+        max_mem_bytes: 16_384,
+        ..JqRunConfig::default()
+    };
+
+    let expected_row = |id: i64, txt: &str| {
+        ScalarValue::Struct(vec![
+            ("id".into(), ScalarValue::Int64(id)),
+            ("txt".into(), ScalarValue::Utf8(txt.into())),
+            ("v".into(), myvar_val.clone()),
+            ("o".into(), myobj_val.clone()),
+            (
+                "keys".into(),
+                ScalarValue::List(vec![
+                    ScalarValue::Utf8("payload_text_column".into()),
+                    ScalarValue::Utf8("row_identifier_col".into()),
+                ]),
+            ),
+        ])
+    };
+    let expected = vec![
+        expected_row(0, "row_zero_payload"),
+        expected_row(1, "row_one_payload"),
+        expected_row(2, "row_two_payload"),
+    ];
+
+    // 1. `QueryEngine::query_jq_table` (exercises `drive_batch_session` + `col_keys` + `hooks.vars`).
+    let res = eng
+        .query_jq_table(&compiled, cfg, &InlineExecutor, &NeverCancel, &NoopClock)
+        .unwrap();
+    assert!(res.error.is_none(), "unexpected error: {:?}", res.error);
+    assert_eq!(res.values, expected);
+
+    // 2. `QueryEngine::query_jq_table_into_json` (exercises `drive_batch_session` + `eval_jq_stream`).
+    let mut json_out = VecByteWrite(Vec::new());
+    let stream_res = eng
+        .query_jq_table_into_json(
+            &compiled,
+            cfg,
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut json_out,
+        )
+        .unwrap();
+    assert!(
+        stream_res.error.is_none(),
+        "unexpected stream error: {:?}",
+        stream_res.error
+    );
+    let lines: Vec<&str> = std::str::from_utf8(&json_out.0).unwrap().lines().collect();
+    assert_eq!(lines.len(), 3);
+    for (idx, payload) in [
+        (0, "row_zero_payload"),
+        (1, "row_one_payload"),
+        (2, "row_two_payload"),
+    ] {
+        assert_eq!(
+            lines[idx],
+            format!(
+                r#"{{"id":{idx},"txt":"{payload}","v":"PARAM_STRING_MUST_SURVIVE_COMPACTION_999","o":{{"nested_key":"PARAM_OBJ_MUST_SURVIVE"}},"keys":["payload_text_column","row_identifier_col"]}}"#
+            )
+        );
+    }
+
+    // 3. Direct `JqSession::eval_row` & `QueryEngine::eval_jq_stream` with `hooks.vars` and
+    //    `hooks.extra_inputs` surviving mid-row compaction across all 3 rows.
+    let direct_filter = r#"(reduce range(0; 150) as $k ([]; [($k|tostring) + ("Z"*200)])) as $junk | {row: ., v: $myvar, o: $myobj, extra: input}"#;
+    let direct_compiled = compile_jq_with_options(
+        direct_filter,
+        &JqCompileOptions {
+            variables: &["myvar", "myobj"],
+            ..JqCompileOptions::default()
+        },
+    )
+    .unwrap();
+
+    for use_stream in [false, true] {
+        let mut store = VmStore::new(b"");
+        let mut session = JqSession::new(&direct_compiled.program);
+        let mut hooks = JqRuntimeHooks::default();
+        hooks.vars.insert(
+            "myvar".into(),
+            store.alloc_owned_str(b"PARAM_STRING_MUST_SURVIVE_COMPACTION_999"),
+        );
+        hooks
+            .vars
+            .insert("myobj".into(), store.from_scalar(&myobj_val));
+        let extra_h = store.alloc_owned_str(b"EXTRA_INPUT_MUST_SURVIVE_COMPACTION_777");
+        hooks.extra_inputs.push(extra_h);
+
+        let stream_eng = QueryEngine::new();
+        for row_i in 0..3i64 {
+            let row_h = ValueHandle::from_i64(row_i);
+            let want = format!(
+                r#"{{"row":{row_i},"v":"PARAM_STRING_MUST_SURVIVE_COMPACTION_999","o":{{"nested_key":"PARAM_OBJ_MUST_SURVIVE"}},"extra":"EXTRA_INPUT_MUST_SURVIVE_COMPACTION_777"}}"#
+            );
+            if use_stream {
+                let mut got = Vec::new();
+                let out = stream_eng.eval_jq_stream(
+                    &mut session,
+                    row_h,
+                    &mut store,
+                    cfg,
+                    &mut hooks,
+                    16,
+                    |vh, st| {
+                        got.push(handle_to_json(vh, st));
+                        Ok(())
+                    },
+                );
+                assert!(
+                    out.error.is_none(),
+                    "eval_jq_stream row {row_i} failed: {:?}",
+                    out.error
+                );
+                assert_eq!(got, vec![want]);
+            } else {
+                let out = session.eval_row(row_h, &mut store, cfg, &mut hooks);
+                assert!(
+                    out.error.is_none(),
+                    "eval_row row {row_i} failed: {:?}",
+                    out.error
+                );
+                assert_eq!(out.outputs.len(), 1);
+                assert_eq!(handle_to_json(out.outputs[0], &store), want);
+            }
+        }
+        assert!(
+            store.compactions_run >= 1,
+            "expected mid-row compaction to run (use_stream={use_stream})"
+        );
+    }
+}

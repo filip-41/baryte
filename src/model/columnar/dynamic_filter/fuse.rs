@@ -118,12 +118,19 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
             && n >= 32_768
         {
             let workers = ex.parallelism().min(n / 8_192).max(1);
-            let chunk_len = n.div_ceil(workers);
-            let worker_slots: Vec<SyncLock<Vec<Vec<u64>>>> =
-                (0..workers).map(|_| SyncLock::new(Vec::new())).collect();
-            ex.run_parallel(workers, &|wid, _| {
-                let start = wid.saturating_mul(chunk_len);
-                let end = (start + chunk_len).min(n);
+            let worker_slots: Vec<SyncLock<Option<Vec<Vec<u64>>>>> =
+                (0..workers).map(|_| SyncLock::new(None)).collect();
+            ex.run_parallel(workers, &|wid, active| {
+                let active = active.clamp(1, workers);
+                if wid >= active {
+                    return;
+                }
+                let chunk_len = n.div_ceil(active);
+                let start = wid.saturating_mul(chunk_len).min(n);
+                let end = start.saturating_add(chunk_len).min(n);
+                if start >= end {
+                    return;
+                }
                 let mut local: Vec<Vec<u64>> = (0..num_shards)
                     .map(|_| Vec::with_capacity((end - start) / num_shards + 16))
                     .collect();
@@ -131,10 +138,12 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
                     let h = hash_fn(item);
                     local[(h >> shard_shift) as usize].push(h);
                 }
-                worker_slots[wid].with(|dst| *dst = local);
+                worker_slots[wid].with(|dst| *dst = Some(local));
             });
-            let worker_shards: Vec<Vec<Vec<u64>>> =
-                worker_slots.into_iter().map(SyncLock::into_inner).collect();
+            let worker_shards: Vec<Vec<Vec<u64>>> = worker_slots
+                .into_iter()
+                .filter_map(SyncLock::into_inner)
+                .collect();
             return Self::try_build_from_worker_shards(
                 &worker_shards,
                 num_shards,

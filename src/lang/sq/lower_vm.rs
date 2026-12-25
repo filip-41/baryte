@@ -456,9 +456,21 @@ impl<'a> VmCompiler<'a> {
 
     fn emit_for_step(&mut self, pat: &Pattern, source: &Expr, hw: Option<&Expr>) -> u16 {
         self.compile_iter_source(source);
-        let item = self.alloc_temp();
-        self.store(item);
-        self.pat_or_empty(pat, item);
+        let item = if let PatternKind::Bind(name) = &pat.kind {
+            let j_abs = self.op_f(Op::JumpIfAbsent, STEP_OPT, 0);
+            let s = self.cur_block_slot(name);
+            self.store(s);
+            let j_ok = self.op(Op::Jump);
+            self.patch_here(j_abs);
+            self.op(Op::Empty);
+            self.patch_here(j_ok);
+            s
+        } else {
+            let item = self.alloc_temp();
+            self.store(item);
+            self.pat_or_empty(pat, item);
+            item
+        };
         if let Some(cond) = hw {
             self.compile_expr(cond);
             self.op(Op::Select);
@@ -485,7 +497,7 @@ impl<'a> VmCompiler<'a> {
 
     fn iter_rows(&mut self, rows_slot: u16, vars: &[String]) -> u16 {
         self.load(rows_slot);
-        self.builtin("__sq_iter_arr", 1);
+        self.op(Op::Iter);
         let rs = self.alloc_temp();
         self.store(rs);
         for v in vars {
@@ -627,7 +639,20 @@ impl<'a> VmCompiler<'a> {
     fn compile_iter_source(&mut self, expr: &Expr) {
         self.compile_expr(expr);
         if !self.is_seq_expr(expr) {
+            // Preserve exact `[LoadInput, CallBuiltin("__sq_iter_arr")]` bytecode prefix for
+            // bare `for x in input` so CLI NDJSON table-row detection matches unchanged.
+            if matches!(&expr.kind, ExprKind::Ident(n) if n == "input") {
+                self.builtin("__sq_iter_arr", 1);
+                return;
+            }
+            self.op(Op::Dup);
+            self.builtin("__sq_can_fast_iter", 1);
+            let j_fast = self.op(Op::JumpIfTrue);
             self.builtin("__sq_iter_arr", 1);
+            let j_done = self.op(Op::Jump);
+            self.patch_here(j_fast);
+            self.op(Op::Iter);
+            self.patch_here(j_done);
         }
     }
 
@@ -1708,6 +1733,42 @@ impl<'a> VmCompiler<'a> {
                     items: body,
                     ..
                 } => {
+                    if header_where.is_none()
+                        && let PatternKind::Bind(var) = &pat.kind
+                        && !self.is_seq_expr(source)
+                        && !matches!(&source.kind, ExprKind::Ident(n) if n == "input")
+                        && let Some(spec) = try_encode_fast_check_for(var, body)
+                    {
+                        let src_slot = self.alloc_temp();
+                        self.compile_expr(source);
+                        self.store(src_slot);
+                        self.load(src_slot);
+                        self.k_str(&spec);
+                        self.builtin("__sq_check_tree_for", 2);
+                        let j_done = self.op(Op::JumpIfTrue);
+
+                        let j = self.begin_fork();
+                        self.push_block();
+                        self.load(src_slot);
+                        self.op(Op::Dup);
+                        self.builtin("__sq_can_fast_iter", 1);
+                        let j_fast = self.op(Op::JumpIfTrue);
+                        self.builtin("__sq_iter_arr", 1);
+                        let j_it_done = self.op(Op::Jump);
+                        self.patch_here(j_fast);
+                        self.op(Op::Iter);
+                        self.patch_here(j_it_done);
+                        let j_abs = self.op_f(Op::JumpIfAbsent, STEP_OPT, 0);
+                        let es = self.cur_block_slot(var);
+                        self.store(es);
+                        self.compile_check_items(body, es, acc);
+                        self.pop_block();
+                        self.patch_here(j_abs);
+                        self.op(Op::Empty);
+                        self.end_fork(j);
+                        self.patch_here(j_done);
+                        continue;
+                    }
                     let j = self.begin_fork();
                     self.push_block();
                     let es = self.emit_for_step(pat, source, header_where.as_ref());
@@ -2212,4 +2273,173 @@ pub(super) fn collect_window_exprs<'e>(e: &'e Expr, out: &mut Vec<(usize, &'e Wi
         }
         _ => {}
     }
+}
+
+/// Encodes a simple `for <var> in <arr> { assert/warn ... }` check loop into a compact
+/// length-prefixed specification executed directly over [`crate::model::TreeTape`] without
+/// per-element VM dispatch. Returns `None` for any complex expression (falling back cleanly to VM).
+fn try_encode_fast_check_for(var: &str, items: &[CheckItem]) -> Option<String> {
+    use core::fmt::Write as _;
+    const MAX_FIELDS: usize = 16;
+    if items.is_empty() {
+        return None;
+    }
+    fn intern_field<'a>(fields: &mut Vec<&'a str>, name: &'a str) -> Option<usize> {
+        if let Some(pos) = fields.iter().position(|&f| f == name) {
+            return Some(pos);
+        }
+        if fields.len() >= MAX_FIELDS {
+            return None;
+        }
+        fields.push(name);
+        Some(fields.len() - 1)
+    }
+    fn as_var_field<'a>(e: &'a Expr, var: &str) -> Option<&'a str> {
+        if let ExprKind::Field {
+            base,
+            name,
+            optional: false,
+        } = &e.kind
+            && let ExprKind::Ident(id) = &base.kind
+            && id == var
+        {
+            Some(name.as_str())
+        } else {
+            None
+        }
+    }
+    let mut fields: Vec<&str> = Vec::new();
+
+    enum MsgPart<'a> {
+        Lit(&'a str),
+        Field(usize),
+    }
+    enum Rhs<'a> {
+        Int(i64),
+        Str(&'a str),
+        Bool(bool),
+    }
+    struct RuleEnc<'a> {
+        is_warn: bool,
+        cond_field: usize,
+        op: char,
+        rhs: Rhs<'a>,
+        on_field: Option<usize>,
+        msg: Vec<MsgPart<'a>>,
+    }
+
+    let mut rules = Vec::with_capacity(items.len());
+    for item in items {
+        let CheckItem::Rule {
+            is_warn,
+            on_view,
+            cond,
+            message,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        let ExprKind::Binary { op, lhs, rhs } = &cond.kind else {
+            return None;
+        };
+        let cond_fname = as_var_field(lhs, var)?;
+        let cond_field = intern_field(&mut fields, cond_fname)?;
+        let op_ch = match op {
+            BinOp::Lt => '<',
+            BinOp::Le => 'L',
+            BinOp::Gt => '>',
+            BinOp::Ge => 'G',
+            BinOp::Eq => '=',
+            BinOp::Ne => '!',
+            _ => return None,
+        };
+        let rhs_enc = match &rhs.kind {
+            ExprKind::Lit(Literal::Int(v)) => Rhs::Int(*v),
+            ExprKind::Lit(Literal::Str(s)) if matches!(op, BinOp::Eq | BinOp::Ne) => {
+                Rhs::Str(s.as_str())
+            }
+            ExprKind::Lit(Literal::Bool(b)) if matches!(op, BinOp::Eq | BinOp::Ne) => Rhs::Bool(*b),
+            _ => return None,
+        };
+        let on_field = match on_view {
+            None => None,
+            Some(e) => match &e.kind {
+                ExprKind::Ident(id) if id == var => None,
+                _ => Some(intern_field(&mut fields, as_var_field(e, var)?)?),
+            },
+        };
+        let mut msg_parts = Vec::new();
+        match message {
+            None => msg_parts.push(MsgPart::Lit(if *is_warn {
+                "warning check failed"
+            } else {
+                "assertion failed"
+            })),
+            Some(e) => match &e.kind {
+                ExprKind::Lit(Literal::Str(s)) => msg_parts.push(MsgPart::Lit(s.as_str())),
+                ExprKind::FStr(ps) => {
+                    for p in ps {
+                        match p {
+                            FStrPart::Lit(s) => msg_parts.push(MsgPart::Lit(s.as_str())),
+                            FStrPart::Expr(fe) => {
+                                let fi = intern_field(&mut fields, as_var_field(fe, var)?)?;
+                                msg_parts.push(MsgPart::Field(fi));
+                            }
+                        }
+                    }
+                }
+                _ => return None,
+            },
+        }
+        rules.push(RuleEnc {
+            is_warn: *is_warn,
+            cond_field,
+            op: op_ch,
+            rhs: rhs_enc,
+            on_field,
+            msg: msg_parts,
+        });
+    }
+
+    let mut out = String::new();
+    let _ = write!(out, "{};", fields.len());
+    for f in &fields {
+        let _ = write!(out, "{}:{}", f.len(), f);
+    }
+    let _ = write!(out, "{};", rules.len());
+    for r in &rules {
+        out.push(if r.is_warn { 'W' } else { 'E' });
+        let _ = write!(out, "{};{}", r.cond_field, r.op);
+        match r.rhs {
+            Rhs::Int(v) => {
+                let s = v.to_string();
+                let _ = write!(out, "I{}:{}", s.len(), s);
+            }
+            Rhs::Str(s) => {
+                let _ = write!(out, "S{}:{}", s.len(), s);
+            }
+            Rhs::Bool(b) => {
+                out.push(if b { 'T' } else { 'F' });
+            }
+        }
+        match r.on_field {
+            None => out.push('-'),
+            Some(fi) => {
+                let _ = write!(out, "{fi};");
+            }
+        }
+        let _ = write!(out, "{};", r.msg.len());
+        for p in &r.msg {
+            match p {
+                MsgPart::Lit(s) => {
+                    let _ = write!(out, "T{}:{}", s.len(), s);
+                }
+                MsgPart::Field(fi) => {
+                    let _ = write!(out, "F{fi};");
+                }
+            }
+        }
+    }
+    Some(out)
 }

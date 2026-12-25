@@ -588,36 +588,39 @@ impl<'a> PlainDecoder<'a> {
             // start or continue a multi-byte UTF-8 sequence, validating the contiguous raw slice
             // in one SIMD `validate_utf8` call is exact iff every string in the run is valid UTF-8.
             let orig_out_len = out.len();
-            let mut run_start = self.pos;
-            for _ in 0..n {
-                let hdr_start = self.pos;
-                let len = self.take_u32_le()?;
-                let start_in_buf = base_offset
-                    .checked_add(self.pos)
-                    .ok_or(ParquetError::Corrupt("BYTE_ARRAY offset overflow"))?;
-                let bytes = self.take(len)?;
-                if len >= 128 {
-                    if run_start < hdr_start
-                        && !crate::kern::utf8::validate_utf8(&self.data[run_start..hdr_start])
-                    {
-                        out.truncate(orig_out_len);
-                        return Err(ParquetError::Corrupt(utf8_err));
+            let res: Result<(), ParquetError> = (|| {
+                let mut run_start = self.pos;
+                for _ in 0..n {
+                    let hdr_start = self.pos;
+                    let len = self.take_u32_le()?;
+                    let start_in_buf = base_offset
+                        .checked_add(self.pos)
+                        .ok_or(ParquetError::Corrupt("BYTE_ARRAY offset overflow"))?;
+                    let bytes = self.take(len)?;
+                    if len >= 128 {
+                        if run_start < hdr_start
+                            && !crate::kern::utf8::validate_utf8(&self.data[run_start..hdr_start])
+                        {
+                            return Err(ParquetError::Corrupt(utf8_err));
+                        }
+                        if !crate::kern::utf8::validate_utf8(bytes) {
+                            return Err(ParquetError::Corrupt(utf8_err));
+                        }
+                        run_start = self.pos;
                     }
-                    if !crate::kern::utf8::validate_utf8(bytes) {
-                        out.truncate(orig_out_len);
-                        return Err(ParquetError::Corrupt(utf8_err));
-                    }
-                    run_start = self.pos;
+                    push_string_view(bytes, start_in_buf, buf_idx, false, utf8_err, out)?;
                 }
-                push_string_view(bytes, start_in_buf, buf_idx, false, utf8_err, out)?;
-            }
-            if run_start < self.pos
-                && !crate::kern::utf8::validate_utf8(&self.data[run_start..self.pos])
-            {
+                if run_start < self.pos
+                    && !crate::kern::utf8::validate_utf8(&self.data[run_start..self.pos])
+                {
+                    return Err(ParquetError::Corrupt(utf8_err));
+                }
+                Ok(())
+            })();
+            if res.is_err() {
                 out.truncate(orig_out_len);
-                return Err(ParquetError::Corrupt(utf8_err));
             }
-            return Ok(());
+            return res;
         }
         if check_utf8 {
             for _ in 0..n {

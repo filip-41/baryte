@@ -60,7 +60,7 @@ use super::{BatchTableSource, EmbedProvider, EmbedRegistry, QueryEngine, QueryEr
 #[cfg(feature = "lang-jq")]
 use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
 
-const MAX_EMBED_DEPTH: usize = 16;
+const MAX_EMBED_DEPTH: usize = 8;
 const MAX_WIRE_STR_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WIRE_WORK: usize = 4_000_000;
 
@@ -224,13 +224,14 @@ fn params_to_vars(engine: Option<&QueryEngine>, store: &mut VmStore<'_>) -> BTre
 fn compact_session_store(
     store: &mut VmStore<'_>,
     session: &mut JqSession<'_>,
-    vars: &mut BTreeMap<String, VH>,
+    hooks: &mut JqRuntimeHooks<'_>,
     col_keys: &mut [VH],
 ) {
     if store.scratch_bytes() >= store.compaction_threshold_bytes {
         store.compact_if_needed_with_visitor(true, |visit| {
             session.visit_cached_roots(&mut *visit);
-            vars.values_mut().for_each(&mut *visit);
+            hooks.vars.values_mut().for_each(&mut *visit);
+            hooks.extra_inputs.iter_mut().for_each(&mut *visit);
             col_keys.iter_mut().for_each(&mut *visit);
         });
     }
@@ -294,6 +295,7 @@ fn drive_batch_session<T>(
         ..JqRuntimeHooks::default()
     };
     let mut col_keys: Vec<VH> = Vec::new();
+    let mut last_compactions = store.compactions_run;
     if batches.is_empty() {
         if emit_on_empty && let Some(done) = on_row(&mut session, VH::NULL, &mut store, &mut hooks)
         {
@@ -303,18 +305,31 @@ fn drive_batch_session<T>(
     }
     for batch in batches {
         let row_as_obj = as_obj.unwrap_or(batch.columns.len() > 1);
-        if row_as_obj && col_keys.len() != batch.columns.len() {
-            col_keys = intern_col_keys(col_names, batch.columns.len(), &mut store);
-        }
         for r in 0..batch.len() {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
             }
+            if row_as_obj
+                && (col_keys.len() != batch.columns.len()
+                    || store.compactions_run != last_compactions)
+            {
+                col_keys = intern_col_keys(col_names, batch.columns.len(), &mut store);
+                last_compactions = store.compactions_run;
+            }
             let row_h = batch_row_handle(batch, r, row_as_obj, &col_keys, &mut store);
+            let compactions_before = store.compactions_run;
             if let Some(done) = on_row(&mut session, row_h, &mut store, &mut hooks) {
                 return Ok(Some(done));
             }
-            compact_session_store(&mut store, &mut session, &mut hooks.vars, &mut col_keys);
+            if store.compactions_run != compactions_before {
+                // Mid-row compaction invalidated `col_keys`; clear before post-row compaction
+                // so stale handles are never traced, and re-intern lazily on the next row.
+                col_keys.clear();
+            }
+            compact_session_store(&mut store, &mut session, &mut hooks, &mut col_keys);
+            if !col_keys.is_empty() {
+                last_compactions = store.compactions_run;
+            }
         }
     }
     Ok(None)

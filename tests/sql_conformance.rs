@@ -4185,7 +4185,7 @@ fn outer_join_nested_in_case_temporal_cast_and_pivot_aliases() {
 }
 
 #[test]
-fn bughunt_edge_cases_sort_nan_struct_decimal_overflow() {
+fn sort_nan_struct_order_and_decimal_overflow() {
     use stury::engine::{EngineError, sort_batches, topk_batches};
     use stury::host::{InlineExecutor, NeverCancel};
     use stury::ir::{CmpMode, SortKey};
@@ -4194,7 +4194,7 @@ fn bughunt_edge_cases_sort_nan_struct_decimal_overflow() {
 
     let eng = QueryEngine::new();
 
-    // Bug #1 & #5: List sort & TopK with mixed NULL elements must not panic and must agree.
+    // List sort and TopK with mixed NULL elements must not panic and must agree.
     let list_asc = eng
         .query_sql_serial(
             "SELECT x FROM (VALUES ([1, 2]), ([1, NULL]), ([1, 1])) t(x) ORDER BY x ASC",
@@ -4249,7 +4249,7 @@ fn bughunt_edge_cases_sort_nan_struct_decimal_overflow() {
         outlier_rows: None,
     };
 
-    // Bug #1 & #5 on Struct: mixed inner & outer NULLs must not corrupt child ValidityBitmap.
+    // Struct sort and TopK with mixed inner and outer NULLs must preserve child ValidityBitmap.
     let mut b_bm = ValidityBitmap::all_valid(3);
     b_bm.set_null(0);
     let mut outer_bm = ValidityBitmap::all_valid(3);
@@ -4302,7 +4302,7 @@ fn bughunt_edge_cases_sort_nan_struct_decimal_overflow() {
         assert_eq!(s_vals, t_vals, "Sort vs TopK struct mismatch for {key:?}");
     }
 
-    // Bug #6: Struct comparison uses declaration order under Sql3vl and key order under JqTotalOrder.
+    // Struct comparison uses declaration order under Sql3vl and key order under JqTotalOrder.
     let za_ty = LogicalType::Struct(Arc::from([
         ("z".into(), LogicalType::Int64),
         ("a".into(), LogicalType::Int64),
@@ -4355,7 +4355,7 @@ fn bughunt_edge_cases_sort_nan_struct_decimal_overflow() {
         ])
     );
 
-    // Bug #3: Float64(NaN) orders -inf < finite < +inf < NaN under Sql3vl (Sort, TopK, Window),
+    // Float64(NaN) orders -inf < finite < +inf < NaN under Sql3vl (Sort, TopK, Window),
     // and NaN < -inf < finite < +inf under JqTotalOrder.
     let nan_asc = eng
         .query_sql_serial(
@@ -4431,7 +4431,7 @@ fn bughunt_edge_cases_sort_nan_struct_decimal_overflow() {
         ScalarValue::Float64(v) if v.is_nan()
     ));
 
-    // Bug #4: Decimal(38, 0) SUM/AVG overflow returns EngineError::Overflow across ungrouped,
+    // Decimal(38, 0) SUM/AVG overflow returns EngineError::Overflow across ungrouped,
     // grouped, DISTINCT, and window paths without silent i128 wrap-around.
     for q in [
         "SELECT SUM(x) FROM (VALUES \

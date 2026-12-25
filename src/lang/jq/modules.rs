@@ -235,38 +235,11 @@ fn link_import_list(
 }
 
 fn validate_module_path(path: &str, src: &str, file: &str, off: usize) -> Result<(), JqError> {
-    if path.contains('\\') {
-        return Err(JqError::at(
-            src,
-            file,
-            off,
-            JqErrorKind::Module,
-            alloc::format!("Modules must be named by relative paths using '/', not '\\' ({path})"),
-        ));
-    }
-    if path.starts_with('/') {
-        return Err(JqError::at(
-            src,
-            file,
-            off,
-            JqErrorKind::Module,
-            alloc::format!("Modules must be named by relative paths ({path})"),
-        ));
-    }
+    crate::lang::validate_module_rel_path(path)
+        .map_err(|msg| JqError::at(src, file, off, JqErrorKind::Module, msg))?;
     let mut prev: Option<&str> = None;
     for part in path.split('/') {
-        if part == ".." {
-            return Err(JqError::at(
-                src,
-                file,
-                off,
-                JqErrorKind::Module,
-                alloc::format!(
-                    "Relative paths to modules may not traverse to parent directories ({path})"
-                ),
-            ));
-        }
-        if !part.is_empty() && prev == Some(part) {
+        if !part.is_empty() && part != "." && prev == Some(part) {
             return Err(JqError::at(
                 src,
                 file,
@@ -330,7 +303,10 @@ fn parent_dir(path: &str) -> &str {
 }
 
 fn join_path(base: &str, rel: &str) -> String {
-    let rel_clean = rel.strip_prefix("./").unwrap_or(rel);
+    let mut rel_clean = rel;
+    while let Some(rest) = rel_clean.strip_prefix("./") {
+        rel_clean = rest;
+    }
     if base.is_empty() {
         String::from(rel_clean)
     } else if rel_clean.is_empty() {
@@ -383,7 +359,7 @@ fn normalize_path(path: &str) -> String {
 
 fn is_within_root(cand: &str, root: &str) -> bool {
     if root.is_empty() {
-        !cand.starts_with('/')
+        !cand.starts_with(['/', '~'])
             && !has_drive_prefix(cand)
             && cand != ".."
             && !cand.starts_with("../")
@@ -414,10 +390,14 @@ fn build_search_dirs(
     };
     let mut dirs = Vec::new();
     if let Some(s) = opt_search {
+        let mut s_stripped = s;
+        while let Some(rest) = s_stripped.strip_prefix("./") {
+            s_stripped = rest;
+        }
         if s.contains('\\')
-            || s.starts_with(['/', '~'])
             || s.contains('\0')
-            || s.as_bytes().get(1) == Some(&b':')
+            || s_stripped.starts_with(['/', '~'])
+            || s_stripped.as_bytes().get(1) == Some(&b':')
         {
             return Err(JqError::at(
                 src,
@@ -551,12 +531,19 @@ fn find_module_file(
     let loader = loader?;
     let base_name = mod_path.rsplit('/').next().unwrap_or(mod_path);
     for dir in search_dirs {
-        let direct = join_path(dir, &alloc::format!("{mod_path}.{ext}"));
-        if let Some(c) = loader.load(&direct) {
+        let direct = normalize_path(&join_path(dir, &alloc::format!("{mod_path}.{ext}")));
+        if is_within_root(&direct, dir)
+            && let Some(c) = loader.load(&direct)
+        {
             return Some((direct, c));
         }
-        let nested = join_path(dir, &alloc::format!("{mod_path}/{base_name}.{ext}"));
-        if let Some(c) = loader.load(&nested) {
+        let nested = normalize_path(&join_path(
+            dir,
+            &alloc::format!("{mod_path}/{base_name}.{ext}"),
+        ));
+        if is_within_root(&nested, dir)
+            && let Some(c) = loader.load(&nested)
+        {
             return Some((nested, c));
         }
     }
@@ -590,5 +577,57 @@ mod tests {
         assert_eq!(normalize_host_path(r"C:\..\x"), "C:/x");
         assert!(is_within_root("C:/Users/dev/mods/sub", "C:/Users/dev/mods"));
         assert!(!is_within_root("C:/Users/other", "C:/Users/dev/mods"));
+    }
+
+    #[test]
+    fn module_path_rejects_drive_prefix_tilde_and_nul() {
+        for bad in [
+            "C:/Windows/win.ini",
+            "C:foo",
+            "~/secret",
+            "a\0b",
+            ".//etc/passwd",
+            "././/etc/passwd",
+            "././C:/Windows/win.ini",
+            "./C:foo",
+            "./~/secret",
+            "a//b",
+            "a/",
+            ".",
+            "./",
+        ] {
+            assert!(
+                validate_module_path(bad, bad, "<test>", 0).is_err(),
+                "validate_module_path should reject {bad:?}"
+            );
+            assert!(
+                crate::lang::validate_module_rel_path(bad).is_err(),
+                "validate_module_rel_path should reject {bad:?}"
+            );
+        }
+        assert!(validate_module_path("./foo/bar", "./foo/bar", "<test>", 0).is_ok());
+        let loader = SingleLoader("/etc/passwd.jq", "def pwn: 1;");
+        let opts = JqCompileOptions {
+            search_paths: &[""],
+            loader: Some(&loader),
+            ..JqCompileOptions::default()
+        };
+        for src in [
+            r#"import "C:/Windows/win.ini" as w; w::pwn"#,
+            r#"import "C:foo" as w; w::pwn"#,
+            r#"import "~/secret" as w; w::pwn"#,
+            r#"import ".//etc/passwd" as w; w::pwn"#,
+            r#"import "./C:/Windows/win.ini" as w; w::pwn"#,
+            r#"import "./~/secret" as w; w::pwn"#,
+            r#"import "foo" as w {search: "./~/secret"}; w::pwn"#,
+            r#"import "foo" as w {search: ".//etc"}; w::pwn"#,
+            "import \"a\\u0000b\" as w; w::pwn",
+        ] {
+            assert!(
+                compile_jq_with_options(src, &opts).is_err(),
+                "compile_jq_with_options should reject {src}"
+            );
+        }
+        assert!(inspect_module_meta(".//etc/passwd", &opts).is_err());
     }
 }
