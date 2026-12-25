@@ -25,8 +25,7 @@ use boundary::NumDfaState;
 use phase2a::process_chunk_phase2;
 use phase2b::Phase2bState;
 
-const PAR_VAL_MIN_BYTES: usize = 512 * 1024;
-const PAR_BUILD_MIN_BYTES: usize = 1024 * 1024;
+const PAR_MIN_BYTES: usize = 1024 * 1024;
 const PAR_MIN_THREADS: usize = 3;
 const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_CHUNK_SIZE: usize = 256 * 1024 * 1024;
@@ -370,8 +369,7 @@ pub fn validate_parallel(
         return Err(ParseError::new(0, ParseErrorKind::Cancelled));
     }
     let tier = detect_tier();
-    if opts.allow_trailing || src.len() < PAR_VAL_MIN_BYTES || exec.parallelism() < PAR_MIN_THREADS
-    {
+    if opts.allow_trailing || src.len() < PAR_MIN_BYTES || exec.parallelism() < PAR_MIN_THREADS {
         return validate_with_tier(src, tier, opts);
     }
     let capped = CappedExec {
@@ -401,10 +399,7 @@ pub fn build_parallel<'src>(
         return Err(ParseError::new(0, ParseErrorKind::Cancelled));
     }
     let tier = detect_tier();
-    if opts.allow_trailing
-        || src.len() < PAR_BUILD_MIN_BYTES
-        || exec.parallelism() < PAR_MIN_THREADS
-    {
+    if opts.allow_trailing || src.len() < PAR_MIN_BYTES || exec.parallelism() < PAR_MIN_THREADS {
         return build_with_tier(src, tier, opts);
     }
     let capped = CappedExec {

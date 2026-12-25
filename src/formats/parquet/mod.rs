@@ -11,6 +11,8 @@ mod encoding;
 mod prune;
 mod reader;
 mod thrift;
+/// Streaming Apache Parquet 2.x columnar batch writer.
+pub mod write;
 
 use core::fmt;
 

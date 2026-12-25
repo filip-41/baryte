@@ -445,6 +445,8 @@ fn process_concatenated<'src, V: StreamVisitor<'src>>(
     )
 }
 
+const PAR_STREAM_MIN_BYTES: usize = 256 * 1024;
+
 fn wave_chunking(
     rem_len: usize,
     opts: StreamOptions<'_>,
@@ -457,6 +459,9 @@ fn wave_chunking(
     } else {
         opts.max_workers.min(avail).max(1)
     };
+    if workers > 1 && base == DEFAULT_STREAM_CHUNK_SIZE && rem_len < PAR_STREAM_MIN_BYTES {
+        return (1, base);
+    }
     let chunk_size = if workers > 1 && base == DEFAULT_STREAM_CHUNK_SIZE {
         rem_len
             .div_ceil(workers.saturating_mul(div_mult).max(1))

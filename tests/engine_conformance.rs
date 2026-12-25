@@ -1847,3 +1847,112 @@ fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
         .unwrap_err();
     assert_eq!(err, EngineError::OutOfMemory);
 }
+
+#[test]
+#[allow(clippy::manual_is_multiple_of)]
+fn high_card_string_view_radix_hash_agg_widths_and_spill_parity() {
+    use stury::engine::{BatchSliceSource, BudgetPool};
+    use stury::host::SpillIo;
+    use stury::model::columnar::{
+        BufferBacking, ColumnData, LogicalType, StringView, ValidityBitmap, VectorBatch,
+    };
+
+    // Exercise inline (<=12 B), short outline (13..=16 B), medium outline (17..=32 B),
+    // long outline (>32 B), multi-buffer StringView, NULLs, multi-chunk radix buckets,
+    // retained hashes, and tight-budget spill parity (1t vs 4t vs spilled 4t).
+    let schema = vec![LogicalType::Utf8, LogicalType::Float64];
+    let n_groups = 20_000usize;
+    let total_rows = 180_000usize;
+    let chunk_rows = 2_048usize;
+    let mut batches = Vec::new();
+    let mut row = 0usize;
+    while row < total_rows {
+        let len = (total_rows - row).min(chunk_rows);
+        let mut b = VectorBatch::new_with_schema(&schema, len);
+        let mut arena0 = Vec::new();
+        let mut arena1 = Vec::new();
+        let mut bm = ValidityBitmap::all_valid(len);
+        let mut any_null = false;
+        for j in 0..len {
+            let idx = row + j;
+            if idx % 9_973 == 0 {
+                bm.set_null(j);
+                any_null = true;
+                if let ColumnData::StringView { views, .. } = &mut b.columns[0].data {
+                    views.push(StringView::EMPTY);
+                }
+            } else {
+                let g = idx % n_groups;
+                let s = match g & 3 {
+                    0 => format!("in_{g:05}"),
+                    1 => format!("user_key_{g:06}"),
+                    2 => format!("medium_outline_group_key_{g:06}"),
+                    _ => format!("long_outline_group_key_exceeding_32_bytes_{g:06}"),
+                };
+                let bytes = s.as_bytes();
+                let sv = if let Some(inl) = StringView::try_new_inline(bytes) {
+                    inl
+                } else if (batches.len() & 1) == 1 && (j & 1) == 1 {
+                    let off = arena1.len() as u32;
+                    arena1.extend_from_slice(bytes);
+                    StringView::new_outline(bytes, 1, off)
+                } else {
+                    let off = arena0.len() as u32;
+                    arena0.extend_from_slice(bytes);
+                    StringView::new_outline(bytes, 0, off)
+                };
+                if let ColumnData::StringView { views, .. } = &mut b.columns[0].data {
+                    views.push(sv);
+                }
+            }
+            if let ColumnData::FlatF64(vals) = &mut b.columns[1].data {
+                vals.push(((idx % 37) + 1) as f64);
+            }
+        }
+        if any_null {
+            b.columns[0].set_arrow_validity(Some(bm));
+        }
+        if let ColumnData::StringView { buffers, .. } = &mut b.columns[0].data {
+            let _ = buffers.push(BufferBacking::from_vec(arena0));
+            if !arena1.is_empty() {
+                let _ = buffers.push(BufferBacking::from_vec(arena1));
+            }
+        }
+        b.raw_len = len;
+        b.batch_seq = batches.len() as u64;
+        batches.push(b);
+        row += len;
+    }
+
+    let spec = AggregateSpec {
+        group_by: vec![0],
+        aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
+        grouping_sets: Vec::new(),
+    };
+    let pool4 = ThreadPoolExecutor::new(4);
+    let clock = MonotonicClock::new();
+
+    let run = |cfg: EngineConfig, exec: &dyn stury::host::Executor| {
+        let pipe = PipelineGraph::with_config(cfg).with_sink(Sink::HashAggregate(spec.clone()));
+        let src = BatchSliceSource::new(schema.clone(), &batches);
+        let (out, prof) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
+        let mut rows = collect_rows(&out);
+        rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        (rows, prof)
+    };
+
+    let (r1, _) = run(EngineConfig::default(), &InlineExecutor);
+    let (r4, _) = run(EngineConfig::default(), &pool4);
+    assert_eq!(r1.len(), n_groups + 1);
+    assert_eq!(r1, r4, "4t in-memory parity");
+
+    let spill_io: Arc<dyn SpillIo> = Arc::new(stury::host::MemSpillIo::new(64 * 1024 * 1024));
+    let spill_cfg = EngineConfig {
+        budget_pool: Some(Arc::new(BudgetPool::new(2 * 1024 * 1024, Some(spill_io)))),
+        ..EngineConfig::default()
+    };
+    let (rs, prof) = run(spill_cfg, &pool4);
+    let spilled: u64 = prof.ops.iter().map(|o| o.spilled_bytes).sum();
+    assert!(spilled > 0, "expected tight budget spill");
+    assert_eq!(r1, rs, "4t spilled parity");
+}

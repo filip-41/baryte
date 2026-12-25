@@ -4,7 +4,6 @@
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
-use core::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
@@ -472,13 +471,7 @@ fn eval_uuid(is_v7: bool, now_secs: f64, ctr: &mut u64, store: &mut VmStore<'_>)
         (b[6] & 0x0F) | if is_v7 { 0x70 } else { 0x40 },
         (b[8] & 0x3F) | 0x80,
     );
-    let mut out = String::with_capacity(36);
-    for (i, byte) in b.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out.push('-');
-        }
-        let _ = write!(out, "{byte:02x}");
-    }
+    let out = crate::engine::stdlib::format_uuid_bytes(b);
     store.alloc_owned_str(out.as_bytes())
 }
 

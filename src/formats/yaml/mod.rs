@@ -5,3 +5,5 @@
 
 /// Lossless YAML 1.2 CST parser, scalar codec, tape/facts projector, and edit driver.
 pub mod cst;
+/// Streaming YAML 1.2 document and columnar batch writers.
+pub mod write;

@@ -7,7 +7,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU64;
 
-use crate::model::columnar::hash::{hash_i64, hash_numeric_u64, hash_string_view};
+use crate::model::columnar::hash::{
+    hash_bytes_long, hash_i64, hash_inline_words, hash_numeric_u64,
+};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, LogicalType, OwnedBatch, ValidityBitmap,
     VectorBatch,
@@ -29,6 +31,7 @@ struct StagedChunk {
     valids: Vec<Option<ValidityBitmap>>,
     absents: Vec<Option<Box<ValidityBitmap>>>,
     arenas: Vec<Vec<u8>>,
+    hashes: Vec<u64>,
     len: usize,
 }
 
@@ -49,13 +52,18 @@ impl StagedChunk {
             valids: vec![None; schema.len()],
             absents: vec![None; schema.len()],
             arenas: vec![Vec::new(); schema.len()],
+            hashes: Vec::new(),
             len: 0,
         }
     }
 
     #[inline]
-    fn ensure_cap(&mut self, needed: usize) {
-        let cap = needed.next_power_of_two().clamp(64, BATCH_SIZE).max(needed);
+    fn ensure_cap(&mut self, needed: usize, store_hashes: bool, full_chunk: bool) {
+        let cap = if full_chunk {
+            BATCH_SIZE.max(needed)
+        } else {
+            needed.next_power_of_two().clamp(64, BATCH_SIZE).max(needed)
+        };
         macro_rules! cap_flat {
             ($($var:ident),+) => {
                 for data in &mut self.columns {
@@ -69,6 +77,18 @@ impl StagedChunk {
             };
         }
         cap_flat!(FlatI32, FlatI64, FlatU64, FlatI128, FlatF64, FlatBool);
+        if store_hashes {
+            reserve_capped(&mut self.hashes, cap);
+        }
+    }
+
+    fn into_owned_batch_with_hashes(
+        mut self,
+        schema: &[LogicalType],
+    ) -> Result<(OwnedBatch, Option<Vec<u64>>), EngineError> {
+        let hashes = (!self.hashes.is_empty()).then_some(core::mem::take(&mut self.hashes));
+        let batch = self.into_owned_batch(schema)?;
+        Ok((batch, hashes))
     }
 
     fn into_owned_batch(mut self, schema: &[LogicalType]) -> Result<OwnedBatch, EngineError> {
@@ -108,6 +128,7 @@ pub(crate) struct RadixBucket {
     spilled_segments: Vec<SpillSegment>,
     in_memory_bytes: usize,
     total_rows: usize,
+    arena_hint: usize,
 }
 
 impl RadixBucket {
@@ -118,6 +139,7 @@ impl RadixBucket {
             spilled_segments: Vec::new(),
             in_memory_bytes: 0,
             total_rows: 0,
+            arena_hint: 0,
         }
     }
     #[inline]
@@ -157,6 +179,7 @@ impl RadixBucket {
         batch: &VectorBatch<'_>,
         schema: &[LogicalType],
         mut phys_rows: &[u32],
+        mut row_hashes: Option<&[u64]>,
     ) -> Result<usize, EngineError> {
         self.total_rows += phys_rows.len();
         let mut arena_added = 0usize;
@@ -164,15 +187,34 @@ impl RadixBucket {
             if self.active.as_ref().is_some_and(|c| c.len == BATCH_SIZE)
                 && let Some(full) = self.active.take()
             {
+                let max_arena = full.arenas.iter().map(Vec::len).max().unwrap_or(0);
+                if max_arena > 0 {
+                    self.arena_hint = max_arena.next_power_of_two().min(64 * 1024);
+                }
                 self.chunks.push(full);
             }
-            let active = self
-                .active
-                .get_or_insert_with(|| StagedChunk::new_empty(schema));
+            let full_chunk = !self.chunks.is_empty();
+            let arena_hint = self.arena_hint;
+            let active = self.active.get_or_insert_with(|| {
+                let mut c = StagedChunk::new_empty(schema);
+                if full_chunk && arena_hint > 0 {
+                    for (data, arena) in c.columns.iter().zip(&mut c.arenas) {
+                        if matches!(data, ColumnData::StringView { .. }) {
+                            arena.reserve_exact(arena_hint);
+                        }
+                    }
+                }
+                c
+            });
             let take = phys_rows.len().min(BATCH_SIZE - active.len);
             let (head, tail) = phys_rows.split_at(take);
             let (start_len, new_len) = (active.len, active.len + take);
-            active.ensure_cap(new_len);
+            active.ensure_cap(new_len, row_hashes.is_some(), full_chunk);
+            if let Some(hs) = row_hashes {
+                let (h_head, h_tail) = hs.split_at(take);
+                active.hashes.extend_from_slice(h_head);
+                row_hashes = Some(h_tail);
+            }
 
             for (c_idx, src_col) in batch.columns.iter().enumerate() {
                 arena_added = arena_added.saturating_add(append_indexed_col_rows(
@@ -198,16 +240,28 @@ impl RadixBucket {
         budget_acct: Option<&Arc<dyn BudgetAccount>>,
         mut on_batch: impl FnMut(OwnedBatch) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
+        self.drain_batches_with_hashes_into(schema, budget_acct, |batch, _| on_batch(batch))
+    }
+
+    /// Streams all in-memory chunks (with optional retained 64-bit hashes) and spilled segments
+    /// (`None` hashes) as dense [`OwnedBatch`]es.
+    pub(crate) fn drain_batches_with_hashes_into(
+        self,
+        schema: &[LogicalType],
+        budget_acct: Option<&Arc<dyn BudgetAccount>>,
+        mut on_batch: impl FnMut(OwnedBatch, Option<Vec<u64>>) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         for chunk in self.chunks.into_iter().chain(self.active) {
             if chunk.len > 0 {
-                on_batch(chunk.into_owned_batch(schema)?)?;
+                let (batch, hashes) = chunk.into_owned_batch_with_hashes(schema)?;
+                on_batch(batch, hashes)?;
             }
         }
         for seg in &self.spilled_segments {
             let mut reader = SpillBatchReader::from_segment(seg)?.with_budget(budget_acct.cloned());
             while let Some(b) = reader.next_batch()? {
                 if !b.is_empty() {
-                    on_batch(b)?;
+                    on_batch(b, None)?;
                 }
             }
         }
@@ -223,9 +277,12 @@ pub(crate) struct RadixPartitionStore {
     bucket_shift: u32,
     row_fixed_bytes: usize,
     staged_bytes: usize,
+    store_hashes: bool,
     buckets: Vec<RadixBucket>,
     bucket_ids_scratch: Vec<u8>,
+    hashes_scratch: Vec<u64>,
     grouped_rows_scratch: Vec<u32>,
+    grouped_hashes_scratch: Vec<u64>,
     spill_appender: MultiplexedSpillAppender,
     reservation: MemoryReservation,
 }
@@ -251,12 +308,28 @@ impl RadixPartitionStore {
             bucket_shift: 64 - num_buckets.trailing_zeros(),
             row_fixed_bytes,
             staged_bytes: 0,
+            store_hashes: false,
             buckets: (0..num_buckets).map(|_| RadixBucket::new()).collect(),
             bucket_ids_scratch: Vec::with_capacity(BATCH_SIZE),
+            hashes_scratch: Vec::new(),
             grouped_rows_scratch: Vec::with_capacity(BATCH_SIZE),
+            grouped_hashes_scratch: Vec::new(),
             spill_appender: MultiplexedSpillAppender::new(),
             reservation,
         }
+    }
+
+    /// Retains precomputed 64-bit hashes per in-memory staged chunk so downstream hash-table
+    /// consumers avoid re-hashing variable-width string keys during partition merge.
+    #[inline]
+    pub(crate) fn with_stored_hashes(mut self) -> Self {
+        if !self.store_hashes {
+            self.store_hashes = true;
+            self.row_fixed_bytes = self.row_fixed_bytes.saturating_add(8);
+            self.hashes_scratch.reserve(BATCH_SIZE);
+            self.grouped_hashes_scratch.reserve(BATCH_SIZE);
+        }
+        self
     }
 
     #[inline]
@@ -316,11 +389,23 @@ impl RadixPartitionStore {
                     );
                 }
                 ColumnData::StringView { views, buffers } => {
+                    let bufs = buffers.as_slice();
+                    let single = (bufs.len() == 1).then(|| bufs[0].as_slice());
                     return self.scatter_iter(
                         batch,
-                        views[..active]
-                            .iter()
-                            .map(|&sv| hash_string_view(sv, buffers, seed)),
+                        views[..active].iter().map(|&sv| {
+                            if sv.is_inline() {
+                                let (lo, hi) = sv.words_u64();
+                                hash_inline_words(lo, hi, seed)
+                            } else {
+                                let off = sv.offset().unwrap_or(0) as usize;
+                                let b = match single {
+                                    Some(b0) => b0,
+                                    None => bufs[sv.buf_idx().unwrap_or(0) as usize].as_slice(),
+                                };
+                                hash_bytes_long(&b[off..off + sv.len()], seed)
+                            }
+                        }),
                         spilled_counter,
                     );
                 }
@@ -360,10 +445,21 @@ impl RadixPartitionStore {
         self.bucket_ids_scratch.clear();
         self.bucket_ids_scratch.reserve(active);
         let (shift, mut counts) = (self.bucket_shift, [0u32; 256]);
-        for h in hashes {
-            let b = (h >> shift) as u8;
-            self.bucket_ids_scratch.push(b);
-            counts[b as usize] += 1;
+        if self.store_hashes {
+            self.hashes_scratch.clear();
+            self.hashes_scratch.reserve(active);
+            for h in hashes {
+                let b = (h >> shift) as u8;
+                self.bucket_ids_scratch.push(b);
+                self.hashes_scratch.push(h);
+                counts[b as usize] += 1;
+            }
+        } else {
+            for h in hashes {
+                let b = (h >> shift) as u8;
+                self.bucket_ids_scratch.push(b);
+                counts[b as usize] += 1;
+            }
         }
         self.scatter_with_counts(batch, &counts[..self.num_buckets], spilled_counter)
     }
@@ -381,10 +477,20 @@ impl RadixPartitionStore {
         }
         let mut cursors = starts;
         self.grouped_rows_scratch.resize(active, 0);
-        for (i, &b) in self.bucket_ids_scratch.iter().enumerate() {
-            let pos = cursors[b as usize] as usize;
-            cursors[b as usize] += 1;
-            self.grouped_rows_scratch[pos] = batch.sel.as_ref().map_or(i as u32, |s| s[i]);
+        if self.store_hashes {
+            self.grouped_hashes_scratch.resize(active, 0);
+            for (i, &b) in self.bucket_ids_scratch.iter().enumerate() {
+                let pos = cursors[b as usize] as usize;
+                cursors[b as usize] += 1;
+                self.grouped_rows_scratch[pos] = batch.sel.as_ref().map_or(i as u32, |s| s[i]);
+                self.grouped_hashes_scratch[pos] = self.hashes_scratch[i];
+            }
+        } else {
+            for (i, &b) in self.bucket_ids_scratch.iter().enumerate() {
+                let pos = cursors[b as usize] as usize;
+                cursors[b as usize] += 1;
+                self.grouped_rows_scratch[pos] = batch.sel.as_ref().map_or(i as u32, |s| s[i]);
+            }
         }
 
         let mut arena_added = 0usize;
@@ -394,10 +500,14 @@ impl RadixPartitionStore {
                 continue;
             }
             let lo = starts[b] as usize;
+            let row_hashes = self
+                .store_hashes
+                .then(|| &self.grouped_hashes_scratch[lo..lo + cnt]);
             let b_arena = self.buckets[b].push_rows(
                 batch,
                 &self.schema,
                 &self.grouped_rows_scratch[lo..lo + cnt],
+                row_hashes,
             )?;
             self.buckets[b].in_memory_bytes = self.buckets[b].in_memory_bytes.saturating_add(
                 cnt.saturating_mul(self.row_fixed_bytes)

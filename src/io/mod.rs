@@ -1,7 +1,9 @@
 //! Layer-4 `no_std + alloc` streaming I/O primitives: reusable [`SlabPool`], chunk boundary
-//! snapping ([`snap_chunk_end`]), and block decompression ([`compress`]).
+//! snapping ([`snap_chunk_end`]), block decompression ([`compress`]), and pull-based chunked
+//! text transcoding ([`stream`]).
 
 pub mod compress;
+pub mod stream;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

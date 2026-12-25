@@ -45,8 +45,8 @@ use super::filter::{ErrorMask, ErrorPolicy, EvalErrorCode, const_col_for_scalar}
 use super::row_store::{append_arena_view, flush_arena_chunk};
 
 pub(crate) use datetime::{
-    CivilTm, days_from_civil_i64, days_in_month, epoch_secs_to_tm, format_strftime_tm,
-    parse_digits_i64, parse_strptime_tm,
+    CivilTm, days_from_civil_i64, days_in_month, epoch_secs_to_tm, extract_date_part,
+    format_strftime_tm, parse_digits_i64, parse_strptime_tm,
 };
 pub use datetime::{
     add_interval_timestamp_us, civil_from_days, day_of_year, days_from_civil, iso_week,
@@ -58,7 +58,8 @@ pub use encoding::{
     sha512_bytes, uuid_v7_string,
 };
 pub(crate) use encoding::{
-    bytes_to_hex, hex_decode_bytes, html_escape_str, url_decode_bytes, url_encode_bytes,
+    bytes_to_hex, format_uuid_bytes, hex_decode_bytes, html_escape_str, url_decode_bytes,
+    url_encode_bytes,
 };
 pub use string::{match_like, match_similar_to};
 

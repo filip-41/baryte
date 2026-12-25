@@ -42,6 +42,17 @@ pub use bytecode::{
     JQ_BUILTIN_NAMES, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqFuncMeta, JqProgram, Op,
     STEP_OPT, SqPatternKind, SqPatternSpec, THROW_STATIC, on_backtrack,
 };
+#[cfg(any(
+    feature = "lang-jq",
+    feature = "lang-sql",
+    feature = "lang-sq",
+    feature = "engine-vec",
+    feature = "ops-query"
+))]
+pub(crate) use bytecode::{
+    SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPrimType, SqSortDir, SqSpecs, SqStructPat,
+    SqTypeSpec, SqWindowSpec,
+};
 #[cfg(feature = "engine-vec")]
 pub(crate) use expr::try_lower_arena_conjunct_with;
 #[cfg(any(

@@ -959,6 +959,34 @@ fn parse_strptime(input: &str, fmt: &str) -> Option<i64> {
     )
 }
 
+/// Extracts a calendar or epoch component (`year`, `month`, `day`, `hour`, `minute`, `second`,
+/// `millisecond`, `microsecond`, `dow`/`dayofweek`/`weekday`, `isodow`, `doy`/`dayofyear`,
+/// `quarter`, `week`, `epoch`, `decade`, `century`, `millennium`) from Unix epoch microseconds.
+pub(crate) fn extract_date_part(us: i64, unit: &str) -> Option<i64> {
+    let (days, h, mi, s, micro) = split_us(us);
+    let (dow, (y, mo, d)) = (weekday_from_days(days), civil_from_days(days));
+    Some(match unit.to_ascii_lowercase().as_str() {
+        "year" | "years" => y,
+        "month" | "months" => i64::from(mo),
+        "day" | "days" => i64::from(d),
+        "hour" | "hours" => i64::from(h),
+        "minute" | "minutes" => i64::from(mi),
+        "second" | "seconds" => i64::from(s),
+        "millisecond" | "milliseconds" => i64::from(s) * 1000 + i64::from(micro / 1000),
+        "microsecond" | "microseconds" => i64::from(s) * 1_000_000 + i64::from(micro),
+        "dow" | "dayofweek" | "weekday" => i64::from(dow),
+        "isodow" => i64::from(if dow == 0 { 7 } else { dow }),
+        "doy" | "dayofyear" => i64::from(day_of_year(y, mo, d)),
+        "quarter" => i64::from((mo - 1) / 3 + 1),
+        "week" => i64::from(iso_week(days)),
+        "epoch" => us.div_euclid(MICROS_PER_SEC),
+        "decade" => y / 10,
+        "century" => (y - 1).div_euclid(100) + 1,
+        "millennium" => (y - 1).div_euclid(1000) + 1,
+        _ => return None,
+    })
+}
+
 pub(super) fn eval_extract(
     args: &[ColumnVector<'_>],
     ctx: &EvalContext<'_>,
@@ -988,29 +1016,8 @@ pub(super) fn eval_extract(
         );
     }
     eval_i64_rows(args, ctx, policy, LogicalType::Int64, |r| {
-        let (part, us) = (req_str(&args[0], r)?, req_us(&args[1], r)?);
-        let (days, h, mi, s, micro) = split_us(us);
-        let (dow, (y, mo, d)) = (weekday_from_days(days), civil_from_days(days));
-        Ok(match part.to_ascii_lowercase().as_str() {
-            "year" | "years" => y,
-            "month" | "months" => i64::from(mo),
-            "day" | "days" => i64::from(d),
-            "hour" | "hours" => i64::from(h),
-            "minute" | "minutes" => i64::from(mi),
-            "second" | "seconds" => i64::from(s),
-            "millisecond" | "milliseconds" => i64::from(s) * 1000 + i64::from(micro / 1000),
-            "microsecond" | "microseconds" => i64::from(s) * 1_000_000 + i64::from(micro),
-            "dow" | "dayofweek" => i64::from(dow),
-            "isodow" => i64::from(if dow == 0 { 7 } else { dow }),
-            "doy" | "dayofyear" => i64::from(day_of_year(y, mo, d)),
-            "quarter" => i64::from((mo - 1) / 3 + 1),
-            "week" => i64::from(iso_week(days)),
-            "epoch" => us.div_euclid(MICROS_PER_SEC),
-            "decade" => y / 10,
-            "century" => (y - 1).div_euclid(100) + 1,
-            "millennium" => (y - 1).div_euclid(1000) + 1,
-            _ => return Err(EvalErrorCode::TypeMismatch),
-        })
+        extract_date_part(req_us(&args[1], r)?, req_str(&args[0], r)?)
+            .ok_or(EvalErrorCode::TypeMismatch)
     })
 }
 

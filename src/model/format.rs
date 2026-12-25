@@ -301,7 +301,12 @@ impl FormatId {
                     .union(CapFlags::HAS_CST)
                     .union(CapFlags::NON_STRING_KEYS)
                     .union(CapFlags::NON_FINITE_FLOATS)
-                    .union(CapFlags::COMMENTS),
+                    .union(CapFlags::COMMENTS)
+                    .union(CapFlags::WRITE_TREE)
+                    .union(CapFlags::WRITE_BATCH)
+                    .union(CapFlags::WRITE_PRETTY)
+                    .union(CapFlags::WRITE_SORT_KEYS)
+                    .union(CapFlags::WRITE_ASCII),
                 native_facts: YAML_FACTS,
                 default_duplicates: Duplicates::Refuse,
                 default_framing: None,
@@ -309,7 +314,11 @@ impl FormatId {
             Self::Xml => FormatCaps {
                 flags: CapFlags::MARKUP_TREE
                     .union(CapFlags::HAS_CST)
-                    .union(CapFlags::COMMENTS),
+                    .union(CapFlags::COMMENTS)
+                    .union(CapFlags::WRITE_TREE)
+                    .union(CapFlags::WRITE_BATCH)
+                    .union(CapFlags::WRITE_PRETTY)
+                    .union(CapFlags::WRITE_SORT_KEYS),
                 native_facts: XML_FACTS,
                 default_duplicates: Duplicates::All,
                 default_framing: None,
@@ -325,7 +334,8 @@ impl FormatId {
                     .union(CapFlags::TABULAR_NATIVE)
                     .union(CapFlags::NON_FINITE_FLOATS)
                     .union(CapFlags::NATIVE_BYTES)
-                    .union(CapFlags::NATIVE_TEMPORAL),
+                    .union(CapFlags::NATIVE_TEMPORAL)
+                    .union(CapFlags::WRITE_BATCH),
                 native_facts: FactMask::NONE,
                 default_duplicates: Duplicates::Last,
                 default_framing: None,

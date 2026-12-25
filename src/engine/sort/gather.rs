@@ -9,9 +9,9 @@ use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use crate::host::Executor;
 use crate::host::parallel::DisjointBuf;
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue,
-    StringView, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VectorBatch,
-    decode_variant_framed, variant_enc,
+    BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, LogicalType, MAX_BUFFER_CHUNK_BYTES,
+    OwnedBatch, ScalarValue, StringView, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn,
+    VectorBatch, decode_variant_framed, variant_enc,
 };
 
 use super::super::budget::logical_type_row_width;
@@ -610,6 +610,89 @@ pub(crate) fn append_indexed_col_rows(
                         for &r in phys_rows { d.push(s[r as usize]); }
                         return Ok(0);
                     })+
+                    (
+                        ColumnData::StringView { views: s, buffers: sb },
+                        ColumnData::StringView { views: d, buffers: db },
+                    ) => {
+                        let sb_slice = sb.as_slice();
+                        let mut total_outline = 0usize;
+                        for &r in phys_rows {
+                            let sv = s[r as usize];
+                            if !sv.is_inline() {
+                                total_outline = total_outline.saturating_add(sv.len());
+                            }
+                        }
+                        if total_outline == 0 {
+                            for &r in phys_rows {
+                                d.push(s[r as usize]);
+                            }
+                            return Ok(0);
+                        }
+                        if !dst_arena.is_empty()
+                            && dst_arena.len().saturating_add(total_outline)
+                                > MAX_BUFFER_CHUNK_BYTES
+                        {
+                            flush_arena_chunk(dst_arena, db, None)?;
+                        }
+                        if dst_arena.len().saturating_add(total_outline) <= MAX_BUFFER_CHUNK_BYTES
+                            && let Ok(buf_idx) = u32::try_from(db.len())
+                            && buf_idx <= i32::MAX as u32
+                        {
+                            let base_off = dst_arena.len();
+                            let need = base_off + total_outline;
+                            if dst_arena.capacity() < need {
+                                let target = need.next_power_of_two().max(4096);
+                                dst_arena.reserve_exact(target - base_off);
+                            }
+                            let single_buf =
+                                (sb_slice.len() == 1).then(|| sb_slice[0].as_slice());
+                            let mut cur_off = base_off;
+                            let dst_base = dst_arena.as_mut_ptr();
+                            for &r in phys_rows {
+                                let sv = s[r as usize];
+                                if sv.is_inline() {
+                                    d.push(sv);
+                                    continue;
+                                }
+                                let off = sv.offset().unwrap_or(0) as usize;
+                                let buf = match single_buf {
+                                    Some(b0) => b0,
+                                    None => sb_slice[sv.buf_idx().unwrap_or(0) as usize].as_slice(),
+                                };
+                                let bytes = &buf[off..off + sv.len()];
+                                let len = bytes.len();
+                                let src_ptr = bytes.as_ptr();
+                                // SAFETY: `dst_arena` has capacity >= `base_off + total_outline`,
+                                // `cur_off + len <= need <= capacity`, `src_ptr` and `dst_base` do
+                                // not alias, and every outline `StringView` satisfies `len > 12`.
+                                unsafe {
+                                    let dst_ptr = dst_base.add(cur_off);
+                                    if len <= 16 {
+                                        core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, 8);
+                                        core::ptr::copy_nonoverlapping(
+                                            src_ptr.add(len - 8),
+                                            dst_ptr.add(len - 8),
+                                            8,
+                                        );
+                                    } else if len <= 32 {
+                                        core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, 16);
+                                        core::ptr::copy_nonoverlapping(
+                                            src_ptr.add(len - 16),
+                                            dst_ptr.add(len - 16),
+                                            16,
+                                        );
+                                    } else {
+                                        core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, len);
+                                    }
+                                }
+                                d.push(sv.with_loc(buf_idx, cur_off as u32));
+                                cur_off += len;
+                            }
+                            // SAFETY: Initialized `base_off..cur_off` within reserved capacity.
+                            unsafe { dst_arena.set_len(cur_off) };
+                            return Ok(total_outline);
+                        }
+                    }
                     _ => {}
                 }
             };

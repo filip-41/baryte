@@ -234,10 +234,37 @@ pub struct CommitResult {
     pub encoding: SourceEncoding,
 }
 
+impl ValueSpec {
+    /// Converts an owned [`crate::model::columnar::ScalarValue`] into a [`ValueSpec`].
+    #[must_use]
+    pub fn from_scalar(v: &crate::model::columnar::ScalarValue) -> Self {
+        use crate::model::columnar::ScalarValue;
+        match v {
+            ScalarValue::Null | ScalarValue::Absent => Self::Null,
+            ScalarValue::Bool(b) => Self::Bool(*b),
+            ScalarValue::Int32(i) => Self::Int(i64::from(*i)),
+            ScalarValue::Int64(i) => Self::Int(*i),
+            ScalarValue::UInt64(u) => i64::try_from(*u).map_or(Self::Float(*u as f64), Self::Int),
+            ScalarValue::Float64(f) => Self::Float(*f),
+            ScalarValue::Utf8(s) => Self::String(s.clone()),
+            ScalarValue::List(xs) => Self::Array(xs.iter().map(Self::from_scalar).collect()),
+            ScalarValue::Struct(fs) => Self::Object(
+                fs.iter()
+                    .map(|(k, val)| (String::from(k.as_ref()), Self::from_scalar(val)))
+                    .collect(),
+            ),
+            other => Self::String(alloc::format!("{other:?}")),
+        }
+    }
+}
+
 impl CommitResult {
     /// Re-encodes [`Self::bytes`] into [`Self::encoding`] (restoring UTF-16LE/BE and/or BOM).
     #[must_use]
     pub fn render_original_encoding(&self) -> Vec<u8> {
+        if matches!(self.encoding, SourceEncoding::Utf8 { has_bom: false }) {
+            return self.bytes.clone();
+        }
         SourceBuf::encode_from_utf8(&self.bytes, self.encoding)
             .unwrap_or_else(|_| self.bytes.clone())
     }
@@ -434,10 +461,8 @@ impl EditSession {
         })
     }
 
-    fn with_batch_rollback(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<(), EditError>,
-    ) -> Result<(), EditError> {
+    /// Runs a group of session mutations atomically, rolling back on any error.
+    pub fn transaction<E>(&mut self, f: impl FnOnce(&mut Self) -> Result<(), E>) -> Result<(), E> {
         let saved = (
             self.tree.clone(),
             self.pending_unshared.len(),
@@ -616,7 +641,7 @@ impl EditSession {
         if ops.is_empty() {
             return Ok(());
         }
-        self.with_batch_rollback(|s| {
+        self.transaction(|s| {
             for op in ops {
                 match op {
                     TargetedEditOp::SetPath {
@@ -641,7 +666,7 @@ impl EditSession {
         if ops.is_empty() {
             return Ok(());
         }
-        self.with_batch_rollback(|s| s.apply_batch_inner(ops))
+        self.transaction(|s| s.apply_batch_inner(ops))
     }
 
     fn apply_batch_inner(&mut self, ops: &[BatchEditOp<'_>]) -> Result<(), EditError> {

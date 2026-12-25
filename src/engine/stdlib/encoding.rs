@@ -779,6 +779,20 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Formats 16 raw UUID bytes as a canonical lowercase hyphenated RFC 9562 UUID string.
+#[must_use]
+pub(crate) fn format_uuid_bytes(bytes: [u8; 16]) -> String {
+    let mut out = String::with_capacity(36);
+    for (i, &byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Formats an RFC 9562 UUIDv7 string from a 48-bit Unix epoch millisecond timestamp and 10 random
 /// bytes (deterministic via explicit host clock/RNG capabilities).
 #[must_use]
@@ -795,13 +809,5 @@ pub fn uuid_v7_string(unix_ms: u64, rand_bytes: [u8; 10]) -> String {
     b[7] = rand_bytes[1];
     b[8] = 0x80 | (rand_bytes[2] & 0x3f); // RFC 4122 variant
     b[9..16].copy_from_slice(&rand_bytes[3..10]);
-    let mut out = String::with_capacity(36);
-    for (i, &byte) in b.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out.push('-');
-        }
-        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
-        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
-    }
-    out
+    format_uuid_bytes(b)
 }

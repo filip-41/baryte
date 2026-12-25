@@ -3,7 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::EvalDialect;
+use super::{EvalDialect, WindowFrame};
 use crate::model::columnar::{LogicalType, ScalarValue};
 
 /// Total number of forward VM opcodes (`0..NUM_OPCODES`); backtrack opcodes occupy
@@ -172,12 +172,126 @@ pub enum SqPatternKind {
 pub struct SqPatternSpec {
     /// Pattern kind (`Regex`, `Glob`, `Struct`, `Peg`).
     pub kind: SqPatternKind,
-    /// Expanded pattern/grammar source text (or serialized structural pattern body).
+    /// Expanded pattern/grammar source text (empty for `Struct`).
     pub source: String,
     /// Optional regex flags (`i`, `m`, `s`, `x`).
     pub flags: String,
     /// Optional typed capture coercions `(capture_name, type_tag)` from `%{frag:name:type}`.
     pub typed_captures: Vec<(String, String)>,
+    /// Root node index in `SqSpecs::struct_pats` when `kind == SqPatternKind::Struct`.
+    pub struct_pat: Option<u32>,
+}
+
+/// Compact typed structural pattern node (`~p{ ... }`) stored in [`SqSpecs::struct_pats`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SqStructPat {
+    Any,
+    Absent,
+    LitJson(String),
+    Glob(String),
+    Regex { source: String, flags: String },
+    Object(Vec<(String, u32)>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum SqPrimType {
+    Bool,
+    Int,
+    Float,
+    Number,
+    String,
+    Bytes,
+    Date,
+    Time,
+    DateTime,
+}
+
+impl SqPrimType {
+    #[inline]
+    pub(crate) const fn name(self) -> &'static str {
+        const NAMES: [&str; 9] = [
+            "bool", "int", "float", "number", "string", "bytes", "date", "time", "datetime",
+        ];
+        NAMES[self as usize]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SqTypeSpec {
+    Any,
+    Prim(SqPrimType),
+    Named(String),
+    List(u32),
+    Map(u32),
+    /// `(fields: (name, optional, type_idx), open)`
+    Object(Vec<(String, bool, u32)>, bool),
+    Nullable(u32),
+    Union(Vec<u32>),
+}
+
+/// `(desc, nulls_first)` sort direction entry.
+pub(crate) type SqSortDir = (bool, Option<bool>);
+
+/// `(key_names, active_key_index_sets)` group-by specification.
+pub(crate) type SqGroupSpec = (Vec<String>, Vec<Vec<usize>>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SqWindowSpec {
+    pub(crate) func: String,
+    pub(crate) dirs: Vec<SqSortDir>,
+    pub(crate) ignore_nulls: bool,
+    pub(crate) frame: Option<WindowFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SqFastMsgPart {
+    Lit(String),
+    Field(u8),
+}
+
+/// `(is_warn, cond_field, op, rhs, on_field, msg_parts)` fast-path `check` rule.
+pub(crate) type SqFastCheckRule = (
+    bool,
+    u8,
+    JqBinOp,
+    ScalarValue,
+    Option<u8>,
+    Vec<SqFastMsgPart>,
+);
+
+/// `(fields, rules)` fast-path `check { for x in arr { assert/warn ... } }` specification.
+pub(crate) type SqFastCheckSpec = (Vec<String>, Vec<SqFastCheckRule>);
+
+/// Compact typed `sq` compiler metadata tables attached to [`JqProgram`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct SqSpecs {
+    pub(crate) struct_pats: Vec<SqStructPat>,
+    pub(crate) obj_pat_keys: Vec<Vec<String>>,
+    pub(crate) types: Vec<SqTypeSpec>,
+    pub(crate) shapes: Vec<(String, u32)>,
+    pub(crate) sort_dirs: Vec<Vec<SqSortDir>>,
+    pub(crate) windows: Vec<SqWindowSpec>,
+    pub(crate) groups: Vec<SqGroupSpec>,
+    pub(crate) fast_checks: Vec<SqFastCheckSpec>,
+    pub(crate) static_root_sets: Option<Vec<(String, ScalarValue)>>,
+}
+
+impl SqSpecs {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            struct_pats: Vec::new(),
+            obj_pat_keys: Vec::new(),
+            types: Vec::new(),
+            shapes: Vec::new(),
+            sort_dirs: Vec::new(),
+            windows: Vec::new(),
+            groups: Vec::new(),
+            fast_checks: Vec::new(),
+            static_root_sets: None,
+        }
+    }
 }
 
 /// Specification of a compiled `~lang{...}` or `~lang#{...}#` embed slot inside a [`JqProgram`].
@@ -486,6 +600,7 @@ pub struct JqProgram {
     pub embeds: Vec<JqEmbedSpec>,
     /// Compiled `sq` pattern/grammar specifications indexed by `ValueTag::Pattern`.
     pub patterns: Vec<SqPatternSpec>,
+    pub(crate) sq_specs: SqSpecs,
     /// Module metadata entries `(module_name, json_metadata)` for `modulemeta`.
     pub module_meta: Vec<(String, String)>,
     /// Number of top-level local slots used by entry code.
@@ -516,6 +631,7 @@ impl JqProgram {
             global_inits: Vec::new(),
             embeds: Vec::new(),
             patterns: Vec::new(),
+            sq_specs: SqSpecs::new(),
             module_meta: Vec::new(),
             entry_locals: 0,
             entry_accs: 0,

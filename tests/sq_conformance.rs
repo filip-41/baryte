@@ -2426,4 +2426,68 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
             "cancel token must be polled inside fast check array loop"
         );
     }
+
+    // 7. Static-root JSON fast-path soundness: tail syntax errors rejected, duplicate & `\u`
+    //    escaped keys fall back cleanly, and non-scalar / missing targets fall back to CST.
+    {
+        let vopts = EditOptions {
+            verify: true,
+            ..EditOptions::default()
+        };
+        let bad_tail = br#"{"org":"acme","version":2,"rest":[1,2,}"#;
+        assert!(
+            eng.update_doc_sq(v_prog, bad_tail, FormatId::Json, vopts, &opts)
+                .is_err(),
+            "syntax error in skipped tail must be rejected"
+        );
+        let dup_tail = br#"{"org":"old","version":1,"nested":[1,2,3],"org":"acme"}"#;
+        let dup_res = eng
+            .update_doc_sq(v_prog, dup_tail, FormatId::Json, vopts, &opts)
+            .expect("duplicate key in tail falls back cleanly");
+        assert_eq!(
+            dup_res.bytes,
+            br#"{"org":"old","version":3,"nested":[1,2,3],"org":"acme-v2"}"#
+        );
+        let esc_tail = br#"{"org":"old","version":1,"\u006frg":"acme"}"#;
+        let esc_res = eng
+            .update_doc_sq(v_prog, esc_tail, FormatId::Json, vopts, &opts)
+            .expect("unicode-escaped key in tail falls back cleanly");
+        assert_eq!(
+            esc_res.bytes,
+            br#"{"org":"old","version":3,"\u006frg":"acme-v2"}"#
+        );
+        let obj_val = br#"{"org":{"a":1},"version":2}"#;
+        let obj_res = eng
+            .update_doc_sq(v_prog, obj_val, FormatId::Json, vopts, &opts)
+            .expect("non-scalar value falls back to CST");
+        assert_eq!(obj_res.bytes, br#"{"org":"acme-v2","version":3}"#);
+        let u64_eng = QueryEngine::new().with_param("big", ScalarValue::UInt64(u64::MAX));
+        let u64_res = u64_eng
+            .update_doc_sq(
+                "set input.version = args.big",
+                br#"{"version":1}"#,
+                FormatId::Json,
+                vopts,
+                &opts,
+            )
+            .expect("u64 > i64::MAX surgical update");
+        assert_eq!(u64_res.bytes, br#"{"version":18446744073709551615}"#);
+    }
+
+    // 8. Shared `date_part` units, `to_string(date)`, iterative `deep_merge`, and `\x1f`-safe object patterns.
+    expect_one(
+        "let d = to_date('2026-07-04'); [to_string(d), date_part(d, 'weekday'), date_part(d, 'doy'), date_part(d, 'quarter')]",
+        "null",
+        r#"["2026-07-04",6,185,3]"#,
+    );
+    expect_one(
+        "deep_merge({ a: { b: 1, c: 2 } }, { a: { c: 9, d: 3 } })",
+        "null",
+        r#"{"a":{"b":1,"c":9,"d":3}}"#,
+    );
+    expect_one(
+        "match input { { \"a\\u001fb\": x, c: y } -> [x, y], _ -> null }",
+        r#"{"a\u001fb":10,"c":20}"#,
+        "[10,20]",
+    );
 }

@@ -208,11 +208,17 @@ impl WorkerGroupedState {
         }
         self.partitioned = true;
         let pool = self.reservation.pool().clone();
-        self.raw_partitions = Some(RadixPartitionStore::new(
+        let store_hashes = !matches!(self.local, Some(LocalTable::Int64(_)));
+        let raw = RadixPartitionStore::new(
             &self.input_schema,
             NUM_PARTITIONS,
             pool.register_default_reservation(),
-        ));
+        );
+        self.raw_partitions = Some(if store_hashes {
+            raw.with_stored_hashes()
+        } else {
+            raw
+        });
         if let Some(table) = self.local.take() {
             let partial_opt = table.into_partial_batch();
             self.reservation.set_usage(0)?;
@@ -520,57 +526,82 @@ pub(crate) fn merge_grouped_workers_into_sink(
         })
         .collect();
 
-    let merge_one_partition_into_sink = |p: usize,
-                                         seq: &mut u64,
-                                         out_sink: &mut dyn BatchSink|
-     -> Result<(), EngineError> {
-        let Some((raw_buckets, partial_buckets)) = part_work[p].with(Option::take) else {
-            return Ok(());
-        };
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-
-        let mut table = LocalTable::new(spec, input_schema, seed)?;
-        let mut part_res = budget.register_default_reservation();
-        let mut group_ids = Vec::with_capacity(BATCH_SIZE);
-        let mut runs: Vec<SpillRun> = Vec::new();
-        let mut appender = MultiplexedSpillAppender::new();
-
-        let mut drain_buckets = |buckets: Vec<(usize, RadixBucket)>,
-                                 b_schema: &[LogicalType],
-                                 is_partial: bool|
-         -> Result<(), EngineError> {
-            for (res_idx, bucket) in buckets {
-                let mem_bytes = bucket.in_memory_bytes();
-                bucket.drain_batches_into(b_schema, budget_acct.as_ref(), |batch| {
-                    if cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    if is_partial {
-                        table.merge_partial_batch(&batch, &mut group_ids)?;
-                    } else {
-                        table.consume_batch(&batch, &mut group_ids)?;
-                    }
-                    if check_pressure(&table, &mut part_res, has_spill)? {
-                        flush_table_to_run(&mut table, &mut part_res, &mut runs, &mut appender)?;
-                    }
-                    Ok(())
-                })?;
-                if mem_bytes > 0 {
-                    input_reservations[res_idx].release(mem_bytes);
-                }
-            }
-            Ok(())
-        };
-        drain_buckets(partial_buckets, &partial_schema, true)?;
-        drain_buckets(raw_buckets, &flat_input_schema, false)?;
-
-        finish_table_or_runs(table, part_res, runs, appender, true, seq, out_sink)
-    };
-
     let n_workers =
         budget.recommended_workers_with_floor(exec.parallelism().min(NUM_PARTITIONS), 256 * 1024);
+
+    let merge_one_partition_into_sink =
+        |p: usize, seq: &mut u64, out_sink: &mut dyn BatchSink| -> Result<(), EngineError> {
+            let Some((raw_buckets, partial_buckets)) = part_work[p].with(Option::take) else {
+                return Ok(());
+            };
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+
+            let init_cap = if !any_spilled {
+                let partial_rows: usize = partial_buckets.iter().map(|(_, b)| b.total_rows()).sum();
+                let raw_rows: usize = raw_buckets.iter().map(|(_, b)| b.total_rows()).sum();
+                let max_slots = (budget.limit() / n_workers.max(1) / 64).min(65_536);
+                if max_slots >= 512 && partial_rows > 0 {
+                    let est = partial_rows.max(raw_rows / 12);
+                    ((est.saturating_mul(4) / 3).next_power_of_two()).clamp(256, max_slots)
+                } else {
+                    256
+                }
+            } else {
+                256
+            };
+            let mut table = LocalTable::with_capacity(spec, input_schema, seed, init_cap)?;
+            let mut part_res = budget.register_default_reservation();
+            let mut group_ids = Vec::with_capacity(BATCH_SIZE);
+            let mut runs: Vec<SpillRun> = Vec::new();
+            let mut appender = MultiplexedSpillAppender::new();
+
+            let mut drain_buckets = |buckets: Vec<(usize, RadixBucket)>,
+                                     b_schema: &[LogicalType],
+                                     is_partial: bool|
+             -> Result<(), EngineError> {
+                for (res_idx, bucket) in buckets {
+                    let mem_bytes = bucket.in_memory_bytes();
+                    bucket.drain_batches_with_hashes_into(
+                        b_schema,
+                        budget_acct.as_ref(),
+                        |batch, hashes| {
+                            if cancel.is_cancelled() {
+                                return Err(EngineError::Cancelled);
+                            }
+                            if is_partial {
+                                table.merge_partial_batch(&batch, &mut group_ids)?;
+                            } else {
+                                table.consume_batch_with_hashes(
+                                    &batch,
+                                    hashes.as_deref(),
+                                    &mut group_ids,
+                                )?;
+                            }
+                            if check_pressure(&table, &mut part_res, has_spill)? {
+                                flush_table_to_run(
+                                    &mut table,
+                                    &mut part_res,
+                                    &mut runs,
+                                    &mut appender,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    if mem_bytes > 0 {
+                        input_reservations[res_idx].release(mem_bytes);
+                    }
+                }
+                Ok(())
+            };
+            drain_buckets(partial_buckets, &partial_schema, true)?;
+            drain_buckets(raw_buckets, &flat_input_schema, false)?;
+
+            finish_table_or_runs(table, part_res, runs, appender, true, seq, out_sink)
+        };
+
     let mut seq = 0u64;
     if n_workers <= 1 || any_spilled {
         for p in 0..NUM_PARTITIONS {
