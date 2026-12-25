@@ -3779,3 +3779,510 @@ fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
         assert_eq!(mp_json, expected_json);
     }
 }
+
+#[test]
+fn arrow_scattered_projection_avoids_unprojected_reads_and_late_materializes_predicates() {
+    use stury::model::columnar::{CmpOp, PredicateOp};
+
+    struct CountingReadAt {
+        inner: OwnedReadAt,
+        bytes_read: AtomicUsize,
+    }
+    impl ReadAt for CountingReadAt {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+            self.inner.read_exact_at(offset, buf)
+        }
+    }
+
+    // 7-column schema: [0:id, 1:cat, 2:pad_big_utf8, 3:val, 4:pad_f64, 5:pad_i64, 6:tag_utf8]
+    // 3 batches:
+    //   batch 0: 0 rows match (cat >= 50)
+    //   batch 1: ~20% rows match (cat < 20 && val > 100.0), mixed inline/outline/null tags
+    //   batch 2: 100% rows match (cat < 20 && val > 100.0)
+    let names = ["id", "cat", "pad_a", "val", "pad_b", "pad_c", "tag"];
+    let ltypes = [
+        LogicalType::Int64,
+        LogicalType::Int64,
+        LogicalType::Utf8,
+        LogicalType::Float64,
+        LogicalType::Float64,
+        LogicalType::Int64,
+        LogicalType::Utf8,
+    ];
+    let n_rows = 2_000usize;
+    let big_pad = "P".repeat(128);
+    let make_batch = |bi: usize| -> OwnedBatch {
+        let mut ids = Vec::with_capacity(n_rows);
+        let mut cats = Vec::with_capacity(n_rows);
+        let mut pad_a = Vec::with_capacity(n_rows);
+        let mut vals = Vec::with_capacity(n_rows);
+        let mut pad_b = Vec::with_capacity(n_rows);
+        let mut pad_c = Vec::with_capacity(n_rows);
+        let mut tags: Vec<Option<String>> = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            ids.push((bi * n_rows + r) as i64);
+            let cat = match bi {
+                0 => 50 + (r % 50) as i64,
+                1 => (r % 50) as i64,
+                _ => (r % 10) as i64,
+            };
+            let val = match bi {
+                0 => 50.0,
+                1 => ((r * 7) % 200) as f64,
+                _ => 150.0 + (r % 20) as f64,
+            };
+            cats.push(cat);
+            pad_a.push(Some(big_pad.as_str()));
+            vals.push(val);
+            pad_b.push(val * 2.0);
+            pad_c.push(cat * 10);
+            if r % 11 == 0 {
+                tags.push(None);
+            } else if r % 2 == 0 {
+                tags.push(Some(format!("t_{bi}_{r}"))); // inline <= 12B
+            } else {
+                tags.push(Some(format!("outline_tag_value_{bi}_{r:05}"))); // > 12B outline
+            }
+        }
+        let tag_refs: Vec<Option<&str>> = tags.iter().map(|o| o.as_deref()).collect();
+        OwnedBatch {
+            columns: vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(cats)),
+                make_sv_col(&pad_a),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(pad_b)),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pad_c)),
+                make_sv_col(&tag_refs),
+            ],
+            sel: None,
+            raw_len: n_rows,
+            batch_seq: bi as u64,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        }
+    };
+    let input_batches = vec![make_batch(0), make_batch(1), make_batch(2)];
+    let file_bytes: Arc<[u8]> = Arc::from(
+        write_arrow_file(
+            &names,
+            &ltypes,
+            &input_batches,
+            ArrowWriteOptions::default(),
+        )
+        .unwrap(),
+    );
+
+    // 1. Projection-aware scattered read_exact_at skips unprojected columns (~50%+ I/O saved).
+    let counting = Arc::new(CountingReadAt {
+        inner: OwnedReadAt::new(Arc::clone(&file_bytes)),
+        bytes_read: AtomicUsize::new(0),
+    });
+    let proj = vec![1, 3, 6]; // [cat, val, tag]
+    let (_, proj_batches) = read_arrow_file(
+        Arc::clone(&counting) as Arc<dyn ReadAt>,
+        ArrowReadOptions {
+            projection: Some(proj.clone()),
+            ..ArrowReadOptions::default()
+        },
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let bytes_proj = counting.bytes_read.load(Ordering::Relaxed);
+    assert!(
+        bytes_proj * 2 < file_bytes.len(),
+        "expected scattered projection read ({bytes_proj} B) < 50% of file ({} B)",
+        file_bytes.len()
+    );
+    let expected_proj_rows: Vec<Vec<ScalarValue>> = collect_rows(&input_batches)
+        .into_iter()
+        .map(|row| proj.iter().map(|&ci| row[ci].clone()).collect())
+        .collect();
+    assert_eq!(collect_rows(&proj_batches), expected_proj_rows);
+
+    // 2. Predicate pushdown + late materialization across scattered ReadAt and shared Arc<[u8]>.
+    let preds = vec![
+        ScanPredicate {
+            col: 0, // projected col 0 = cat
+            op: PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int64(20)),
+        },
+        ScanPredicate {
+            col: 1, // projected col 1 = val
+            op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Float64(100.0)),
+        },
+    ];
+    let expected_filtered: Vec<Vec<ScalarValue>> = expected_proj_rows
+        .into_iter()
+        .filter(|r| {
+            matches!((&r[0], &r[1]), (ScalarValue::Int64(c), ScalarValue::Float64(v)) if *c < 20 && *v > 100.0)
+        })
+        .collect();
+
+    let counting_pred = Arc::new(CountingReadAt {
+        inner: OwnedReadAt::new(Arc::clone(&file_bytes)),
+        bytes_read: AtomicUsize::new(0),
+    });
+    let src_scattered = ArrowFileSource::new(
+        Arc::clone(&counting_pred) as Arc<dyn ReadAt>,
+        ArrowReadOptions {
+            projection: Some(proj.clone()),
+            ..ArrowReadOptions::default()
+        },
+    )
+    .unwrap()
+    .with_predicates(preds.clone());
+    let (par_out, _, _) = PipelineGraph::new()
+        .execute_dag(
+            &[&src_scattered],
+            &ThreadPoolExecutor::new(4),
+            &NeverCancel,
+            &NoopClock,
+        )
+        .unwrap();
+    // Batch 0 had 0 matches and was skipped entirely without reading its tag buffers!
+    assert_eq!(par_out.len(), 2);
+    assert!(par_out.iter().all(|b| b.sel.is_none()));
+    let mut par_sorted = par_out;
+    par_sorted.sort_by_key(|b| b.batch_seq);
+    assert_eq!(collect_rows(&par_sorted), expected_filtered);
+    let bytes_pred = counting_pred.bytes_read.load(Ordering::Relaxed);
+    assert!(
+        bytes_pred < bytes_proj,
+        "predicate pushdown ({bytes_pred} B) should read strictly fewer bytes than unpredicated projection ({bytes_proj} B)"
+    );
+
+    // Same predicates over zero-copy from_shared.
+    let src_shared = ArrowFileSource::from_shared(
+        Arc::clone(&file_bytes),
+        ArrowReadOptions {
+            projection: Some(proj),
+            ..ArrowReadOptions::default()
+        },
+    )
+    .unwrap()
+    .with_predicates(preds.clone());
+    let (sh_out, _, _) = PipelineGraph::new()
+        .execute_dag(&[&src_shared], &InlineExecutor, &NeverCancel, &NoopClock)
+        .unwrap();
+    assert_eq!(collect_rows(&sh_out), expected_filtered);
+
+    // 3. Late materialization over Utf8View + LZ4 compression.
+    let view_bytes: Arc<[u8]> = Arc::from(
+        write_arrow_file(
+            &names,
+            &ltypes,
+            &input_batches,
+            ArrowWriteOptions {
+                use_string_view: true,
+                compression: ArrowCompression::Lz4Frame,
+                ..ArrowWriteOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let src_view = ArrowFileSource::new(
+        Arc::new(OwnedReadAt::new(view_bytes)),
+        ArrowReadOptions {
+            projection: Some(vec![1, 3, 6]),
+            ..ArrowReadOptions::default()
+        },
+    )
+    .unwrap()
+    .with_predicates(preds);
+    let (view_out, _, _) = PipelineGraph::new()
+        .execute_dag(&[&src_view], &InlineExecutor, &NeverCancel, &NoopClock)
+        .unwrap();
+    assert_eq!(collect_rows(&view_out), expected_filtered);
+}
+
+#[cfg(feature = "fmt-json")]
+#[test]
+fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
+    use stury::formats::cbor::CborEncodeSink;
+    use stury::formats::json::write::JsonWriter;
+    use stury::host::AtomicCancelToken;
+
+    // Build a >200 KiB multi-record NDJSON corpus exercising all JSON types, escapes,
+    // surrogate pairs, >=24-element arrays/objects, and extreme integers/floats.
+    let mut ndjson = Vec::with_capacity(256 * 1024);
+    for i in 0..1_800usize {
+        let neg = -(i as i64) * 1000 - 1;
+        let flt = (i as f64) * 0.125 - 50.5;
+        let line = format!(
+            "{{\"id\":{i},\"neg\":{neg},\"flt\":{flt},\"ok\":{},\"nil\":null,\"esc\":\"hi\\n\\t\\\"\\\\\\u00e9\\uD83D\\uDE80_{i}\",\"arr\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25],\"nested\":{{\"k\":\"val_{i}\",\"u\":{}}}}}\n",
+            i % 2 == 0,
+            if i == 0 { u64::MAX } else { i as u64 }
+        );
+        ndjson.extend_from_slice(line.as_bytes());
+    }
+    assert!(ndjson.len() > 200 * 1024);
+
+    let exec = ThreadPoolExecutor::new(4);
+
+    for det in [false, true] {
+        let wopts = CborWriteOptions {
+            deterministic: det,
+            ..CborWriteOptions::default()
+        };
+        let mut ref_cbor = Vec::new();
+        let mut cw = CborWriter::new(wopts);
+        let mut sink = CborEncodeSink::new(&[], wopts);
+        for line in ndjson.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let tape = stury::formats::json::build(line).unwrap();
+            cw.write_tree(&tape, None, &mut ref_cbor).unwrap();
+            sink.reset_for_next(line);
+            stury::formats::json::parse(line, &mut sink).unwrap();
+        }
+        cw.finish(&mut ref_cbor).unwrap();
+        let sink_cbor = sink.finish().unwrap();
+        assert_eq!(sink_cbor, ref_cbor, "CborEncodeSink mismatch (det={det})");
+
+        // Decode CBOR back to NDJSON and compare byte-for-byte against parse_stream_each + JsonWriter.
+        let mut ref_json = Vec::new();
+        let mut jw = JsonWriter::new(
+            FormatId::Ndjson,
+            WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        cbor::parse_stream_each::<CborError>(&ref_cbor, |tape, facts| {
+            jw.write_tree(tape, facts, &mut ref_json).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let mut stream_json = Vec::new();
+        let js_n = cbor::cbor_to_ndjson_stream(&ref_cbor, CborOptions::default(), &mut stream_json)
+            .unwrap();
+        assert_eq!(js_n as usize, stream_json.len());
+        assert_eq!(stream_json, ref_json, "cbor_to_ndjson_stream mismatch");
+
+        let mut par_json = Vec::new();
+        let jp_n = cbor::cbor_to_ndjson_parallel(
+            &ref_cbor,
+            CborOptions::default(),
+            &exec,
+            &NeverCancel,
+            &mut par_json,
+        )
+        .unwrap();
+        assert_eq!(jp_n as usize, par_json.len());
+        assert_eq!(par_json, ref_json, "cbor_to_ndjson_parallel mismatch");
+    }
+
+    // Special CBOR items (Tags 0, 1, 2, 3, 4, 24, bytes, indefinite str, non-string & container keys, NaN).
+    let mut special = Vec::new();
+    special.extend_from_slice(&hex(
+        "c0 74 32 30 31 33 2d 30 33 2d 32 31 54 32 30 3a 30 34 3a 30 30 5a",
+    ));
+    special.extend_from_slice(&hex("c1 1a 51 4b 67 b0"));
+    special.extend_from_slice(&hex("c2 49 01 00 00 00 00 00 00 00 00"));
+    special.extend_from_slice(&hex("c4 82 21 19 6a b3"));
+    special.extend_from_slice(&hex("d8 18 43 82 01 02"));
+    special.extend_from_slice(&hex("7f 65 73 74 72 65 61 64 6d 69 6e 67 ff"));
+    special.extend_from_slice(&hex("a2 01 61 61 f9 7e 00 f9 7c 00"));
+    special.extend_from_slice(&hex("a1 82 01 02 61 76"));
+    let mut ref_spec = Vec::new();
+    let mut jw = JsonWriter::new(
+        FormatId::Ndjson,
+        WriteOptions {
+            compact: true,
+            ..WriteOptions::default()
+        },
+    )
+    .unwrap();
+    cbor::parse_stream_each::<CborError>(&special, |tape, facts| {
+        jw.write_tree(tape, facts, &mut ref_spec).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let mut got_spec = Vec::new();
+    cbor::cbor_to_ndjson_stream(&special, CborOptions::default(), &mut got_spec).unwrap();
+    assert_eq!(got_spec, ref_spec);
+
+    // Adversarial DoS / malformed / deterministic duplicate key / cancellation guards.
+    let deep = vec![0x81u8; 300];
+    assert!(matches!(
+        cbor::cbor_to_ndjson_stream(&deep, CborOptions::default(), &mut Vec::new()),
+        Err(CborError::DepthExceeded(_))
+    ));
+    let dup = br#"{"a":1,"a":2}"#;
+    let mut dup_sink = CborEncodeSink::new(
+        dup,
+        CborWriteOptions {
+            deterministic: true,
+            ..CborWriteOptions::default()
+        },
+    );
+    let _ = stury::formats::json::parse(dup, &mut dup_sink);
+    assert!(matches!(
+        dup_sink.finish(),
+        Err(CborError::DuplicateCanonicalKey)
+    ));
+    let mut shallow_sink = CborEncodeSink::new(
+        b"[[[1]]]",
+        CborWriteOptions {
+            max_depth: 2,
+            ..CborWriteOptions::default()
+        },
+    );
+    let _ = stury::formats::json::parse(b"[[[1]]]", &mut shallow_sink);
+    assert!(matches!(
+        shallow_sink.finish(),
+        Err(CborError::DepthExceeded(_))
+    ));
+    let tok = AtomicCancelToken::new();
+    tok.cancel();
+    assert!(matches!(
+        cbor::cbor_to_ndjson_parallel(
+            &special,
+            CborOptions::default(),
+            &exec,
+            &tok,
+            &mut Vec::new()
+        ),
+        Err(CborError::Cancelled)
+    ));
+}
+
+#[cfg(feature = "fmt-json")]
+#[test]
+fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
+    use stury::formats::json::write::JsonWriter;
+    use stury::formats::msgpack::MsgPackEncodeSink;
+    use stury::host::AtomicCancelToken;
+
+    let mut ndjson = Vec::with_capacity(256 * 1024);
+    for i in 0..1_800usize {
+        let neg = -(i as i64) * 500 - 1;
+        let flt = (i as f64) * 0.25 - 12.5;
+        let line = format!(
+            "{{\"z\":{i},\"a\":{neg},\"f\":{flt},\"b\":{},\"n\":null,\"s\":\"msg\\n\\\"\\\\\\u00e9\\uD83D\\uDE80_{i}\",\"xs\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}}\n",
+            i % 2 == 1
+        );
+        ndjson.extend_from_slice(line.as_bytes());
+    }
+    let exec = ThreadPoolExecutor::new(4);
+
+    for sort_keys in [false, true] {
+        let wopts = MsgPackWriteOptions {
+            sort_keys,
+            compact_floats: sort_keys,
+            ..MsgPackWriteOptions::default()
+        };
+        let mut ref_mp = Vec::new();
+        let mut mw = MsgPackWriter::new(wopts);
+        let mut sink = MsgPackEncodeSink::new(&[], wopts);
+        for line in ndjson.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let tape = stury::formats::json::build(line).unwrap();
+            mw.write_tree(&tape, None, &mut ref_mp).unwrap();
+            sink.reset_for_next(line);
+            stury::formats::json::parse(line, &mut sink).unwrap();
+        }
+        mw.finish(&mut ref_mp).unwrap();
+        let sink_mp = sink.finish().unwrap();
+        assert_eq!(
+            sink_mp, ref_mp,
+            "MsgPackEncodeSink mismatch (sort={sort_keys})"
+        );
+
+        let mut ref_json = Vec::new();
+        let mut jw = JsonWriter::new(
+            FormatId::Ndjson,
+            WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        msgpack::parse_stream_each::<MsgPackError>(&ref_mp, |tape, facts| {
+            jw.write_tree(tape, facts, &mut ref_json).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let mut stream_json = Vec::new();
+        msgpack::msgpack_to_ndjson_stream(&ref_mp, MsgPackOptions::default(), &mut stream_json)
+            .unwrap();
+        assert_eq!(stream_json, ref_json);
+
+        let mut par_json = Vec::new();
+        msgpack::msgpack_to_ndjson_parallel(
+            &ref_mp,
+            MsgPackOptions::default(),
+            &exec,
+            &NeverCancel,
+            &mut par_json,
+        )
+        .unwrap();
+        assert_eq!(par_json, ref_json);
+    }
+
+    // Special MsgPack items: ext -1 timestamps, app ext, bin, non-string & container keys.
+    let mut special = Vec::new();
+    special.extend_from_slice(&hex("d6 ff 51 4b 67 b0"));
+    special.extend_from_slice(&hex("c7 03 07 aa bb cc"));
+    special.extend_from_slice(&hex("c4 03 00 ff 80"));
+    special.extend_from_slice(&hex("81 01 a2 6f 6b"));
+    special.extend_from_slice(&hex("81 92 01 02 a1 76"));
+    let mut ref_spec = Vec::new();
+    let mut jw = JsonWriter::new(
+        FormatId::Ndjson,
+        WriteOptions {
+            compact: true,
+            ..WriteOptions::default()
+        },
+    )
+    .unwrap();
+    msgpack::parse_stream_each::<MsgPackError>(&special, |tape, facts| {
+        jw.write_tree(tape, facts, &mut ref_spec).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let mut got_spec = Vec::new();
+    msgpack::msgpack_to_ndjson_stream(&special, MsgPackOptions::default(), &mut got_spec).unwrap();
+    assert_eq!(got_spec, ref_spec);
+
+    // Adversarial & cancellation guards.
+    assert!(matches!(
+        msgpack::msgpack_to_ndjson_stream(&[0xC1], MsgPackOptions::default(), &mut Vec::new()),
+        Err(MsgPackError::ReservedByte(0))
+    ));
+    let deep = vec![0x91u8; 300];
+    assert!(matches!(
+        msgpack::msgpack_to_ndjson_stream(&deep, MsgPackOptions::default(), &mut Vec::new()),
+        Err(MsgPackError::DepthExceeded(_))
+    ));
+    let mut shallow_sink = MsgPackEncodeSink::new(
+        b"[[[1]]]",
+        MsgPackWriteOptions {
+            max_depth: 2,
+            ..MsgPackWriteOptions::default()
+        },
+    );
+    let _ = stury::formats::json::parse(b"[[[1]]]", &mut shallow_sink);
+    assert!(matches!(
+        shallow_sink.finish(),
+        Err(MsgPackError::DepthExceeded(_))
+    ));
+    let tok = AtomicCancelToken::new();
+    tok.cancel();
+    assert!(matches!(
+        msgpack::msgpack_to_ndjson_parallel(
+            &special,
+            MsgPackOptions::default(),
+            &exec,
+            &tok,
+            &mut Vec::new()
+        ),
+        Err(MsgPackError::Cancelled)
+    ));
+}

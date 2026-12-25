@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod decode;
+mod transcode;
 mod write;
 
 use alloc::vec::Vec;
@@ -18,6 +19,7 @@ pub use decode::{
     parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
     parse_stream_with_options, parse_with_options, validate, validate_with_options,
 };
+pub use transcode::{MsgPackEncodeSink, msgpack_to_ndjson_parallel, msgpack_to_ndjson_stream};
 pub use write::{MsgPackWriteOptions, MsgPackWriter, to_bytes, to_bytes_with_options};
 
 /// Default maximum container nesting depth for MessagePack decoding.
@@ -84,6 +86,8 @@ pub enum MsgPackError {
     Parse(ParseError),
     /// Underlying host I/O failure.
     Io(IoError),
+    /// Cooperative cancellation requested via [`crate::host::CancelToken`].
+    Cancelled,
 }
 
 impl fmt::Display for MsgPackError {
@@ -103,6 +107,7 @@ impl fmt::Display for MsgPackError {
             Self::LimitExceeded(o) => write!(f, "MessagePack limit exceeded at offset {o}"),
             Self::Parse(e) => write!(f, "MessagePack tape build error: {e}"),
             Self::Io(e) => write!(f, "MessagePack I/O error: {e}"),
+            Self::Cancelled => f.write_str("MessagePack operation cancelled"),
         }
     }
 }
@@ -133,6 +138,7 @@ impl From<MsgPackError> for SourceError {
     fn from(err: MsgPackError) -> Self {
         let kind = match &err {
             MsgPackError::Io(e) => SourceErrorKind::Io(*e),
+            MsgPackError::Cancelled => SourceErrorKind::Cancelled,
             MsgPackError::LimitExceeded(_) | MsgPackError::DepthExceeded(_) => {
                 SourceErrorKind::OutOfMemory
             }

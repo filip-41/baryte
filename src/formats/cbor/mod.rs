@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod decode;
+mod transcode;
 mod write;
 
 use alloc::vec::Vec;
@@ -18,6 +19,7 @@ pub use decode::{
     parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
     parse_stream_with_options, parse_with_options, validate, validate_with_options,
 };
+pub use transcode::{CborEncodeSink, cbor_to_ndjson_parallel, cbor_to_ndjson_stream};
 pub use write::{CborWriteOptions, CborWriter, to_bytes, to_bytes_with_options};
 
 /// Default maximum container nesting depth for CBOR decoding.
@@ -103,6 +105,8 @@ pub enum CborError {
     Parse(ParseError),
     /// Underlying host I/O failure.
     Io(IoError),
+    /// Cooperative cancellation requested via [`crate::host::CancelToken`].
+    Cancelled,
 }
 
 impl fmt::Display for CborError {
@@ -123,6 +127,7 @@ impl fmt::Display for CborError {
             Self::DuplicateCanonicalKey => f.write_str("duplicate canonical CBOR map key"),
             Self::Parse(e) => write!(f, "CBOR tape error: {e}"),
             Self::Io(e) => write!(f, "CBOR I/O error: {e}"),
+            Self::Cancelled => f.write_str("CBOR operation cancelled"),
         }
     }
 }
@@ -153,6 +158,7 @@ impl From<CborError> for SourceError {
     fn from(err: CborError) -> Self {
         let kind = match &err {
             CborError::Io(e) => SourceErrorKind::Io(*e),
+            CborError::Cancelled => SourceErrorKind::Cancelled,
             CborError::LimitExceeded(_)
             | CborError::DepthExceeded(_)
             | CborError::TagChainExceeded(_)

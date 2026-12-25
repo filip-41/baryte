@@ -42,9 +42,14 @@ pub fn parse_with_options(
         Decoder::new(src, opts, src.len() >> 4),
         Vec::with_capacity(16),
     );
-    let end = dec.decode_one(0, &mut stack)?;
+    let end = dec.decode_one(0, &mut stack).map_err(|e| dec.map_err(e))?;
     need(end == src.len(), MsgPackError::TrailingBytes(end as u64))?;
-    dec.finish(end as u64)
+    let tape = dec.sink.finish(end as u64)?;
+    dec.facts.finalize();
+    Ok(MsgPackDocument {
+        tape,
+        facts: dec.facts,
+    })
 }
 
 /// Parses a concatenated MessagePack multi-document stream with default options.
@@ -57,57 +62,50 @@ pub fn parse_stream_with_options(
     src: &[u8],
     opts: MsgPackOptions,
 ) -> Result<Vec<MsgPackDocument<'_>>, MsgPackError> {
-    let mut dec = Decoder::new(src, opts, (src.len() >> 4).min(256));
-    let (mut docs, mut stack, mut pos, mut total_bytes) =
-        (Vec::new(), Vec::with_capacity(16), 0usize, 0usize);
-    while pos < src.len() {
-        dec.reset();
-        let next = dec.decode_one(pos, &mut stack)?;
-        let tape_ref = dec.sink.finish_in_place(next as u64)?;
-        let tape = tape_ref.clone();
-        let facts = if dec.facts.is_empty() {
-            TreeFacts::new()
-        } else {
-            dec.facts.finalize();
-            core::mem::take(&mut dec.facts)
-        };
-        let doc_bytes = core::mem::size_of::<MsgPackDocument<'_>>()
-            .saturating_add(tape.nodes().len().saturating_mul(16))
-            .saturating_add(tape.arena().len())
-            .saturating_add(facts.entries().len().saturating_mul(16))
-            .saturating_add(facts.arena().len());
-        total_bytes = total_bytes.saturating_add(doc_bytes);
-        if total_bytes > opts.max_bytes {
-            return Err(MsgPackError::LimitExceeded(pos as u64));
-        }
+    let (mut docs, mut total) = (Vec::new(), 0usize);
+    parse_stream_each_with_options(src, opts, |tape, facts| {
+        let tape = tape.clone();
+        let facts = facts.map_or_else(TreeFacts::new, Clone::clone);
+        let bytes = core::mem::size_of::<MsgPackDocument<'_>>()
+            .saturating_add(tape.nodes().len().saturating_mul(16) + tape.arena().len())
+            .saturating_add(facts.entries().len().saturating_mul(16) + facts.arena().len());
+        total = total.saturating_add(bytes);
+        need(total <= opts.max_bytes, MsgPackError::LimitExceeded(0))?;
         docs.try_reserve(1)
-            .map_err(|_| MsgPackError::LimitExceeded(pos as u64))?;
+            .map_err(|_| MsgPackError::LimitExceeded(0))?;
         docs.push(MsgPackDocument { tape, facts });
-        pos = next;
-    }
+        Ok::<(), MsgPackError>(())
+    })?;
     Ok(docs)
 }
 
 /// Streams a MessagePack sequence record-by-record into a reused tape buffer, invoking `on_doc`
 /// with each decoded `(&TreeTape, Option<&TreeFacts>)` without retaining documents.
-pub fn parse_stream_each<E: From<MsgPackError>>(
-    src: &[u8],
-    on_doc: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+pub fn parse_stream_each<'src, E: From<MsgPackError>>(
+    src: &'src [u8],
+    on_doc: impl FnMut(&TreeTape<'src>, Option<&TreeFacts>) -> Result<(), E>,
 ) -> Result<(), E> {
     parse_stream_each_with_options(src, MsgPackOptions::default(), on_doc)
 }
 
 /// Streams a MessagePack sequence record-by-record with explicit [`MsgPackOptions`].
-pub fn parse_stream_each_with_options<E: From<MsgPackError>>(
-    src: &[u8],
+pub fn parse_stream_each_with_options<'src, E: From<MsgPackError>>(
+    src: &'src [u8],
     opts: MsgPackOptions,
-    mut on_doc: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+    mut on_doc: impl FnMut(&TreeTape<'src>, Option<&TreeFacts>) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut dec = Decoder::new(src, opts, (src.len() >> 4).min(256));
     let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
     while pos < src.len() {
-        dec.reset();
-        let next = dec.decode_one(pos, &mut stack)?;
+        dec.sink.reset();
+        dec.regs = dec.sink.init_regs();
+        if !dec.facts.is_empty() {
+            dec.facts = TreeFacts::new();
+        }
+        dec.node_count = 0;
+        let next = dec
+            .decode_one(pos, &mut stack)
+            .map_err(|e| dec.map_err(e))?;
         let tape = dec
             .sink
             .finish_in_place(next as u64)
@@ -132,7 +130,7 @@ fn take_bytes(src: &[u8], pos: usize, n: usize) -> Result<&[u8], MsgPackError> {
 }
 
 #[inline(always)]
-fn read_be(src: &[u8], pos: usize, n: usize) -> Result<u64, MsgPackError> {
+pub(super) fn read_be(src: &[u8], pos: usize, n: usize) -> Result<u64, MsgPackError> {
     let s = take_bytes(src, pos, n)?;
     Ok(match n {
         1 => u64::from(s[0]),
@@ -142,25 +140,50 @@ fn read_be(src: &[u8], pos: usize, n: usize) -> Result<u64, MsgPackError> {
     })
 }
 
-#[derive(Clone, Copy)]
-struct Frame {
-    is_map: bool,
-    rem: u64,
-    key: bool,
+pub(super) fn decode_stream_to_sink<S: DemandSink>(
+    src: &[u8],
+    opts: MsgPackOptions,
+    sink: S,
+    mut on_doc: impl FnMut(&mut S, usize) -> Result<(), MsgPackError>,
+) -> Result<S, MsgPackError> {
+    let mut dec = Decoder::<S, false>::with_sink(src, opts, sink);
+    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
+    while pos < src.len() {
+        dec.regs = dec.sink.init_regs();
+        pos = dec.decode_one(pos, &mut stack)?;
+        on_doc(&mut dec.sink, pos)?;
+    }
+    Ok(dec.sink)
 }
 
-struct Decoder<'src> {
+#[derive(Clone, Copy)]
+struct Frame(bool, u64, bool); // (is_map, rem, key)
+
+struct Decoder<'src, S: DemandSink = TapeSink<'src>, const TRACK_FACTS: bool = true> {
     src: &'src [u8],
     opts: MsgPackOptions,
-    sink: TapeSink<'src>,
-    regs: <TapeSink<'src> as DemandSink>::Regs,
+    sink: S,
+    regs: S::Regs,
     facts: TreeFacts,
     node_count: u32,
 }
 
-impl<'src> Decoder<'src> {
+impl<'src> Decoder<'src, TapeSink<'src>, true> {
     fn new(src: &'src [u8], opts: MsgPackOptions, cap: usize) -> Self {
-        let mut sink = TapeSink::with_capacity(src, cap);
+        Self::with_sink(src, opts, TapeSink::with_capacity(src, cap))
+    }
+    fn map_err(&self, e: MsgPackError) -> MsgPackError {
+        if let MsgPackError::LimitExceeded(pos) = e
+            && let Some(k) = self.sink.failure_kind()
+        {
+            return MsgPackError::Parse(crate::model::ParseError::new(pos as usize, k));
+        }
+        e
+    }
+}
+
+impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS> {
+    fn with_sink(src: &'src [u8], opts: MsgPackOptions, mut sink: S) -> Self {
         let regs = sink.init_regs();
         Self {
             src,
@@ -172,41 +195,18 @@ impl<'src> Decoder<'src> {
         }
     }
 
-    #[inline]
-    fn reset(&mut self) {
-        self.sink.reset();
-        self.regs = self.sink.init_regs();
-        if !self.facts.is_empty() {
-            self.facts = TreeFacts::new();
-        }
-        self.node_count = 0;
-    }
-
-    fn finish(mut self, end: u64) -> Result<MsgPackDocument<'src>, MsgPackError> {
-        let tape = self.sink.finish(end)?;
-        self.facts.finalize();
-        Ok(MsgPackDocument {
-            tape,
-            facts: self.facts,
-        })
-    }
-
     #[inline(always)]
     fn step(
         &mut self,
-        (regs, act): (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
+        (regs, act): (S::Regs, SinkAction),
         pos: usize,
         inc: bool,
     ) -> Result<(), MsgPackError> {
         self.regs = regs;
-        if act != SinkAction::Continue {
-            return Err(self
-                .sink
-                .failure_kind()
-                .map_or(MsgPackError::LimitExceeded(pos as u64), |k| {
-                    MsgPackError::Parse(crate::model::ParseError::new(pos, k))
-                }));
-        }
+        need(
+            act == SinkAction::Continue,
+            MsgPackError::LimitExceeded(pos as u64),
+        )?;
         self.node_count += u32::from(inc);
         Ok(())
     }
@@ -217,11 +217,11 @@ impl<'src> Decoder<'src> {
         lo: u64,
         meta: u32,
         k: NodeKind,
-        role: NodeRole,
+        r: NodeRole,
         pos: usize,
     ) -> Result<(), MsgPackError> {
-        let r = self.sink.on_typed_scalar(self.regs, lo, meta, k, role, 0);
-        self.step(r, pos, true)
+        let s = self.sink.on_typed_scalar(self.regs, lo, meta, k, r, 0);
+        self.step(s, pos, true)
     }
 
     fn decode_one(
@@ -233,10 +233,10 @@ impl<'src> Decoder<'src> {
         let (mut pos, mut root_done) = (start_pos, false);
         loop {
             while let Some(&top) = stack.last()
-                && top.rem == 0
+                && top.1 == 0
             {
                 stack.pop();
-                let k = [NodeKind::Array, NodeKind::Object][usize::from(top.is_map)];
+                let k = [NodeKind::Array, NodeKind::Object][usize::from(top.0)];
                 let r = self.sink.on_close(self.regs, pos as u64, k);
                 self.step(r, pos, false)?;
             }
@@ -255,9 +255,9 @@ impl<'src> Decoder<'src> {
                     NodeRole::Value
                 }
                 Some(f) => {
-                    f.rem -= 1;
-                    let r = [NodeRole::Value, NodeRole::Key][usize::from(f.is_map && f.key)];
-                    f.key ^= f.is_map;
+                    f.1 -= 1;
+                    let r = [NodeRole::Value, NodeRole::Key][usize::from(f.0 && f.2)];
+                    f.2 ^= f.0;
                     r
                 }
             };
@@ -296,17 +296,12 @@ impl<'src> Decoder<'src> {
                         MsgPackError::UnexpectedEof(item_start as u64),
                     )?;
                     let k = [NodeKind::Array, NodeKind::Object][usize::from(is_map)];
-                    // `TapeSink::on_open` enforces `NodeRole::Value` on container nodes.
                     let _ = role;
                     let r = self
                         .sink
                         .on_open(self.regs, item_start as u64, k, NodeRole::Value);
                     self.step(r, item_start, true)?;
-                    stack.push(Frame {
-                        is_map,
-                        rem: n,
-                        key: true,
-                    });
+                    stack.push(Frame(is_map, n, true));
                 }
                 0xA0..=0xBF | 0xD9..=0xDB | 0xC4..=0xC6 => {
                     let is_str = !matches!(b, 0xC4..=0xC6);
@@ -343,11 +338,12 @@ impl<'src> Decoder<'src> {
                 }
                 0xC0 | 0xC2 | 0xC3 => {
                     pos += 1;
-                    let k = match b {
-                        0xC0 => NodeKind::Null,
-                        0xC2 => NodeKind::False,
-                        _ => NodeKind::True,
-                    };
+                    let k = [
+                        NodeKind::Null,
+                        NodeKind::Null,
+                        NodeKind::False,
+                        NodeKind::True,
+                    ][(b - 0xC0) as usize];
                     self.emit_typed(0, 0, k, role, item_start)?;
                 }
                 0xC1 => return Err(MsgPackError::ReservedByte(pos as u64)),
@@ -366,9 +362,11 @@ impl<'src> Decoder<'src> {
                     let ds = ty_off + 1;
                     let payload = take_bytes(self.src, ds, len)?;
                     pos = ds + len;
-                    let sp = FactSpan::source(ds as u64, len as u32);
-                    self.facts
-                        .push(self.node_count, FactKind::MsgPackExt { ext_type, data: sp });
+                    if TRACK_FACTS {
+                        let sp = FactSpan::source(ds as u64, len as u32);
+                        self.facts
+                            .push(self.node_count, FactKind::MsgPackExt { ext_type, data: sp });
+                    }
                     if ext_type == -1 && self.opts.validate_timestamps {
                         let (sec, nsec) = decode_timestamp(payload)
                             .map_err(|_| MsgPackError::InvalidTimestamp(item_start as u64))?;
@@ -384,11 +382,12 @@ impl<'src> Decoder<'src> {
                     }
                 }
                 0xCA | 0xCB => {
-                    let (nb, bits) = if b == 0xCA {
-                        let f = f32::from_bits(read_be(self.src, pos + 1, 4)? as u32);
-                        (4, f64::from(f).to_bits())
+                    let nb = 4 << usize::from(b == 0xCB);
+                    let raw = read_be(self.src, pos + 1, nb)?;
+                    let bits = if b == 0xCA {
+                        f64::from(f32::from_bits(raw as u32)).to_bits()
                     } else {
-                        (8, read_be(self.src, pos + 1, 8)?)
+                        raw
                     };
                     pos += 1 + nb;
                     self.emit_typed(bits, 0, NodeKind::Float, role, item_start)?;

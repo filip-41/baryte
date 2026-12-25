@@ -66,10 +66,11 @@ impl MsgPackWriter {
 
     /// Creates a [`MsgPackWriter`] from generic [`WriteOptions`].
     pub fn from_write_options(opts: WriteOptions) -> Result<Self, WriteError> {
-        Ok(Self::new(MsgPackWriteOptions {
+        let c = MsgPackWriteOptions {
             sort_keys: opts.sort_keys,
             ..Default::default()
-        }))
+        };
+        Ok(Self::new(c))
     }
 
     fn flush(
@@ -98,14 +99,21 @@ pub fn to_bytes_with_options(
     facts: Option<&TreeFacts>,
     opts: MsgPackWriteOptions,
 ) -> Result<Vec<u8>, MsgPackError> {
-    let (mut out, mut scratch) = (Vec::new(), Vec::new());
-    let facts = facts.filter(|f| !f.is_empty());
-    encode_node(tape, facts, 0, opts, 0, &mut out, &mut scratch)?;
+    let (mut out, mut sc) = (Vec::new(), Vec::new());
+    encode_node(
+        tape,
+        facts.filter(|f| !f.is_empty()),
+        0,
+        opts,
+        0,
+        &mut out,
+        &mut sc,
+    )?;
     Ok(out)
 }
 
 #[inline(always)]
-fn write_u64(v: u64, out: &mut Vec<u8>) {
+pub(super) fn write_u64(v: u64, out: &mut Vec<u8>) {
     let be = v.to_be_bytes();
     let (tag, st) = match v {
         0..=127 => return out.push(v as u8),
@@ -119,7 +127,7 @@ fn write_u64(v: u64, out: &mut Vec<u8>) {
 }
 
 #[inline(always)]
-fn write_i64(v: i64, out: &mut Vec<u8>) {
+pub(super) fn write_i64(v: i64, out: &mut Vec<u8>) {
     if v >= 0 {
         return write_u64(v as u64, out);
     }
@@ -135,8 +143,44 @@ fn write_i64(v: i64, out: &mut Vec<u8>) {
     out.extend_from_slice(&be[st..]);
 }
 
+#[inline]
+pub(super) fn write_num_raw(
+    raw: &[u8],
+    fl: u16,
+    cf: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), MsgPackError> {
+    #[cfg(feature = "__columnar")]
+    if (fl & node_flags::INT_FAST) != 0
+        && let Some(v) = parse_i64_fast(raw)
+    {
+        write_i64(v, out);
+        return Ok(());
+    } else if (fl & node_flags::HAS_FRAC_OR_EXP) != 0
+        && let Some(v) = parse_f64_fast(raw)
+    {
+        write_float(v, cf, out);
+        return Ok(());
+    }
+    if let Ok(s) = core::str::from_utf8(raw) {
+        let i_ok = (fl & node_flags::HAS_FRAC_OR_EXP) == 0;
+        if i_ok && let Ok(v) = s.parse::<i64>() {
+            write_i64(v, out);
+        } else if i_ok && let Ok(v) = s.parse::<u64>() {
+            write_u64(v, out);
+        } else if let Ok(v) = s.parse::<f64>() {
+            write_float(v, cf, out);
+        } else {
+            write_str(raw, out)?;
+        }
+    } else {
+        out.push(0xC0);
+    }
+    Ok(())
+}
+
 #[inline(always)]
-fn write_float(v: f64, compact: bool, out: &mut Vec<u8>) {
+pub(super) fn write_float(v: f64, compact: bool, out: &mut Vec<u8>) {
     if compact && f64::from(v as f32).to_bits() == v.to_bits() {
         out.push(0xCA);
         return out.extend_from_slice(&(v as f32).to_be_bytes());
@@ -146,7 +190,7 @@ fn write_float(v: f64, compact: bool, out: &mut Vec<u8>) {
 }
 
 #[inline(always)]
-fn write_len(
+pub(super) fn write_len(
     len: usize,
     fix: Option<(u8, u32)>,
     tags: [u8; 3],
@@ -170,13 +214,56 @@ fn write_len(
 }
 
 #[inline(always)]
-fn write_str(s: &[u8], out: &mut Vec<u8>) -> Result<(), MsgPackError> {
+pub(super) fn write_hdr(m: bool, n: usize, out: &mut Vec<u8>) -> Result<(), MsgPackError> {
+    let f = if m { 0x80 } else { 0x90 };
+    let t = if m { [0, 0xDE, 0xDF] } else { [0, 0xDC, 0xDD] };
+    write_len(n, Some((f, 15)), t, out)
+}
+
+#[inline(always)]
+pub(super) fn patch_len(
+    m: bool,
+    n: usize,
+    hp: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), MsgPackError> {
+    if n <= 15 {
+        out[hp] = (if m { 0x80 } else { 0x90 }) | n as u8;
+    } else {
+        let mut h = Vec::with_capacity(5);
+        write_hdr(m, n, &mut h)?;
+        out.splice(hp..=hp, h);
+    }
+    Ok(())
+}
+
+pub(super) type SortKey = (bool, Vec<u8>);
+pub(super) type MapEntry = (SortKey, Vec<u8>, Vec<u8>);
+
+pub(super) fn finish_map(
+    mut enc: Vec<MapEntry>,
+    sort: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), MsgPackError> {
+    write_hdr(true, enc.len(), out)?;
+    if sort {
+        enc.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    for (_, kb, vb) in enc {
+        out.extend_from_slice(&kb);
+        out.extend_from_slice(&vb);
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub(super) fn write_str(s: &[u8], out: &mut Vec<u8>) -> Result<(), MsgPackError> {
     write_len(s.len(), Some((0xA0, 31)), [0xD9, 0xDA, 0xDB], out)?;
     out.extend_from_slice(s);
     Ok(())
 }
 #[inline(always)]
-fn write_bin(b: &[u8], out: &mut Vec<u8>) -> Result<(), MsgPackError> {
+pub(super) fn write_bin(b: &[u8], out: &mut Vec<u8>) -> Result<(), MsgPackError> {
     write_len(b.len(), None, [0xC4, 0xC5, 0xC6], out)?;
     out.extend_from_slice(b);
     Ok(())
@@ -197,14 +284,37 @@ fn write_ext(ext_type: i8, data: &[u8], out: &mut Vec<u8>) -> Result<(), MsgPack
 }
 
 #[inline]
-fn write_ts_ticks(ticks: i64, unit_code: u32, out: &mut Vec<u8>) {
-    let (tps, t) = (10i128.pow(3 * (unit_code & 3)), i128::from(ticks));
-    let mul = 1_000_000_000 / tps;
-    encode_timestamp(
-        t.div_euclid(tps) as i64,
-        (t.rem_euclid(tps) * mul) as u32,
-        out,
-    );
+pub(super) fn write_typed(
+    p: u64,
+    m: u32,
+    k: NodeKind,
+    cf: bool,
+    out: &mut Vec<u8>,
+    sc: &mut Vec<u8>,
+) -> Result<(), MsgPackError> {
+    match k {
+        NodeKind::Int => write_i64(p as i64, out),
+        NodeKind::Uint => write_u64(p, out),
+        NodeKind::Float => write_float(f64::from_bits(p), cf, out),
+        NodeKind::False | NodeKind::True => out.push(0xC2 + u8::from(k == NodeKind::True)),
+        NodeKind::Date32 => {
+            sc.clear();
+            write_date32_bytes(p as i32, sc);
+            write_str(sc, out)?;
+        }
+        NodeKind::Timestamp64 => {
+            let (tps, t) = (10i128.pow(3 * ((m >> 16) & 3)), i128::from(p as i64));
+            let ns = (t.rem_euclid(tps) * (1_000_000_000 / tps)) as u32;
+            encode_timestamp(t.div_euclid(tps) as i64, ns, out);
+        }
+        NodeKind::Decimal64 => {
+            sc.clear();
+            write_decimal128_bytes(i128::from(p as i64), ((m >> 8) & 0xFF) as i8, sc);
+            write_str(sc, out)?;
+        }
+        _ => out.push(0xC0),
+    }
+    Ok(())
 }
 
 fn encode_node(
@@ -234,54 +344,31 @@ fn encode_node(
     }
     let fl = node.flags();
     match node.kind() {
-        Some(NodeKind::String | NodeKind::Text | NodeKind::Attr)
-            if (fl & node_flags::NEEDS_DECODE) != 0 =>
-        {
-            scratch.clear();
-            let _ = tape.decode_string(node, scratch);
-            write_str(scratch, out)?;
-        }
         Some(NodeKind::String | NodeKind::Text | NodeKind::Attr) => {
-            write_str(tape.raw_bytes(node).unwrap_or(&[]), out)?;
+            if (fl & node_flags::NEEDS_DECODE) != 0 {
+                scratch.clear();
+                let _ = tape.decode_string(node, scratch);
+                write_str(scratch, out)?;
+            } else {
+                write_str(tape.raw_bytes(node).unwrap_or(&[]), out)?;
+            }
         }
         Some(NodeKind::Number) => {
             let raw = tape.raw_bytes(node).unwrap_or(b"0");
-            #[cfg(feature = "__columnar")]
-            if (fl & node_flags::INT_FAST) != 0
-                && let Some(v) = parse_i64_fast(raw)
-            {
-                write_i64(v, out);
-                return Ok(());
-            } else if (fl & node_flags::HAS_FRAC_OR_EXP) != 0
-                && let Some(v) = parse_f64_fast(raw)
-            {
-                write_float(v, opts.compact_floats, out);
-                return Ok(());
-            }
-            let int_ok = (fl & node_flags::HAS_FRAC_OR_EXP) == 0;
-            if let Ok(s) = core::str::from_utf8(raw) {
-                if int_ok && let Ok(v) = s.parse::<i64>() {
-                    write_i64(v, out);
-                } else if int_ok && let Ok(v) = s.parse::<u64>() {
-                    write_u64(v, out);
-                } else if let Ok(v) = s.parse::<f64>() {
-                    write_float(v, opts.compact_floats, out);
-                } else {
-                    write_str(raw, out)?;
-                }
-            } else {
-                out.push(0xC0);
-            }
+            write_num_raw(raw, fl, opts.compact_floats, out)?;
         }
         Some(NodeKind::Object) => {
             let end = (idx + node.n() as usize).min(tape.nodes().len());
-            if opts.sort_keys {
-                let (mut enc, mut cur) = (Vec::new(), idx + 1);
-                while cur < end {
-                    let vi = tape.next_sibling(cur);
-                    if vi >= end {
-                        break;
-                    }
+            let (mut cur, mut pairs, hp, mut enc) = (idx + 1, 0usize, out.len(), Vec::new());
+            if !opts.sort_keys {
+                out.push(0);
+            }
+            while cur < end {
+                let vi = tape.next_sibling(cur);
+                if vi >= end {
+                    break;
+                }
+                if opts.sort_keys {
                     let (mut kb, mut vb) = (Vec::new(), Vec::new());
                     encode_node(tape, facts, cur, opts, depth + 1, &mut kb, scratch)?;
                     encode_node(tape, facts, vi, opts, depth + 1, &mut vb, scratch)?;
@@ -297,65 +384,30 @@ fn encode_node(
                         _ => (true, kb.clone()),
                     };
                     enc.push((sk, kb, vb));
-                    cur = tape.next_sibling(vi);
-                }
-                write_len(enc.len(), Some((0x80, 15)), [0, 0xDE, 0xDF], out)?;
-                enc.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                for (_, kb, vb) in enc {
-                    out.extend_from_slice(&kb);
-                    out.extend_from_slice(&vb);
-                }
-            } else {
-                let (hdr_pos, mut cur, mut pairs) = (out.len(), idx + 1, 0usize);
-                out.push(0);
-                while cur < end {
-                    let vi = tape.next_sibling(cur);
-                    if vi >= end {
-                        break;
-                    }
+                } else {
                     encode_node(tape, facts, cur, opts, depth + 1, out, scratch)?;
                     encode_node(tape, facts, vi, opts, depth + 1, out, scratch)?;
                     pairs += 1;
-                    cur = tape.next_sibling(vi);
                 }
-                if pairs <= 15 {
-                    out[hdr_pos] = 0x80 | pairs as u8;
-                } else {
-                    let mut h = Vec::with_capacity(5);
-                    write_len(pairs, None, [0, 0xDE, 0xDF], &mut h)?;
-                    out.splice(hdr_pos..=hdr_pos, h);
-                }
+                cur = tape.next_sibling(vi);
+            }
+            if opts.sort_keys {
+                finish_map(enc, true, out)?;
+            } else {
+                patch_len(true, pairs, hp, out)?;
             }
         }
         Some(NodeKind::Array) => {
             let end = (idx + node.n() as usize).min(tape.nodes().len());
-            let len = tape.container_len(idx as u32).unwrap_or(0) as usize;
-            write_len(len, Some((0x90, 15)), [0, 0xDC, 0xDD], out)?;
+            let n = tape.container_len(idx as u32).unwrap_or(0) as usize;
+            write_hdr(false, n, out)?;
             let mut cur = idx + 1;
             while cur < end {
                 encode_node(tape, facts, cur, opts, depth + 1, out, scratch)?;
                 cur = tape.next_sibling(cur);
             }
         }
-        Some(NodeKind::Int) => write_i64(node.lo() as i64, out),
-        Some(NodeKind::Uint) => write_u64(node.lo(), out),
-        Some(NodeKind::Float) => write_float(f64::from_bits(node.lo()), opts.compact_floats, out),
-        Some(NodeKind::Null) => out.push(0xC0),
-        Some(NodeKind::False) => out.push(0xC2),
-        Some(NodeKind::True) => out.push(0xC3),
         Some(NodeKind::Bytes) => write_bin(tape.raw_bytes(node).unwrap_or(&[]), out)?,
-        Some(NodeKind::Date32) => {
-            scratch.clear();
-            write_date32_bytes(node.lo() as i32, scratch);
-            write_str(scratch, out)?;
-        }
-        Some(NodeKind::Timestamp64) => write_ts_ticks(node.lo() as i64, (node.n() >> 16) & 3, out),
-        Some(NodeKind::Decimal64) => {
-            scratch.clear();
-            let (v, sc) = (i128::from(node.lo() as i64), ((node.n() >> 8) & 0xFF) as i8);
-            write_decimal128_bytes(v, sc, scratch);
-            write_str(scratch, out)?;
-        }
         Some(NodeKind::Document) => match find_first_elem(tape, idx) {
             Some(el) => encode_node(tape, facts, el, opts, depth, out, scratch)?,
             None => out.push(0xC0),
@@ -365,45 +417,34 @@ fn encode_node(
             if attrs.is_empty() && children.is_empty() {
                 write_str(&text, out)?;
             } else {
-                let mut pairs = Vec::with_capacity(
-                    attrs.len() + usize::from(!text.is_empty()) + children.len(),
-                );
+                let sbuf = |s: &[u8]| -> Result<Vec<u8>, MsgPackError> {
+                    let mut b = Vec::with_capacity(s.len() + 5);
+                    write_str(s, &mut b)?;
+                    Ok(b)
+                };
+                let mut pairs = Vec::with_capacity(attrs.len() + 1 + children.len());
                 for (k, v) in attrs {
-                    let (mut kb, mut vb) = (Vec::new(), Vec::new());
-                    write_str(k.as_bytes(), &mut kb)?;
-                    write_str(v, &mut vb)?;
-                    pairs.push((k.into_bytes(), kb, vb));
+                    let kb = sbuf(k.as_bytes())?;
+                    pairs.push(((false, k.into_bytes()), kb, sbuf(v)?));
                 }
                 if !text.is_empty() {
-                    let (mut kb, mut vb) = (Vec::new(), Vec::new());
-                    write_str(b"#text", &mut kb)?;
-                    write_str(&text, &mut vb)?;
-                    pairs.push((b"#text".to_vec(), kb, vb));
+                    pairs.push(((false, b"#text".to_vec()), sbuf(b"#text")?, sbuf(&text)?));
                 }
                 for (tag, list) in children {
-                    let (mut kb, mut vb) = (Vec::new(), Vec::new());
-                    write_str(tag, &mut kb)?;
-                    if list.len() == 1 {
-                        encode_node(tape, facts, list[0], opts, depth + 1, &mut vb, scratch)?;
-                    } else {
-                        write_len(list.len(), Some((0x90, 15)), [0, 0xDC, 0xDD], &mut vb)?;
-                        for el in list {
-                            encode_node(tape, facts, el, opts, depth + 1, &mut vb, scratch)?;
-                        }
+                    let mut vb = Vec::new();
+                    if list.len() != 1 {
+                        write_hdr(false, list.len(), &mut vb)?;
                     }
-                    pairs.push((tag.to_vec(), kb, vb));
+                    for el in list {
+                        encode_node(tape, facts, el, opts, depth + 1, &mut vb, scratch)?;
+                    }
+                    pairs.push(((false, tag.to_vec()), sbuf(tag)?, vb));
                 }
-                write_len(pairs.len(), Some((0x80, 15)), [0, 0xDE, 0xDF], out)?;
-                if opts.sort_keys {
-                    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                }
-                for (_, kb, vb) in pairs {
-                    out.extend_from_slice(&kb);
-                    out.extend_from_slice(&vb);
-                }
+                finish_map(pairs, opts.sort_keys, out)?;
             }
         }
-        _ => out.push(0xC0),
+        Some(k) => write_typed(node.lo(), node.n(), k, opts.compact_floats, out, scratch)?,
+        None => out.push(0xC0),
     }
     Ok(())
 }
@@ -441,35 +482,29 @@ fn encode_scalar(
             write_decimal128_bytes(*value, *scale, scratch);
             write_str(scratch, out)?;
         }
-        ScalarValue::Date32(d) => {
-            scratch.clear();
-            write_date32_bytes(*d, scratch);
-            write_str(scratch, out)?;
+        ScalarValue::Date32(d) => write_typed(*d as u64, 0, NodeKind::Date32, false, out, scratch)?,
+        ScalarValue::Timestamp64 { ticks, unit, .. } => {
+            let m = (*unit as u32) << 16;
+            write_typed(*ticks as u64, m, NodeKind::Timestamp64, false, out, scratch)?;
         }
-        ScalarValue::Timestamp64 { ticks, unit, .. } => write_ts_ticks(*ticks, *unit as u32, out),
         ScalarValue::Float64(v) => write_float(*v, opts.compact_floats, out),
         ScalarValue::Utf8(s) => write_str(s.as_bytes(), out)?,
         ScalarValue::Binary(b) | ScalarValue::Variant(b) => write_bin(b, out)?,
         ScalarValue::List(xs) => {
-            write_len(xs.len(), Some((0x90, 15)), [0, 0xDC, 0xDD], out)?;
+            write_hdr(false, xs.len(), out)?;
             for x in xs {
                 encode_scalar(x, opts, depth + 1, out, scratch)?;
             }
         }
         ScalarValue::Struct(fs) => {
-            write_len(fs.len(), Some((0x80, 15)), [0, 0xDE, 0xDF], out)?;
+            write_hdr(true, fs.len(), out)?;
+            let mut ord: Vec<usize> = (0..fs.len()).collect();
             if opts.sort_keys {
-                let mut ord: Vec<usize> = (0..fs.len()).collect();
                 ord.sort_by(|&a, &b| fs[a].0.as_bytes().cmp(fs[b].0.as_bytes()));
-                for i in ord {
-                    write_str(fs[i].0.as_bytes(), out)?;
-                    encode_scalar(&fs[i].1, opts, depth + 1, out, scratch)?;
-                }
-            } else {
-                for (k, v) in fs {
-                    write_str(k.as_bytes(), out)?;
-                    encode_scalar(v, opts, depth + 1, out, scratch)?;
-                }
+            }
+            for i in ord {
+                write_str(fs[i].0.as_bytes(), out)?;
+                encode_scalar(&fs[i].1, opts, depth + 1, out, scratch)?;
             }
         }
     }

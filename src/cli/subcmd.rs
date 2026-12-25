@@ -38,6 +38,171 @@ impl From<stury::model::SourceError> for FE {
 
 struct SharedWrite<W>(Arc<Mutex<W>>);
 
+#[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
+fn encode_ndjson_chunk_to_bin(
+    chunk: &[u8],
+    out_f: F,
+    jopts: stury::formats::json::ParseOptions,
+    sort_keys: bool,
+) -> Result<Vec<u8>, stury::model::SourceError> {
+    use stury::formats::cbor::{CborEncodeSink, CborWriteOptions};
+    use stury::formats::json::parse_with_options;
+    use stury::formats::msgpack::{MsgPackEncodeSink, MsgPackWriteOptions};
+
+    let mut pos = 0usize;
+    if out_f == F::Cbor {
+        let mut sink = CborEncodeSink::new(
+            &[],
+            CborWriteOptions {
+                deterministic: sort_keys,
+                ..Default::default()
+            },
+        );
+        while pos < chunk.len() {
+            let e = memchr::memchr(b'\n', &chunk[pos..]).map_or(chunk.len(), |i| pos + i);
+            let rec = chunk[pos..e].strip_suffix(b"\r").unwrap_or(&chunk[pos..e]);
+            if !rec
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                sink.reset_for_next(rec);
+                parse_with_options(rec, &mut sink, jopts)?;
+            }
+            pos = e + usize::from(e < chunk.len());
+        }
+        Ok(sink.finish()?)
+    } else {
+        let mut sink = MsgPackEncodeSink::new(
+            &[],
+            MsgPackWriteOptions {
+                sort_keys,
+                ..Default::default()
+            },
+        );
+        while pos < chunk.len() {
+            let e = memchr::memchr(b'\n', &chunk[pos..]).map_or(chunk.len(), |i| pos + i);
+            let rec = chunk[pos..e].strip_suffix(b"\r").unwrap_or(&chunk[pos..e]);
+            if !rec
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                sink.reset_for_next(rec);
+                parse_with_options(rec, &mut sink, jopts)?;
+            }
+            pos = e + usize::from(e < chunk.len());
+        }
+        Ok(sink.finish()?)
+    }
+}
+
+#[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
+fn try_fast_binary_ndjson_fmt(
+    raw: &[u8],
+    in_f: F,
+    out_f: F,
+    o: &CliOptions,
+    wo: &stury::model::write::WriteOptions,
+    exec: &dyn stury::host::Executor,
+) -> Result<Option<Vec<u8>>, stury::model::SourceError> {
+    use stury::formats::cbor::{CborOptions, cbor_to_ndjson_parallel};
+    use stury::formats::msgpack::{MsgPackOptions, msgpack_to_ndjson_parallel};
+
+    if o.facts_policy == FP::Strict || o.max_nodes.is_some() {
+        return Ok(None);
+    }
+    if matches!(in_f, F::MsgPack | F::Cbor) && out_f == F::Ndjson {
+        if wo.sort_keys
+            || wo.ascii
+            || wo.color
+            || wo.raw_output
+            || wo.join_output
+            || wo.nul_terminated
+            || !wo.compact
+        {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(raw.len().saturating_add(raw.len() >> 1));
+        if in_f == F::MsgPack {
+            let mut mopts = MsgPackOptions::default();
+            if let Some(d) = o.max_depth {
+                mopts.max_depth = d;
+            }
+            msgpack_to_ndjson_parallel(raw, mopts, exec, &NeverCancel, &mut out)?;
+        } else {
+            let mut copts = CborOptions::default();
+            if let Some(d) = o.max_depth {
+                copts.max_depth = d;
+            }
+            cbor_to_ndjson_parallel(raw, copts, exec, &NeverCancel, &mut out)?;
+        }
+        return Ok(Some(out));
+    }
+    if matches!(in_f, F::Ndjson | F::Json) && matches!(out_f, F::MsgPack | F::Cbor) {
+        let mut jopts = stury::formats::json::ParseOptions::default();
+        if let Some(d) = o.max_depth {
+            jopts.max_depth = d;
+        }
+        if in_f == F::Json {
+            let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+            if out_f == F::Cbor {
+                let mut sink = stury::formats::cbor::CborEncodeSink::new(
+                    body,
+                    stury::formats::cbor::CborWriteOptions {
+                        deterministic: wo.sort_keys,
+                        ..Default::default()
+                    },
+                );
+                stury::formats::json::parse_with_options(body, &mut sink, jopts)?;
+                return Ok(Some(sink.finish()?));
+            }
+            let mut sink = stury::formats::msgpack::MsgPackEncodeSink::new(
+                body,
+                stury::formats::msgpack::MsgPackWriteOptions {
+                    sort_keys: wo.sort_keys,
+                    ..Default::default()
+                },
+            );
+            stury::formats::json::parse_with_options(body, &mut sink, jopts)?;
+            return Ok(Some(sink.finish()?));
+        }
+        let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+        let w = exec.parallelism();
+        if w <= 1 || body.len() < 64 * 1024 {
+            return encode_ndjson_chunk_to_bin(body, out_f, jopts, wo.sort_keys).map(Some);
+        }
+        let tgt = (body.len() / (w * 2)).clamp(32 * 1024, 512 * 1024);
+        let (mut chunks, mut start) = (Vec::new(), 0usize);
+        while start < body.len() {
+            let next = (start + tgt).min(body.len());
+            let end = if next >= body.len() {
+                body.len()
+            } else {
+                memchr::memchr(b'\n', &body[next..]).map_or(body.len(), |i| next + i + 1)
+            };
+            chunks.push((start, end));
+            start = end;
+        }
+        let mut out = Vec::with_capacity(body.len());
+        for wave in chunks.chunks(w) {
+            let slots: Vec<_> = wave.iter().map(|_| Mutex::new(None)).collect();
+            exec.run_parallel(wave.len(), &|tid, _| {
+                let (s, e) = wave[tid];
+                let res = encode_ndjson_chunk_to_bin(&body[s..e], out_f, jopts, wo.sort_keys);
+                *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+            for slot in slots {
+                let buf = slot
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect("worker wrote slot")?;
+                out.extend_from_slice(&buf);
+            }
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
 impl<W> Clone for SharedWrite<W> {
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))
@@ -132,6 +297,12 @@ fn format_one(
 
     if !custom_tbl {
         let raw = src.read_all_bounded(o.max_memory)?;
+        #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
+        if let Some(out) = try_fast_binary_ndjson_fmt(&raw, in_f, out_f, o, &wo, ex.select(len))
+            .map_err(|e| at(&e))?
+        {
+            return Ok((out, Some(raw)));
+        }
         let (fc, tc) = (in_f.caps(), out_f.caps());
         let ro = ReadOptions {
             preserve_facts: o.facts_policy != FP::Drop
