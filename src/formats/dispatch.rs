@@ -310,6 +310,7 @@ fn with_doc_tape_dyn(
         return Err(se(fmt, K::Unsupported, "format has no tree reader"));
     }
     let _ = (bytes, opts, &cb);
+    #[allow(unused_variables, unused_mut)]
     let mut invoke = |tape: &TreeTape<'_>, facts: Option<&TreeFacts>| -> Result<(), SourceError> {
         check_tape_limits(fmt, opts, tape)?;
         cb(tape, facts);
@@ -589,8 +590,8 @@ pub fn validate_bytes(
     if cancel.is_cancelled() {
         return Err(se(fmt, K::Cancelled, "cancelled"));
     }
-    let _ = (exec, cancel);
     let has_node_cap = opts.max_nodes.is_some();
+    let _ = (exec, cancel, has_node_cap);
     match fmt {
         #[cfg(feature = "fmt-json")]
         F::Json if !has_node_cap => {
