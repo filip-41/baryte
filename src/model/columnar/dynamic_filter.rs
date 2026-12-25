@@ -119,7 +119,7 @@ impl Default for DynamicFilterConfig {
 
 /// Per-worker adaptive bypass gate monitoring `rows_kept / rows_probed` over 4,096-row windows.
 ///
-/// Automatically bypasses AMQ probing when the pass rate strictly exceeds `75%`.
+/// Automatically bypasses AMQ probing when the pass rate strictly exceeds `60%`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SelectivityGate {
     probed: u32,
@@ -146,13 +146,13 @@ impl SelectivityGate {
     pub const fn is_active(&self) -> bool {
         !self.bypassed
     }
-    /// Returns `true` once adaptive bypass has tripped (`pass_rate > 75%`).
+    /// Returns `true` once adaptive bypass has tripped (`pass_rate > 60%`).
     #[inline(always)]
     #[must_use]
     pub const fn is_bypassed(&self) -> bool {
         self.bypassed
     }
-    /// Records `probed` tested rows and `kept` surviving rows; bypasses if pass rate `> 75%`.
+    /// Records `probed` tested rows and `kept` surviving rows; bypasses if pass rate `> 60%`.
     #[inline]
     pub fn record_batch(&mut self, probed: u32, kept: u32) {
         if self.bypassed {
@@ -161,7 +161,7 @@ impl SelectivityGate {
         self.probed = self.probed.saturating_add(probed);
         self.kept = self.kept.saturating_add(kept);
         if self.probed >= SELECTIVITY_WINDOW {
-            if u64::from(self.kept) * 100 > u64::from(self.probed) * 75 {
+            if u64::from(self.kept) * 100 > u64::from(self.probed) * 60 {
                 self.bypassed = true;
                 self.bypass_trips = self.bypass_trips.saturating_add(1);
             } else {
@@ -2034,12 +2034,17 @@ mod tests {
     }
 
     #[test]
-    fn selectivity_gate_bypasses_above_75_percent_over_4096_window() {
+    fn selectivity_gate_bypasses_above_60_percent_over_4096_window() {
         let mut gate = SelectivityGate::new();
-        gate.record_batch(2048, 1600);
+        gate.record_batch(2048, 1250);
         assert!(gate.is_active());
-        gate.record_batch(2048, 1600);
+        gate.record_batch(2048, 1250);
         assert!(gate.is_bypassed() && gate.bypass_trips() == 1);
+
+        // 50% selectivity stays active (does not trip).
+        let mut active_gate = SelectivityGate::new();
+        active_gate.record_batch(4096, 2048);
+        assert!(active_gate.is_active());
     }
 
     #[test]

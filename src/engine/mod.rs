@@ -6,6 +6,8 @@
 //! hash aggregation with bounded-memory spill/skew fallback, bit-skipping radix sort and TopK,
 //! O(1)-amortized sliding window evaluation, and per-operator profiling.
 
+#[cfg(feature = "engine-peg")]
+pub mod auto;
 #[cfg(feature = "engine-vec")]
 mod budget;
 #[cfg(feature = "engine-vec")]
@@ -20,6 +22,8 @@ mod hash_agg;
 mod hash_join;
 #[cfg(feature = "engine-nav")]
 pub mod nav;
+#[cfg(feature = "engine-vec")]
+pub mod opt;
 #[cfg(feature = "engine-vec")]
 mod pipeline;
 #[cfg(feature = "engine-vec")]
@@ -38,6 +42,8 @@ mod sort;
 mod source;
 #[cfg(feature = "engine-vec")]
 mod spill;
+#[cfg(feature = "engine-vec")]
+pub mod stdlib;
 #[cfg(feature = "engine-vec")]
 pub mod vm;
 #[cfg(feature = "engine-vec")]
@@ -59,6 +65,9 @@ pub use budget::{
 };
 #[cfg(feature = "engine-vec")]
 pub use coalesce::CoalesceBatches;
+#[cfg(feature = "engine-vec")]
+#[cfg(feature = "ops-query")]
+pub(crate) use eval_ops::OrdScalar;
 #[cfg(feature = "engine-vec")]
 pub use filter::{
     ErrorMask, ErrorPolicy, EvalErrorCode, apply_filter, apply_filter_arena, eval_expr,

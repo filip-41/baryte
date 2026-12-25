@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::ir::{BinaryOp, BuiltinId, EvalDialect, Expr, ExprArena, ExprId, ExprNode, UnaryOp};
+use crate::ir::{BinaryOp, EvalDialect, Expr, ExprArena, ExprId, ExprNode, UnaryOp};
 use crate::model::columnar::{ColumnVector, LogicalType, OutlierRows, ValidityBitmap, VectorBatch};
 
 use super::eval_ops::scalar_logical_type;
@@ -86,29 +86,26 @@ fn infer_arena_expr_type(
         }
         ExprNode::Call(builtin, start, n) => {
             let args = arena.args(start, n);
-            match builtin {
-                BuiltinId::StrLen if args.len() == 1 => Ok(LogicalType::Int64),
-                BuiltinId::Lower | BuiltinId::Upper if args.len() == 1 => Ok(LogicalType::Utf8),
-                BuiltinId::Abs if args.len() == 1 => {
-                    infer_arena_expr_type(input_schema, arena, args[0])
-                }
-                BuiltinId::Coalesce if !args.is_empty() => {
-                    let mut common: Option<LogicalType> = None;
-                    for &a in args {
-                        let ty = unwrap_dict_type(&infer_arena_expr_type(input_schema, arena, a)?);
-                        if !matches!(ty, LogicalType::Null) {
-                            match &common {
-                                None => common = Some(ty),
-                                Some(prev) if prev != &ty => return Ok(LogicalType::Variant),
-                                _ => {}
-                            }
-                        }
-                    }
-                    Ok(common.unwrap_or(LogicalType::Null))
-                }
-                _ => Err(EngineError::InvalidPlan("invalid builtin argument count")),
+            let mut arg_types = Vec::with_capacity(args.len());
+            for &a in args {
+                arg_types.push(infer_arena_expr_type(input_schema, arena, a)?);
             }
+            super::stdlib::infer_builtin_type(builtin, &arg_types, arena, args)
         }
+        ExprNode::Case(start, pair_count, else_expr) => {
+            let pairs = arena.args(start, pair_count * 2);
+            let mut val_types = Vec::with_capacity(pair_count as usize + 1);
+            for ch in pairs.chunks_exact(2) {
+                val_types.push(infer_arena_expr_type(input_schema, arena, ch[1])?);
+            }
+            if let Some(eid) = else_expr {
+                val_types.push(infer_arena_expr_type(input_schema, arena, eid)?);
+            }
+            Ok(super::stdlib::common_type(&val_types))
+        }
+        ExprNode::IsDistinctFrom(..) => Ok(LogicalType::Bool),
+        ExprNode::Interval(_) | ExprNode::Param(_) => Ok(LogicalType::Null),
+        ExprNode::OuterCol(..) | ExprNode::Subquery(_) => Ok(LogicalType::Variant),
         ExprNode::PathGet(base, start, n) => {
             let mut cur = unwrap_dict_type(&infer_arena_expr_type(input_schema, arena, base)?);
             for &sym in arena.path(start, n) {

@@ -355,6 +355,13 @@ fn cmp_scalars_depth(
             f64_to_sortable_u64(*x).cmp(&f64_to_sortable_u64(*y))
         }
         (_, _, ScalarValue::Bool(x), ScalarValue::Bool(y)) => x.cmp(y),
+        (_, _, x, y)
+            if cmp_mode == CmpMode::Sql3vl
+                && temporal_to_nanos(x).is_some()
+                && temporal_to_nanos(y).is_some() =>
+        {
+            temporal_to_nanos(x).cmp(&temporal_to_nanos(y))
+        }
         (_, _, ScalarValue::Date32(x), ScalarValue::Date32(y)) => x.cmp(y),
         (
             _,
@@ -420,6 +427,14 @@ fn cmp_scalars_depth(
     if key.descending { raw.reverse() } else { raw }
 }
 
+const fn temporal_to_nanos(v: &ScalarValue) -> Option<i128> {
+    match *v {
+        ScalarValue::Date32(d) => Some((d as i128) * 86_400_000_000_000),
+        ScalarValue::Timestamp64 { ticks, unit, .. } => Some(timestamp_to_nanos(ticks, unit)),
+        _ => None,
+    }
+}
+
 const fn scalar_type_rank(v: &ScalarValue) -> u8 {
     match v {
         ScalarValue::Null | ScalarValue::Absent => 0,
@@ -437,6 +452,30 @@ const fn scalar_type_rank(v: &ScalarValue) -> u8 {
         ScalarValue::Variant(_) => 7,
         ScalarValue::List(_) => 8,
         ScalarValue::Struct(_) => 9,
+    }
+}
+
+/// Wrapper around [`ScalarValue`] implementing total [`Ord`] via [`cmp_scalars`] with
+/// `NULL == NULL` semantics for deduplication, set operations, and grouping.
+#[derive(Debug, Clone)]
+pub(crate) struct OrdScalar(pub(crate) ScalarValue);
+impl PartialEq for OrdScalar {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for OrdScalar {}
+impl PartialOrd for OrdScalar {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for OrdScalar {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.0.is_null_or_absent() && other.0.is_null_or_absent() {
+            return Ordering::Equal;
+        }
+        cmp_scalars(&self.0, &other.0, &SortKey::asc(0), CmpMode::Sql3vl)
     }
 }
 

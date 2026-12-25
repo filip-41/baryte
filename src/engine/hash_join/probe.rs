@@ -20,7 +20,7 @@ use crate::model::columnar::{
 use super::super::EngineError;
 use super::super::budget::{DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation};
 use super::super::eval_ops::{extract_col_bool, hash_batch_key_cols};
-use super::super::filter::eval_expr;
+use super::super::filter::eval_expr_arena;
 use super::super::pipeline::{
     BatchSink, OpStatus, PipelineSink, PushOperator, SinkContext, StageArtifact, WorkerSink,
 };
@@ -768,15 +768,15 @@ fn probe_batch_i64_fast<T: Copy>(
     }
 }
 
-/// Evaluates `residual_expr` on combined `[left_cols..., right_cols...]`, returning 3VL results.
+/// Evaluates `spec.residual` on combined `[left_cols..., right_cols...]`, returning 3VL results.
 pub(crate) fn eval_residual_3vl(
     combined: &OwnedBatch,
     spec: &JoinSpec,
 ) -> Result<Vec<Option<bool>>, EngineError> {
-    let Some(expr) = &spec.residual_expr else {
+    let Some((arena, expr_id)) = &spec.residual else {
         return Ok(vec![Some(true); combined.len()]);
     };
-    let res_col = eval_expr(combined, expr, spec.dialect)?;
+    let res_col = eval_expr_arena(combined, arena, *expr_id, spec.dialect)?;
     Ok((0..combined.len())
         .map(|i| {
             (!col_row_is_null(&res_col, i)).then(|| extract_col_bool(&res_col, i).unwrap_or(false))
@@ -784,7 +784,7 @@ pub(crate) fn eval_residual_3vl(
         .collect())
 }
 
-/// Filters `cand_rids` in place using `spec.residual_expr`, returning `true` if any discarded
+/// Filters `cand_rids` in place using `spec.residual`, returning `true` if any discarded
 /// candidate evaluated to `NULL` (3VL unknown).
 pub(crate) fn filter_residual_candidates(
     probe_batch: &VectorBatch<'_>,
@@ -794,7 +794,7 @@ pub(crate) fn filter_residual_candidates(
     spec: &JoinSpec,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<bool, EngineError> {
-    if spec.residual_expr.is_none() || cand_rids.is_empty() {
+    if !spec.has_residual() || cand_rids.is_empty() {
         return Ok(false);
     }
     let mut saw_null = false;
@@ -1030,7 +1030,7 @@ fn probe_batch_into_chunks_with_scratch(
 
     // Semi-join fast path: exact Tier 0/1 DynamicFilter skips probe HT completely when types match.
     if kind == JoinKind::Semi
-        && spec.residual_expr.is_none()
+        && !spec.has_residual()
         && spec.left_keys.len() == 1
         && !spec.key_null_eq(0)
         && let Some(df) = &artifact.dynamic_filter
@@ -1114,7 +1114,7 @@ fn probe_batch_into_chunks_with_scratch(
     };
 
     let active_len = active_rows.map_or(probe_batch.raw_len, <[u32]>::len);
-    if spec.residual_expr.is_some() {
+    if spec.has_residual() {
         let res = probe_batch_with_residual(
             artifact,
             probe_batch,

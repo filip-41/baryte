@@ -1047,7 +1047,7 @@ fn dynamic_filter_parquet_and_csv_pushdown_and_pipeline_dag_parity() {
     assert_eq!(unm_rows[0][0], ScalarValue::Null);
     assert_eq!(unm_rows[0][2], ScalarValue::Int64(999));
 
-    // Verify `SelectivityGate` bypasses cleanly at > 75% pass rate.
+    // Verify `SelectivityGate` bypasses cleanly at > 60% pass rate.
     let mut gate = SelectivityGate::new();
     let all_hit_df = DynamicFilter::build_from_i64(
         0,

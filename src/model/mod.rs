@@ -15,7 +15,12 @@ pub(crate) use ref_getters;
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) mod parallel;
 #[cfg_attr(
-    not(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml")),
+    not(any(
+        feature = "fmt-json",
+        feature = "fmt-yaml",
+        feature = "fmt-xml",
+        feature = "engine-peg"
+    )),
     allow(dead_code)
 )]
 mod tape_sink;
@@ -28,7 +33,12 @@ use core::mem::{align_of, offset_of, size_of};
 
 pub use facts::NsScopeTable;
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-xml",
+    feature = "engine-peg"
+))]
 pub(crate) use tape_sink::TapeSink;
 #[cfg(feature = "fmt-json")]
 pub(crate) use unescape::decode_hex4_bytes;

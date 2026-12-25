@@ -49,7 +49,9 @@ pub use project_sink::{
 pub use string_view::{BufIdxRemap, MAX_BUFFER_CHUNK_BYTES, StringView};
 pub(crate) use variant::decode_variant_framed;
 #[cfg(feature = "engine-vec")]
-pub(crate) use variant::{MAX_VARIANT_DEPTH, append_or_promote, pack_variant_view};
+pub(crate) use variant::{
+    MAX_VARIANT_DEPTH, append_or_promote, pack_variant_view, variant_column_from_scalars,
+};
 pub use variant::{
     NumericDriftMode, VARIANT_EMPTY_METADATA, VariantArrayRef, VariantColumn, VariantMeta,
     VariantMetadata, VariantMetadataBuilder, VariantObjectRef, VariantRef, VariantSubtreeEncoder,

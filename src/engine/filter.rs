@@ -176,7 +176,7 @@ pub enum ErrorPolicy<'a> {
 
 impl ErrorPolicy<'_> {
     #[inline]
-    fn record(&mut self, row: usize, code: EvalErrorCode) -> Result<(), EngineError> {
+    pub(crate) fn record(&mut self, row: usize, code: EvalErrorCode) -> Result<(), EngineError> {
         match self {
             Self::FailFast => Err(code.into_engine_error()),
             Self::Capture(mask) => {
@@ -187,7 +187,11 @@ impl ErrorPolicy<'_> {
     }
 
     #[inline]
-    fn record_all(&mut self, len: usize, code: EvalErrorCode) -> Result<(), EngineError> {
+    pub(crate) fn record_all(
+        &mut self,
+        len: usize,
+        code: EvalErrorCode,
+    ) -> Result<(), EngineError> {
         match self {
             Self::FailFast => Err(code.into_engine_error()),
             Self::Capture(mask) => {
@@ -859,6 +863,25 @@ fn eval_expr_arena_with_policy<'src>(
                 policy,
             )
         }
+        ExprNode::Case(start, pair_count, else_expr) => eval_case_expr(
+            batch,
+            arena,
+            arena.args(start, pair_count * 2),
+            else_expr,
+            len,
+            dialect,
+            policy,
+        ),
+        ExprNode::IsDistinctFrom(lhs, rhs, negated) => {
+            let (l, l_err) = eval_child(batch, arena, lhs, dialect, &mut policy)?;
+            let (r, r_err) = eval_child(batch, arena, rhs, dialect, &mut policy)?;
+            eval_is_distinct_from(&l, &l_err, &r, &r_err, negated, len, dialect, policy)
+        }
+        ExprNode::Interval(_) => Ok(null_const_col(len)),
+        ExprNode::Param(_) => Err(EngineError::InvalidPlan("unbound query parameter")),
+        ExprNode::OuterCol(..) | ExprNode::Subquery(_) => Err(EngineError::InvalidPlan(
+            "correlated subquery must be decorrelated before execution",
+        )),
     }
 }
 
@@ -1930,6 +1953,133 @@ fn row_str_or_bin<'a>(col: &'a ColumnVector<'_>, i: usize) -> Option<(&'a [u8], 
     }
 }
 
+fn eval_case_expr<'src>(
+    batch: &VectorBatch<'src>,
+    arena: &ExprArena,
+    pairs: &[ExprId],
+    else_expr: Option<ExprId>,
+    len: usize,
+    dialect: EvalDialect,
+    mut policy: ErrorPolicy<'_>,
+) -> Result<ColumnVector<'src>, EngineError> {
+    let mut conds = Vec::with_capacity(pairs.len() / 2);
+    let mut vals = Vec::with_capacity(pairs.len() / 2);
+    let mut val_types = Vec::with_capacity(pairs.len() / 2 + 1);
+    for ch in pairs.chunks_exact(2) {
+        let mut cerr = ErrorMask::new(len);
+        let ccol = eval_expr_arena_with_policy(
+            batch,
+            arena,
+            ch[0],
+            dialect,
+            ErrorPolicy::Capture(&mut cerr),
+        )?;
+        let mut verr = ErrorMask::new(len);
+        let vcol = eval_expr_arena_with_policy(
+            batch,
+            arena,
+            ch[1],
+            dialect,
+            ErrorPolicy::Capture(&mut verr),
+        )?;
+        val_types.push(vcol.logical_type.clone());
+        conds.push((ccol, cerr));
+        vals.push((vcol, verr));
+    }
+    let else_eval = if let Some(eid) = else_expr {
+        let mut eerr = ErrorMask::new(len);
+        let ecol = eval_expr_arena_with_policy(
+            batch,
+            arena,
+            eid,
+            dialect,
+            ErrorPolicy::Capture(&mut eerr),
+        )?;
+        val_types.push(ecol.logical_type.clone());
+        Some((ecol, eerr))
+    } else {
+        None
+    };
+    let out_ty = super::stdlib::common_type(&val_types);
+    let mut out = Vec::with_capacity(len);
+    for row in 0..len {
+        let mut matched = false;
+        for (i, (ccol, cerr)) in conds.iter().enumerate() {
+            if let Some(code) = cerr.code_at(row) {
+                policy.record(row, code)?;
+                out.push(ScalarValue::Null);
+                matched = true;
+                break;
+            }
+            if ccol.is_valid(row) && col_as_bool(ccol, row, dialect)? {
+                let (vcol, verr) = &vals[i];
+                if let Some(code) = verr.code_at(row) {
+                    policy.record(row, code)?;
+                    out.push(ScalarValue::Null);
+                } else {
+                    out.push(vcol.slice_row_typed_scalar(row));
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if let Some((ecol, eerr)) = &else_eval {
+                if let Some(code) = eerr.code_at(row) {
+                    policy.record(row, code)?;
+                    out.push(ScalarValue::Null);
+                } else {
+                    out.push(ecol.slice_row_typed_scalar(row));
+                }
+            } else {
+                out.push(ScalarValue::Null);
+            }
+        }
+    }
+    super::stdlib::scalars_to_column(out_ty, &out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_is_distinct_from<'src>(
+    l: &ColumnVector<'src>,
+    l_err: &ErrorMask,
+    r: &ColumnVector<'src>,
+    r_err: &ErrorMask,
+    negated: bool,
+    len: usize,
+    dialect: EvalDialect,
+    mut policy: ErrorPolicy<'_>,
+) -> Result<ColumnVector<'src>, EngineError> {
+    let key = SortKey::asc(0);
+    let cmp_mode = dialect.cmp_mode();
+    let mut out = Vec::with_capacity(len);
+    let mut val_bm = None;
+    for i in 0..len {
+        if let Some(code) = l_err.code_at(i).or_else(|| r_err.code_at(i)) {
+            policy.record(i, code)?;
+            mark_null_at(&mut val_bm, len, i);
+            out.push(0u8);
+            continue;
+        }
+        let ls = l.slice_row_typed_scalar(i);
+        let rs = r.slice_row_typed_scalar(i);
+        let equal = if ls.is_null_or_absent() && rs.is_null_or_absent() {
+            true
+        } else if ls.is_null_or_absent() || rs.is_null_or_absent() {
+            false
+        } else {
+            cmp_scalars(&ls, &rs, &key, cmp_mode) == Ordering::Equal
+        };
+        let is_distinct = !equal;
+        out.push(u8::from(if negated { !is_distinct } else { is_distinct }));
+    }
+    Ok(ColumnVector::with_validity(
+        LogicalType::Bool,
+        ColumnData::FlatBool(out),
+        val_bm,
+    ))
+}
+
 fn eval_builtin<'src>(
     builtin: BuiltinId,
     batch: &VectorBatch<'src>,
@@ -1939,143 +2089,68 @@ fn eval_builtin<'src>(
     dialect: EvalDialect,
     mut policy: ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'src>, EngineError> {
-    match builtin {
-        BuiltinId::StrLen | BuiltinId::Lower | BuiltinId::Upper => {
-            if args.len() != 1 {
-                return Err(EngineError::InvalidPlan(
-                    "string builtin requires 1 argument",
-                ));
-            }
-            let (col, err) = eval_child(batch, arena, args[0], dialect, &mut policy)?;
-            let flat = materialize_flat_if_needed(&col, len);
-            let is_len = builtin == BuiltinId::StrLen;
-            let cfg = dialect.config();
-            let (mut lens, mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
-                Vec::with_capacity(if is_len { len } else { 0 }),
-                Vec::with_capacity(if is_len { 0 } else { len }),
-                Vec::new(),
-                BufferBackingList::Empty,
-                None,
-                None,
-            );
+    // Short-circuit `COALESCE` / `IFNULL` so later arguments are never evaluated for valid rows.
+    if matches!(builtin, BuiltinId::Coalesce | BuiltinId::IfNull) {
+        if args.is_empty() || (builtin == BuiltinId::IfNull && args.len() != 2) {
+            return Err(EngineError::InvalidPlan("invalid coalesce argument count"));
+        }
+        let (mut acc, mut acc_err) = eval_child(batch, arena, args[0], dialect, &mut policy)?;
+        for &(r, code) in acc_err.entries() {
+            policy.record(r as usize, code)?;
+        }
+        for &id in &args[1..] {
+            let mut missing = ErrorMask::new(len);
             for i in 0..len {
-                let mut ok = false;
-                if let Some(code) = err.code_at(i) {
-                    policy.record(i, code)?;
-                } else {
-                    match col_row_kind(&flat, i) {
-                        RowKind::Valid => match (builtin, row_str_or_bin(&flat, i)) {
-                            (BuiltinId::StrLen, Some((b, is_bin))) => {
-                                let n = if is_bin {
-                                    b.len()
-                                } else {
-                                    core::str::from_utf8(b).map_or(b.len(), |s| s.chars().count())
-                                };
-                                lens.push(n as i64);
-                                ok = true;
-                            }
-                            (_, Some((b, false))) if core::str::from_utf8(b).is_ok() => {
-                                let s = core::str::from_utf8(b).unwrap();
-                                let m = if builtin == BuiltinId::Lower {
-                                    s.to_lowercase()
-                                } else {
-                                    s.to_uppercase()
-                                };
-                                views.push(append_arena_view(
-                                    m.as_bytes(),
-                                    &mut owned,
-                                    &mut buffers,
-                                    None,
-                                )?);
-                                ok = true;
-                            }
-                            _ => policy.record(i, EvalErrorCode::TypeMismatch)?,
-                        },
-                        RowKind::Absent => {
-                            if cfg.err_mode == ErrorMode::ErrorOnAbsent {
-                                policy.record(i, EvalErrorCode::AbsentInStrictOp)?;
-                            }
-                            if cfg.logic != LogicMode::Sql3vl {
-                                mark_absent_at(&mut abs_bm, len, i);
-                            }
-                        }
-                        RowKind::Null => {}
-                    }
-                }
-                if !ok {
-                    if is_len {
-                        lens.push(0);
-                    } else {
-                        views.push(StringView::EMPTY);
-                    }
-                    mark_null_at(&mut val_bm, len, i);
+                if !acc_err.is_error(i) && col_row_kind(&acc, i) != RowKind::Valid {
+                    missing.set_error(i, EvalErrorCode::TypeMismatch);
                 }
             }
-            if is_len {
-                return Ok(ColumnVector::with_validity_and_absent(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(lens),
-                    val_bm,
-                    abs_bm,
-                ));
+            if !missing.any_error() {
+                break;
             }
-            flush_arena_chunk(&mut owned, &mut buffers, None)?;
-            Ok(ColumnVector::with_validity_and_absent(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: buffers.into_owned(),
-                },
-                val_bm,
-                abs_bm,
-            ))
+            let mut next_err = ErrorMask::new(len);
+            let next = eval_expr_arena_with_policy(
+                batch,
+                arena,
+                id,
+                dialect,
+                ErrorPolicy::Capture(&mut next_err),
+            )?;
+            let mut masked_next_err = ErrorMask::new(len);
+            for &(r, _) in missing.entries() {
+                if let Some(code) = next_err.code_at(r as usize) {
+                    policy.record(r as usize, code)?;
+                    acc_err.set_error(r as usize, code);
+                    masked_next_err.set_error(r as usize, code);
+                }
+            }
+            acc = splice_try_catch(&acc, &next, &missing, &masked_next_err, len);
         }
-        BuiltinId::Abs => {
-            if args.len() != 1 {
-                return Err(EngineError::InvalidPlan("Abs requires 1 argument"));
-            }
-            let (col, err) = eval_child(batch, arena, args[0], dialect, &mut policy)?;
-            eval_unary_num(&col, &err, len, dialect, policy, true)
-        }
-        BuiltinId::Coalesce => {
-            if args.is_empty() {
-                return Err(EngineError::InvalidPlan("Coalesce requires >= 1 argument"));
-            }
-            let (mut acc, mut acc_err) = eval_child(batch, arena, args[0], dialect, &mut policy)?;
-            for &(r, code) in acc_err.entries() {
-                policy.record(r as usize, code)?;
-            }
-            for &id in &args[1..] {
-                let mut missing = ErrorMask::new(len);
-                for i in 0..len {
-                    if !acc_err.is_error(i) && col_row_kind(&acc, i) != RowKind::Valid {
-                        missing.set_error(i, EvalErrorCode::TypeMismatch);
-                    }
-                }
-                if !missing.any_error() {
-                    break;
-                }
-                let mut next_err = ErrorMask::new(len);
-                let next = eval_expr_arena_with_policy(
-                    batch,
-                    arena,
-                    id,
-                    dialect,
-                    ErrorPolicy::Capture(&mut next_err),
-                )?;
-                let mut masked_next_err = ErrorMask::new(len);
-                for &(r, _) in missing.entries() {
-                    if let Some(code) = next_err.code_at(r as usize) {
-                        policy.record(r as usize, code)?;
-                        acc_err.set_error(r as usize, code);
-                        masked_next_err.set_error(r as usize, code);
-                    }
-                }
-                acc = splice_try_catch(&acc, &next, &missing, &masked_next_err, len);
-            }
-            Ok(acc)
+        return Ok(acc);
+    }
+
+    let mut eval_cols = Vec::with_capacity(args.len());
+    let mut arg_errs = Vec::with_capacity(args.len());
+    let mut intervals = Vec::with_capacity(args.len());
+    for &arg_id in args {
+        if let Some(ExprNode::Interval(iv_idx)) = arena.node(arg_id) {
+            intervals.push(arena.interval(iv_idx));
+            eval_cols.push(null_const_col(len));
+            arg_errs.push(ErrorMask::new(len));
+        } else {
+            intervals.push(None);
+            let (col, err) = eval_child(batch, arena, arg_id, dialect, &mut policy)?;
+            eval_cols.push(col);
+            arg_errs.push(err);
         }
     }
+    let ctx = super::stdlib::EvalContext {
+        dialect,
+        row_count: len,
+        arg_errors: &arg_errs,
+        intervals: &intervals,
+    };
+    super::stdlib::dispatch_builtin(builtin, &eval_cols, &ctx, &mut policy)
 }
 
 fn eval_utf8_add<'src>(
@@ -3044,6 +3119,52 @@ fn eval_cmp_vectors<'src>(
     ))
 }
 
+fn parse_decimal_str(raw: &str, target_scale: i8) -> Option<i128> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (int_part, frac_part) = match rest.find('.') {
+        Some(dot) => (&rest[..dot], &rest[dot + 1..]),
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let mut digits: i128 = 0;
+    for b in int_part.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        digits = digits.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+    }
+    let mut frac_len = 0i32;
+    for b in frac_part.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        digits = digits.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+        frac_len += 1;
+    }
+    let diff = i32::from(target_scale) - frac_len;
+    let scaled = if diff >= 0 {
+        digits.checked_mul(10i128.checked_pow(diff as u32)?)?
+    } else {
+        let div = 10i128.checked_pow((-diff) as u32)?;
+        let q = digits / div;
+        let rem = digits % div;
+        if rem * 2 >= div { q + 1 } else { q }
+    };
+    Some(if neg { -scaled } else { scaled })
+}
+
 fn eval_cast<'src>(
     src: &ColumnVector<'src>,
     src_err: &ErrorMask,
@@ -3085,6 +3206,7 @@ fn eval_cast<'src>(
                 views: vec![StringView::EMPTY; len],
                 buffers: BufferBackingList::Empty,
             },
+            LogicalType::Decimal { .. } => ColumnData::FlatI128(vec![0; len]),
             _ => {
                 policy.record_all(len, EvalErrorCode::InvalidCast)?;
                 return Ok(null_const_col(len));
@@ -3177,7 +3299,7 @@ fn eval_cast<'src>(
     }
 
     match to {
-        LogicalType::Int64 | LogicalType::Timestamp64 { .. } => cast_num_arm!(
+        LogicalType::Int64 => cast_num_arm!(
             i64,
             0i64,
             FlatI64,
@@ -3191,6 +3313,124 @@ fn eval_cast<'src>(
                     .then_some(f as i64)
             })
         ),
+        LogicalType::Timestamp64 { .. } => {
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                if val_bm.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
+                    out.push(0i64);
+                    continue;
+                }
+                let parsed = match flat.slice_row_typed_scalar(i) {
+                    ScalarValue::Timestamp64 { ticks, .. } | ScalarValue::Int64(ticks) => {
+                        Some(ticks)
+                    }
+                    ScalarValue::Date32(d) => Some(i64::from(d) * 86_400_000_000),
+                    ScalarValue::Utf8(s) => super::stdlib::parse_iso_timestamp_us(&s),
+                    _ => None,
+                };
+                if let Some(v) = parsed {
+                    out.push(v);
+                } else {
+                    policy.record(i, EvalErrorCode::InvalidCast)?;
+                    mark_null_at(&mut val_bm, len, i);
+                    out.push(0);
+                }
+            }
+            finish_cast!(FlatI64, out)
+        }
+        LogicalType::Date32 => {
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                if val_bm.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
+                    out.push(0i32);
+                    continue;
+                }
+                let parsed = match flat.slice_row_typed_scalar(i) {
+                    ScalarValue::Date32(d) | ScalarValue::Int32(d) => Some(d),
+                    ScalarValue::Timestamp64 { ticks, .. } => {
+                        Some(ticks.div_euclid(86_400_000_000) as i32)
+                    }
+                    ScalarValue::Utf8(s) => super::stdlib::parse_iso_date32(&s),
+                    _ => None,
+                };
+                if let Some(v) = parsed {
+                    out.push(v);
+                } else {
+                    policy.record(i, EvalErrorCode::InvalidCast)?;
+                    mark_null_at(&mut val_bm, len, i);
+                    out.push(0);
+                }
+            }
+            finish_cast!(FlatI32, out)
+        }
+        LogicalType::Decimal { precision, scale } => {
+            let mut out = Vec::with_capacity(len);
+            let scale_i8 = *scale;
+            let mul = 10i128
+                .checked_pow(scale_i8.unsigned_abs() as u32)
+                .unwrap_or(1);
+            for i in 0..len {
+                if val_bm.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
+                    out.push(0i128);
+                    continue;
+                }
+                let parsed = match flat.slice_row_typed_scalar(i) {
+                    ScalarValue::Int32(x) => {
+                        if scale_i8 >= 0 {
+                            i128::from(x).checked_mul(mul)
+                        } else {
+                            Some(i128::from(x) / mul)
+                        }
+                    }
+                    ScalarValue::Int64(x) => {
+                        if scale_i8 >= 0 {
+                            i128::from(x).checked_mul(mul)
+                        } else {
+                            Some(i128::from(x) / mul)
+                        }
+                    }
+                    ScalarValue::UInt64(x) => {
+                        if scale_i8 >= 0 {
+                            i128::from(x).checked_mul(mul)
+                        } else {
+                            Some(i128::from(x) / mul)
+                        }
+                    }
+                    ScalarValue::Float64(f) => f.is_finite().then(|| {
+                        if scale_i8 >= 0 {
+                            libm::round(f * (mul as f64)) as i128
+                        } else {
+                            libm::round(f / (mul as f64)) as i128
+                        }
+                    }),
+                    ScalarValue::Decimal128 {
+                        value, scale: s, ..
+                    } => {
+                        let diff = i32::from(scale_i8) - i32::from(s);
+                        if diff == 0 {
+                            Some(value)
+                        } else if diff > 0 {
+                            10i128
+                                .checked_pow(diff as u32)
+                                .and_then(|f| value.checked_mul(f))
+                        } else {
+                            10i128.checked_pow((-diff) as u32).map(|f| value / f)
+                        }
+                    }
+                    ScalarValue::Utf8(s) => parse_decimal_str(&s, scale_i8),
+                    _ => None,
+                };
+                if let Some(v) = parsed {
+                    out.push(v);
+                } else {
+                    policy.record(i, EvalErrorCode::InvalidCast)?;
+                    mark_null_at(&mut val_bm, len, i);
+                    out.push(0);
+                }
+            }
+            let _ = precision;
+            finish_cast!(FlatI128, out)
+        }
         LogicalType::UInt64 => cast_num_arm!(
             u64,
             0u64,
@@ -3205,7 +3445,7 @@ fn eval_cast<'src>(
                     .then_some(f as u64)
             })
         ),
-        LogicalType::Int32 | LogicalType::Date32 => cast_num_arm!(
+        LogicalType::Int32 => cast_num_arm!(
             i32,
             0i32,
             FlatI32,
@@ -3236,6 +3476,22 @@ fn eval_cast<'src>(
                 ColumnData::FlatU64(v) => v.iter().map(|&x| u8::from(x != 0)).collect(),
                 ColumnData::FlatI32(v) => v.iter().map(|&x| u8::from(x != 0)).collect(),
                 ColumnData::FlatF64(v) => v.iter().map(|&x| u8::from(x != 0.0)).collect(),
+                ColumnData::StringView { views, buffers } => {
+                    cast_checked_iter!(views, 0u8, |sv: StringView| {
+                        let s = core::str::from_utf8(sv.as_bytes(buffers)).ok()?.trim();
+                        if s.eq_ignore_ascii_case("true") || s == "1" || s.eq_ignore_ascii_case("t")
+                        {
+                            Some(1u8)
+                        } else if s.eq_ignore_ascii_case("false")
+                            || s == "0"
+                            || s.eq_ignore_ascii_case("f")
+                        {
+                            Some(0u8)
+                        } else {
+                            None
+                        }
+                    })
+                }
                 _ => cast_fail!(LogicalType::Bool, FlatBool, 0),
             };
             finish_cast!(FlatBool, out)

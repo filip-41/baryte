@@ -123,8 +123,7 @@ pub fn hash_join_batches_into_sink(
     // is configured (supports all join kinds except multi-key or residual Mark which require
     // cross-partition 3VL evaluation over full build state).
     let can_grace = budget.spill_io().is_some()
-        && !(spec.kind == JoinKind::Mark
-            && (spec.left_keys.len() > 1 || spec.residual_expr.is_some()));
+        && !(spec.kind == JoinKind::Mark && (spec.left_keys.len() > 1 || spec.has_residual()));
     let threshold = (budget.limit() / 5).saturating_mul(3);
     if can_grace && build_rows > 0 && est_build_bytes > threshold {
         return spill::execute_grace_probe_and_spill(

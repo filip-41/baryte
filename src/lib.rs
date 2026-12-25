@@ -49,10 +49,10 @@ pub mod host;
 pub mod io;
 pub mod ir;
 pub mod kern;
-#[cfg(feature = "lang-nav")]
+#[cfg(any(feature = "lang-nav", feature = "lang-sql", feature = "lang-peg"))]
 pub mod lang;
 pub mod model;
-#[cfg(feature = "cst")]
+#[cfg(any(feature = "cst", feature = "ops-query"))]
 pub mod ops;
 
 /// Crate version string (`CARGO_PKG_VERSION`).

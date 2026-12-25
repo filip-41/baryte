@@ -23,6 +23,12 @@ pub enum AggOp {
     Max(usize),
     /// Arithmetic mean of non-null values in column `col` (`AVG(col)`).
     Avg(usize),
+    /// Distinct non-null row count of column `col` (`COUNT(DISTINCT col)`).
+    CountDistinct(usize),
+    /// Sum of distinct non-null values in column `col` (`SUM(DISTINCT col)`).
+    SumDistinct(usize),
+    /// Arithmetic mean of distinct non-null values in column `col` (`AVG(DISTINCT col)`).
+    AvgDistinct(usize),
     /// Approximate distinct non-null count via UltraLogLog + FGRA estimator.
     ApproxCountDistinct(usize),
     /// Approximate quantile `q` in `[0.0, 1.0]` via deterministic KLL sketch (`K = 200`).
@@ -174,7 +180,7 @@ pub struct DynamicFilterPushdown {
     pub high_penalty_pushdown: bool,
 }
 
-/// Complete specification for a relational join (`HashJoin` or `SortMergeJoin`).
+/// Complete specification for a relational join (`HashJoin`, `SortMergeJoin`, or `DelimJoin`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinSpec {
     /// Join semantics (`Inner`, `Left`, `Right`, `Full`, `Semi`, `Anti`, `Mark`, `Single`,
@@ -187,9 +193,9 @@ pub struct JoinSpec {
     /// Per-key `IS NOT DISTINCT FROM` flags (`true` matches `NULL == NULL`; empty defaults to
     /// all `false`, except `LeftDelim`/`RightDelim` which default to `IS NOT DISTINCT FROM`).
     pub null_eq: Vec<bool>,
-    /// Optional standalone residual predicate [`Expr`] evaluated over concatenated
+    /// Optional arena-indexed residual predicate evaluated over concatenated
     /// `[left_cols..., right_cols...]`.
-    pub residual_expr: Option<Expr>,
+    pub residual: Option<(ExprArena, ExprId)>,
     /// Evaluation dialect governing residual predicate and 3VL mark semantics.
     pub dialect: EvalDialect,
     /// Runtime dynamic-filter pushdown configuration.
@@ -206,7 +212,7 @@ impl JoinSpec {
             left_keys,
             right_keys,
             null_eq: Vec::new(),
-            residual_expr: None,
+            residual: None,
             dialect: EvalDialect::Sql3vl,
             dynamic_filter: DynamicFilterPushdown::default(),
         }
@@ -220,12 +226,30 @@ impl JoinSpec {
         self
     }
 
-    /// Attaches a standalone residual predicate [`Expr`] over `[left_cols..., right_cols...]`.
+    /// Attaches an arena-indexed residual predicate evaluated over `[left_cols..., right_cols...]`.
+    #[inline]
+    #[must_use]
+    pub fn with_residual_arena(mut self, arena: ExprArena, expr: ExprId) -> Self {
+        self.residual = Some((arena, expr));
+        self
+    }
+
+    /// Convenience builder lowering a standalone [`Expr`] into the canonical [`ExprArena`]
+    /// residual predicate over `[left_cols..., right_cols...]`.
     #[inline]
     #[must_use]
     pub fn with_residual_expr(mut self, expr: Expr) -> Self {
-        self.residual_expr = Some(expr);
+        let mut arena = ExprArena::new();
+        let id = arena.lower_expr(&expr);
+        self.residual = Some((arena, id));
         self
+    }
+
+    /// Returns `true` if a residual join predicate is attached.
+    #[inline]
+    #[must_use]
+    pub const fn has_residual(&self) -> bool {
+        self.residual.is_some()
     }
 
     /// Sets the evaluation dialect for residual and 3VL mark evaluation.
@@ -575,6 +599,17 @@ pub enum ScanSourceId {
     Named(String),
 }
 
+/// Relational set operation kind (`UNION`, `INTERSECT`, `EXCEPT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SetOpKind {
+    /// Set union (`UNION [ALL]`).
+    Union,
+    /// Set intersection (`INTERSECT [ALL]`).
+    Intersect,
+    /// Set difference (`EXCEPT [ALL]`).
+    Except,
+}
+
 /// Relational and VM operator node kinds stored inside [`PlanArena`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -587,6 +622,11 @@ pub enum PlanOp {
         projection: Option<Vec<usize>>,
         /// Pushed single-column scan predicates.
         pushed_predicates: Vec<ScanPredicate>,
+    },
+    /// Inline constant or expression row set (`VALUES (...), (...)`).
+    Values {
+        /// Row expressions referencing [`PlanArena::exprs`].
+        rows: Vec<Vec<ExprId>>,
     },
     /// Row-level filter predicate referencing [`PlanArena::exprs`].
     Filter {
@@ -601,6 +641,13 @@ pub enum PlanOp {
         input: PlanId,
         /// Output expressions in schema order inside [`PlanArena::exprs`].
         exprs: Vec<ExprId>,
+    },
+    /// Deduplication (`SELECT DISTINCT` or `SELECT DISTINCT ON (on_cols)`).
+    Distinct {
+        /// Upstream input node.
+        input: PlanId,
+        /// Key columns for `DISTINCT ON` (empty means all columns).
+        on_cols: Vec<usize>,
     },
     /// Batch coalescing and lifetime-boundary dead-buffer compaction.
     Coalesce {
@@ -639,6 +686,171 @@ pub enum PlanOp {
         /// Maximum output rows.
         limit: usize,
     },
+    /// Row slice (`LIMIT` / `OFFSET`).
+    Limit {
+        /// Upstream input node.
+        input: PlanId,
+        /// Maximum rows to emit (`None` means unbounded).
+        limit: Option<usize>,
+        /// Leading rows to skip.
+        offset: usize,
+    },
+    /// Physical hash join (`left` = probe, `right` = build).
+    HashJoin {
+        /// Left (probe) input.
+        left: PlanId,
+        /// Right (build) input.
+        right: PlanId,
+        /// Join specification.
+        spec: JoinSpec,
+    },
+    /// Physical sort-merge join (`left` = probe, `right` = build).
+    SortMergeJoin {
+        /// Left input.
+        left: PlanId,
+        /// Right input.
+        right: PlanId,
+        /// Join specification.
+        spec: JoinSpec,
+    },
+    /// Logical correlated dependent join (`LATERAL` / subquery link) eliminated during
+    /// top-down Neumann–Kemper unnesting.
+    DependentJoin {
+        /// Outer (left) input providing correlated columns.
+        left: PlanId,
+        /// Inner (right) subquery input referencing `correlated_cols`.
+        right: PlanId,
+        /// Target join semantics (`Inner`, `Left`, `Semi`, `Anti`, `Mark`, `Single`).
+        kind: JoinKind,
+        /// Outer column indices referenced by `right`.
+        correlated_cols: Vec<usize>,
+        /// Optional residual predicate referencing concatenated `[left..., right...]` inside
+        /// [`PlanArena::exprs`].
+        residual: Option<ExprId>,
+        /// Default non-null aggregate results for empty correlated groups (e.g. `COUNT(*) -> 0`),
+        /// indexed relative to `right`'s output columns.
+        agg_null_defaults: Vec<(usize, ScalarValue)>,
+    },
+    /// Physical duplicate-eliminating join produced by subquery decorrelation.
+    DelimJoin {
+        /// Outer input whose distinct correlation keys feed matching [`PlanOp::DelimGet`] nodes.
+        left: PlanId,
+        /// Decorrelated inner input containing one or more [`PlanOp::DelimGet`] scans.
+        right: PlanId,
+        /// Equi-join specification combining `left` and `right` on the delim keys.
+        spec: JoinSpec,
+        /// Unique identifier pairing this join with its [`PlanOp::DelimGet`] consumer(s).
+        delim_id: u32,
+        /// Outer column indices projected into `delim_tables[delim_id]` for [`PlanOp::DelimGet`].
+        delim_cols: Vec<usize>,
+        /// Post-join null-to-default replacements for unmatched outer rows (e.g. `COUNT(*) -> 0`),
+        /// indexed relative to the joined output columns.
+        agg_null_defaults: Vec<(usize, ScalarValue)>,
+    },
+    /// Distinct correlation-key scan fed by an enclosing [`PlanOp::DelimJoin`] with matching
+    /// `delim_id`.
+    DelimGet {
+        /// Identifier of the enclosing [`PlanOp::DelimJoin`].
+        delim_id: u32,
+        /// Outer column indices projected by this duplicate-eliminated scan.
+        cols: Vec<usize>,
+    },
+    /// Set operation (`UNION`, `INTERSECT`, `EXCEPT`).
+    SetOp {
+        /// Set operation kind.
+        kind: SetOpKind,
+        /// Left input relation.
+        left: PlanId,
+        /// Right input relation.
+        right: PlanId,
+        /// `true` for multiset (`ALL`), `false` for deduplicated set semantics.
+        all: bool,
+    },
+    /// Unnest a list/variant array column into rows, optionally appending 1-based ordinality.
+    Unnest {
+        /// Upstream input relation.
+        input: PlanId,
+        /// Source column index containing list/array values.
+        col: usize,
+        /// `true` to append a 1-based `Int64` ordinality column (`WITH ORDINALITY`).
+        with_ordinality: bool,
+        /// `true` to emit a single NULL-padded row when the list is empty or NULL (`LEFT JOIN`).
+        outer: bool,
+    },
+    /// Recursive CTE fixpoint (`WITH RECURSIVE [USING KEY (...)]`).
+    RecursiveCte {
+        /// CTE name referenced by [`PlanOp::CteRef`] inside `step`.
+        name: String,
+        /// Non-recursive anchor term.
+        anchor: PlanId,
+        /// Recursive step term referencing `CteRef(name)`.
+        step: PlanId,
+        /// `true` for `UNION ALL`, `false` for deduplicated `UNION`.
+        union_all: bool,
+        /// Optional retained-state key column indices (`USING KEY (...)`).
+        using_key: Vec<usize>,
+    },
+    /// Reference to the working table of an enclosing [`PlanOp::RecursiveCte`].
+    CteRef {
+        /// Name of the referenced CTE.
+        name: String,
+    },
+    /// Pivot rows into columns (`PIVOT ... ON ... USING ... [GROUP BY ...]`).
+    Pivot {
+        /// Upstream input relation.
+        input: PlanId,
+        /// Column index pivoted into output columns (`ON`).
+        on_col: usize,
+        /// Static `IN (...)` values (empty for dynamic discovery).
+        in_values: Vec<ScalarValue>,
+        /// Group-by column indices.
+        group_by: Vec<usize>,
+        /// Aggregate specifications `(op, alias)` evaluated per pivot value.
+        aggs: Vec<(AggOp, String)>,
+        /// `true` when executed via the 2-stage dynamic pivot path (`> 20` values or dynamic `ON`).
+        dynamic: bool,
+    },
+    /// Unpivot multiple columns into `(name_col, value_col)` rows.
+    Unpivot {
+        /// Upstream input relation.
+        input: PlanId,
+        /// Source column indices to unpivot.
+        value_cols: Vec<usize>,
+        /// Source column names matching `value_cols`.
+        value_col_names: Vec<String>,
+        /// Output column name holding the source column label.
+        name_col: String,
+        /// Output column name holding the unpivoted value.
+        value_col: String,
+        /// `true` to retain rows whose unpivoted value is `NULL` (`INCLUDE NULLS`).
+        include_nulls: bool,
+    },
+    /// Schema metadata inspection (`DESCRIBE <query>`).
+    Describe {
+        /// Input relation whose schema is described.
+        input: PlanId,
+    },
+    /// Statistical summary inspection (`SUMMARIZE <query>`).
+    Summarize {
+        /// Input relation whose per-column statistics are summarized.
+        input: PlanId,
+    },
+    /// Plan inspection (`EXPLAIN [ANALYZE] <query>`).
+    Explain {
+        /// Input query plan to explain (and execute when `analyze` is `true`).
+        input: PlanId,
+        /// `true` for `EXPLAIN ANALYZE`.
+        analyze: bool,
+    },
+    /// Cross-language embedded query expression (`~lang{body}`).
+    Embed {
+        /// Optional upstream input feeding the embedded language.
+        input: Option<PlanId>,
+        /// Target language identifier (e.g. `"jsonpath"`, `"xpath"`, `"css"`, `"jq"`).
+        lang: String,
+        /// Raw embedded query source text.
+        body: String,
+    },
     /// Resumable fork-stack `JqVm` evaluation with pass-through columns.
     JqVm {
         /// Upstream input node.
@@ -659,7 +871,100 @@ pub enum PlanOp {
     },
 }
 
-/// Node inside a [`PlanArena`], tagged with its [`EvalDialect`] and output schema.
+impl PlanOp {
+    /// Applies `f` to every child [`PlanId`] inside this operator, returning a transformed copy.
+    pub fn try_map_children<E>(
+        mut self,
+        f: &mut impl FnMut(PlanId) -> Result<PlanId, E>,
+    ) -> Result<Self, E> {
+        match &mut self {
+            Self::Filter { input, .. }
+            | Self::Project { input, .. }
+            | Self::Distinct { input, .. }
+            | Self::Coalesce { input, .. }
+            | Self::HashAggregate { input, .. }
+            | Self::Window { input, .. }
+            | Self::Sort { input, .. }
+            | Self::TopK { input, .. }
+            | Self::Limit { input, .. }
+            | Self::Unnest { input, .. }
+            | Self::Pivot { input, .. }
+            | Self::Unpivot { input, .. }
+            | Self::Describe { input }
+            | Self::Summarize { input }
+            | Self::Explain { input, .. }
+            | Self::JqVm { input, .. }
+            | Self::Sink { input, .. } => *input = f(*input)?,
+            Self::HashJoin { left, right, .. }
+            | Self::SortMergeJoin { left, right, .. }
+            | Self::DependentJoin { left, right, .. }
+            | Self::DelimJoin { left, right, .. }
+            | Self::SetOp { left, right, .. } => {
+                *left = f(*left)?;
+                *right = f(*right)?;
+            }
+            Self::RecursiveCte { anchor, step, .. } => {
+                *anchor = f(*anchor)?;
+                *step = f(*step)?;
+            }
+            Self::Embed {
+                input: Some(inp), ..
+            } => *inp = f(*inp)?,
+            Self::Scan { .. }
+            | Self::Values { .. }
+            | Self::DelimGet { .. }
+            | Self::CteRef { .. }
+            | Self::Embed { input: None, .. } => {}
+        }
+        Ok(self)
+    }
+
+    /// Invokes `f` on every direct child [`PlanId`] of this operator.
+    pub fn for_each_child(&self, mut f: impl FnMut(PlanId)) {
+        match self {
+            Self::Filter { input, .. }
+            | Self::Project { input, .. }
+            | Self::Distinct { input, .. }
+            | Self::Coalesce { input, .. }
+            | Self::HashAggregate { input, .. }
+            | Self::Window { input, .. }
+            | Self::Sort { input, .. }
+            | Self::TopK { input, .. }
+            | Self::Limit { input, .. }
+            | Self::Unnest { input, .. }
+            | Self::Pivot { input, .. }
+            | Self::Unpivot { input, .. }
+            | Self::Describe { input }
+            | Self::Summarize { input }
+            | Self::Explain { input, .. }
+            | Self::JqVm { input, .. }
+            | Self::Sink { input, .. } => f(*input),
+            Self::HashJoin { left, right, .. }
+            | Self::SortMergeJoin { left, right, .. }
+            | Self::DependentJoin { left, right, .. }
+            | Self::DelimJoin { left, right, .. }
+            | Self::SetOp { left, right, .. } => {
+                f(*left);
+                f(*right);
+            }
+            Self::RecursiveCte { anchor, step, .. } => {
+                f(*anchor);
+                f(*step);
+            }
+            Self::Embed {
+                input: Some(inp), ..
+            } => f(*inp),
+            Self::Scan { .. }
+            | Self::Values { .. }
+            | Self::DelimGet { .. }
+            | Self::CteRef { .. }
+            | Self::Embed { input: None, .. } => {}
+        }
+    }
+}
+
+/// Node inside a [`PlanArena`], tagged with its [`EvalDialect`], output schema, and optional
+/// output column names.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanNode<Op = PlanOp> {
     /// Evaluation dialect governing this operator.
@@ -668,6 +973,8 @@ pub struct PlanNode<Op = PlanOp> {
     pub op: Op,
     /// Output logical column schema.
     pub output_schema: Vec<LogicalType>,
+    /// Optional output column names parallel to [`Self::output_schema`].
+    pub output_names: Vec<String>,
 }
 
 /// Dual-arena query plan DAG storing flat [`PlanNode`]s alongside a flat [`ExprArena`].
@@ -718,14 +1025,32 @@ impl<Op> PlanArena<Op> {
         op: Op,
         output_schema: Vec<LogicalType>,
     ) -> PlanId {
+        self.add_named_node(dialect, op, output_schema, Vec::new())
+    }
+
+    /// Inserts a node with explicit output column names, updates the root, and returns its [`PlanId`].
+    pub fn add_named_node(
+        &mut self,
+        dialect: EvalDialect,
+        op: Op,
+        output_schema: Vec<LogicalType>,
+        output_names: Vec<String>,
+    ) -> PlanId {
         let id = PlanId(u32::try_from(self.nodes.len()).expect("PlanArena exceeded u32::MAX"));
         self.nodes.push(PlanNode {
             dialect,
             op,
             output_schema,
+            output_names,
         });
         self.root = Some(id);
         id
+    }
+
+    /// Explicitly sets the root [`PlanId`].
+    #[inline]
+    pub fn set_root(&mut self, root: PlanId) {
+        self.root = Some(root);
     }
 
     /// Returns the root [`PlanId`], if any.
@@ -740,6 +1065,27 @@ impl<Op> PlanArena<Op> {
     #[must_use]
     pub fn node(&self, id: PlanId) -> Option<&PlanNode<Op>> {
         self.nodes.get(id.0 as usize)
+    }
+
+    /// Returns a mutable reference to the [`PlanNode`] at `id`.
+    #[inline]
+    #[must_use]
+    pub fn node_mut(&mut self, id: PlanId) -> Option<&mut PlanNode<Op>> {
+        self.nodes.get_mut(id.0 as usize)
+    }
+
+    /// Returns all nodes stored in this arena.
+    #[inline]
+    #[must_use]
+    pub fn nodes(&self) -> &[PlanNode<Op>] {
+        &self.nodes
+    }
+
+    /// Returns a mutable slice of all nodes stored in this arena.
+    #[inline]
+    #[must_use]
+    pub fn nodes_mut(&mut self) -> &mut [PlanNode<Op>] {
+        &mut self.nodes
     }
 
     /// Returns the number of nodes in this plan.

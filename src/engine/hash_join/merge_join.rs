@@ -301,9 +301,9 @@ impl<'a> MarkRightInfo<'a> {
     ) -> Result<Self, EngineError> {
         let right_non_empty = right_batches.iter().any(|b| !b.is_empty());
         let mut right_has_null = false;
-        let need_detail = spec.left_keys.len() > 1 || spec.residual_expr.is_some();
+        let need_detail = spec.left_keys.len() > 1 || spec.has_residual();
         let mut right_null_store = RowBlockStore::new(RowLayout::new(flat_right));
-        let mut right_all_store = (spec.residual_expr.is_some() && right_non_empty)
+        let mut right_all_store = (spec.has_residual() && right_non_empty)
             .then(|| RowBlockStore::new(RowLayout::new(flat_right)));
 
         for rb in right_batches {
@@ -345,7 +345,7 @@ impl<'a> MarkRightInfo<'a> {
         if !self.right_non_empty {
             return Ok(Some(false));
         }
-        if spec.left_keys.len() == 1 && spec.residual_expr.is_none() {
+        if spec.left_keys.len() == 1 && !spec.has_residual() {
             if !spec.key_null_eq(0) && (l_null || self.right_has_null) {
                 return Ok(None);
             }
@@ -359,7 +359,7 @@ impl<'a> MarkRightInfo<'a> {
             for r in 0..store.len() {
                 let rid = RowId(r as u32);
                 if row_may_match_3vl(store, rid, lb, lp, spec) {
-                    if spec.residual_expr.is_none() {
+                    if !spec.has_residual() {
                         return Ok(true);
                     }
                     cands.push(rid);
@@ -501,7 +501,7 @@ pub(crate) fn execute_sort_merge_join(
                 for li in 0..nl {
                     let mut matches = Vec::new();
                     let mut saw_null_res = false;
-                    if spec.residual_expr.is_none() {
+                    if !spec.has_residual() {
                         matches.extend(0..nr);
                     } else {
                         let l_rep = vec![Some(RowId(li as u32)); nr];

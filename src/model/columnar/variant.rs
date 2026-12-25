@@ -2453,6 +2453,61 @@ fn encode_col_to_variant<'src>(
     vc
 }
 
+/// Encodes a slice of owned [`ScalarValue`]s into an owned [`VariantColumn<'static>`],
+/// preserving raw `ScalarValue::Variant` metadata+payload bytes and nested `List`/`Struct`/
+/// `Date32`/`Timestamp64`/`Decimal128` values.
+#[cfg(feature = "engine-vec")]
+pub(crate) fn variant_column_from_scalars(scalars: &[ScalarValue]) -> VariantColumn<'static> {
+    let n = scalars.len();
+    let mut vc = VariantColumn::with_capacity(n);
+    let (mut pack, mut scratch, mut meta_scratch) =
+        (Vec::new(), Vec::with_capacity(32), Vec::new());
+    let mut enc: Option<VariantSubtreeEncoder> = None;
+    for (r, s) in scalars.iter().enumerate() {
+        match s {
+            ScalarValue::Null | ScalarValue::Absent => {
+                vc.metadata.push_row_meta(r, &VARIANT_EMPTY_METADATA);
+                vc.values.push(VariantColumn::null_view());
+            }
+            ScalarValue::Variant(framed) => {
+                if let Some((meta, raw)) = decode_variant_framed(framed) {
+                    vc.metadata.push_row_meta(r, meta);
+                    let sv = pack_variant_view(raw, &mut pack, &mut vc.buffers, None)
+                        .unwrap_or_else(VariantColumn::null_view);
+                    vc.values.push(sv);
+                } else {
+                    vc.metadata.push_row_meta(r, &VARIANT_EMPTY_METADATA);
+                    vc.values.push(VariantColumn::null_view());
+                }
+            }
+            other if scalar_uses_subtree_encoder(other) => {
+                let e = enc.get_or_insert_with(VariantSubtreeEncoder::new);
+                e.reset(false);
+                encode_scalar_into(e, other, 0);
+                if e.finish_into(&mut meta_scratch, &mut scratch) {
+                    vc.metadata.push_row_meta(r, &meta_scratch);
+                    let sv = pack_variant_view(&scratch, &mut pack, &mut vc.buffers, None)
+                        .unwrap_or_else(VariantColumn::null_view);
+                    vc.values.push(sv);
+                } else {
+                    vc.metadata.push_row_meta(r, &VARIANT_EMPTY_METADATA);
+                    vc.values.push(VariantColumn::null_view());
+                }
+            }
+            other => {
+                vc.metadata.push_row_meta(r, &VARIANT_EMPTY_METADATA);
+                scratch.clear();
+                variant_enc::encode_scalar(&mut scratch, other);
+                let sv = pack_variant_view(&scratch, &mut pack, &mut vc.buffers, None)
+                    .unwrap_or_else(VariantColumn::null_view);
+                vc.values.push(sv);
+            }
+        }
+    }
+    flush_pack_buf(&mut pack, &mut vc.buffers, None);
+    vc
+}
+
 /// Promotes a flat column to a Parquet VARIANT v1 [`ColumnData::Variant`] column owning its own
 /// backing buffers, skipping `skip_row`.
 pub(crate) fn promote_flat_to_variant(col: &mut ColumnVector<'_>, skip_row: usize) {

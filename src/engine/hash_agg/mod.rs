@@ -79,11 +79,11 @@ pub fn aggregate_output_schema(
     for &agg in &spec.aggs {
         let ty = match agg {
             AggOp::CountStar => LogicalType::Int64,
-            AggOp::Count(c) => {
+            AggOp::Count(c) | AggOp::CountDistinct(c) => {
                 check_col(c, n)?;
                 LogicalType::Int64
             }
-            AggOp::Sum(c) => {
+            AggOp::Sum(c) | AggOp::SumDistinct(c) => {
                 check_col(c, n)?;
                 match unwrap_dict_type(&input_schema[c]) {
                     LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64 => {
@@ -100,7 +100,7 @@ pub fn aggregate_output_schema(
                     _ => return Err(EngineError::TypeMismatch("SUM requires a numeric column")),
                 }
             }
-            AggOp::Avg(c) => {
+            AggOp::Avg(c) | AggOp::AvgDistinct(c) => {
                 check_col(c, n)?;
                 if !matches!(
                     unwrap_dict_type(&input_schema[c]),
@@ -1289,6 +1289,14 @@ pub fn aggregate_batches(
     cancel: &dyn CancelToken,
 ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
     let out_schema = aggregate_output_schema(input_schema, spec)?;
+    if spec.aggs.iter().any(|a| {
+        matches!(
+            a,
+            AggOp::CountDistinct(_) | AggOp::SumDistinct(_) | AggOp::AvgDistinct(_)
+        )
+    }) {
+        return aggregate_batches_with_distinct(batches, input_schema, spec, &out_schema, cancel);
+    }
     if !spec.grouping_sets.is_empty() {
         let spilled = AtomicU64::new(0);
         let mut worker =
@@ -1360,6 +1368,232 @@ pub fn aggregate_batches(
         collect.into_batches(),
         spilled.load(AtomicOrdering::Relaxed),
     ))
+}
+
+fn aggregate_batches_with_distinct(
+    batches: &[VectorBatch<'_>],
+    input_schema: &[LogicalType],
+    spec: &AggregateSpec,
+    out_schema: &[LogicalType],
+    cancel: &dyn CancelToken,
+) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
+    use super::eval_ops::OrdScalar;
+    use crate::model::columnar::ScalarValue;
+    use alloc::collections::BTreeMap;
+
+    let sets: Vec<Vec<usize>> = if spec.grouping_sets.is_empty() {
+        vec![spec.group_by.clone()]
+    } else {
+        spec.grouping_sets.clone()
+    };
+    let g_len = spec.group_by.len();
+    let mut out_cols: Vec<Vec<ScalarValue>> = vec![Vec::new(); out_schema.len()];
+
+    for active in &sets {
+        let mut groups: BTreeMap<Vec<OrdScalar>, Vec<Vec<ScalarValue>>> = BTreeMap::new();
+        for b in batches {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            for r in 0..b.len() {
+                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                let mut key = Vec::with_capacity(g_len);
+                for &gc in &spec.group_by {
+                    let v = if active.contains(&gc) {
+                        b.columns[gc].slice_row_typed_scalar(phys)
+                    } else {
+                        ScalarValue::Null
+                    };
+                    key.push(OrdScalar(v));
+                }
+                let row: Vec<ScalarValue> = b
+                    .columns
+                    .iter()
+                    .map(|c| c.slice_row_typed_scalar(phys))
+                    .collect();
+                groups.entry(key).or_default().push(row);
+            }
+        }
+        if groups.is_empty() && active.is_empty() {
+            groups.insert(vec![OrdScalar(ScalarValue::Null); g_len], Vec::new());
+        }
+        for (key, rows) in groups {
+            for (gi, k) in key.into_iter().enumerate() {
+                out_cols[gi].push(k.0);
+            }
+            for (ai, &agg) in spec.aggs.iter().enumerate() {
+                let out_ty = &out_schema[g_len + ai];
+                let val = eval_group_agg(agg, &rows, input_schema, out_ty, &spec.group_by, active)?;
+                out_cols[g_len + ai].push(val);
+            }
+        }
+    }
+    let nrows = out_cols.first().map_or(0, Vec::len);
+    if nrows == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let cols: Vec<ColumnVector<'static>> = out_schema
+        .iter()
+        .zip(&out_cols)
+        .map(|(ty, vals)| crate::engine::stdlib::scalars_to_column(ty.clone(), vals))
+        .collect::<Result<_, _>>()?;
+    Ok((
+        vec![OwnedBatch {
+            columns: cols,
+            sel: None,
+            raw_len: nrows,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        }],
+        0,
+    ))
+}
+
+fn eval_group_agg(
+    agg: AggOp,
+    rows: &[Vec<crate::model::columnar::ScalarValue>],
+    _input_schema: &[LogicalType],
+    out_ty: &LogicalType,
+    full_group_by: &[usize],
+    active_cols: &[usize],
+) -> Result<crate::model::columnar::ScalarValue, EngineError> {
+    use super::eval_ops::OrdScalar;
+    use crate::model::columnar::ScalarValue;
+    use alloc::collections::BTreeSet;
+
+    let distinct_vals = |c: usize| -> Vec<ScalarValue> {
+        let mut set = BTreeSet::new();
+        for r in rows {
+            if !r[c].is_null_or_absent() {
+                set.insert(OrdScalar(r[c].clone()));
+            }
+        }
+        set.into_iter().map(|o| o.0).collect()
+    };
+    let f64_sum_count = |vals: &[ScalarValue]| -> (f64, usize) {
+        vals.iter()
+            .filter_map(scalar_try_f64)
+            .fold((0.0, 0usize), |(s, c), f| (s + f, c + 1))
+    };
+    let sum_vals = |vals: &[ScalarValue]| -> ScalarValue {
+        if let LogicalType::Decimal { precision, scale } = *out_ty {
+            let (sum, count) = vals
+                .iter()
+                .filter_map(|v| match *v {
+                    ScalarValue::Int32(x) => Some(i128::from(x)),
+                    ScalarValue::Int64(x) => Some(i128::from(x)),
+                    ScalarValue::UInt64(x) => Some(i128::from(x)),
+                    ScalarValue::Int128(x) | ScalarValue::Decimal128 { value: x, .. } => Some(x),
+                    _ => None,
+                })
+                .fold((0i128, 0usize), |(s, c), x| (s.wrapping_add(x), c + 1));
+            if count == 0 {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Decimal128 {
+                    value: sum,
+                    precision,
+                    scale,
+                }
+            }
+        } else {
+            let (sum, count) = f64_sum_count(vals);
+            if count == 0 {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Float64(sum)
+            }
+        }
+    };
+    let avg_vals = |vals: &[ScalarValue]| -> ScalarValue {
+        let (sum, count) = f64_sum_count(vals);
+        if count == 0 {
+            ScalarValue::Null
+        } else {
+            ScalarValue::Float64(sum / count as f64)
+        }
+    };
+
+    Ok(match agg {
+        AggOp::CountStar => ScalarValue::Int64(rows.len() as i64),
+        AggOp::Count(c) => {
+            ScalarValue::Int64(rows.iter().filter(|r| !r[c].is_null_or_absent()).count() as i64)
+        }
+        AggOp::CountDistinct(c) | AggOp::ApproxCountDistinct(c) => {
+            ScalarValue::Int64(distinct_vals(c).len() as i64)
+        }
+        AggOp::Sum(c) => {
+            let vals: Vec<_> = rows
+                .iter()
+                .filter(|r| !r[c].is_null_or_absent())
+                .map(|r| r[c].clone())
+                .collect();
+            sum_vals(&vals)
+        }
+        AggOp::SumDistinct(c) => sum_vals(&distinct_vals(c)),
+        AggOp::Avg(c) => {
+            let vals: Vec<_> = rows
+                .iter()
+                .filter(|r| !r[c].is_null_or_absent())
+                .map(|r| r[c].clone())
+                .collect();
+            avg_vals(&vals)
+        }
+        AggOp::AvgDistinct(c) => avg_vals(&distinct_vals(c)),
+        AggOp::Min(c) => rows
+            .iter()
+            .filter(|r| !r[c].is_null_or_absent())
+            .map(|r| OrdScalar(r[c].clone()))
+            .min()
+            .map_or(ScalarValue::Null, |m| m.0),
+        AggOp::Max(c) => rows
+            .iter()
+            .filter(|r| !r[c].is_null_or_absent())
+            .map(|r| OrdScalar(r[c].clone()))
+            .max()
+            .map_or(ScalarValue::Null, |m| m.0),
+        AggOp::Grouping(mask) => {
+            ScalarValue::Int64(eval_grouping_bitmask(full_group_by, active_cols, mask)?)
+        }
+        AggOp::ApproxQuantile { col, q } | AggOp::ApproxQuantileRel { col, q, .. } => {
+            let mut vals: Vec<_> = rows
+                .iter()
+                .filter(|r| !r[col].is_null_or_absent())
+                .map(|r| OrdScalar(r[col].clone()))
+                .collect();
+            if vals.is_empty() {
+                ScalarValue::Null
+            } else {
+                vals.sort();
+                let idx = ((vals.len() - 1) as f64 * q) as usize;
+                vals[idx.min(vals.len() - 1)].0.clone()
+            }
+        }
+    })
+}
+
+fn scalar_try_f64(v: &crate::model::columnar::ScalarValue) -> Option<f64> {
+    use crate::model::columnar::ScalarValue;
+    match v {
+        ScalarValue::Int32(x) => Some(f64::from(*x)),
+        ScalarValue::Int64(x) => Some(*x as f64),
+        ScalarValue::UInt64(x) => Some(*x as f64),
+        ScalarValue::Float64(x) => Some(*x),
+        ScalarValue::Decimal128 { value, scale, .. } => {
+            Some(crate::engine::eval_ops::decimal_to_f64(*value, *scale))
+        }
+        ScalarValue::Int128(x) => Some(*x as f64),
+        ScalarValue::Variant(framed) => crate::model::columnar::decode_variant_framed(framed)
+            .and_then(|(m, raw)| crate::model::columnar::VariantRef::decode(m, raw))
+            .and_then(crate::engine::eval_ops::decode_variant_num)
+            .map(|n| match n {
+                VariantNum::Int(i) => i as f64,
+                VariantNum::Float(f) => f,
+            }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

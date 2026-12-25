@@ -26,14 +26,14 @@ use super::budget::{
     estimate_batch_untracked_bytes,
 };
 use super::coalesce::CoalesceBatches;
-use super::filter::{apply_filter, apply_filter_arena};
+use super::filter::apply_filter_arena;
 use super::hash_agg::{
     LOCAL_HT_LIMIT, UngroupedState, WorkerGroupedState, WorkerGroupingSetsState,
     aggregate_output_schema, merge_grouped_workers_into_sink,
     merge_grouping_sets_workers_into_sink,
 };
 use super::profile::{OperatorProfile, QueryProfile};
-use super::project::{apply_project, apply_project_arena, project_schema};
+use super::project::{apply_project_arena, project_schema_arena};
 use super::row_store::MultiplexedSpillAppender;
 use super::sort::{SortCollector, TopKCollector};
 use super::source::{DynMorselSource, MorselSource};
@@ -506,6 +506,13 @@ impl FilterOp {
     pub fn new(expr: Expr, dialect: EvalDialect) -> Self {
         let mut arena = ExprArena::new();
         let root = arena.lower_expr(&expr);
+        Self::from_arena(arena, root, dialect)
+    }
+
+    /// Creates a new [`FilterOp`] directly from a canonical [`ExprArena`] and [`ExprId`].
+    #[inline]
+    #[must_use]
+    pub fn from_arena(arena: ExprArena, root: ExprId, dialect: EvalDialect) -> Self {
         Self {
             arena,
             root,
@@ -568,9 +575,16 @@ impl ProjectOp {
     pub fn new(exprs: Vec<Expr>, dialect: EvalDialect) -> Self {
         let mut arena = ExprArena::new();
         let ids = exprs.iter().map(|e| arena.lower_expr(e)).collect();
+        Self::from_arena(arena, ids, dialect)
+    }
+
+    /// Creates a new [`ProjectOp`] directly from a canonical [`ExprArena`] and [`ExprId`] list.
+    #[inline]
+    #[must_use]
+    pub fn from_arena(arena: ExprArena, exprs: Vec<ExprId>, dialect: EvalDialect) -> Self {
         Self {
             arena,
-            exprs: ids,
+            exprs,
             dialect,
         }
     }
@@ -1420,8 +1434,8 @@ impl PipelineSink for Sink {
 #[derive(Clone)]
 pub struct PipelineStage {
     dialect: EvalDialect,
-    filter: Option<Expr>,
-    project: Option<Vec<Expr>>,
+    filter: Option<(Arc<ExprArena>, ExprId)>,
+    project: Option<(Arc<ExprArena>, Vec<ExprId>)>,
     op_factories: Vec<OpFactory>,
     sink: Arc<dyn PipelineSink>,
     barrier_hook: Option<StageBarrierHook>,
@@ -1484,11 +1498,29 @@ impl PipelineStage {
 
     stage_setters!(self, Some(&mut self);
         /// Attaches a residual vectorized filter expression evaluated in-place on every scan batch.
-        fn with_filter(expr: Expr) => |st| st.filter = Some(expr);
+        fn with_filter(expr: Expr) => |st| {
+            let mut arena = ExprArena::new();
+            let id = arena.lower_expr(&expr);
+            st.filter = Some((Arc::new(arena), id));
+        };
+        /// Attaches an arena-indexed residual vectorized filter evaluated in-place on every scan batch.
+        fn with_filter_arena(arena: Arc<ExprArena>, expr: ExprId) => |st| st.filter = Some((arena, expr));
         /// Attaches an optional residual filter expression (`None` leaves the stage unfiltered).
-        fn with_optional_filter(expr: Option<Expr>) => |st| st.filter = expr;
+        fn with_optional_filter(expr: Option<Expr>) => |st| {
+            st.filter = expr.map(|e| {
+                let mut arena = ExprArena::new();
+                let id = arena.lower_expr(&e);
+                (Arc::new(arena), id)
+            });
+        };
         /// Attaches a vectorized projection list evaluated after any filter.
-        fn with_project(exprs: Vec<Expr>) => |st| st.project = Some(exprs);
+        fn with_project(exprs: Vec<Expr>) => |st| {
+            let mut arena = ExprArena::new();
+            let ids = exprs.iter().map(|e| arena.lower_expr(e)).collect();
+            st.project = Some((Arc::new(arena), ids));
+        };
+        /// Attaches an arena-indexed vectorized projection list evaluated after any filter.
+        fn with_project_arena(arena: Arc<ExprArena>, exprs: Vec<ExprId>) => |st| st.project = Some((arena, exprs));
         /// Appends a worker-local [`PushOperator`] factory run inside each parallel worker.
         fn with_operator_factory(factory: OpFactory) => |st| st.op_factories.push(factory);
         /// Sets the terminal [`Sink`] operator for this stage.
@@ -1570,11 +1602,29 @@ impl PipelineGraph {
         /// Sets the [`EvalDialect`] on the current (last) stage.
         fn with_dialect(dialect: EvalDialect) => |st| st.dialect = dialect;
         /// Attaches a residual vectorized filter expression to the current (last) stage.
-        fn with_filter(expr: Expr) => |st| st.filter = Some(expr);
+        fn with_filter(expr: Expr) => |st| {
+            let mut arena = ExprArena::new();
+            let id = arena.lower_expr(&expr);
+            st.filter = Some((Arc::new(arena), id));
+        };
+        /// Attaches an arena-indexed residual filter to the current (last) stage.
+        fn with_filter_arena(arena: Arc<ExprArena>, expr: ExprId) => |st| st.filter = Some((arena, expr));
         /// Attaches an optional residual filter expression to the current (last) stage.
-        fn with_optional_filter(expr: Option<Expr>) => |st| st.filter = expr;
+        fn with_optional_filter(expr: Option<Expr>) => |st| {
+            st.filter = expr.map(|e| {
+                let mut arena = ExprArena::new();
+                let id = arena.lower_expr(&e);
+                (Arc::new(arena), id)
+            });
+        };
         /// Attaches a vectorized projection list to the current (last) stage.
-        fn with_project(exprs: Vec<Expr>) => |st| st.project = Some(exprs);
+        fn with_project(exprs: Vec<Expr>) => |st| {
+            let mut arena = ExprArena::new();
+            let ids = exprs.iter().map(|e| arena.lower_expr(e)).collect();
+            st.project = Some((Arc::new(arena), ids));
+        };
+        /// Attaches an arena-indexed vectorized projection list to the current (last) stage.
+        fn with_project_arena(arena: Arc<ExprArena>, exprs: Vec<ExprId>) => |st| st.project = Some((arena, exprs));
         /// Sets the terminal [`Sink`] operator on the current (last) stage.
         fn with_sink(sink: Sink) => |st| st.sink = sink.into_pipeline_sink();
         /// Sets an open [`PipelineSink`] implementation directly on the current (last) stage.
@@ -2099,7 +2149,7 @@ fn execute_stage_into_sink<'src>(
     }
     let scan_schema = source.schema();
     let post_proj_schema: Vec<LogicalType> = match &stage.project {
-        Some(exprs) => project_schema(scan_schema, exprs)?,
+        Some((arena, exprs)) => project_schema_arena(scan_schema, arena, exprs)?,
         None => scan_schema.to_vec(),
     };
     if stage.op_factories.is_empty() {
@@ -2270,22 +2320,28 @@ fn run_stage_worker<'src>(
         &combined_cancel,
         ctx.clock,
         |batch| {
-            if let Some(filter_expr) = &stage.filter {
+            if let Some((filter_arena, filter_id)) = &stage.filter {
                 let tf0 = ctx.clock.now_ns();
                 flt_prof.rows_in += batch.len() as u64;
                 flt_prof.batches += 1;
-                apply_filter(batch, filter_expr, stage.dialect, &mut sel_scratch)?;
+                apply_filter_arena(
+                    batch,
+                    filter_arena,
+                    *filter_id,
+                    stage.dialect,
+                    &mut sel_scratch,
+                )?;
                 flt_prof.time_ns += ctx.clock.now_ns().saturating_sub(tf0);
                 flt_prof.rows_out += batch.len() as u64;
                 if batch.is_empty() {
                     return Ok(false);
                 }
             }
-            let projected_opt = if let Some(proj_exprs) = &stage.project {
+            let projected_opt = if let Some((proj_arena, proj_ids)) = &stage.project {
                 let tp0 = ctx.clock.now_ns();
                 proj_prof.rows_in += batch.len() as u64;
                 proj_prof.batches += 1;
-                let projected = apply_project(batch, proj_exprs, stage.dialect)?;
+                let projected = apply_project_arena(batch, proj_arena, proj_ids, stage.dialect)?;
                 proj_prof.time_ns += ctx.clock.now_ns().saturating_sub(tp0);
                 proj_prof.rows_out += projected.len() as u64;
                 Some(projected)

@@ -484,7 +484,7 @@ pub(crate) fn parse_decimal128_exact(bytes: &[u8], precision: u8, scale: i8) -> 
 }
 
 /// Parses a CSV boolean literal (`true`/`false`, ASCII case-insensitive, or `1`/`0`).
-#[cfg(feature = "fmt-csv")]
+#[cfg(any(feature = "fmt-csv", feature = "engine-peg"))]
 #[inline]
 #[must_use]
 pub(crate) fn parse_bool(bytes: &[u8]) -> Option<bool> {
@@ -517,7 +517,7 @@ pub(crate) fn parse_bool(bytes: &[u8]) -> Option<bool> {
 
 /// Parses strictly word-form boolean literals (`true`/`false`, ASCII case-insensitive) for schema
 /// sniffing so integer `0`/`1` columns are inferred as `Int64` rather than `Bool`.
-#[cfg(feature = "fmt-csv")]
+#[cfg(any(feature = "fmt-csv", feature = "engine-peg"))]
 #[inline]
 #[must_use]
 pub(crate) fn parse_bool_word(bytes: &[u8]) -> Option<bool> {

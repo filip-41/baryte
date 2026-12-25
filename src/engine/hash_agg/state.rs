@@ -101,6 +101,9 @@ pub(super) fn agg_state_kind(
                 )),
             }
         }
+        AggOp::CountDistinct(_) | AggOp::SumDistinct(_) | AggOp::AvgDistinct(_) => Err(
+            EngineError::InvalidPlan("distinct aggregates must execute via aggregate_batches"),
+        ),
         AggOp::Grouping(_) => Ok(AggStateKind::Grouping),
         AggOp::Sum(c) | AggOp::Avg(c) => {
             let is_avg = matches!(op, AggOp::Avg(_));

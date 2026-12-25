@@ -1276,7 +1276,7 @@ impl JoinHashTable {
         if cands.is_empty() {
             return Ok(false);
         }
-        if spec.residual_expr.is_none() {
+        if !spec.has_residual() {
             return Ok(true);
         }
         let mut l_rows = Vec::with_capacity(cands.len().min(BATCH_SIZE));
@@ -1297,7 +1297,7 @@ impl JoinHashTable {
         Ok(false)
     }
 
-    /// Checks via `htProj` (and `residual_expr` when present) whether any build row yields SQL
+    /// Checks via `htProj` (and residual predicate when present) whether any build row yields SQL
     /// 3VL `UNKNOWN` against probe row `phys`.
     pub(crate) fn probe_mark_has_null_match(
         &self,
@@ -1311,7 +1311,7 @@ impl JoinHashTable {
             return Ok(false);
         }
         let n_keys = spec.left_keys.len();
-        let has_res = spec.residual_expr.is_some();
+        let has_res = spec.has_residual();
         if n_keys == 1 {
             if spec.key_null_eq(0) {
                 return Ok(false);

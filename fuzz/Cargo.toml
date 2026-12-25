@@ -13,7 +13,7 @@ libfuzzer-sys = "0.4"
 [dependencies.stury]
 path = ".."
 default-features = false
-features = ["std", "cst", "fmt-json", "fmt-yaml", "fmt-xml", "fmt-csv", "fmt-parquet", "engine-vec", "engine-nav", "lang-nav"]
+features = ["std", "cst", "fmt-json", "fmt-yaml", "fmt-xml", "fmt-csv", "fmt-parquet", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "ops-query"]
 
 [[bin]]
 name = "json_parallel"
@@ -67,6 +67,20 @@ bench = false
 [[bin]]
 name = "hash_join"
 path = "fuzz_targets/hash_join.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_parse"
+path = "fuzz_targets/sql_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peg_parse"
+path = "fuzz_targets/peg_parse.rs"
 test = false
 doc = false
 bench = false

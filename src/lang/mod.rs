@@ -5,8 +5,15 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "lang-nav")]
 pub mod css;
+#[cfg(feature = "lang-nav")]
 pub mod jsonpath;
+#[cfg(feature = "lang-peg")]
+pub mod peg;
+#[cfg(feature = "lang-sql")]
+pub mod sql;
+#[cfg(feature = "lang-nav")]
 pub mod xpath;
 
 use core::fmt;
@@ -63,6 +70,7 @@ impl fmt::Display for CompileError {
 impl core::error::Error for CompileError {}
 
 /// Parses an ASCII hexadecimal digit into `0..=15`.
+#[cfg(any(feature = "lang-nav", feature = "lang-peg"))]
 #[inline]
 pub(crate) const fn hex_nib(b: u8) -> Option<u8> {
     match b {
@@ -74,6 +82,7 @@ pub(crate) const fn hex_nib(b: u8) -> Option<u8> {
 }
 
 /// Returns `true` for XML / RFC 9535 whitespace (` `, `\t`, `\r`, `\n`).
+#[cfg(feature = "lang-nav")]
 #[inline]
 pub(crate) const fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')

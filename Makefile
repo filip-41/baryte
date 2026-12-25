@@ -17,7 +17,9 @@ test:
 	cargo test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
 	cargo test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,engine-nav,lang-nav
 	cargo test --lib --no-default-features --features engine-vec
+	cargo test --lib --no-default-features --features engine-peg,lang-peg
 	cargo test --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec
+	cargo test --lib --no-default-features --features fmt-json,fmt-csv,fmt-parquet,engine-vec,lang-sql,ops-query
 
 lint:
 	cargo clippy --all-targets -- -D warnings
@@ -28,7 +30,11 @@ lint:
 	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml -- -D warnings
 	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,engine-nav,lang-nav -- -D warnings
 	cargo clippy --lib --no-default-features --features engine-vec -- -D warnings
+	cargo clippy --lib --no-default-features --features engine-peg -- -D warnings
+	cargo clippy --lib --no-default-features --features engine-peg,lang-peg -- -D warnings
+	cargo clippy --lib --no-default-features --features lang-peg -- -D warnings
 	cargo clippy --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec -- -D warnings
+	cargo clippy --lib --no-default-features --features fmt-json,fmt-csv,fmt-parquet,engine-vec,lang-sql,ops-query -- -D warnings
 	RUSTFLAGS="-D missing-docs" cargo check --lib
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
@@ -39,7 +45,10 @@ wasm:
 	cargo check --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,engine-nav,lang-nav --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features engine-peg --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features engine-peg,lang-peg --target wasm32-unknown-unknown
 	RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features fmt-json,fmt-csv,fmt-parquet,engine-vec,lang-sql,ops-query --target wasm32-unknown-unknown
 	cargo check --target wasm32-wasip1
 	@if command -v wasmtime >/dev/null 2>&1; then \
 		CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --lib --target wasm32-wasip1 && \

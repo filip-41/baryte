@@ -1,6 +1,7 @@
 //! Dialect-neutral intermediate representation for vectorized queries, arena-indexed plan DAGs,
 //! and resumable `JqVm` bytecode.
 
+pub mod auto;
 mod bytecode;
 mod expr;
 pub mod nav;
@@ -10,13 +11,13 @@ pub use bytecode::{ACC_STEP_BACKTRACK, Instr, JqProgram, Op, on_backtrack};
 #[cfg(feature = "engine-vec")]
 pub(crate) use expr::try_lower_arena_conjunct_with;
 pub use expr::{
-    BinaryOp, BuiltinId, ColId, Expr, ExprArena, ExprId, ExprNode, SymId, UnaryOp,
-    extract_scan_predicates, extract_scan_predicates_for,
+    BinaryOp, BuiltinId, ColId, Expr, ExprArena, ExprId, ExprNode, SubqueryExpr, SubqueryKind,
+    SymId, UnaryOp, extract_scan_predicates, extract_scan_predicates_for,
 };
 pub use plan::{
     AggOp, AggregateSpec, DynamicFilterPushdown, FrameBound, FrameExclude, FrameInterval,
     FrameKind, JoinKind, JoinSpec, NullTreatment, PlanArena, PlanId, PlanNode, PlanOp,
-    ScanSourceId, SortKey, WindowFrame, WindowOp, WindowSpec,
+    ScanSourceId, SetOpKind, SortKey, WindowFrame, WindowOp, WindowSpec,
 };
 
 /// Evaluation semantics governing boolean logic, null propagation, and division edge cases.
