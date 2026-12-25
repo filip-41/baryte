@@ -161,17 +161,12 @@ unsafe fn first_nonzero_64(
     m2: uint8x16_t,
     m3: uint8x16_t,
 ) -> usize {
-    // SAFETY: Caller runs under `#[target_feature(enable = "neon")]`.
+    // Branchless 64-byte stop-bit extraction: avoids up to 3 Apple Silicon NEON->GPR stalls and
+    // 3 unpredictable length branches on 33..96-byte strings (e.g. `logs`, `twitter`).
+    // SAFETY: Caller runs under `#[target_feature(enable = "neon")]`; `BIT_MASK` is static 16 B.
     unsafe {
-        if vmaxvq_u8(m0) != 0 {
-            first_nonzero_16(m0)
-        } else if vmaxvq_u8(m1) != 0 {
-            16 + first_nonzero_16(m1)
-        } else if vmaxvq_u8(m2) != 0 {
-            32 + first_nonzero_16(m2)
-        } else {
-            48 + first_nonzero_16(m3)
-        }
+        let bits = vld1q_u8(BIT_MASK.as_ptr());
+        pack64_neon(m0, m1, m2, m3, bits).trailing_zeros() as usize
     }
 }
 
@@ -247,8 +242,8 @@ impl JsonKernel for Arm64Neon {
                 if k == 0 {
                     return true;
                 }
-                let mask = u64::MAX >> ((8 - k) << 3);
-                return ((u64::from_le(p.cast::<u64>().read_unaligned()) ^ dup) & mask) == 0;
+                let shift = (8 - k) << 3;
+                return ((u64::from_le(p.cast::<u64>().read_unaligned()) ^ dup) << shift) == 0;
             }
             if k <= 16 {
                 let d0 = u64::from_le(p.cast::<u64>().read_unaligned()) ^ dup;
@@ -434,18 +429,51 @@ impl JsonKernel for Arm64Neon {
     #[cfg_attr(target_feature = "neon", inline(always))]
     #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
     unsafe fn scan_ascii_string_64_loop(mut p: *const u8, end: *const u8) -> *const u8 {
-        // SAFETY: Loop checks `end.offset_from(p) >= 64` before loading 64 bytes and NEON is enabled.
+        // Check one 64 B block first so 33..96 B strings (`logs`, `twitter`) never waste a second
+        // 64 B scan, then run a 2x-unrolled 128 B/iter loop for long strings (`longtext`).
+        // SAFETY: Loops check remaining distance >= 64 / >= 128 before loads and NEON is enabled.
         unsafe {
             let vq = vdupq_n_u8(b'"');
             let vbs = vdupq_n_u8(b'\\');
             let v20 = vdupq_n_s8(0x20);
-            while end.offset_from(p) >= 64 {
+            if end.offset_from(p) >= 64 {
                 let s0 = ascii_stop_16_neon(vld1q_u8(p), vq, vbs, v20);
                 let s1 = ascii_stop_16_neon(vld1q_u8(p.add(16)), vq, vbs, v20);
                 let s2 = ascii_stop_16_neon(vld1q_u8(p.add(32)), vq, vbs, v20);
                 let s3 = ascii_stop_16_neon(vld1q_u8(p.add(48)), vq, vbs, v20);
                 let any = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
                 // Every lane is 0x00 or 0xFF, so `addp.2d` == 0 iff all 16 lanes are 0.
+                if vpaddd_u64(vreinterpretq_u64_u8(any)) != 0 {
+                    return p.add(first_nonzero_64(s0, s1, s2, s3));
+                }
+                p = p.add(64);
+            }
+            while end.offset_from(p) >= 128 {
+                let s0 = ascii_stop_16_neon(vld1q_u8(p), vq, vbs, v20);
+                let s1 = ascii_stop_16_neon(vld1q_u8(p.add(16)), vq, vbs, v20);
+                let s2 = ascii_stop_16_neon(vld1q_u8(p.add(32)), vq, vbs, v20);
+                let s3 = ascii_stop_16_neon(vld1q_u8(p.add(48)), vq, vbs, v20);
+                let any_a = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
+                let s4 = ascii_stop_16_neon(vld1q_u8(p.add(64)), vq, vbs, v20);
+                let s5 = ascii_stop_16_neon(vld1q_u8(p.add(80)), vq, vbs, v20);
+                let s6 = ascii_stop_16_neon(vld1q_u8(p.add(96)), vq, vbs, v20);
+                let s7 = ascii_stop_16_neon(vld1q_u8(p.add(112)), vq, vbs, v20);
+                let any_b = vorrq_u8(vorrq_u8(s4, s5), vorrq_u8(s6, s7));
+                let any = vorrq_u8(any_a, any_b);
+                if vpaddd_u64(vreinterpretq_u64_u8(any)) != 0 {
+                    if vpaddd_u64(vreinterpretq_u64_u8(any_a)) != 0 {
+                        return p.add(first_nonzero_64(s0, s1, s2, s3));
+                    }
+                    return p.add(64 + first_nonzero_64(s4, s5, s6, s7));
+                }
+                p = p.add(128);
+            }
+            while end.offset_from(p) >= 64 {
+                let s0 = ascii_stop_16_neon(vld1q_u8(p), vq, vbs, v20);
+                let s1 = ascii_stop_16_neon(vld1q_u8(p.add(16)), vq, vbs, v20);
+                let s2 = ascii_stop_16_neon(vld1q_u8(p.add(32)), vq, vbs, v20);
+                let s3 = ascii_stop_16_neon(vld1q_u8(p.add(48)), vq, vbs, v20);
+                let any = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
                 if vpaddd_u64(vreinterpretq_u64_u8(any)) != 0 {
                     return p.add(first_nonzero_64(s0, s1, s2, s3));
                 }

@@ -163,6 +163,35 @@ pub trait DemandSink {
     {
         default_close_inline_run(self, regs, step_close)
     }
+
+    /// Internal batch hook for 64-byte SIMD numeric array-of-arrays blocks (`numblocks`).
+    ///
+    /// Returns `Some((regs, action))` when handled directly, or `None` to fall back to the
+    /// per-token `on_scalar`/`on_open`/`on_close` loop.
+    ///
+    /// # Safety
+    /// Caller guarantees `base <= q`, `q` has 64 readable bytes, all masks come from a strictly
+    /// validated 64-byte numeric block whose container depth stays `>= 1`, `start` (when read
+    /// before a separator) lies in `base..=q`, and `opens_count == opens.count_ones() as usize`.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn emit_number_block_unchecked(
+        &mut self,
+        _regs: Self::Regs,
+        _base: *const u8,
+        _q: *const u8,
+        _start: *const u8,
+        _has_dot: bool,
+        _ends: u64,
+        _dots: u64,
+        _seps: u64,
+        _opens: u64,
+        _closes: u64,
+        _opens_count: usize,
+    ) -> Option<(Self::Regs, SinkAction)> {
+        None
+    }
 }
 
 #[inline(always)]

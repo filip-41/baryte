@@ -41,6 +41,109 @@ fn number_block_depth_low(low: usize, depth: usize, open: u64, close: u64) -> us
     cur_low
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn fill_stack_array_closes(stack: &mut [MaybeUninit<u8>], zeroed: usize, target: usize) {
+    // SAFETY: Caller guarantees `zeroed < target <= stack.len()`.
+    unsafe {
+        for i in zeroed..target {
+            stack.get_unchecked_mut(i).write(b']');
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_number_block_fallback<S: DemandSink>(
+    sink: &mut S,
+    mut regs: S::Regs,
+    base: *const u8,
+    q: *const u8,
+    start: *const u8,
+    mut has_dot: bool,
+    ends: u64,
+    mut dots: u64,
+    seps: u64,
+    open: u64,
+    close: u64,
+    mut ev_dep: usize,
+) -> (S::Regs, *const u8, NumBlockStop, usize) {
+    macro_rules! check_nb_act {
+        ($act:expr, $stop_ptr:expr, $stop_kind:expr, $ev_dep:expr) => {
+            match $act {
+                SinkAction::Continue => {}
+                SinkAction::Abort => {
+                    return (regs, $stop_ptr, NumBlockStop::Abort, $ev_dep);
+                }
+                SinkAction::Stop => {
+                    return (regs, $stop_ptr, $stop_kind, $ev_dep);
+                }
+                SinkAction::SkipSubtree | SinkAction::SkipRestOfContainer => {
+                    debug_assert!(false, "Skip* returned by sink with CAN_SKIP=false");
+                }
+            }
+        };
+    }
+
+    // SAFETY: Caller guarantees valid block masks, `base <= q`, and `q` has 64 readable bytes.
+    unsafe {
+        let mut num_p = start;
+        let mut ev = ends | open | close;
+        while ev != 0 {
+            let bit = ev & ev.wrapping_neg();
+            let x = q.add(ev.trailing_zeros() as usize);
+            if (ends & bit) != 0 {
+                let low_mask = bit.wrapping_sub(1);
+                let is_frac = has_dot || (dots & low_mask) != 0;
+                dots &= !low_mask;
+                let lo = num_p.offset_from(base) as u64;
+                let nlen = x.offset_from(num_p) as u32;
+                let flags = if is_frac {
+                    node_flags::HAS_FRAC_OR_EXP
+                } else {
+                    let dlen = (nlen as usize) - usize::from(*num_p == b'-');
+                    if dlen <= 18 { node_flags::INT_FAST } else { 0 }
+                };
+                let (r2, act) =
+                    sink.on_scalar(regs, lo, nlen, NodeKind::Number, NodeRole::Value, flags);
+                regs = r2;
+                check_nb_act!(act, x, NumBlockStop::StopScalar, ev_dep);
+                has_dot = false;
+                if (seps & bit) != 0 {
+                    num_p = x.add(1);
+                    ev &= ev - 1;
+                    continue;
+                }
+            } else if (open & bit) != 0 {
+                num_p = x.add(1);
+                has_dot = false;
+                ev_dep += 1;
+                let (r2, act) = sink.on_open(
+                    regs,
+                    x.offset_from(base) as u64,
+                    NodeKind::Array,
+                    NodeRole::Value,
+                );
+                regs = r2;
+                check_nb_act!(act, x.add(1), NumBlockStop::StopOpen, ev_dep);
+                ev &= ev - 1;
+                continue;
+            }
+            if (seps & (bit << 1)) != 0 {
+                num_p = x.add(2);
+                has_dot = false;
+            }
+            ev_dep -= 1;
+            let (r2, act) = sink.on_close(regs, x.offset_from(base) as u64, NodeKind::Array);
+            regs = r2;
+            check_nb_act!(act, x.add(1), NumBlockStop::StopClose, ev_dep);
+            ev &= ev - 1;
+        }
+        (regs, core::ptr::null(), NumBlockStop::None, ev_dep)
+    }
+}
+
 /// Entered at `p` (`*p == b']'`, preceded by a digit whose number was already emitted) when inside
 /// an array (`1 <= dep <= stack.len()`) and `p[0..3] == b"],["`. Judges 64 B blocks strictly via
 /// bitmasks while every byte is in `0-9`, `-`, `.`, `,`, `[`, `]`, and returns
@@ -55,29 +158,6 @@ pub(super) unsafe fn run_number_blocks_impl<S: DemandSink, T: ParserTier>(
     sink: &mut S,
     mut regs: S::Regs,
 ) -> (*const u8, S::Regs, *const u8, NumBlockStop, usize) {
-    macro_rules! check_nb_act {
-        ($act:expr, $stop_ptr:expr, $stop_kind:expr, $ev_dep:expr) => {
-            match $act {
-                SinkAction::Continue => {}
-                SinkAction::Abort => {
-                    return (
-                        core::ptr::null(),
-                        regs,
-                        $stop_ptr,
-                        NumBlockStop::Abort,
-                        $ev_dep,
-                    );
-                }
-                SinkAction::Stop => {
-                    return (core::ptr::null(), regs, $stop_ptr, $stop_kind, $ev_dep);
-                }
-                SinkAction::SkipSubtree | SinkAction::SkipRestOfContainer => {
-                    debug_assert!(false, "Skip* returned by sink with CAN_SKIP=false");
-                }
-            }
-        };
-    }
-
     let max_depth = stack.len();
     // SAFETY: Caller guarantees `base <= p <= end`, `1 <= dep <= stack.len()`, and `T`'s ISA tier is supported.
     unsafe {
@@ -97,7 +177,7 @@ pub(super) unsafe fn run_number_blocks_impl<S: DemandSink, T: ParserTier>(
         let mut prev_close = 0u64;
         let mut frac_carry = 0u64;
         let mut start: *const u8 = core::ptr::null();
-        let mut dot_at: *const u8 = core::ptr::null();
+        let mut has_dot = false;
 
         while end.offset_from(q) >= 64 {
             let [digits, minus, dot, comma, open, close, zero] =
@@ -132,9 +212,9 @@ pub(super) unsafe fn run_number_blocks_impl<S: DemandSink, T: ParserTier>(
             if dep + opens > max_depth || number_block_depth_low(floor, dep, open, close) < floor {
                 break;
             }
-            while zeroed < dep + opens {
-                stack.get_unchecked_mut(zeroed).write(b']');
-                zeroed += 1;
+            if zeroed < dep + opens {
+                fill_stack_array_closes(stack, zeroed, dep + opens);
+                zeroed = dep + opens;
             }
             let block_start_dep = dep;
             dep = dep + opens - closes;
@@ -146,82 +226,35 @@ pub(super) unsafe fn run_number_blocks_impl<S: DemandSink, T: ParserTier>(
                 }
                 let ends = after_num & !num & !(u64::from(q == p));
                 let seps = open | comma;
-                let mut num_p = start;
-                let mut cur_dot = dot_at;
-                let mut dots = dot;
-                let mut ev_dep = block_start_dep;
-                let mut ev = ends | open | close;
-                while ev != 0 {
-                    let bit = ev & ev.wrapping_neg();
-                    let x = q.add(ev.trailing_zeros() as usize);
-                    if (ends & bit) != 0 {
-                        if dots != 0 {
-                            let d = q.add(dots.trailing_zeros() as usize);
-                            if d < x {
-                                cur_dot = d;
-                                dots &= dots - 1;
-                            }
-                        }
-                        let lo = num_p.offset_from(base) as u64;
-                        let nlen = x.offset_from(num_p) as u32;
-                        let flags = if !cur_dot.is_null() {
-                            node_flags::HAS_FRAC_OR_EXP
-                        } else {
-                            let dlen = (nlen as usize) - usize::from(*num_p == b'-');
-                            if dlen <= 18 { node_flags::INT_FAST } else { 0 }
-                        };
-                        let (r2, act) = sink.on_scalar(
-                            regs,
-                            lo,
-                            nlen,
-                            NodeKind::Number,
-                            NodeRole::Value,
-                            flags,
-                        );
-                        regs = r2;
-                        check_nb_act!(act, x, NumBlockStop::StopScalar, ev_dep);
-                        cur_dot = core::ptr::null();
-                        if (seps & bit) != 0 {
-                            num_p = x.add(1);
-                            ev &= ev - 1;
-                            continue;
-                        }
-                    } else if (open & bit) != 0 {
-                        num_p = x.add(1);
-                        cur_dot = core::ptr::null();
-                        ev_dep += 1;
-                        let (r2, act) = sink.on_open(
-                            regs,
-                            x.offset_from(base) as u64,
-                            NodeKind::Array,
-                            NodeRole::Value,
-                        );
-                        regs = r2;
-                        check_nb_act!(act, x.add(1), NumBlockStop::StopOpen, ev_dep);
-                        ev &= ev - 1;
-                        continue;
-                    }
-                    if (seps & (bit << 1)) != 0 {
-                        num_p = x.add(2);
-                        cur_dot = core::ptr::null();
-                    }
-                    ev_dep -= 1;
-                    let (r2, act) =
-                        sink.on_close(regs, x.offset_from(base) as u64, NodeKind::Array);
+                if let Some((r2, act)) = sink.emit_number_block_unchecked(
+                    regs, base, q, start, has_dot, ends, dot, seps, open, close, opens,
+                ) {
                     regs = r2;
-                    check_nb_act!(act, x.add(1), NumBlockStop::StopClose, ev_dep);
-                    ev &= ev - 1;
+                    if act == SinkAction::Abort {
+                        return (core::ptr::null(), regs, q, NumBlockStop::Abort, dep);
+                    }
+                } else {
+                    let (r2, stop_p, stop_kind, out_dep) = emit_number_block_fallback(
+                        sink,
+                        regs,
+                        base,
+                        q,
+                        start,
+                        has_dot,
+                        ends,
+                        dot,
+                        seps,
+                        open,
+                        close,
+                        block_start_dep,
+                    );
+                    regs = r2;
+                    if stop_kind != NumBlockStop::None {
+                        return (core::ptr::null(), regs, stop_p, stop_kind, out_dep);
+                    }
                 }
                 start = q.add(top + 1);
-                dot_at = core::ptr::null();
-                let tail_dots = if top < 63 {
-                    dot & (!0u64 << (top + 1))
-                } else {
-                    0
-                };
-                if tail_dots != 0 {
-                    dot_at = q.add(63 - tail_dots.leading_zeros() as usize);
-                }
+                has_dot = top < 63 && (dot & (!0u64 << (top + 1))) != 0;
             }
 
             last = q.add(top);

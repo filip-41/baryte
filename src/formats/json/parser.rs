@@ -1195,7 +1195,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                     continue $val_lbl;
                 }
             } else if m < GAP_TOTAL
-                && let Some((val_p, key_lo, key_len, has_nl)) =
+                && let Some((val_p, _, key_lo, key_len, has_nl)) =
                     gaps.match_slot::<T>(m, p, base, end, gap_base, gap_end)
             {
                 if $advance_open_ind && has_nl {
@@ -1293,6 +1293,12 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
         };
     }
 
+    let nd_limit = if NO_NL && let Some(nd) = ndjson.as_deref() {
+        nd.limit.unwrap_or(u64::MAX)
+    } else {
+        u64::MAX
+    };
+
     // SAFETY: Every dereference below is guarded by `p < end`; `depth < INLINE_DEPTH` guards inline stack writes.
     unsafe {
         'val: loop {
@@ -1360,9 +1366,9 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                         }
                         if dk_depth(dk) < INLINE_DEPTH
                             && end.offset_from(p) >= 64
+                            && *p.add(2) == b'['
                             && *p == b']'
                             && *p.add(1) == b','
-                            && *p.add(2) == b'['
                         {
                             let nb_cap = fast_depth;
                             let (last, r2, stop_p, stop_kind, out_dep) =
@@ -1679,16 +1685,14 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                         } else {
                             return (regs, Ok(p.offset_from(gap_base) as u64));
                         };
-                        nd.emitted += 1;
+                        let emitted = nd.emitted + 1;
+                        nd.emitted = emitted;
                         let next_off = next_p.offset_from(gap_base) as usize;
                         nd.line_start = next_off;
-                        if let Some(lim) = nd.limit
-                            && nd.emitted >= lim
-                        {
+                        if emitted >= nd_limit {
                             return (regs, Ok(u64::MAX));
                         }
-                        if (nd.emitted & (CANCEL_CHECK_INTERVAL - 1)) == 0
-                            && nd.cancel.is_cancelled()
+                        if (emitted & (CANCEL_CHECK_INTERVAL - 1)) == 0 && nd.cancel.is_cancelled()
                         {
                             return (
                                 regs,
@@ -1696,6 +1700,26 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                             );
                         }
                         if next_p < end && *next_p == b'{' {
+                            if S::IS_NOOP
+                                && fast_depth > 0
+                                && gap_slice.len() >= 128
+                                && let Some(root_m) = gaps.root_live_slot()
+                                && let Some((val_p, _, _)) = gaps.match_slot_validate::<T>(
+                                    root_m,
+                                    next_p.add(1),
+                                    end,
+                                    gap_base,
+                                )
+                            {
+                                stacks
+                                    .stack
+                                    .get_unchecked_mut(0)
+                                    .write(pack_stack_entry(0, GAP_TOTAL));
+                                dk = pack_dk(1, true);
+                                m = gap_next(root_m);
+                                p = val_p;
+                                continue 'val;
+                            }
                             p = next_p;
                             m = if gap_slice.len() >= 128 {
                                 GAP_TOTAL
@@ -1725,7 +1749,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                                 p = val_p;
                                 vb
                             } else {
-                                let Some((val_p, key_lo, key_len, _)) =
+                                let Some((val_p, vb, key_lo, key_len, _)) =
                                     gaps.match_slot::<T>(m, p, base, end, gap_base, gap_end)
                                 else {
                                     break;
@@ -1753,7 +1777,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                                     return (regs, Ok(key_lo + u64::from(key_len) + 1));
                                 }
                                 p = val_p;
-                                *p
+                                vb
                             };
                             if vb == b'"' {
                                 let (np, nr, vact, _) = match scan_and_emit_string::<S, T>(

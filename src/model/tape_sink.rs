@@ -161,13 +161,24 @@ impl<'src> TapeSink<'src> {
 
     #[cold]
     #[inline(never)]
-    fn push_overflow_count(&mut self, node: u32, count: u32) -> bool {
-        if self.tape.counts.try_reserve(1).is_err() {
-            self.failure = TapeFailure::OutOfMemory;
+    fn push_overflow_count_fields(
+        counts: &mut Vec<ChildCount>,
+        failure: &mut TapeFailure,
+        node: u32,
+        count: u32,
+    ) -> bool {
+        if counts.try_reserve(1).is_err() {
+            *failure = TapeFailure::OutOfMemory;
             return false;
         }
-        self.tape.counts.push(ChildCount { node, count });
+        counts.push(ChildCount { node, count });
         true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow_count(&mut self, node: u32, count: u32) -> bool {
+        Self::push_overflow_count_fields(&mut self.tape.counts, &mut self.failure, node, count)
     }
 
     #[cold]
@@ -634,6 +645,130 @@ impl DemandSink for TapeSink<'_> {
                 self.depth = depth;
                 return (TapeRegs { out, top }, SinkAction::Continue);
             }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn emit_number_block_unchecked(
+        &mut self,
+        regs: TapeRegs,
+        base: *const u8,
+        q: *const u8,
+        start: *const u8,
+        mut has_dot: bool,
+        ends: u64,
+        mut dots: u64,
+        seps: u64,
+        opens: u64,
+        closes: u64,
+        opens_count: usize,
+    ) -> Option<(TapeRegs, SinkAction)> {
+        if self.depth == 0 || self.depth.saturating_add(opens_count) > INLINE_DEPTH {
+            return None;
+        }
+        let mut out = regs.out;
+        // SAFETY: `self.base <= out <= self.out_end` in one allocation; caller guarantees all
+        // block masks are strictly validated, `q` has 64 readable bytes, and depth stays `>= 1`.
+        unsafe {
+            if (self.out_end.offset_from(out) as usize) < 64 {
+                let len = out.offset_from(self.base) as usize;
+                if MAX_TAPE_NODES - len < 64 {
+                    return None;
+                }
+                out = self.grow_cold_for(out, 64, q.offset_from(base) as u64);
+                if (self.out_end.offset_from(out) as usize) < 64 {
+                    return None;
+                }
+            }
+            let base_nodes = self.base;
+            let frames = self.frames.as_mut_ptr();
+            let counts = &mut self.tape.counts;
+            let failure = &mut self.failure;
+            let mut cur_idx = out.offset_from(base_nodes) as u32;
+            let mut top = regs.top;
+            let mut depth = self.depth;
+            let mut num_p = start;
+            let hi_num_base = (u64::from(NodeKind::Number as u8) << 32)
+                | (u64::from(NodeRole::Value as u8) << 40);
+            let hi_arr_open = 1u64
+                | (u64::from(NodeKind::Array as u8) << 32)
+                | (u64::from(NodeRole::Value as u8) << 40);
+            let hi_arr_close_base =
+                (u64::from(NodeKind::Array as u8) << 32) | (u64::from(NodeRole::Value as u8) << 40);
+            let max_ch = u32::from(node_flags::CONTAINER_MAX_CHILDREN);
+            let mut ev = ends | opens | closes;
+
+            while ev != 0 {
+                let bit = ev & ev.wrapping_neg();
+                let x = q.add(ev.trailing_zeros() as usize);
+                if (ends & bit) != 0 {
+                    let low_mask = bit.wrapping_sub(1);
+                    let is_frac = has_dot || (dots & low_mask) != 0;
+                    dots &= !low_mask;
+                    let lo = num_p.offset_from(base) as u64;
+                    let nlen = x.offset_from(num_p) as u32;
+                    let flags = if is_frac {
+                        node_flags::HAS_FRAC_OR_EXP
+                    } else {
+                        let dlen = (nlen as usize) - usize::from(*num_p == b'-');
+                        if dlen <= 18 { node_flags::INT_FAST } else { 0 }
+                    };
+                    let dst = out.cast::<u64>();
+                    dst.write(lo);
+                    dst.add(1)
+                        .write(u64::from(nlen) | hi_num_base | (u64::from(flags) << 48));
+                    out = out.add(1);
+                    cur_idx = cur_idx.wrapping_add(1);
+                    top = top.wrapping_add(1);
+                    has_dot = false;
+                    if (seps & bit) != 0 {
+                        num_p = x.add(1);
+                        ev &= ev - 1;
+                        continue;
+                    }
+                } else if (opens & bit) != 0 {
+                    num_p = x.add(1);
+                    has_dot = false;
+                    (*frames.add(depth)).write(top.wrapping_add(1));
+                    depth += 1;
+                    top = u64::from(cur_idx) << 32;
+                    let dst = out.cast::<u64>();
+                    dst.write(x.offset_from(base) as u64);
+                    dst.add(1).write(hi_arr_open);
+                    out = out.add(1);
+                    cur_idx = cur_idx.wrapping_add(1);
+                    ev &= ev - 1;
+                    continue;
+                }
+                if (seps & (bit << 1)) != 0 {
+                    num_p = x.add(2);
+                    has_dot = false;
+                }
+                let open_idx = (top >> 32) as u32;
+                let children = top as u32;
+                let flags = if children < max_ch {
+                    children as u16
+                } else {
+                    if !Self::push_overflow_count_fields(counts, failure, open_idx, children) {
+                        self.depth = depth;
+                        return Some((TapeRegs { out, top }, SinkAction::Abort));
+                    }
+                    node_flags::CONTAINER_MAX_CHILDREN
+                };
+                let hi =
+                    u64::from(cur_idx - open_idx) | hi_arr_close_base | (u64::from(flags) << 48);
+                base_nodes
+                    .add(open_idx as usize)
+                    .cast::<u64>()
+                    .add(1)
+                    .write(hi);
+                depth -= 1;
+                top = (*frames.add(depth)).assume_init();
+                ev &= ev - 1;
+            }
+            self.depth = depth;
+            Some((TapeRegs { out, top }, SinkAction::Continue))
         }
     }
 }

@@ -230,7 +230,23 @@ impl MemberGaps {
         self.activate_row(cidx, row)
     }
 
-    /// Matches slot `m` at `p`, returning `(val_ptr, key_lo, key_len, has_newline)` on hit.
+    /// Returns the live slot base for root objects (`parent_m == GAP_TOTAL`, `cidx == 0`) once
+    /// warmed up, avoiding `enter_object` branching on steady-state NDJSON lines.
+    #[inline(always)]
+    pub(super) fn root_live_slot(&self) -> Option<usize> {
+        if self.rows == 0 {
+            return None;
+        }
+        // SAFETY: `self.rows > 0` guarantees `self.child[0]` was initialized by `init_root`.
+        let c = unsafe { self.child.get_unchecked(0).assume_init() };
+        if c.wrapping_sub(1) < GAP_ROWS as u8 {
+            Some(((c - 1) as usize) * GAP_SLOTS)
+        } else {
+            None
+        }
+    }
+
+    /// Matches slot `m` at `p`, returning `(val_ptr, first_val_byte, key_lo, key_len, has_newline)` on hit.
     #[inline(always)]
     pub(super) unsafe fn match_slot<T: ParserTier>(
         &mut self,
@@ -240,7 +256,7 @@ impl MemberGaps {
         rec_end: *const u8,
         gap_base: *const u8,
         gap_end: *const u8,
-    ) -> Option<(*const u8, u64, u32, bool)> {
+    ) -> Option<(*const u8, u8, u64, u32, bool)> {
         // SAFETY: Caller guarantees `rec_base <= p <= rec_end <= gap_end` with `gap_base` provenance,
         // `m < GAP_TOTAL` belongs to a live row, and `learn_or_retire` guarantees `gap_base + slot.lo`
         // has `>= GAP_MAX` readable bytes. Checking `gap_end - p > GAP_MAX` guards the 64 B SIMD
@@ -255,12 +271,16 @@ impl MemberGaps {
                 return None;
             }
             let e = gap_base.add(slot.lo());
-            if T::Kernel::eq_bytes_up_to_64(p, e, n) && *p.add(n) > b' ' {
-                if slot.had_miss() {
-                    self.slots.get_unchecked_mut(m).write(slot.clear_miss());
+            if T::Kernel::eq_bytes_up_to_64(p, e, n) {
+                let vp = p.add(n);
+                let vb = *vp;
+                if vb > b' ' {
+                    if slot.had_miss() {
+                        self.slots.get_unchecked_mut(m).write(slot.clear_miss());
+                    }
+                    let key_lo = p.offset_from(rec_base) as u64 + slot.key_off();
+                    return Some((vp, vb, key_lo, slot.key_len(), slot.has_newline()));
                 }
-                let key_lo = p.offset_from(rec_base) as u64 + slot.key_off();
-                return Some((p.add(n), key_lo, slot.key_len(), slot.has_newline()));
             }
         }
         None
