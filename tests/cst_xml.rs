@@ -2317,3 +2317,63 @@ fn xml_decl_directive_token_excludes_trailing_trivia_and_roundtrips_dirty() {
         );
     }
 }
+
+#[test]
+fn xml_preserves_whitespace_between_adjacent_cdata_in_tape_and_cst() {
+    use stury::formats::xml::parse_xml_to_tape;
+    use stury::model::{NodeKind, TreeTape};
+
+    let cases: &[(&[u8], &[&str])] = &[
+        (
+            b"<root><![CDATA[hello]]>   <![CDATA[world]]></root>",
+            &["hello   world"],
+        ),
+        (
+            b"<root>hello<![CDATA[ ]]>   <![CDATA[world]]></root>",
+            &["hello    world"],
+        ),
+        (b"<root>   <![CDATA[hello]]></root>", &["   hello"]),
+        (b"<root><![CDATA[hello]]>   </root>", &["hello   "]),
+        (
+            b"<root><![CDATA[hello]]>   <!-- c -->   <![CDATA[world]]></root>",
+            &["hello   ", "   world"],
+        ),
+        // Element-only indentation whitespace remains ignored when xml:space != "preserve".
+        (b"<root>\n  <a/>\n</root>", &[]),
+    ];
+
+    for &(xml, expected_texts) in cases {
+        let (direct_tape, _) = parse_xml_to_tape(xml).unwrap();
+        let tree = parse_xml_cst(SourceBuf::from_utf8(xml.to_vec()).unwrap()).unwrap();
+        assert_eq!(tree.render(), xml, "CST lossless render failed");
+        let (cst_tape, _, _) = project_xml_tape(&tree).unwrap();
+
+        let extract_texts = |tape: &TreeTape<'_>| -> Vec<String> {
+            tape.nodes()
+                .iter()
+                .filter(|n| n.kind() == Some(NodeKind::Text))
+                .map(|&n| {
+                    core::str::from_utf8(tape.raw_bytes(n).unwrap())
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+
+        let direct_texts = extract_texts(&direct_tape);
+        let cst_texts = extract_texts(&cst_tape);
+        let want: Vec<String> = expected_texts.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            direct_texts,
+            want,
+            "direct tape mismatch for {:?}",
+            core::str::from_utf8(xml)
+        );
+        assert_eq!(
+            cst_texts,
+            want,
+            "CST projected tape mismatch for {:?}",
+            core::str::from_utf8(xml)
+        );
+    }
+}

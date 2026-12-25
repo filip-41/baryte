@@ -33,8 +33,11 @@ use crate::model::columnar::{
 };
 
 use super::EngineError;
-use super::eval_ops::{cmp_scalars, extract_col_f64, extract_col_i64};
-use super::filter::{ErrorMask, ErrorPolicy, EvalErrorCode};
+use super::eval_ops::{
+    cmp_scalars, extract_col_f64, extract_col_i64, format_decimal128_str,
+    rescale_decimal128_checked,
+};
+use super::filter::{ErrorMask, ErrorPolicy, EvalErrorCode, const_col_for_scalar};
 use super::row_store::{append_arena_view, flush_arena_chunk};
 
 pub(crate) use datetime::{
@@ -682,8 +685,14 @@ pub(crate) fn scalars_to_column(
             flat!(FlatI64, |s| match *s {
                 S::Timestamp64 {
                     ticks, unit: su, ..
-                } => convert_ts_ticks(ticks, su, unit),
-                S::Date32(d) => date32_to_ticks(d, unit),
+                } => su.convert_ticks(ticks, unit).unwrap_or(if ticks < 0 {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }),
+                S::Date32(d) => TimeUnit::Second
+                    .convert_ticks(i64::from(d) * 86_400, unit)
+                    .unwrap_or(if d < 0 { i64::MIN } else { i64::MAX }),
                 S::Int64(x) => x,
                 S::Int32(x) => i64::from(x),
                 S::UInt64(x) => x as i64,
@@ -716,7 +725,11 @@ pub(crate) fn scalars_to_column(
                     S::UInt64(x) => (i128::from(x), 0),
                     _ => return 0,
                 };
-                rescale_decimal_i128(v, ss, scale)
+                rescale_decimal128_checked(v, ss, scale).unwrap_or(if v < 0 {
+                    i128::MIN
+                } else {
+                    i128::MAX
+                })
             }),
         ),
         ty @ (T::Utf8 | T::Binary) => {
@@ -770,46 +783,6 @@ pub(crate) fn scalars_to_column(
     Ok(ColumnVector::with_validity_and_absent(
         out_ty, data, val_bm, abs_bm,
     ))
-}
-
-#[inline]
-const fn date32_to_ticks(days: i32, unit: TimeUnit) -> i64 {
-    let mul = match unit {
-        TimeUnit::Second => 86_400i64,
-        TimeUnit::Millisecond => 86_400_000i64,
-        TimeUnit::Microsecond => 86_400_000_000i64,
-        TimeUnit::Nanosecond => 86_400_000_000_000i64,
-    };
-    (days as i64).saturating_mul(mul)
-}
-
-#[inline]
-const fn convert_ts_ticks(ticks: i64, src: TimeUnit, dst: TimeUnit) -> i64 {
-    let us = datetime::ticks_to_us(ticks, src);
-    match dst {
-        TimeUnit::Second => us.div_euclid(1_000_000),
-        TimeUnit::Millisecond => us.div_euclid(1_000),
-        TimeUnit::Microsecond => us,
-        TimeUnit::Nanosecond => match src {
-            TimeUnit::Nanosecond => ticks,
-            _ => us.saturating_mul(1_000),
-        },
-    }
-}
-
-#[inline]
-fn rescale_decimal_i128(val: i128, src_scale: i8, dst_scale: i8) -> i128 {
-    let diff = i32::from(dst_scale) - i32::from(src_scale);
-    if diff == 0 || val == 0 {
-        val
-    } else if diff > 0 {
-        let sat = if val < 0 { i128::MIN } else { i128::MAX };
-        10i128
-            .checked_pow(diff as u32)
-            .map_or(sat, |f| val.saturating_mul(f))
-    } else {
-        10i128.checked_pow((-diff) as u32).map_or(0, |f| val / f)
-    }
 }
 
 fn eval_variadic_fold(
@@ -973,25 +946,7 @@ pub fn fold_const_builtin(
 ) -> Option<ScalarValue> {
     let cols: Vec<ColumnVector<'static>> = args
         .iter()
-        .map(|s| {
-            let (v, a) = match s {
-                ScalarValue::Null => (Some(ValidityBitmap::all_null(1)), None),
-                ScalarValue::Absent => (
-                    Some(ValidityBitmap::all_null(1)),
-                    Some(Box::new(ValidityBitmap::all_valid(1))),
-                ),
-                _ => (None, None),
-            };
-            ColumnVector::with_validity_and_absent(
-                s.logical_type(),
-                ColumnData::Constant {
-                    value: s.clone(),
-                    len: 1,
-                },
-                v,
-                a,
-            )
-        })
+        .map(|s| const_col_for_scalar(s.clone(), 1))
         .collect();
     let ctx = EvalContext {
         dialect,
@@ -1016,32 +971,10 @@ pub(crate) fn scalar_to_string(v: &ScalarValue) -> String {
         S::UInt64(x) => alloc::format!("{x}"),
         S::Int128(x) => alloc::format!("{x}"),
         S::Float64(x) => alloc::format!("{x}"),
-        S::Decimal128 { value, scale, .. } if *scale == 0 => alloc::format!("{value}"),
-        S::Decimal128 { value, scale, .. } if *scale < 0 => {
-            if *value == 0 {
-                String::from("0")
-            } else {
-                alloc::format!("{value}{}", "0".repeat((-i32::from(*scale)) as usize))
-            }
-        }
-        S::Decimal128 { value, scale, .. } => {
-            let (s, sign, digits) = (
-                *scale as usize,
-                if *value < 0 { "-" } else { "" },
-                alloc::format!("{}", value.unsigned_abs()),
-            );
-            if digits.len() <= s {
-                alloc::format!("{sign}0.{}{digits}", "0".repeat(s - digits.len()))
-            } else {
-                let (hi, lo) = digits.split_at(digits.len() - s);
-                alloc::format!("{sign}{hi}.{lo}")
-            }
-        }
+        S::Decimal128 { value, scale, .. } => format_decimal128_str(*value, *scale),
         S::Date32(d) => {
-            let (y, m, day) = civil_from_days(*d);
             let mut out = String::with_capacity(11);
-            datetime::write_year4(&mut out, y);
-            let _ = core::fmt::Write::write_fmt(&mut out, format_args!("-{m:02}-{day:02}"));
+            crate::model::write::format_date32(*d, &mut out);
             out
         }
         S::Timestamp64 { ticks, unit, .. } => {
@@ -1134,9 +1067,11 @@ mod tests {
 
     #[test]
     fn rescale_decimal_and_scalar_to_string_edge_cases() {
-        assert_eq!(rescale_decimal_i128(-5, 0, 50), i128::MIN);
-        assert_eq!(rescale_decimal_i128(0, 0, 50), 0);
-        assert_eq!(rescale_decimal_i128(5, 0, 50), i128::MAX);
+        assert_eq!(rescale_decimal128_checked(-5, 0, 50), None);
+        assert_eq!(rescale_decimal128_checked(0, 0, 50), Some(0));
+        assert_eq!(rescale_decimal128_checked(5, 0, 50), None);
+        assert_eq!(rescale_decimal128_checked(123, 40, -10), Some(0));
+        assert_eq!(format_decimal128_str(0, -2), "0");
 
         assert_eq!(
             scalar_to_string(&ScalarValue::Decimal128 {

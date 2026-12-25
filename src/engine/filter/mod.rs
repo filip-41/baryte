@@ -249,7 +249,7 @@ pub(super) fn propagate_arg_errors(
 }
 
 #[inline]
-pub(super) fn const_col_for_scalar<'src>(val: ScalarValue, len: usize) -> ColumnVector<'src> {
+pub(crate) fn const_col_for_scalar<'src>(val: ScalarValue, len: usize) -> ColumnVector<'src> {
     let (validity, absent) = match val {
         ScalarValue::Null => ((len > 0).then(|| ValidityBitmap::all_null(len)), None),
         ScalarValue::Absent => (
@@ -385,25 +385,7 @@ pub(super) fn combine_binary_validity(
     Ok((val_bm, abs_bm))
 }
 
-#[inline]
-pub(super) fn row_bytes<'a>(col: &'a ColumnVector<'_>, i: usize) -> Option<&'a [u8]> {
-    match &col.data {
-        ColumnData::StringView { views, buffers } => Some(views[i].as_bytes(buffers)),
-        ColumnData::Constant {
-            value: ScalarValue::Utf8(s),
-            ..
-        } => Some(s.as_bytes()),
-        ColumnData::Constant {
-            value: ScalarValue::Binary(b),
-            ..
-        } => Some(b.as_slice()),
-        ColumnData::Variant(vc) => match vc.value_ref(i) {
-            Some(VariantRef::Str(b) | VariantRef::Binary(b)) => Some(b),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+pub(super) use super::stdlib::row_bytes;
 
 pub(super) fn push_col_row_as_variant(
     out_vc: &mut VariantColumn,
@@ -743,18 +725,13 @@ fn apply_filter_arena_inner(
 
     let n = batch.len();
     let mut err_mask = ErrorMask::new(n);
-    let policy = if preserve_outliers {
-        ErrorPolicy::Capture(&mut err_mask)
-    } else {
-        ErrorPolicy::FailFast
-    };
     let evaluated = EvalEnv {
         batch,
         arena,
         dialect,
         len: n,
     }
-    .eval(expr, policy)?;
+    .eval(expr, policy_for(preserve_outliers, &mut err_mask))?;
     if !preserve_outliers
         && let ColumnData::Constant { value, .. } = &evaluated.data
         && eval_const_truthy(value, dialect)?
@@ -846,6 +823,15 @@ pub fn eval_expr_arena_capturing<'src>(
     Ok((col, mask))
 }
 
+#[inline]
+fn policy_for(capture: bool, err: &mut ErrorMask) -> ErrorPolicy<'_> {
+    if capture {
+        ErrorPolicy::Capture(err)
+    } else {
+        ErrorPolicy::FailFast
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EvalEnv<'a, 'src> {
     batch: &'a VectorBatch<'src>,
@@ -862,12 +848,7 @@ impl<'src> EvalEnv<'_, 'src> {
         capture: bool,
     ) -> Result<(ColumnVector<'src>, ErrorMask), EngineError> {
         let mut err = ErrorMask::new(self.len);
-        let p = if capture {
-            ErrorPolicy::Capture(&mut err)
-        } else {
-            ErrorPolicy::FailFast
-        };
-        Ok((self.eval(expr, p)?, err))
+        Ok((self.eval(expr, policy_for(capture, &mut err))?, err))
     }
 
     #[inline]
@@ -881,13 +862,17 @@ impl<'src> EvalEnv<'_, 'src> {
     ) -> Result<(ColumnVector<'src>, ErrorMask), EngineError> {
         let (rhs, r_err) = self.child(rhs_id, capture)?;
         let mut err = ErrorMask::new(self.len);
-        let p = if capture {
-            ErrorPolicy::Capture(&mut err)
-        } else {
-            ErrorPolicy::FailFast
-        };
         Ok((
-            arith::eval_binary(op, lhs, l_err, &rhs, &r_err, self.len, self.dialect, p)?,
+            arith::eval_binary(
+                op,
+                lhs,
+                l_err,
+                &rhs,
+                &r_err,
+                self.len,
+                self.dialect,
+                policy_for(capture, &mut err),
+            )?,
             err,
         ))
     }
@@ -974,12 +959,16 @@ impl<'src> EvalEnv<'_, 'src> {
                 for &id in &items[1..] {
                     let (eq, ee) = self.cmp_rhs(BinaryOp::Eq, &a, &ae, id, true)?;
                     let mut ne = ErrorMask::new(len);
-                    let p = if cap {
-                        ErrorPolicy::Capture(&mut ne)
-                    } else {
-                        ErrorPolicy::FailFast
-                    };
-                    acc = eval_logic_cols(BinaryOp::Or, &acc, &acc_err, &eq, &ee, dialect, len, p)?;
+                    acc = eval_logic_cols(
+                        BinaryOp::Or,
+                        &acc,
+                        &acc_err,
+                        &eq,
+                        &ee,
+                        dialect,
+                        len,
+                        policy_for(cap, &mut ne),
+                    )?;
                     acc_err = ne;
                 }
                 if let ErrorPolicy::Capture(dst) = policy {
@@ -1276,10 +1265,14 @@ fn eval_unary<'src>(
             let (lp, em) =
                 decode_logic_chunk(arg, arg_err, start, count, mask, dialect, &mut policy)?;
             let r = lp.not_for(logic);
-            Ok(match logic {
-                LogicMode::Sql3vl => (r.to_truthy_mask(), (!r.k & mask) | em),
-                LogicMode::Jq2vl | LogicMode::Sq4vl => (r.to_truthy_mask() & !em, em),
-            })
+            Ok((
+                r.to_truthy_mask(),
+                if logic == LogicMode::Sql3vl {
+                    (!r.k & mask) | em
+                } else {
+                    em
+                },
+            ))
         });
     }
     eval_bool_rows(
@@ -1357,11 +1350,14 @@ fn eval_logic_cols<'src>(
         };
         let res = if is_and { lp.and(rp) } else { lp.or(rp) };
         let err_mask = l_em | r_em;
-        let null_mask = match logic {
-            LogicMode::Sql3vl => (!res.k & mask) | err_mask,
-            LogicMode::Jq2vl | LogicMode::Sq4vl => err_mask,
-        };
-        Ok((res.to_truthy_mask(), null_mask))
+        Ok((
+            res.to_truthy_mask(),
+            if logic == LogicMode::Sql3vl {
+                (!res.k & mask) | err_mask
+            } else {
+                err_mask
+            },
+        ))
     })
 }
 
@@ -1569,11 +1565,7 @@ fn eval_path_get_names<'src>(
             dialect,
             ErrorPolicy::FailFast,
         )?;
-        let key_bits = if matches!(keys, crate::model::columnar::DictKeys::U16(_)) {
-            16
-        } else {
-            32
-        };
+        let key_bits = keys.key_bits();
         let out = ColumnVector::new(
             LogicalType::Dict {
                 key_bits,

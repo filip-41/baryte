@@ -476,37 +476,25 @@ impl<'a> Binder<'a> {
                                 }
                             }
                         }
-                        GroupByItem::Rollup(list) => {
+                        GroupByItem::Rollup(list) | GroupByItem::Cube(list) => {
+                            let is_cube = matches!(gi, GroupByItem::Cube(_));
                             let idxs: Vec<usize> =
                                 list.iter().map(|e| add_ge(e, &mut group_exprs)).collect();
-                            if idxs.len() >= MAX_GROUPING_SETS {
-                                return Err(sem(0, "ROLLUP exceeds maximum of 4096 grouping sets"));
-                            }
-                            let rsets: Vec<Vec<usize>> =
-                                (0..=idxs.len()).rev().map(|l| idxs[..l].to_vec()).collect();
-                            push_sets(&mut gsets, &mut plain_prefix, &rsets)?;
-                        }
-                        GroupByItem::Cube(list) => {
-                            let idxs: Vec<usize> =
-                                list.iter().map(|e| add_ge(e, &mut group_exprs)).collect();
-                            if idxs.len() > 12 {
+                            if is_cube && idxs.len() > 12 {
                                 return Err(sem(
                                     0,
                                     "CUBE exceeds maximum of 4096 grouping sets (at most 12 columns)",
                                 ));
                             }
-                            let n = idxs.len();
-                            let csets: Vec<Vec<usize>> = (0..(1usize << n))
-                                .rev()
-                                .map(|m| {
-                                    idxs.iter()
-                                        .enumerate()
-                                        .filter(|(i, _)| (m & (1usize << (n - 1 - i))) != 0)
-                                        .map(|(_, &idx)| idx)
-                                        .collect()
-                                })
-                                .collect();
-                            push_sets(&mut gsets, &mut plain_prefix, &csets)?;
+                            if !is_cube && idxs.len() >= MAX_GROUPING_SETS {
+                                return Err(sem(0, "ROLLUP exceeds maximum of 4096 grouping sets"));
+                            }
+                            let sets = if is_cube {
+                                AggregateSpec::cube(idxs, Vec::new()).grouping_sets
+                            } else {
+                                AggregateSpec::rollup(idxs, Vec::new()).grouping_sets
+                            };
+                            push_sets(&mut gsets, &mut plain_prefix, &sets)?;
                         }
                         GroupByItem::GroupingSets(sets) => {
                             let mapped: Vec<Vec<usize>> = sets
@@ -807,43 +795,38 @@ impl<'a> Binder<'a> {
             let clause = &wc.over;
             let (mut extra_exprs, mut extra_cols) = (Vec::new(), Vec::new());
             let mut plan_tmp = core::mem::take(&mut self.plan);
-            let mut part_cols = Vec::with_capacity(clause.partition_by.len());
-            for pe in &clause.partition_by {
-                let (eid, ty) = self.bind_expr_into(pe, &scope, &mut plan_tmp)?;
-                part_cols.push(materialize_col(
-                    &plan_tmp,
+            let mut bind_mat = |e: &SqlExpr, p: &mut PlanArena| -> Result<usize, SqlError> {
+                let (eid, ty) = self.bind_expr_into(e, &scope, p)?;
+                Ok(materialize_col(
+                    p,
                     eid,
                     ty,
                     &scope,
                     &mut extra_exprs,
                     &mut extra_cols,
-                ));
-            }
-            let mut order_keys = Vec::with_capacity(clause.order_by.len());
-            for oi in &clause.order_by {
-                let (eid, ty) = self.bind_expr_into(&oi.expr, &scope, &mut plan_tmp)?;
-                let col = materialize_col(
-                    &plan_tmp,
-                    eid,
-                    ty,
-                    &scope,
-                    &mut extra_exprs,
-                    &mut extra_cols,
-                );
-                order_keys.push(SortKey {
-                    col,
-                    descending: oi.descending,
-                    nulls_first: oi.nulls_first.unwrap_or(oi.descending),
-                });
-            }
+                ))
+            };
+            let part_cols = clause
+                .partition_by
+                .iter()
+                .map(|pe| bind_mat(pe, &mut plan_tmp))
+                .collect::<Result<Vec<_>, _>>()?;
+            let order_keys = clause
+                .order_by
+                .iter()
+                .map(|oi| {
+                    Ok(SortKey {
+                        col: bind_mat(&oi.expr, &mut plan_tmp)?,
+                        descending: oi.descending,
+                        nulls_first: oi.nulls_first.unwrap_or(oi.descending),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let (win_op, win_ty) =
                 self.build_window_op(wc, &scope, &mut plan_tmp, &mut extra_exprs, &mut extra_cols)?;
             self.plan = plan_tmp;
 
-            let (next_cur, next_scope) =
-                self.append_extra_proj(cur, &scope, extra_exprs, extra_cols);
-            cur = next_cur;
-            scope = next_scope;
+            (cur, scope) = self.append_extra_proj(cur, &scope, extra_exprs, extra_cols);
             let frame = match clause.frame {
                 Some(f) => WindowFrame::new(f.kind, f.start, f.end).with_exclude(f.exclude),
                 None if order_keys.is_empty() => WindowFrame::new(
@@ -1076,104 +1059,85 @@ impl<'a> Binder<'a> {
         extra_cols: &mut Vec<BoundCol>,
     ) -> Result<(WindowOp, LogicalType), SqlError> {
         let lname = wc.name.to_ascii_lowercase();
-        let mut first_arg_col = || -> Result<(usize, LogicalType), SqlError> {
-            let arg = wc.args.first().ok_or_else(|| {
-                sem(
-                    wc.offset,
-                    alloc::format!("window function '{}' requires an argument", wc.name),
-                )
-            })?;
-            let (eid, ty) = self.bind_expr_into(arg, scope, plan)?;
-            let idx = materialize_col(plan, eid, ty.clone(), scope, extra_exprs, extra_cols);
-            Ok((idx, ty))
+        let nt = wc.null_treatment;
+        let arg1_usize = || {
+            usize::try_from(
+                wc.args
+                    .get(1)
+                    .and_then(extract_const_i64)
+                    .unwrap_or(1)
+                    .max(0),
+            )
+            .unwrap_or(usize::MAX)
         };
+        if let Some(op) = match lname.as_str() {
+            "row_number" => Some(WindowOp::RowNumber),
+            "rank" => Some(WindowOp::Rank),
+            "dense_rank" => Some(WindowOp::DenseRank),
+            "count" if wc.star => Some(WindowOp::CountStar),
+            _ => None,
+        } {
+            return Ok((op, LogicalType::Int64));
+        }
+        let arg = wc.args.first().ok_or_else(|| {
+            sem(
+                wc.offset,
+                alloc::format!("window function '{}' requires an argument", wc.name),
+            )
+        })?;
+        let (eid, ty) = self.bind_expr_into(arg, scope, plan)?;
+        let col = materialize_col(plan, eid, ty.clone(), scope, extra_exprs, extra_cols);
         Ok(match lname.as_str() {
-            "row_number" => (WindowOp::RowNumber, LogicalType::Int64),
-            "rank" => (WindowOp::Rank, LogicalType::Int64),
-            "dense_rank" => (WindowOp::DenseRank, LogicalType::Int64),
-            "count" if wc.star => (WindowOp::CountStar, LogicalType::Int64),
-            "count" => (WindowOp::Count(first_arg_col()?.0), LogicalType::Int64),
-            "sum" => {
-                let (c, ty) = first_arg_col()?;
-                let out = if matches!(ty, LogicalType::Int32 | LogicalType::Int64) {
+            "count" => (WindowOp::Count(col), LogicalType::Int64),
+            "avg" => (WindowOp::Avg(col), LogicalType::Float64),
+            "sum" => (
+                WindowOp::Sum(col),
+                if matches!(ty, LogicalType::Int32 | LogicalType::Int64) {
                     LogicalType::Int64
                 } else {
                     LogicalType::Float64
-                };
-                (WindowOp::Sum(c), out)
-            }
-            "avg" => (WindowOp::Avg(first_arg_col()?.0), LogicalType::Float64),
-            "min" => {
-                let (c, ty) = first_arg_col()?;
-                (WindowOp::Min(c), ty)
-            }
-            "max" => {
-                let (c, ty) = first_arg_col()?;
-                (WindowOp::Max(c), ty)
-            }
-            "first_value" => {
-                let (col, ty) = first_arg_col()?;
-                (
-                    WindowOp::FirstValue {
-                        col,
-                        null_treatment: wc.null_treatment,
-                    },
-                    ty,
-                )
-            }
-            "last_value" => {
-                let (col, ty) = first_arg_col()?;
-                (
-                    WindowOp::LastValue {
-                        col,
-                        null_treatment: wc.null_treatment,
-                    },
-                    ty,
-                )
-            }
-            "nth_value" => {
-                let (col, ty) = first_arg_col()?;
-                let n = usize::try_from(
-                    wc.args
-                        .get(1)
-                        .and_then(extract_const_i64)
-                        .unwrap_or(1)
-                        .max(0),
-                )
-                .unwrap_or(usize::MAX);
-                (
-                    WindowOp::NthValue {
-                        col,
-                        n,
-                        null_treatment: wc.null_treatment,
-                    },
-                    ty,
-                )
-            }
+                },
+            ),
+            "min" => (WindowOp::Min(col), ty),
+            "max" => (WindowOp::Max(col), ty),
+            "first_value" => (
+                WindowOp::FirstValue {
+                    col,
+                    null_treatment: nt,
+                },
+                ty,
+            ),
+            "last_value" => (
+                WindowOp::LastValue {
+                    col,
+                    null_treatment: nt,
+                },
+                ty,
+            ),
+            "nth_value" => (
+                WindowOp::NthValue {
+                    col,
+                    n: arg1_usize(),
+                    null_treatment: nt,
+                },
+                ty,
+            ),
             "lag" | "lead" => {
-                let (col, ty) = first_arg_col()?;
-                let offset = usize::try_from(
-                    wc.args
-                        .get(1)
-                        .and_then(extract_const_i64)
-                        .unwrap_or(1)
-                        .max(0),
-                )
-                .unwrap_or(usize::MAX);
-                let default = wc.args.get(2).and_then(extract_const_scalar);
+                let (offset, default) =
+                    (arg1_usize(), wc.args.get(2).and_then(extract_const_scalar));
                 let op = if lname == "lag" {
                     WindowOp::Lag {
                         col,
                         offset,
                         default,
-                        null_treatment: wc.null_treatment,
+                        null_treatment: nt,
                     }
                 } else {
                     WindowOp::Lead {
                         col,
                         offset,
                         default,
-                        null_treatment: wc.null_treatment,
+                        null_treatment: nt,
                     }
                 };
                 (op, ty)

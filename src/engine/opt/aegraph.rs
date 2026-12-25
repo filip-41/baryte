@@ -437,13 +437,28 @@ impl ScopedAegraph {
         };
         let (lv, rv) = (arena.lit(li)?, arena.lit(ri)?);
         if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            return match (lv, rv) {
-                (ScalarValue::Bool(a), ScalarValue::Bool(b)) => {
-                    Some(ScalarValue::Bool(if op == BinaryOp::And {
-                        *a && *b
-                    } else {
-                        *a || *b
-                    }))
+            let bool_or_null = |v: &ScalarValue| {
+                matches!(v, ScalarValue::Bool(_))
+                    || (self.dialect == EvalDialect::Sql3vl && v.is_null_or_absent())
+            };
+            return match (op, lv, rv) {
+                (BinaryOp::And, ScalarValue::Bool(false), o)
+                | (BinaryOp::And, o, ScalarValue::Bool(false))
+                    if bool_or_null(o) =>
+                {
+                    Some(ScalarValue::Bool(false))
+                }
+                (BinaryOp::Or, ScalarValue::Bool(true), o)
+                | (BinaryOp::Or, o, ScalarValue::Bool(true))
+                    if bool_or_null(o) =>
+                {
+                    Some(ScalarValue::Bool(true))
+                }
+                (BinaryOp::And, ScalarValue::Bool(true), ScalarValue::Bool(true)) => {
+                    Some(ScalarValue::Bool(true))
+                }
+                (BinaryOp::Or, ScalarValue::Bool(false), ScalarValue::Bool(false)) => {
+                    Some(ScalarValue::Bool(false))
                 }
                 _ => None,
             };

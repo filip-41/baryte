@@ -25,18 +25,37 @@ pub fn run_relational_passes(
         return Ok(());
     };
     let r1 = lower_static_pivots(plan, root, config.pivot_static_limit)?;
-    let r2 = eliminate_top_n_windows(plan, r1, stats)?;
-    let r3 = pushdown_predicates_and_transfer(plan, r2, stats)?;
-    let r4 = if config.enable_join_reorder {
-        reorder_joins_dphyp(plan, r3, config, stats)?
+    let r2 = pushdown_predicates_and_transfer(plan, r1, stats)?;
+    let prev_elim = stats.top_n_windows_eliminated;
+    let r3 = eliminate_top_n_windows(plan, r2, None, stats)?;
+    let r4 = if stats.top_n_windows_eliminated > prev_elim {
+        pushdown_predicates_and_transfer(plan, r3, stats)?
     } else {
         r3
     };
-    let r5 = prune_unused_scan_columns(plan, r4, stats);
-    let r6 = simplify_projects(plan, r5)?;
-    enable_cost_based_dynamic_filters(plan, r6, config, stats);
-    plan.set_root(r6);
+    let r5 = if config.enable_join_reorder {
+        reorder_joins_dphyp(plan, r4, config, stats)?
+    } else {
+        r4
+    };
+    let r6 = prune_unused_scan_columns(plan, r5, stats);
+    let r7 = simplify_projects(plan, r6)?;
+    enable_cost_based_dynamic_filters(plan, r7, config, stats);
+    plan.set_root(r7);
     Ok(())
+}
+
+fn map_node_children(
+    plan: &mut PlanArena,
+    id: PlanId,
+    op: PlanOp,
+    mut f: impl FnMut(&mut PlanArena, PlanId) -> Result<PlanId, EngineError>,
+) -> Result<PlanId, EngineError> {
+    let mapped = op.try_map_children(&mut |c| f(plan, c))?;
+    if let Some(n) = plan.node_mut(id) {
+        n.op = mapped;
+    }
+    Ok(id)
 }
 
 fn lower_static_pivots(
@@ -165,19 +184,31 @@ fn lower_static_pivots(
                 out_names,
             ))
         }
-        other => {
-            let mapped = other.try_map_children(&mut |c| lower_static_pivots(plan, c, limit))?;
-            if let Some(n) = plan.node_mut(id) {
-                n.op = mapped;
-            }
-            Ok(id)
-        }
+        other => map_node_children(plan, id, other, |p, c| lower_static_pivots(p, c, limit)),
     }
+}
+
+fn is_minmax_supported_type(ty: &LogicalType) -> bool {
+    matches!(
+        crate::engine::unwrap_dict_type(ty),
+        LogicalType::Int32
+            | LogicalType::Date32
+            | LogicalType::Int64
+            | LogicalType::Timestamp64 { .. }
+            | LogicalType::Bool
+            | LogicalType::Decimal { .. }
+            | LogicalType::UInt64
+            | LogicalType::Float64
+            | LogicalType::Utf8
+            | LogicalType::Binary
+            | LogicalType::Variant
+    )
 }
 
 fn eliminate_top_n_windows(
     plan: &mut PlanArena,
     id: PlanId,
+    needed: Option<&BTreeSet<usize>>,
     stats: &mut OptStats,
 ) -> Result<PlanId, EngineError> {
     let Some(node) = plan.node(id).cloned() else {
@@ -185,39 +216,294 @@ fn eliminate_top_n_windows(
     };
     let dialect = node.dialect;
     match node.op {
+        PlanOp::Project { input, exprs } => {
+            let mut child_need = BTreeSet::new();
+            match needed {
+                Some(cols) => {
+                    for &c in cols {
+                        if let Some(&e) = exprs.get(c) {
+                            child_need.extend(collect_expr_cols(plan.exprs(), e));
+                        }
+                    }
+                }
+                None => {
+                    for &e in &exprs {
+                        child_need.extend(collect_expr_cols(plan.exprs(), e));
+                    }
+                }
+            }
+            let ni = eliminate_top_n_windows(plan, input, Some(&child_need), stats)?;
+            if ni != input
+                && let Some(n) = plan.node_mut(id)
+            {
+                n.op = PlanOp::Project { input: ni, exprs };
+            }
+            Ok(id)
+        }
+        PlanOp::Sort { input, keys } => {
+            let child_need = needed.map(|s| {
+                let mut cn = s.clone();
+                for k in &keys {
+                    cn.insert(k.col);
+                }
+                cn
+            });
+            let ni = eliminate_top_n_windows(plan, input, child_need.as_ref(), stats)?;
+            if ni != input
+                && let Some(n) = plan.node_mut(id)
+            {
+                n.op = PlanOp::Sort { input: ni, keys };
+            }
+            Ok(id)
+        }
+        PlanOp::TopK { input, keys, limit } => {
+            let child_need = needed.map(|s| {
+                let mut cn = s.clone();
+                for k in &keys {
+                    cn.insert(k.col);
+                }
+                cn
+            });
+            let ni = eliminate_top_n_windows(plan, input, child_need.as_ref(), stats)?;
+            if ni != input
+                && let Some(n) = plan.node_mut(id)
+            {
+                n.op = PlanOp::TopK {
+                    input: ni,
+                    keys,
+                    limit,
+                };
+            }
+            Ok(id)
+        }
+        PlanOp::Limit {
+            input,
+            limit,
+            offset,
+        } => {
+            let ni = eliminate_top_n_windows(plan, input, needed, stats)?;
+            if ni != input
+                && let Some(n) = plan.node_mut(id)
+            {
+                n.op = PlanOp::Limit {
+                    input: ni,
+                    limit,
+                    offset,
+                };
+            }
+            Ok(id)
+        }
         PlanOp::Filter { input, predicate } => {
-            let ni = eliminate_top_n_windows(plan, input, stats)?;
-            if let Some(wn) = plan.node(ni).cloned()
+            if let Some(wn) = plan.node(input).cloned()
                 && let PlanOp::Window {
                     input: win_in,
                     spec,
                 } = wn.op
-                && spec.partition_by.is_empty()
-                && !spec.order_by.is_empty()
                 && spec.funcs.len() == 1
                 && matches!(spec.funcs[0], WindowOp::RowNumber)
-                && let Some(k) =
-                    extract_rn_limit(plan.exprs(), predicate, wn.output_schema.len() - 1)
+                && !wn.output_schema.is_empty()
             {
-                let in_n = plan.node(win_in).cloned().unwrap();
-                let topk = plan.add_named_node(
-                    dialect,
-                    PlanOp::TopK {
-                        input: win_in,
-                        keys: spec.order_by.clone(),
-                        limit: k,
-                    },
-                    in_n.output_schema,
-                    in_n.output_names,
-                );
-                stats.top_n_windows_eliminated += 1;
-                return Ok(plan.add_named_node(
-                    dialect,
-                    PlanOp::Window { input: topk, spec },
-                    wn.output_schema,
-                    wn.output_names,
-                ));
+                let rn_col = wn.output_schema.len() - 1;
+                let mut conjs = Vec::new();
+                plan.exprs().split_and(predicate, &mut conjs);
+                if let Some((rn_idx, k)) = conjs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, &c)| extract_rn_limit(plan.exprs(), c, rn_col).map(|k| (i, k)))
+                {
+                    let residual: Vec<ExprId> = conjs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &c)| (i != rn_idx).then_some(c))
+                        .collect();
+
+                    // Case 1: Unpartitioned Top-N (`ROW_NUMBER() OVER (ORDER BY ...) <= k`).
+                    if spec.partition_by.is_empty() && !spec.order_by.is_empty() {
+                        let new_win_in = eliminate_top_n_windows(plan, win_in, None, stats)?;
+                        let in_n = plan.node(new_win_in).cloned().unwrap();
+                        let topk = plan.add_named_node(
+                            dialect,
+                            PlanOp::TopK {
+                                input: new_win_in,
+                                keys: spec.order_by.clone(),
+                                limit: k,
+                            },
+                            in_n.output_schema,
+                            in_n.output_names,
+                        );
+                        stats.top_n_windows_eliminated += 1;
+                        let new_win = plan.add_named_node(
+                            dialect,
+                            PlanOp::Window { input: topk, spec },
+                            wn.output_schema,
+                            wn.output_names,
+                        );
+                        return wrap_filter(plan, new_win, &residual, dialect);
+                    }
+
+                    // Case 2: Partitioned Top-1 (`ROW_NUMBER() OVER (PARTITION BY K... [ORDER BY O]) = 1`)
+                    // lowered directly to streaming `HashAggregate` when every live column is in
+                    // `K... ∪ {O, rn}` (handling ties and `NULLS FIRST`/`NULLS LAST` exactly).
+                    if !spec.partition_by.is_empty()
+                        && k == 1
+                        && dialect == EvalDialect::Sql3vl
+                        && wn.dialect == EvalDialect::Sql3vl
+                    {
+                        let mut live_win: BTreeSet<usize> = match needed {
+                            Some(s) => s.clone(),
+                            None => (0..wn.output_schema.len()).collect(),
+                        };
+                        for &rc in &residual {
+                            live_win.extend(collect_expr_cols(plan.exprs(), rc));
+                        }
+                        let mut group_by: Vec<usize> = Vec::with_capacity(spec.partition_by.len());
+                        for &p in &spec.partition_by {
+                            if !group_by.contains(&p) {
+                                group_by.push(p);
+                            }
+                        }
+                        let eff_order: Vec<_> = spec
+                            .order_by
+                            .iter()
+                            .copied()
+                            .filter(|sk| !group_by.contains(&sk.col))
+                            .collect();
+                        let mut needs_ord = false;
+                        let mut legal = true;
+                        for &c in &live_win {
+                            if c == rn_col || group_by.contains(&c) {
+                                continue;
+                            }
+                            if eff_order.len() == 1 && c == eff_order[0].col {
+                                needs_ord = true;
+                            } else {
+                                legal = false;
+                                break;
+                            }
+                        }
+                        if legal {
+                            let new_win_in = eliminate_top_n_windows(plan, win_in, None, stats)?;
+                            let in_n = plan.node(new_win_in).cloned().unwrap();
+                            let ord_ok = !needs_ord
+                                || in_n
+                                    .output_schema
+                                    .get(eff_order[0].col)
+                                    .is_some_and(is_minmax_supported_type);
+                            if ord_ok {
+                                let aggs = if needs_ord {
+                                    let sk = eff_order[0];
+                                    let mm = if sk.descending {
+                                        AggOp::Max(sk.col)
+                                    } else {
+                                        AggOp::Min(sk.col)
+                                    };
+                                    if sk.nulls_first {
+                                        alloc::vec![mm, AggOp::CountStar, AggOp::Count(sk.col)]
+                                    } else {
+                                        alloc::vec![mm]
+                                    }
+                                } else {
+                                    Vec::new()
+                                };
+                                let agg_spec = AggregateSpec::new(group_by.clone(), aggs);
+                                if let Ok(agg_schema) = crate::engine::aggregate_output_schema(
+                                    &in_n.output_schema,
+                                    &agg_spec,
+                                ) {
+                                    let mut agg_names: Vec<_> = group_by
+                                        .iter()
+                                        .map(|&c| {
+                                            in_n.output_names
+                                                .get(c)
+                                                .cloned()
+                                                .unwrap_or_else(|| alloc::format!("col_{c}"))
+                                        })
+                                        .collect();
+                                    if needs_ord {
+                                        let sk = eff_order[0];
+                                        agg_names.push(
+                                            in_n.output_names.get(sk.col).cloned().unwrap_or_else(
+                                                || alloc::format!("col_{}", sk.col),
+                                            ),
+                                        );
+                                        if sk.nulls_first {
+                                            agg_names
+                                                .push(alloc::string::String::from("_top1_cnt_all"));
+                                            agg_names
+                                                .push(alloc::string::String::from("_top1_cnt_nn"));
+                                        }
+                                    }
+                                    let agg_id = plan.add_named_node(
+                                        dialect,
+                                        PlanOp::HashAggregate {
+                                            input: new_win_in,
+                                            spec: agg_spec,
+                                        },
+                                        agg_schema,
+                                        agg_names,
+                                    );
+                                    let g_len = group_by.len();
+                                    let mut proj_exprs = Vec::with_capacity(wn.output_schema.len());
+                                    let mut proj_schema = wn.output_schema.clone();
+                                    for (c, ty) in proj_schema.iter_mut().enumerate() {
+                                        if c == rn_col {
+                                            proj_exprs.push(
+                                                plan.exprs_mut().lit_expr(ScalarValue::Int64(1)),
+                                            );
+                                        } else if let Some(gi) =
+                                            group_by.iter().position(|&p| p == c)
+                                        {
+                                            proj_exprs.push(plan.exprs_mut().col(ColId(gi as u32)));
+                                        } else if needs_ord && c == eff_order[0].col {
+                                            let mm_col = plan.exprs_mut().col(ColId(g_len as u32));
+                                            if eff_order[0].nulls_first {
+                                                let cnt_all =
+                                                    plan.exprs_mut().col(ColId((g_len + 1) as u32));
+                                                let cnt_nn =
+                                                    plan.exprs_mut().col(ColId((g_len + 2) as u32));
+                                                let has_null = plan.exprs_mut().binary(
+                                                    BinaryOp::Gt,
+                                                    cnt_all,
+                                                    cnt_nn,
+                                                );
+                                                let null_lit =
+                                                    plan.exprs_mut().lit_expr(ScalarValue::Null);
+                                                proj_exprs.push(plan.exprs_mut().case_expr(
+                                                    &[(has_null, null_lit)],
+                                                    Some(mm_col),
+                                                ));
+                                            } else {
+                                                proj_exprs.push(mm_col);
+                                            }
+                                        } else {
+                                            *ty = LogicalType::Null;
+                                            proj_exprs
+                                                .push(plan.exprs_mut().lit_expr(ScalarValue::Null));
+                                        }
+                                    }
+                                    let proj_id = plan.add_named_node(
+                                        dialect,
+                                        PlanOp::Project {
+                                            input: agg_id,
+                                            exprs: proj_exprs,
+                                        },
+                                        proj_schema,
+                                        wn.output_names,
+                                    );
+                                    stats.top_n_windows_eliminated += 1;
+                                    return wrap_filter(plan, proj_id, &residual, dialect);
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            let child_need = needed.map(|s| {
+                let mut cn = s.clone();
+                cn.extend(collect_expr_cols(plan.exprs(), predicate));
+                cn
+            });
+            let ni = eliminate_top_n_windows(plan, input, child_need.as_ref(), stats)?;
             if ni != input
                 && let Some(n) = plan.node_mut(id)
             {
@@ -228,14 +514,9 @@ fn eliminate_top_n_windows(
             }
             Ok(id)
         }
-        other => {
-            let mapped =
-                other.try_map_children(&mut |c| eliminate_top_n_windows(plan, c, stats))?;
-            if let Some(n) = plan.node_mut(id) {
-                n.op = mapped;
-            }
-            Ok(id)
-        }
+        other => map_node_children(plan, id, other, |p, c| {
+            eliminate_top_n_windows(p, c, None, stats)
+        }),
     }
 }
 
@@ -252,27 +533,25 @@ fn extract_rn_limit(arena: &ExprArena, pred: ExprId, rn_col: usize) -> Option<us
         _ => None,
     };
     let is_rn = |id: ExprId| matches!(arena.node(id), Some(ExprNode::Col(ColId(c))) if c as usize == rn_col);
-    if is_rn(l)
-        && let Some(k) = as_i64(r)
-    {
-        return match op {
-            BinaryOp::Le if k >= 0 => usize::try_from(k).ok(),
-            BinaryOp::Lt if k >= 1 => usize::try_from(k - 1).ok(),
-            BinaryOp::Eq if k == 1 => Some(1),
-            _ => None,
+    let (eff_op, k) = if is_rn(l) {
+        (op, as_i64(r)?)
+    } else if is_rn(r) {
+        let flipped = match op {
+            BinaryOp::Ge => BinaryOp::Le,
+            BinaryOp::Gt => BinaryOp::Lt,
+            BinaryOp::Eq => BinaryOp::Eq,
+            _ => return None,
         };
+        (flipped, as_i64(l)?)
+    } else {
+        return None;
+    };
+    match eff_op {
+        BinaryOp::Le if k >= 0 => usize::try_from(k).ok(),
+        BinaryOp::Lt if k >= 1 => usize::try_from(k - 1).ok(),
+        BinaryOp::Eq if k == 1 => Some(1),
+        _ => None,
     }
-    if is_rn(r)
-        && let Some(k) = as_i64(l)
-    {
-        return match op {
-            BinaryOp::Ge if k >= 0 => usize::try_from(k).ok(),
-            BinaryOp::Gt if k >= 1 => usize::try_from(k - 1).ok(),
-            BinaryOp::Eq if k == 1 => Some(1),
-            _ => None,
-        };
-    }
-    None
 }
 
 fn pushdown_predicates_and_transfer(
@@ -287,7 +566,7 @@ fn pushdown_predicates_and_transfer(
     match node.op {
         PlanOp::Filter { input, predicate } => {
             let mut conjs = Vec::new();
-            split_and(plan.exprs(), predicate, &mut conjs);
+            plan.exprs().split_and(predicate, &mut conjs);
             push_conjuncts_into(plan, input, &conjs, dialect, stats)
         }
         PlanOp::HashJoin { left, right, spec } => {
@@ -309,14 +588,9 @@ fn pushdown_predicates_and_transfer(
             }
             Ok(id)
         }
-        other => {
-            let mapped = other
-                .try_map_children(&mut |c| pushdown_predicates_and_transfer(plan, c, stats))?;
-            if let Some(n) = plan.node_mut(id) {
-                n.op = mapped;
-            }
-            Ok(id)
-        }
+        other => map_node_children(plan, id, other, |p, c| {
+            pushdown_predicates_and_transfer(p, c, stats)
+        }),
     }
 }
 
@@ -364,7 +638,7 @@ fn push_conjuncts_into(
         }
         PlanOp::Filter { input, predicate } => {
             let mut combined = Vec::new();
-            split_and(plan.exprs(), predicate, &mut combined);
+            plan.exprs().split_and(predicate, &mut combined);
             combined.extend_from_slice(conjuncts);
             push_conjuncts_into(plan, input, &combined, dialect, stats)
         }
@@ -420,7 +694,7 @@ fn push_conjuncts_into(
                 } else if cols.iter().all(|&col| col >= l_len)
                     && matches!(spec.kind, JoinKind::Inner | JoinKind::Right)
                 {
-                    rc.push(remap_cols(plan.exprs_mut(), c, |x| x - l_len));
+                    rc.push(plan.exprs_mut().remap_cols(c, |x| x - l_len));
                     stats.predicates_pushed += 1;
                     if spec.kind == JoinKind::Inner
                         && try_transfer_join_pred(
@@ -470,29 +744,21 @@ fn push_conjuncts_into(
             }
             wrap_filter(plan, target, &stay, dialect)
         }
-        PlanOp::HashAggregate { input, spec } if spec.grouping_sets.is_empty() => {
-            let (push, stay) = partition_mapped_conjuncts(
-                plan.exprs_mut(),
-                conjuncts,
-                |col| (col < spec.group_by.len()).then(|| spec.group_by[col]),
-                stats,
-            );
-            let ni = push_conjuncts_into(plan, input, &push, dialect, stats)?;
-            if ni != input
-                && let Some(n) = plan.node_mut(target)
-            {
-                n.op = PlanOp::HashAggregate { input: ni, spec };
-            }
-            wrap_filter(plan, target, &stay, dialect)
-        }
-        PlanOp::Project { input, exprs } => {
-            let col_map: Vec<Option<usize>> = exprs
-                .iter()
-                .map(|&e| match plan.exprs().node(e) {
-                    Some(ExprNode::Col(ColId(s))) => Some(s as usize),
-                    _ => None,
-                })
-                .collect();
+        PlanOp::HashAggregate { input, .. } | PlanOp::Project { input, .. } if !matches!(&t_node.op, PlanOp::HashAggregate { spec, .. } if !spec.grouping_sets.is_empty()) =>
+        {
+            let col_map: Vec<Option<usize>> = match &t_node.op {
+                PlanOp::HashAggregate { spec, .. } => {
+                    spec.group_by.iter().map(|&c| Some(c)).collect()
+                }
+                PlanOp::Project { exprs, .. } => exprs
+                    .iter()
+                    .map(|&e| match plan.exprs().node(e) {
+                        Some(ExprNode::Col(ColId(s))) => Some(s as usize),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => unreachable!(),
+            };
             let (push, stay) = partition_mapped_conjuncts(
                 plan.exprs_mut(),
                 conjuncts,
@@ -503,7 +769,11 @@ fn push_conjuncts_into(
             if ni != input
                 && let Some(n) = plan.node_mut(target)
             {
-                n.op = PlanOp::Project { input: ni, exprs };
+                n.op = match t_node.op {
+                    PlanOp::HashAggregate { spec, .. } => PlanOp::HashAggregate { input: ni, spec },
+                    PlanOp::Project { exprs, .. } => PlanOp::Project { input: ni, exprs },
+                    _ => unreachable!(),
+                };
             }
             wrap_filter(plan, target, &stay, dialect)
         }
@@ -524,7 +794,7 @@ fn partition_mapped_conjuncts(
     for &c in conjuncts {
         let cols = collect_expr_cols(exprs, c);
         if !cols.is_empty() && cols.iter().all(|&col| map_col(col).is_some()) {
-            push.push(remap_cols(exprs, c, |col| map_col(col).unwrap_or(col)));
+            push.push(exprs.remap_cols(c, |col| map_col(col).unwrap_or(col)));
             stats.predicates_pushed += 1;
         } else {
             stay.push(c);
@@ -566,7 +836,7 @@ fn try_transfer_join_pred(
     if let Some((st, dt, dk)) = pair
         && can_transfer_join_pred(exprs, c, c0, st, dt)
     {
-        target.push(remap_cols(exprs, c, |x| if x == c0 { dk } else { x }));
+        target.push(exprs.remap_cols(c, |x| if x == c0 { dk } else { x }));
         return true;
     }
     false
@@ -679,15 +949,6 @@ fn wrap_filter(
         in_n.output_schema,
         in_n.output_names,
     ))
-}
-
-fn split_and(arena: &ExprArena, id: ExprId, out: &mut Vec<ExprId>) {
-    if let Some(ExprNode::Binary(BinaryOp::And, l, r)) = arena.node(id) {
-        split_and(arena, l, out);
-        split_and(arena, r, out);
-    } else {
-        out.push(id);
-    }
 }
 
 fn estimate_cardinality(plan: &PlanArena, id: PlanId, cfg: &OptimizerConfig) -> f64 {
@@ -826,14 +1087,9 @@ fn reorder_joins_dphyp(
             }
             Ok(id)
         }
-        other => {
-            let mapped =
-                other.try_map_children(&mut |c| reorder_joins_dphyp(plan, c, cfg, stats))?;
-            if let Some(n) = plan.node_mut(id) {
-                n.op = mapped;
-            }
-            Ok(id)
-        }
+        other => map_node_children(plan, id, other, |p, c| {
+            reorder_joins_dphyp(p, c, cfg, stats)
+        }),
     }
 }
 
@@ -924,190 +1180,173 @@ fn apply_pruning(
         return existing.clone();
     }
     let node = plan.node(id).cloned()?;
-    let res =
-        match node.op {
-            PlanOp::Scan {
-                source,
-                projection: None,
-                mut pushed_predicates,
-            } => {
-                let mut need = live.get(&id).cloned().unwrap_or_default();
-                for sp in &pushed_predicates {
-                    need.insert(sp.col);
-                }
-                if need.len() < node.output_schema.len() {
-                    let kept: Vec<usize> = need.into_iter().collect();
-                    let mut map = alloc::vec![0usize; node.output_schema.len()];
-                    for (new_i, &old_i) in kept.iter().enumerate() {
-                        map[old_i] = new_i;
-                    }
-                    for sp in &mut pushed_predicates {
-                        sp.col = map[sp.col];
-                    }
-                    let new_schema: Vec<_> = kept
-                        .iter()
-                        .map(|&c| node.output_schema[c].clone())
-                        .collect();
-                    let new_names: Vec<_> = kept
-                        .iter()
-                        .filter_map(|&c| node.output_names.get(c).cloned())
-                        .collect();
-                    if let Some(n) = plan.node_mut(id) {
-                        n.op = PlanOp::Scan {
-                            source,
-                            projection: Some(kept),
-                            pushed_predicates,
-                        };
-                        n.output_schema = new_schema;
-                        n.output_names = new_names;
-                    }
-                    stats.scans_pruned += 1;
-                    Some(map)
-                } else {
-                    None
-                }
+    let res = match node.op {
+        PlanOp::Scan {
+            source,
+            projection: None,
+            mut pushed_predicates,
+        } => {
+            let mut need = live.get(&id).cloned().unwrap_or_default();
+            for sp in &pushed_predicates {
+                need.insert(sp.col);
             }
-            PlanOp::Filter { input, predicate } => apply_pruning(plan, input, live, remaps, stats)
-                .map(|map| {
-                    let np = remap_cols(plan.exprs_mut(), predicate, |c| map[c]);
-                    copy_input_meta(
-                        plan,
-                        id,
-                        input,
-                        Some(PlanOp::Filter {
-                            input,
-                            predicate: np,
-                        }),
-                    );
-                    map
-                }),
-            PlanOp::Project { input, exprs } => {
-                if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
-                    let live_set = live.get(&id);
-                    let ne: Vec<_> = exprs
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, e)| {
-                            if live_set.is_none_or(|s| s.contains(&i)) {
-                                remap_cols(plan.exprs_mut(), e, |c| map[c])
-                            } else {
-                                plan.exprs_mut().lit_expr(ScalarValue::Null)
-                            }
-                        })
-                        .collect();
-                    if let Some(n) = plan.node_mut(id) {
-                        n.op = PlanOp::Project { input, exprs: ne };
-                        if let Some(s) = live_set {
-                            for (i, ty) in n.output_schema.iter_mut().enumerate() {
-                                if !s.contains(&i) {
-                                    *ty = LogicalType::Null;
-                                }
-                            }
-                        }
-                    }
+            if need.len() < node.output_schema.len() {
+                let kept: Vec<usize> = need.into_iter().collect();
+                let mut map = alloc::vec![0usize; node.output_schema.len()];
+                for (new_i, &old_i) in kept.iter().enumerate() {
+                    map[old_i] = new_i;
                 }
-                None
-            }
-            PlanOp::HashAggregate { input, mut spec } => {
-                if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
-                    remap_agg_spec(&mut spec, &map);
-                    if let Some(n) = plan.node_mut(id) {
-                        n.op = PlanOp::HashAggregate { input, spec };
-                    }
+                for sp in &mut pushed_predicates {
+                    sp.col = map[sp.col];
                 }
-                None
-            }
-            PlanOp::Sort { input, mut keys } => apply_pruning(plan, input, live, remaps, stats)
-                .map(|map| {
-                    keys.iter_mut().for_each(|k| k.col = map[k.col]);
-                    copy_input_meta(plan, id, input, Some(PlanOp::Sort { input, keys }));
-                    map
-                }),
-            PlanOp::TopK {
-                input,
-                mut keys,
-                limit,
-            } => apply_pruning(plan, input, live, remaps, stats).map(|map| {
-                keys.iter_mut().for_each(|k| k.col = map[k.col]);
-                copy_input_meta(plan, id, input, Some(PlanOp::TopK { input, keys, limit }));
-                map
-            }),
-            PlanOp::Limit { input, .. } => apply_pruning(plan, input, live, remaps, stats)
-                .inspect(|_| copy_input_meta(plan, id, input, None)),
-            PlanOp::HashJoin {
-                left,
-                right,
-                mut spec,
-            } => {
-                let old_ll = plan.node(left).map_or(0, |n| n.output_schema.len());
-                let old_rl = plan.node(right).map_or(0, |n| n.output_schema.len());
-                let lmap = apply_pruning(plan, left, live, remaps, stats);
-                let rmap = apply_pruning(plan, right, live, remaps, stats);
-                if lmap.is_none() && rmap.is_none() {
-                    None
-                } else {
-                    let ln = plan.node(left).cloned().unwrap();
-                    let rn = plan.node(right).cloned().unwrap();
-                    let new_ll = ln.output_schema.len();
-                    if let Some(ref lm) = lmap {
-                        for k in &mut spec.left_keys {
-                            *k = lm[*k];
-                        }
-                    }
-                    if let Some(ref rm) = rmap {
-                        for k in &mut spec.right_keys {
-                            *k = rm[*k];
-                        }
-                    }
-                    if let Some((ref mut ra, ref mut rid)) = spec.residual {
-                        *rid = remap_cols(ra, *rid, |c| {
-                            if c < old_ll {
-                                lmap.as_ref().map_or(c, |m| m[c])
-                            } else {
-                                let rc = c - old_ll;
-                                new_ll + rmap.as_ref().map_or(rc, |m| m[rc])
-                            }
-                        });
-                    }
-                    let kind = spec.kind;
-                    let (ns, nn, out_map) = match kind {
-                        JoinKind::Semi | JoinKind::Anti => {
-                            let m = lmap.unwrap_or_else(|| (0..old_ll).collect());
-                            (ln.output_schema, ln.output_names, m)
-                        }
-                        JoinKind::Mark => {
-                            let mut m = lmap.unwrap_or_else(|| (0..old_ll).collect());
-                            m.push(new_ll);
-                            let (mut s, mut n) = (ln.output_schema, ln.output_names);
-                            s.push(LogicalType::Bool);
-                            n.push(alloc::string::String::from("_mark"));
-                            (s, n, m)
-                        }
-                        _ => {
-                            let mut m = lmap.unwrap_or_else(|| (0..old_ll).collect());
-                            let rm = rmap.unwrap_or_else(|| (0..old_rl).collect());
-                            m.extend(rm.into_iter().map(|c| new_ll + c));
-                            let (mut s, mut n) = (ln.output_schema, ln.output_names);
-                            s.extend(rn.output_schema);
-                            n.extend(rn.output_names);
-                            (s, n, m)
-                        }
+                let new_schema: Vec<_> = kept
+                    .iter()
+                    .map(|&c| node.output_schema[c].clone())
+                    .collect();
+                let new_names: Vec<_> = kept
+                    .iter()
+                    .filter_map(|&c| node.output_names.get(c).cloned())
+                    .collect();
+                if let Some(n) = plan.node_mut(id) {
+                    n.op = PlanOp::Scan {
+                        source,
+                        projection: Some(kept),
+                        pushed_predicates,
                     };
-                    if let Some(n) = plan.node_mut(id) {
-                        n.op = PlanOp::HashJoin { left, right, spec };
-                        n.output_schema = ns;
-                        n.output_names = nn;
-                    }
-                    Some(out_map)
+                    n.output_schema = new_schema;
+                    n.output_names = new_names;
                 }
-            }
-            other => {
-                other.for_each_child(|c| {
-                    let _ = apply_pruning(plan, c, live, remaps, stats);
-                });
+                stats.scans_pruned += 1;
+                Some(map)
+            } else {
                 None
             }
-        };
+        }
+        PlanOp::Filter { input, .. }
+        | PlanOp::Sort { input, .. }
+        | PlanOp::TopK { input, .. }
+        | PlanOp::Limit { input, .. } => {
+            apply_pruning(plan, input, live, remaps, stats).map(|map| {
+                let new_op = match node.op {
+                    PlanOp::Filter { predicate, .. } => Some(PlanOp::Filter {
+                        input,
+                        predicate: plan.exprs_mut().remap_cols(predicate, |c| map[c]),
+                    }),
+                    PlanOp::Sort { mut keys, .. } => {
+                        keys.iter_mut().for_each(|k| k.col = map[k.col]);
+                        Some(PlanOp::Sort { input, keys })
+                    }
+                    PlanOp::TopK {
+                        mut keys, limit, ..
+                    } => {
+                        keys.iter_mut().for_each(|k| k.col = map[k.col]);
+                        Some(PlanOp::TopK { input, keys, limit })
+                    }
+                    PlanOp::Limit { .. } => None,
+                    _ => unreachable!(),
+                };
+                copy_input_meta(plan, id, input, new_op);
+                map
+            })
+        }
+        PlanOp::Project { input, exprs } => {
+            if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
+                let live_set = live.get(&id);
+                let ne: Vec<_> = exprs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        if live_set.is_none_or(|s| s.contains(&i)) {
+                            plan.exprs_mut().remap_cols(e, |c| map[c])
+                        } else {
+                            plan.exprs_mut().lit_expr(ScalarValue::Null)
+                        }
+                    })
+                    .collect();
+                if let Some(n) = plan.node_mut(id) {
+                    n.op = PlanOp::Project { input, exprs: ne };
+                    if let Some(s) = live_set {
+                        for (i, ty) in n.output_schema.iter_mut().enumerate() {
+                            if !s.contains(&i) {
+                                *ty = LogicalType::Null;
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        PlanOp::HashAggregate { input, mut spec } => {
+            if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
+                remap_agg_spec(&mut spec, &map);
+                if let Some(n) = plan.node_mut(id) {
+                    n.op = PlanOp::HashAggregate { input, spec };
+                }
+            }
+            None
+        }
+        PlanOp::HashJoin {
+            left,
+            right,
+            mut spec,
+        } => {
+            let old_ll = plan.node(left).map_or(0, |n| n.output_schema.len());
+            let old_rl = plan.node(right).map_or(0, |n| n.output_schema.len());
+            let lmap = apply_pruning(plan, left, live, remaps, stats);
+            let rmap = apply_pruning(plan, right, live, remaps, stats);
+            if lmap.is_none() && rmap.is_none() {
+                None
+            } else {
+                let ln = plan.node(left).cloned().unwrap();
+                let rn = plan.node(right).cloned().unwrap();
+                let new_ll = ln.output_schema.len();
+                if let Some(ref lm) = lmap {
+                    spec.left_keys.iter_mut().for_each(|k| *k = lm[*k]);
+                }
+                if let Some(ref rm) = rmap {
+                    spec.right_keys.iter_mut().for_each(|k| *k = rm[*k]);
+                }
+                if let Some((ref mut ra, ref mut rid)) = spec.residual {
+                    *rid = ra.remap_cols(*rid, |c| {
+                        if c < old_ll {
+                            lmap.as_ref().map_or(c, |m| m[c])
+                        } else {
+                            let rc = c - old_ll;
+                            new_ll + rmap.as_ref().map_or(rc, |m| m[rc])
+                        }
+                    });
+                }
+                let (ns, nn) = PlanArena::join_output_meta(
+                    spec.kind,
+                    &ln.output_schema,
+                    &ln.output_names,
+                    &rn.output_schema,
+                    &rn.output_names,
+                );
+                let mut out_map = lmap.unwrap_or_else(|| (0..old_ll).collect());
+                match spec.kind {
+                    JoinKind::Semi | JoinKind::Anti => {}
+                    JoinKind::Mark => out_map.push(new_ll),
+                    _ => {
+                        let rm = rmap.unwrap_or_else(|| (0..old_rl).collect());
+                        out_map.extend(rm.into_iter().map(|c| new_ll + c));
+                    }
+                }
+                if let Some(n) = plan.node_mut(id) {
+                    n.op = PlanOp::HashJoin { left, right, spec };
+                    n.output_schema = ns;
+                    n.output_names = nn;
+                }
+                Some(out_map)
+            }
+        }
+        other => {
+            other.for_each_child(|c| {
+                let _ = apply_pruning(plan, c, live, remaps, stats);
+            });
+            None
+        }
+    };
     remaps.insert(id, res.clone());
     res
 }
@@ -1308,13 +1547,7 @@ fn simplify_projects(plan: &mut PlanArena, id: PlanId) -> Result<PlanId, EngineE
             }
             Ok(id)
         }
-        other => {
-            let mapped = other.try_map_children(&mut |c| simplify_projects(plan, c))?;
-            if let Some(n) = plan.node_mut(id) {
-                n.op = mapped;
-            }
-            Ok(id)
-        }
+        other => map_node_children(plan, id, other, simplify_projects),
     }
 }
 
@@ -1417,13 +1650,6 @@ fn collect_expr_cols(arena: &ExprArena, id: ExprId) -> BTreeSet<usize> {
         }
     });
     out
-}
-
-fn remap_cols(arena: &mut ExprArena, id: ExprId, f: impl Fn(usize) -> usize) -> ExprId {
-    arena.rewrite_expr(id, &mut |a, _, n| match n {
-        ExprNode::Col(ColId(c)) => Some(a.col(ColId(f(c as usize) as u32))),
-        _ => None,
-    })
 }
 
 #[cfg(test)]

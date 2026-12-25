@@ -131,7 +131,14 @@ impl fmt::Display for RegexError {
         }
     }
 }
-impl core::error::Error for RegexError {}
+impl core::error::Error for RegexError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Grok(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 impl From<GrokError> for RegexError {
     fn from(e: GrokError) -> Self {
         Self::Grok(e)
@@ -197,109 +204,188 @@ pub struct CompiledRegex {
     capture_backend: CaptureBackendKind,
 }
 
-/// Conservatively extracts the longest required ASCII byte literal (`>= 3` bytes, no `\n`) from
-/// a top-level concatenation in `pattern` (returning `None` on top-level alternation, flags, or
-/// case-insensitive mode). Used to accelerate [`CompiledRegex::count_matching_lines`].
-fn extract_required_inner_literal(pattern: &str, o: &RegexOptions) -> Option<Prefilter> {
-    if o.case_insensitive || pattern.len() < 3 {
+fn push_nfa_succs(states: &[thompson::State], u: usize, out: &mut Vec<usize>) {
+    match &states[u] {
+        thompson::State::ByteRange { trans } => out.push(trans.next.as_usize()),
+        thompson::State::Sparse(sp) => {
+            out.extend(sp.transitions.iter().map(|t| t.next.as_usize()));
+        }
+        thompson::State::Dense(dn) => {
+            for &nx in &dn.transitions {
+                let v = nx.as_usize();
+                if !matches!(states[v], thompson::State::Fail) && !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+        thompson::State::Look { next, .. } | thompson::State::Capture { next, .. } => {
+            out.push(next.as_usize());
+        }
+        thompson::State::BinaryUnion { alt1, alt2 } => {
+            out.push(alt2.as_usize());
+            out.push(alt1.as_usize());
+        }
+        thompson::State::Union { alternates } => {
+            out.extend(alternates.iter().rev().map(|s| s.as_usize()));
+        }
+        thompson::State::Fail | thompson::State::Match { .. } => {}
+    }
+}
+
+/// Extracts the longest required byte literal (`>= 3` bytes, no `\n`) from the compiled Thompson
+/// NFA using dominators of `Match` from `start_anchored()`. Because the NFA is built from the
+/// parsed HIR, all escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\pX`, `\PX`), flags (`(?i)`, `(?x)`),
+/// character classes, and alternations are already resolved. Used to accelerate
+/// [`CompiledRegex::count_matching_lines`].
+fn extract_required_inner_literal(nfa: &thompson::NFA) -> Option<Prefilter> {
+    const MAX_NFA_STATES: usize = 4096;
+    const UNDEF: usize = usize::MAX;
+
+    let states = nfa.states();
+    let n_states = states.len();
+    if n_states == 0 || n_states > MAX_NFA_STATES {
         return None;
     }
-    let b = pattern.as_bytes();
-    let (mut i, mut cur, mut best) = (0usize, Vec::new(), Vec::new());
-    let flush = |cur: &mut Vec<u8>, best: &mut Vec<u8>| {
-        if cur.len() > best.len() {
-            best.clear();
-            best.extend_from_slice(cur);
+    let start = nfa.start_anchored().as_usize();
+
+    // 1. Iterative postorder DFS from `start_anchored()` -> reverse postorder (`rpo`).
+    let mut visited = alloc::vec![false; n_states];
+    let mut rpo = Vec::new();
+    let mut stack = alloc::vec![(start, false)];
+    let mut succs = Vec::new();
+    while let Some((u, expanded)) = stack.pop() {
+        if expanded {
+            rpo.push(u);
+            continue;
         }
-        cur.clear();
-    };
-    let skip_class = |b: &[u8], i: &mut usize| -> bool {
-        *i += 1;
-        *i += usize::from(b.get(*i) == Some(&b'^'));
-        *i += usize::from(b.get(*i) == Some(&b']'));
-        while *i < b.len() && b[*i] != b']' {
-            if b[*i] == b'\\' {
-                *i += 2;
-            } else if b[*i] == b'[' {
-                return false;
-            } else {
-                *i += 1;
-            }
+        if visited[u] {
+            continue;
         }
-        *i += 1;
-        true
-    };
-    while i < b.len() {
-        match b[i] {
-            b'|' => return None,
-            b'(' => {
-                if b.get(i + 1) == Some(&b'?') {
-                    return None;
-                }
-                flush(&mut cur, &mut best);
-                let mut depth = 1usize;
-                i += 1;
-                while i < b.len() && depth > 0 {
-                    match b[i] {
-                        b'\\' => i += 2,
-                        b'[' if !skip_class(b, &mut i) => return None,
-                        b'(' if b.get(i + 1) == Some(&b'?') => return None,
-                        b'(' => (depth += 1, i += 1).0,
-                        b')' => (depth -= 1, i += 1).0,
-                        _ => i += 1,
-                    }
-                }
-            }
-            b'[' => {
-                flush(&mut cur, &mut best);
-                if !skip_class(b, &mut i) {
-                    return None;
-                }
-            }
-            b'?' | b'*' => {
-                cur.pop();
-                flush(&mut cur, &mut best);
-                i += 1;
-            }
-            b'{' => {
-                if matches!(b.get(i + 1), Some(b'0' | b',')) {
-                    cur.pop();
-                }
-                flush(&mut cur, &mut best);
-                while i < b.len() && b[i] != b'}' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'+' | b'^' | b'$' | b'.' | b')' | b']' => {
-                flush(&mut cur, &mut best);
-                i += 1;
-            }
-            b'\\' => {
-                let Some(&esc) = b.get(i + 1) else {
-                    break;
-                };
-                if esc == b'Q' {
-                    return None;
-                }
-                if esc.is_ascii_punctuation() || esc == b' ' {
-                    cur.push(esc);
-                } else {
-                    flush(&mut cur, &mut best);
-                }
-                i += 2;
-            }
-            c if (0x20..=0x7E).contains(&c) => {
-                cur.push(c);
-                i += 1;
-            }
-            _ => {
-                flush(&mut cur, &mut best);
-                i += 1;
+        visited[u] = true;
+        stack.push((u, true));
+        succs.clear();
+        push_nfa_succs(states, u, &mut succs);
+        for &v in &succs {
+            if !visited[v] && !matches!(states[v], thompson::State::Fail) {
+                stack.push((v, false));
             }
         }
     }
-    flush(&mut cur, &mut best);
+    rpo.reverse();
+    let m = rpo.len();
+    let mut rpo_idx = alloc::vec![UNDEF; n_states];
+    for (ri, &sid) in rpo.iter().enumerate() {
+        rpo_idx[sid] = ri;
+    }
+
+    // 2. Build predecessor lists in RPO space with virtual sink `m` fed by all reachable `Match`es.
+    let mut preds: Vec<Vec<usize>> = (0..=m).map(|_| Vec::new()).collect();
+    for (ri, &sid) in rpo.iter().enumerate() {
+        if matches!(states[sid], thompson::State::Match { .. }) {
+            preds[m].push(ri);
+        } else {
+            succs.clear();
+            push_nfa_succs(states, sid, &mut succs);
+            for &nx in &succs {
+                let nri = rpo_idx[nx];
+                if nri != UNDEF {
+                    preds[nri].push(ri);
+                }
+            }
+        }
+    }
+    if preds[m].is_empty() {
+        return None;
+    }
+
+    // 3. Cooper-Harvey-Kennedy iterative immediate dominators.
+    let mut idom = alloc::vec![UNDEF; m + 1];
+    idom[0] = 0;
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize]| -> usize {
+        while a != b {
+            while a > b {
+                a = idom[a];
+            }
+            while b > a {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for v in 1..=m {
+            let mut new_idom = UNDEF;
+            for &p in &preds[v] {
+                if idom[p] != UNDEF {
+                    new_idom = if new_idom == UNDEF {
+                        p
+                    } else {
+                        intersect(p, new_idom, &idom)
+                    };
+                }
+            }
+            if new_idom != UNDEF && idom[v] != new_idom {
+                idom[v] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    // 4. Collect dominators of the virtual sink in forward order (`start_anchored` -> `Match`).
+    let mut doms = Vec::new();
+    let mut cur_r = idom[m];
+    while cur_r != UNDEF {
+        doms.push(rpo[cur_r]);
+        if cur_r == 0 {
+            break;
+        }
+        cur_r = idom[cur_r];
+    }
+    doms.reverse();
+
+    // 5. Follow forced deterministic single-byte chains from each dominator (splitting on `\n`).
+    let mut consumed = alloc::vec![false; n_states];
+    let mut cur = Vec::new();
+    let mut best = Vec::new();
+    for &dom_sid in &doms {
+        if consumed[dom_sid] {
+            continue;
+        }
+        let thompson::State::ByteRange { trans } = &states[dom_sid] else {
+            continue;
+        };
+        if trans.start != trans.end || trans.start == b'\n' {
+            continue;
+        }
+        cur.clear();
+        let mut s = dom_sid;
+        let mut steps = 0usize;
+        while steps < n_states {
+            steps += 1;
+            match &states[s] {
+                thompson::State::ByteRange { trans }
+                    if trans.start == trans.end && trans.start != b'\n' =>
+                {
+                    if consumed[s] {
+                        break;
+                    }
+                    consumed[s] = true;
+                    cur.push(trans.start);
+                    s = trans.next.as_usize();
+                }
+                thompson::State::Capture { next, .. } | thompson::State::Look { next, .. } => {
+                    s = next.as_usize();
+                }
+                _ => break,
+            }
+        }
+        if cur.len() > best.len() {
+            best.clear();
+            best.extend_from_slice(&cur);
+        }
+    }
     (best.len() >= 3).then(|| Prefilter::new(MatchKind::LeftmostFirst, &[best.as_slice()]))?
 }
 
@@ -391,7 +477,6 @@ impl CompiledRegex {
         let hir =
             syntax::parse_with(pattern, &sc).map_err(|e| RegexError::Syntax(e.to_string()))?;
         let pre = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir);
-        let inner_prefilter = extract_required_inner_literal(pattern, o);
         let nc = thompson::Config::new()
             .utf8(true)
             .nfa_size_limit(Some(o.nfa_size_limit));
@@ -400,6 +485,7 @@ impl CompiledRegex {
             .configure(nc.clone())
             .build_from_hir(&hir)
             .map_err(lim_err)?;
+        let inner_prefilter = extract_required_inner_literal(&nfa);
         let pc = pikevm::Config::new().prefilter(pre.clone());
         let pikevm = PikeVM::builder()
             .configure(pc)
@@ -996,6 +1082,26 @@ mod tests {
                 },
             ),
             (r"(?i)error-[0-9]", RegexOptions::default()),
+            (r"foo\x20bar", RegexOptions::default()),
+            (r"\x41bc", RegexOptions::default()),
+            (r"\u0041bc", RegexOptions::default()),
+            (r"\U00000041bc", RegexOptions::default()),
+            (
+                r"\pLabc",
+                RegexOptions {
+                    unicode: true,
+                    ..RegexOptions::default()
+                },
+            ),
+            (
+                r"\PNabc",
+                RegexOptions {
+                    unicode: true,
+                    ..RegexOptions::default()
+                },
+            ),
+            (r"(?i)foo\x20bar", RegexOptions::default()),
+            (r"(?i)foo(?-i)bar", RegexOptions::default()),
         ];
         for (pat, opts) in specs {
             let re = CompiledRegex::compile(pat, opts).unwrap();
@@ -1006,5 +1112,80 @@ mod tests {
                 assert_eq!(got, want, "parity mismatch for pat={pat:?}, buf={buf:?}");
             }
         }
+    }
+
+    #[test]
+    fn count_matching_lines_escapes_and_case_insensitivity() {
+        let cases: &[(&str, RegexOptions, &[u8], usize)] = &[
+            (
+                r"foo\x20bar",
+                RegexOptions::default(),
+                b"foo bar\nfoo20bar\n",
+                1,
+            ),
+            (r"\x41bc", RegexOptions::default(), b"Abc\n41bc\n", 1),
+            (r"\u0041bc", RegexOptions::default(), b"Abc\n0041bc\n", 1),
+            (
+                r"\U00000041bc",
+                RegexOptions::default(),
+                b"Abc\n00000041bc\n",
+                1,
+            ),
+            (
+                r"\pLabc",
+                RegexOptions {
+                    unicode: true,
+                    ..RegexOptions::default()
+                },
+                b"xabc\n1abc\nLabc\n",
+                2,
+            ),
+            (
+                r"\PNabc",
+                RegexOptions {
+                    unicode: true,
+                    ..RegexOptions::default()
+                },
+                b"xabc\n1abc\nNabc\n",
+                2,
+            ),
+            (
+                r"(?i)foo\x20bar",
+                RegexOptions::default(),
+                b"FOO BAR\nfoo bar\nfoo20bar\n",
+                2,
+            ),
+            (
+                r"foo\x20bar",
+                RegexOptions {
+                    case_insensitive: true,
+                    ..RegexOptions::default()
+                },
+                b"FOO BAR\nFoo Bar\n",
+                2,
+            ),
+            (
+                r"(?i)foo(?-i)bar",
+                RegexOptions::default(),
+                b"FOObar\nFOOBAR\nfoobar\n",
+                2,
+            ),
+        ];
+        for (pat, opts, buf, want) in cases {
+            let re = CompiledRegex::compile(pat, opts).unwrap();
+            let mut sc = re.new_scratch();
+            let got = re.count_matching_lines(buf, &mut sc);
+            assert_eq!(got, *want, "count mismatch for pat={pat:?}");
+            assert_eq!(got, line_by_line_count(&re, buf));
+        }
+    }
+
+    #[test]
+    fn regex_error_source_delegates_grok() {
+        let grok_err = RegexError::Grok(GrokError::UnknownFragment(0, String::from("NO_SUCH_PAT")));
+        assert!(core::error::Error::source(&grok_err).is_some());
+
+        let syntax_err = RegexError::Syntax(String::from("unclosed group"));
+        assert!(core::error::Error::source(&syntax_err).is_none());
     }
 }

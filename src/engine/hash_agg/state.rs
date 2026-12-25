@@ -636,7 +636,7 @@ impl GroupAggCol {
         }
     }
 
-    pub(super) fn merge_slot0(&mut self, other: &Self) {
+    pub(super) fn merge_slot0(&mut self, other: &Self) -> Result<(), EngineError> {
         macro_rules! merge_mm0 {
             ($a:expr, $ha:expr, $b:expr, $hb:expr, $op:expr) => {
                 if $hb[0] != 0 {
@@ -652,11 +652,11 @@ impl GroupAggCol {
         match (self, other) {
             (Self::Count(a), Self::Count(b)) => a[0] += b[0],
             (Self::SumI128(sa, ha), Self::SumI128(sb, hb)) if hb[0] != 0 => {
-                sa[0] = sa[0].wrapping_add(sb[0]);
+                sa[0] = sa[0].checked_add(sb[0]).ok_or(EngineError::Overflow)?;
                 ha[0] = 1;
             }
             (Self::AvgI128(sa, ca, _), Self::AvgI128(sb, cb, _)) if cb[0] > 0 => {
-                sa[0] = sa[0].wrapping_add(sb[0]);
+                sa[0] = sa[0].checked_add(sb[0]).ok_or(EngineError::Overflow)?;
                 ca[0] += cb[0];
             }
             (Self::SumF64(sa, ha), Self::SumF64(sb, hb)) if hb[0] != 0 => {
@@ -670,7 +670,7 @@ impl GroupAggCol {
             (Self::SumAvgVariant(ia, fa, ca, _), Self::SumAvgVariant(ib, fb, cb, _))
                 if cb[0] > 0 =>
             {
-                ia[0] = ia[0].wrapping_add(ib[0]);
+                ia[0] = ia[0].checked_add(ib[0]).ok_or(EngineError::Overflow)?;
                 fa[0] += fb[0];
                 ca[0] += cb[0];
             }
@@ -711,6 +711,7 @@ impl GroupAggCol {
             }
             _ => {}
         }
+        Ok(())
     }
 
     pub(super) fn update_op(
@@ -719,7 +720,7 @@ impl GroupAggCol {
         batch: &VectorBatch<'_>,
         sel: Option<&[u32]>,
         group_ids: &[u32],
-    ) {
+    ) -> Result<(), EngineError> {
         let n = group_ids.len();
         const PREFETCH_DIST: usize = 16;
         macro_rules! update_sum_avg {
@@ -739,17 +740,17 @@ impl GroupAggCol {
                                         }
                                     }
                                     let g = group_ids[i] as usize;
-                                    $sum[g] = ($add)($sum[g], ($conv)(vals[i]));
+                                    $sum[g] = ($add)($sum[g], ($conv)(vals[i]))?;
                                     if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
                                 }
                             } else {
                                 for i in 0..n {
                                     let g = group_ids[i] as usize;
-                                    $sum[g] = ($add)($sum[g], ($conv)(vals[i]));
+                                    $sum[g] = ($add)($sum[g], ($conv)(vals[i]))?;
                                     if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
                                 }
                             }
-                            return;
+                            return Ok(());
                         })+
                         _ => {}
                     }
@@ -758,7 +759,7 @@ impl GroupAggCol {
                     let phys = sel.map_or(i, |s| s[i] as usize);
                     if !col_row_is_null($col, phys) && let Some(v) = ($extract)($col, phys) {
                         let g = group_ids[i] as usize;
-                        $sum[g] = ($add)($sum[g], v);
+                        $sum[g] = ($add)($sum[g], v)?;
                         if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
                     }
                 }
@@ -778,7 +779,7 @@ impl GroupAggCol {
                                             let v = ($conv)(vals[i]);
                                             $val[g] = if $has[g] == 0 { $has[g] = 1; v } else { op_fn($val[g], v) };
                                         }
-                                        return;
+                                        return Ok(());
                                     })+
                                     _ => {}
                                 }
@@ -836,16 +837,16 @@ impl GroupAggCol {
                 }
             }
             (AggOp::Sum(c), Self::SumI128(sum, has)) => {
-                update_sum_avg!(&batch.columns[c], sum, has, false, i128::wrapping_add, extract_i128, FlatI128 => |x| x, FlatI64 => i128::from, FlatU64 => i128::from, FlatI32 => i128::from)
+                update_sum_avg!(&batch.columns[c], sum, has, false, |a: i128, b| a.checked_add(b).ok_or(EngineError::Overflow), extract_i128, FlatI128 => |x| x, FlatI64 => i128::from, FlatU64 => i128::from, FlatI32 => i128::from)
             }
             (AggOp::Avg(c), Self::AvgI128(sum, cnt, _)) => {
-                update_sum_avg!(&batch.columns[c], sum, cnt, true, i128::wrapping_add, extract_i128, FlatI128 => |x| x, FlatI64 => i128::from, FlatU64 => i128::from, FlatI32 => i128::from)
+                update_sum_avg!(&batch.columns[c], sum, cnt, true, |a: i128, b| a.checked_add(b).ok_or(EngineError::Overflow), extract_i128, FlatI128 => |x| x, FlatI64 => i128::from, FlatU64 => i128::from, FlatI32 => i128::from)
             }
             (AggOp::Sum(c), Self::SumF64(sum, has)) => {
-                update_sum_avg!(&batch.columns[c], sum, has, false, |a, b| a + b, extract_f64, FlatF64 => |x| x)
+                update_sum_avg!(&batch.columns[c], sum, has, false, |a, b| Ok::<_, EngineError>(a + b), extract_f64, FlatF64 => |x| x)
             }
             (AggOp::Avg(c), Self::AvgF64(sum, cnt)) => {
-                update_sum_avg!(&batch.columns[c], sum, cnt, true, |a, b| a + b, extract_f64, FlatF64 => |x| x)
+                update_sum_avg!(&batch.columns[c], sum, cnt, true, |a, b| Ok::<_, EngineError>(a + b), extract_f64, FlatF64 => |x| x)
             }
             (AggOp::Sum(c) | AggOp::Avg(c), Self::SumAvgVariant(int_sum, f64_sum, cnt, _)) => {
                 let col = &batch.columns[c];
@@ -857,7 +858,9 @@ impl GroupAggCol {
                         let g = group_ids[i] as usize;
                         match num {
                             VariantNum::Int(v) => {
-                                int_sum[g] = int_sum[g].wrapping_add(i128::from(v))
+                                int_sum[g] = int_sum[g]
+                                    .checked_add(i128::from(v))
+                                    .ok_or(EngineError::Overflow)?;
                             }
                             VariantNum::Float(v) => f64_sum[g] += v,
                         }
@@ -948,6 +951,7 @@ impl GroupAggCol {
             (AggOp::Grouping(_) | AggOp::GroupingOrdered { .. }, Self::Grouping(_)) => {}
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -1124,7 +1128,7 @@ impl GroupAggStates {
         cols: &[ColumnVector<'_>],
         sel: Option<&[u32]>,
         group_ids: &[u32],
-    ) {
+    ) -> Result<(), EngineError> {
         let (n, mut c_pos) = (group_ids.len(), 0usize);
         if let Some(dst) = &mut self.fused_cs {
             if let (
@@ -1152,7 +1156,7 @@ impl GroupAggStates {
                     }
                 }
             }
-            return;
+            return Ok(());
         }
         macro_rules! merge_sum {
             ($var:ident, $sum:expr, $mark:expr, $add:expr, $update_mark:expr) => {{
@@ -1163,7 +1167,7 @@ impl GroupAggStates {
                         let p = sel.map_or(i, |s| s[i] as usize);
                         if cnt[p] > 0 {
                             let g = group_ids[i] as usize;
-                            $sum[g] = ($add)($sum[g], s[p]);
+                            $sum[g] = ($add)($sum[g], s[p])?;
                             ($update_mark)(&mut $mark[g], cnt[p]);
                         }
                     }
@@ -1227,16 +1231,40 @@ impl GroupAggStates {
                 GroupAggCol::ApproxQuantile(dst, _) => merge_sketch!(KllSketch, dst),
                 GroupAggCol::ApproxQuantileRel(dst, _, _) => merge_sketch!(DdSketch, dst),
                 GroupAggCol::SumI128(s, h) => {
-                    merge_sum!(FlatI128, s, h, i128::wrapping_add, |m: &mut u8, _| *m = 1)
+                    merge_sum!(
+                        FlatI128,
+                        s,
+                        h,
+                        |a: i128, b| a.checked_add(b).ok_or(EngineError::Overflow),
+                        |m: &mut u8, _| *m = 1
+                    )
                 }
                 GroupAggCol::AvgI128(s, c, _) => {
-                    merge_sum!(FlatI128, s, c, i128::wrapping_add, |m: &mut u64, v| *m += v)
+                    merge_sum!(
+                        FlatI128,
+                        s,
+                        c,
+                        |a: i128, b| a.checked_add(b).ok_or(EngineError::Overflow),
+                        |m: &mut u64, v| *m += v
+                    )
                 }
                 GroupAggCol::SumF64(s, h) => {
-                    merge_sum!(FlatF64, s, h, |a, b| a + b, |m: &mut u8, _| *m = 1)
+                    merge_sum!(
+                        FlatF64,
+                        s,
+                        h,
+                        |a, b| Ok::<_, EngineError>(a + b),
+                        |m: &mut u8, _| *m = 1
+                    )
                 }
                 GroupAggCol::AvgF64(s, c) => {
-                    merge_sum!(FlatF64, s, c, |a, b| a + b, |m: &mut u64, v| *m += v)
+                    merge_sum!(
+                        FlatF64,
+                        s,
+                        c,
+                        |a, b| Ok::<_, EngineError>(a + b),
+                        |m: &mut u64, v| *m += v
+                    )
                 }
                 GroupAggCol::SumAvgVariant(si, sf, cnt_d, _) => {
                     if let (
@@ -1252,7 +1280,7 @@ impl GroupAggStates {
                             let p = sel.map_or(i, |s| s[i] as usize);
                             if cnt[p] > 0 {
                                 let g = group_ids[i] as usize;
-                                si[g] = si[g].wrapping_add(ai[p]);
+                                si[g] = si[g].checked_add(ai[p]).ok_or(EngineError::Overflow)?;
                                 sf[g] += af[p];
                                 cnt_d[g] += cnt[p];
                             }
@@ -1285,10 +1313,15 @@ impl GroupAggStates {
                 }
             }
         }
+        Ok(())
     }
 
     /// Vectorized update of all aggregates for a batch given pre-resolved `group_ids`.
-    pub(super) fn update_batch(&mut self, batch: &VectorBatch<'_>, group_ids: &[u32]) {
+    pub(super) fn update_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        group_ids: &[u32],
+    ) -> Result<(), EngineError> {
         let sel = batch.sel.as_deref();
         let n = group_ids.len();
 
@@ -1326,7 +1359,7 @@ impl GroupAggStates {
                         e.sum += vals[i];
                     }
                 }
-                return;
+                return Ok(());
             }
             for i in 0..n {
                 let phys = sel.map_or(i, |s| s[i] as usize);
@@ -1339,11 +1372,12 @@ impl GroupAggStates {
                     e.sum += v;
                 }
             }
-            return;
+            return Ok(());
         }
 
         for (&op, agg_col) in self.ops.iter().zip(self.cols.iter_mut()) {
-            agg_col.update_op(op, batch, sel, group_ids);
+            agg_col.update_op(op, batch, sel, group_ids)?;
         }
+        Ok(())
     }
 }

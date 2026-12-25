@@ -105,6 +105,16 @@ impl BinCtx<'_, '_, '_> {
     }
 
     #[inline]
+    fn jq_identity_side(&mut self, i: usize, lk: RowKind, rk: RowKind) -> Option<bool> {
+        (lk == RowKind::Valid || rk == RowKind::Valid).then(|| {
+            if let Some(bm) = &mut self.val_bm {
+                bm.set_valid(i);
+            }
+            lk == RowKind::Valid
+        })
+    }
+
+    #[inline]
     fn eval_num_loop<T: Copy>(
         &mut self,
         op: BinaryOp,
@@ -129,13 +139,10 @@ impl BinCtx<'_, '_, '_> {
                             mark_null(&mut self.val_bm, self.len, i);
                         }
                     },
-                    (lk, rk) if lk == RowKind::Valid || rk == RowKind::Valid => {
-                        out[i] = if lk == RowKind::Valid { a[i] } else { b[i] };
-                        if let Some(bm) = &mut self.val_bm {
-                            bm.set_valid(i);
-                        }
-                    }
-                    _ => mark_null(&mut self.val_bm, self.len, i),
+                    (lk, rk) => match self.jq_identity_side(i, lk, rk) {
+                        Some(is_l) => out[i] = if is_l { a[i] } else { b[i] },
+                        None => mark_null(&mut self.val_bm, self.len, i),
+                    },
                 }
             }
             return Ok(out);
@@ -384,6 +391,20 @@ pub(super) fn eval_binary<'src>(
     if matches!(lt_base, LogicalType::Variant) || matches!(rt_base, LogicalType::Variant) {
         return eval_variant_arith(op, &mut ctx);
     }
+    macro_rules! eval_int_promoted {
+        ($var:ident, $ty:ty, $lt:expr) => {
+            match (&l.data, &r.data) {
+                (ColumnData::$var(a), ColumnData::$var(b)) => ctx.eval_int(op, a, b, $lt),
+                _ => ctx.eval_int(
+                    op,
+                    &to_num_vec!(l, len, $ty, 0),
+                    &to_num_vec!(r, len, $ty, 0),
+                    $lt,
+                ),
+            }
+        };
+    }
+
     if matches!(op, BinaryOp::Add | BinaryOp::Sub)
         && let Some((prec, scale, sl, sr)) = decimal_add_sub_type(lt_base, rt_base)
     {
@@ -395,19 +416,16 @@ pub(super) fn eval_binary<'src>(
             && prec <= 18
             && !matches!(l.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_))
             && !matches!(r.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_));
-        if narrow
-            && prec <= 9
-            && let (ColumnData::FlatI32(a), ColumnData::FlatI32(b)) = (&l.data, &r.data)
-        {
-            return ctx.eval_int(op, a, b, out_ty);
-        }
         if narrow {
-            return ctx.eval_int(
-                op,
-                &to_num_vec!(l, len, i64, 0),
-                &to_num_vec!(r, len, i64, 0),
-                out_ty,
-            );
+            return if prec <= 9
+                && matches!(
+                    (&l.data, &r.data),
+                    (ColumnData::FlatI32(_), ColumnData::FlatI32(_))
+                ) {
+                eval_int_promoted!(FlatI32, i32, out_ty)
+            } else {
+                eval_int_promoted!(FlatI64, i64, out_ty)
+            };
         }
         let jq_add = dialect == EvalDialect::Jq2vl && op == BinaryOp::Add;
         let a = ctx.rescale_i128(&l, i32::from(scale) - i32::from(sl), jq_add)?;
@@ -441,32 +459,16 @@ pub(super) fn eval_binary<'src>(
             )?;
             Ok(ctx.finish(LogicalType::Float64, ColumnData::FlatF64(out)))
         }
-        NumKind::I64 => ctx.eval_int(
-            op,
-            &to_num_vec!(l, len, i64, 0),
-            &to_num_vec!(r, len, i64, 0),
-            LogicalType::Int64,
-        ),
-        NumKind::U64 => match (&l.data, &r.data) {
-            (ColumnData::FlatU64(a), ColumnData::FlatU64(b)) => {
-                ctx.eval_int(op, a, b, LogicalType::UInt64)
-            }
-            _ => unreachable!(),
-        },
-        NumKind::I32 => match (&l.data, &r.data) {
-            (ColumnData::FlatI32(a), ColumnData::FlatI32(b)) => {
-                ctx.eval_int(op, a, b, LogicalType::Int32)
-            }
-            _ => unreachable!(),
-        },
-        NumKind::I128 => ctx.eval_int(
-            op,
-            &to_num_vec!(l, len, i128, 0),
-            &to_num_vec!(r, len, i128, 0),
+        NumKind::I64 => eval_int_promoted!(FlatI64, i64, LogicalType::Int64),
+        NumKind::U64 => eval_int_promoted!(FlatU64, u64, LogicalType::UInt64),
+        NumKind::I32 => eval_int_promoted!(FlatI32, i32, LogicalType::Int32),
+        NumKind::I128 => eval_int_promoted!(
+            FlatI128,
+            i128,
             LogicalType::Decimal {
                 precision: 38,
                 scale: 0,
-            },
+            }
         ),
     }
 }
@@ -488,23 +490,17 @@ fn eval_utf8_add<'src>(ctx: &mut BinCtx<'_, '_, '_>) -> Result<ColumnVector<'src
             match (col_row_kind(ctx.l, i), col_row_kind(ctx.r, i)) {
                 (RowKind::Valid, RowKind::Valid) => {
                     scratch.clear();
-                    if let (Some(lb), Some(rb)) = (row_bytes(ctx.l, i), row_bytes(ctx.r, i)) {
-                        scratch.extend_from_slice(lb);
-                        scratch.extend_from_slice(rb);
-                        Some(scratch.as_slice())
-                    } else {
-                        None
-                    }
+                    row_bytes(ctx.l, i)
+                        .zip(row_bytes(ctx.r, i))
+                        .map(|(lb, rb)| {
+                            scratch.extend_from_slice(lb);
+                            scratch.extend_from_slice(rb);
+                            scratch.as_slice()
+                        })
                 }
-                (lk, rk)
-                    if ctx.dialect == EvalDialect::Jq2vl
-                        && (lk == RowKind::Valid || rk == RowKind::Valid) =>
-                {
-                    if let Some(bm) = &mut ctx.val_bm {
-                        bm.set_valid(i);
-                    }
-                    row_bytes(if lk == RowKind::Valid { ctx.l } else { ctx.r }, i)
-                }
+                (lk, rk) if ctx.dialect == EvalDialect::Jq2vl => ctx
+                    .jq_identity_side(i, lk, rk)
+                    .and_then(|is_l| row_bytes(if is_l { ctx.l } else { ctx.r }, i)),
                 _ => None,
             }
         };
@@ -535,13 +531,24 @@ fn eval_variant_arith<'src>(
         Vec::new(),
     );
     let safe_div = ctx.dialect.config().num_mode == NumMode::SqSafeDiv;
-    if ctx.dialect == EvalDialect::Jq2vl && op == BinaryOp::Add {
+    let jq_add = ctx.dialect == EvalDialect::Jq2vl && op == BinaryOp::Add;
+    if jq_add {
         ctx.abs_bm = None;
     }
     let to_f64 = |n: VariantNum| match n {
         VariantNum::Int(x) => x as f64,
         VariantNum::Float(x) => x,
     };
+    macro_rules! enc_opt {
+        ($res:expr, $enc:path) => {
+            $res.map(|o| {
+                if let Some(v) = o {
+                    $enc(&mut raw, v);
+                }
+                o.is_some()
+            })
+        };
+    }
     for i in 0..ctx.len {
         let mut emitted = false;
         if !ctx.policy.is_error(i) {
@@ -554,31 +561,23 @@ fn eval_variant_arith<'src>(
                     );
                     let res = match (decode_variant_num(va), decode_variant_num(vb)) {
                         (Some(VariantNum::Int(a)), Some(VariantNum::Int(b))) => {
-                            eval_int_pair(op, a, b, safe_div).map(|o| {
-                                if let Some(v) = o {
-                                    variant_enc::encode_i64(&mut raw, v);
-                                }
-                                o.is_some()
-                            })
+                            enc_opt!(eval_int_pair(op, a, b, safe_div), variant_enc::encode_i64)
                         }
-                        (Some(na), Some(nb)) => {
-                            eval_f64_pair(op, to_f64(na), to_f64(nb), ctx.dialect).map(|o| {
-                                if let Some(v) = o {
-                                    variant_enc::encode_f64(&mut raw, v);
-                                }
-                                o.is_some()
-                            })
-                        }
-                        _ if op == BinaryOp::Add => match (va, vb) {
-                            (VariantRef::Str(sa), VariantRef::Str(sb)) => {
+                        (Some(na), Some(nb)) => enc_opt!(
+                            eval_f64_pair(op, to_f64(na), to_f64(nb), ctx.dialect),
+                            variant_enc::encode_f64
+                        ),
+                        _ if op == BinaryOp::Add
+                            && matches!((va, vb), (VariantRef::Str(_), VariantRef::Str(_))) =>
+                        {
+                            if let (VariantRef::Str(sa), VariantRef::Str(sb)) = (va, vb) {
                                 cat.clear();
                                 cat.extend_from_slice(sa);
                                 cat.extend_from_slice(sb);
                                 variant_enc::encode_str(&mut raw, &cat);
-                                Ok(true)
                             }
-                            _ => Err(EvalErrorCode::TypeMismatch),
-                        },
+                            Ok(true)
+                        }
                         _ => Err(EvalErrorCode::TypeMismatch),
                     };
                     match res {
@@ -599,24 +598,19 @@ fn eval_variant_arith<'src>(
                         }
                     }
                 }
-                (lk, rk)
-                    if ctx.dialect == EvalDialect::Jq2vl
-                        && op == BinaryOp::Add
-                        && (lk == RowKind::Valid || rk == RowKind::Valid) =>
-                {
-                    if let Some(bm) = &mut ctx.val_bm {
-                        bm.set_valid(i);
+                (lk, rk) if jq_add => {
+                    if let Some(is_l) = ctx.jq_identity_side(i, lk, rk) {
+                        let side = if is_l { ctx.l } else { ctx.r };
+                        push_col_row_as_variant(
+                            &mut out_vc,
+                            side,
+                            i,
+                            &mut owned,
+                            &mut buffers,
+                            &mut raw,
+                        )?;
+                        emitted = true;
                     }
-                    let side = if lk == RowKind::Valid { ctx.l } else { ctx.r };
-                    push_col_row_as_variant(
-                        &mut out_vc,
-                        side,
-                        i,
-                        &mut owned,
-                        &mut buffers,
-                        &mut raw,
-                    )?;
-                    emitted = true;
                 }
                 _ => {}
             }

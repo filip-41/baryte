@@ -20,7 +20,6 @@ pub(crate) struct Token {
 /// Token discriminant.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Tok {
-    // Punctuation & delimiters
     LParen,
     RParen,
     LBracket,
@@ -34,7 +33,6 @@ pub(crate) enum Tok {
     Dot,
     DotDot,
     Question,
-    // Operators
     Alt,        // //
     AltPattern, // ?//
     Assign,     // =
@@ -56,7 +54,6 @@ pub(crate) enum Tok {
     Star,       // *
     Slash,      // /
     Percent,    // %
-    // Keywords
     As,
     Def,
     If,
@@ -78,33 +75,22 @@ pub(crate) enum Tok {
     True,
     False,
     Null,
-    // Literals & names
     Int(i64),
     BigInt(String),
     Float(f64),
     Str(String),
-    /// String interpolation delimiters: `StrStart(prefix)` -> expr -> `StrMid(piece)` -> ... -> `StrEnd(suffix)`
     StrStart(String),
     StrMid(String),
     StrEnd(String),
     Ident(String),
-    /// `.field` scanned directly after `.` without intervening whitespace.
     Field(String),
-    /// `.@fact` static fact step.
     FactField(String),
-    /// `.@(` computed fact step opening.
     FactDynOpen,
-    /// `.&attr` static attribute step.
     AttrField(String),
-    /// `.&[` computed attribute step opening.
     AttrDynOpen,
-    /// `$var` or `$mod::var` (without leading `$`).
     Var(String),
-    /// `$__loc__`
     Loc,
-    /// `@format` (without leading `@`).
     Format(String),
-    /// `~lang{...}` or `~lang#{...}#` embed literal.
     Embed {
         lang: String,
         body: String,
@@ -119,6 +105,52 @@ enum LexMode {
     Interp { paren_depth: usize },
 }
 
+#[inline]
+fn push_tok(out: &mut Vec<Token>, kind: Tok, offset: usize, end: usize) {
+    out.push(Token { kind, offset, end });
+}
+
+#[inline]
+fn syn_err(src: &str, file: &str, off: usize, msg: impl Into<String>) -> JqError {
+    JqError::at(src, file, off, JqErrorKind::Syntax, msg)
+}
+
+#[inline]
+fn scan_while(bytes: &[u8], i: &mut usize, pred: impl Fn(u8) -> bool) {
+    while *i < bytes.len() && pred(bytes[*i]) {
+        *i += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interp_piece(
+    src: &str,
+    file: &str,
+    i: &mut usize,
+    start: usize,
+    modes: &mut Vec<LexMode>,
+    max_depth: usize,
+    on_cont: fn(String) -> Tok,
+    on_end: fn(String) -> Tok,
+) -> Result<Tok, JqError> {
+    let (piece, continued) = lex_string_piece(src, file, i, start)?;
+    if continued {
+        if modes.len() >= max_depth {
+            return Err(JqError::at(
+                src,
+                file,
+                start,
+                JqErrorKind::Depth,
+                "string interpolation nesting limit exceeded",
+            ));
+        }
+        modes.push(LexMode::Interp { paren_depth: 0 });
+        Ok(on_cont(piece))
+    } else {
+        Ok(on_end(piece))
+    }
+}
+
 pub(crate) fn lex(src: &str, file: &str, max_depth: usize) -> Result<Vec<Token>, JqError> {
     let bytes = src.as_bytes();
     let mut i = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -130,7 +162,6 @@ pub(crate) fn lex(src: &str, file: &str, max_depth: usize) -> Result<Vec<Token>,
     let mut modes: Vec<LexMode> = Vec::new();
 
     while i < bytes.len() {
-        // Skip whitespace and `#` comments (supporting `\` line continuation).
         if bytes[i].is_ascii_whitespace() {
             i += 1;
             continue;
@@ -138,28 +169,21 @@ pub(crate) fn lex(src: &str, file: &str, max_depth: usize) -> Result<Vec<Token>,
         if bytes[i] == b'#' {
             i += 1;
             while i < bytes.len() {
-                match bytes[i] {
-                    b'\n' => {
+                match (
+                    bytes[i],
+                    bytes.get(i + 1).copied(),
+                    bytes.get(i + 2).copied(),
+                ) {
+                    (b'\n', _, _) => {
                         i += 1;
                         break;
                     }
-                    b'\r' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => {
+                    (b'\r', Some(b'\n'), _) => {
                         i += 2;
                         break;
                     }
-                    b'\\'
-                        if i + 1 < bytes.len()
-                            && (bytes[i + 1] == b'\\' || bytes[i + 1] == b'\n') =>
-                    {
-                        i += 2;
-                    }
-                    b'\\'
-                        if i + 2 < bytes.len()
-                            && bytes[i + 1] == b'\r'
-                            && bytes[i + 2] == b'\n' =>
-                    {
-                        i += 3;
-                    }
+                    (b'\\', Some(b'\\' | b'\n'), _) => i += 2,
+                    (b'\\', Some(b'\r'), Some(b'\n')) => i += 3,
                     _ => i += 1,
                 }
             }
@@ -175,39 +199,24 @@ pub(crate) fn lex(src: &str, file: &str, max_depth: usize) -> Result<Vec<Token>,
         if b == b')'
             && let Some(LexMode::Interp { paren_depth }) = modes.last_mut()
         {
-            if *paren_depth == 0 {
-                modes.pop();
-                i += 1;
-                let (piece, continued) = lex_string_piece(src, file, &mut i, start)?;
-                let kind = if continued {
-                    if modes.len() >= max_depth {
-                        return Err(JqError::at(
-                            src,
-                            file,
-                            start,
-                            JqErrorKind::Depth,
-                            "string interpolation nesting limit exceeded",
-                        ));
-                    }
-                    modes.push(LexMode::Interp { paren_depth: 0 });
-                    Tok::StrMid(piece)
-                } else {
-                    Tok::StrEnd(piece)
-                };
-                out.push(Token {
-                    kind,
-                    offset: start,
-                    end: i,
-                });
-                continue;
-            }
-            *paren_depth -= 1;
             i += 1;
-            out.push(Token {
-                kind: Tok::RParen,
-                offset: start,
-                end: i,
-            });
+            let kind = if *paren_depth == 0 {
+                modes.pop();
+                interp_piece(
+                    src,
+                    file,
+                    &mut i,
+                    start,
+                    &mut modes,
+                    max_depth,
+                    Tok::StrMid,
+                    Tok::StrEnd,
+                )?
+            } else {
+                *paren_depth -= 1;
+                Tok::RParen
+            };
+            push_tok(&mut out, kind, start, i);
             continue;
         }
         if b == b'('
@@ -215,228 +224,44 @@ pub(crate) fn lex(src: &str, file: &str, max_depth: usize) -> Result<Vec<Token>,
         {
             *paren_depth += 1;
             i += 1;
-            out.push(Token {
-                kind: Tok::LParen,
-                offset: start,
-                end: i,
-            });
+            push_tok(&mut out, Tok::LParen, start, i);
             continue;
         }
 
-        // String literal (plain or interpolated).
-        if b == b'"' {
+        let kind = if b == b'"' {
             i += 1;
-            let (piece, continued) = lex_string_piece(src, file, &mut i, start)?;
-            let kind = if continued {
-                if modes.len() >= max_depth {
-                    return Err(JqError::at(
-                        src,
-                        file,
-                        start,
-                        JqErrorKind::Depth,
-                        "string interpolation nesting limit exceeded",
-                    ));
-                }
-                modes.push(LexMode::Interp { paren_depth: 0 });
-                Tok::StrStart(piece)
-            } else {
-                Tok::Str(piece)
-            };
-            out.push(Token {
-                kind,
-                offset: start,
-                end: i,
-            });
-            continue;
-        }
-
-        // Numbers: digits or `.digits` (not `..`).
-        if b.is_ascii_digit() || (b == b'.' && next.is_ascii_digit()) {
-            let kind = lex_number(src, file, &mut i)?;
-            out.push(Token {
-                kind,
-                offset: start,
-                end: i,
-            });
-            continue;
-        }
-
-        // Embedded query `~lang{...}` / `~lang#{...}#` / `~lang:mode{...}`.
-        if b == b'~' && is_ident_start(next) {
-            let tok = lex_embed(src, file, &mut i, max_depth)?;
-            out.push(Token {
-                kind: tok,
-                offset: start,
-                end: i,
-            });
-            continue;
-        }
-
-        // Dot forms: `..`, `.@(`, `.@fact`, `.&[`, `.&attr`, `.&"attr"`, `.field`, `.`
-        if b == b'.' {
-            if next == b'.' {
-                i += 2;
-                out.push(Token {
-                    kind: Tok::DotDot,
-                    offset: start,
-                    end: i,
-                });
-                continue;
-            }
-            if next == b'@' {
-                if after == b'(' {
-                    i += 3;
-                    out.push(Token {
-                        kind: Tok::FactDynOpen,
-                        offset: start,
-                        end: i,
-                    });
-                    continue;
-                }
-                if is_ident_cont(after) {
-                    let mut j = i + 2;
-                    while j < bytes.len() && is_ident_cont(bytes[j]) {
-                        j += 1;
-                    }
-                    let name = &src[i + 2..j];
-                    // If followed by `"` with optional ws, treat `.` + `@format "..."` separately!
-                    let mut k = j;
-                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if k < bytes.len() && bytes[k] == b'"' {
-                        i += 1;
-                        out.push(Token {
-                            kind: Tok::Dot,
-                            offset: start,
-                            end: i,
-                        });
-                        continue;
-                    }
-                    if !super::is_known_fact(name) {
-                        return Err(JqError::at(
-                            src,
-                            file,
-                            start,
-                            JqErrorKind::Syntax,
-                            alloc::format!("unknown fact .@{name}"),
-                        ));
-                    }
-                    i = j;
-                    out.push(Token {
-                        kind: Tok::FactField(String::from(name)),
-                        offset: start,
-                        end: i,
-                    });
-                    continue;
-                }
-            }
-            if next == b'&' {
-                if after == b'[' {
-                    i += 3;
-                    out.push(Token {
-                        kind: Tok::AttrDynOpen,
-                        offset: start,
-                        end: i,
-                    });
-                    continue;
-                }
-                if after == b'"' {
-                    i += 3;
-                    let (name, continued) = lex_string_piece(src, file, &mut i, start)?;
-                    if continued {
-                        return Err(JqError::at(
-                            src,
-                            file,
-                            start,
-                            JqErrorKind::Syntax,
-                            "string interpolation is not allowed in .&\"attr\" (use .&[...])",
-                        ));
-                    }
-                    out.push(Token {
-                        kind: Tok::AttrField(name),
-                        offset: start,
-                        end: i,
-                    });
-                    continue;
-                }
-                if is_ident_start(after) {
-                    let mut j = i + 2;
-                    while j < bytes.len()
-                        && (is_ident_cont(bytes[j]) || bytes[j] == b':' || bytes[j] == b'-')
-                    {
-                        j += 1;
-                    }
-                    let name = String::from(&src[i + 2..j]);
-                    i = j;
-                    out.push(Token {
-                        kind: Tok::AttrField(name),
-                        offset: start,
-                        end: i,
-                    });
-                    continue;
-                }
-            }
-            if is_ident_start(next) {
-                let mut j = i + 1;
-                while j < bytes.len() && is_ident_cont(bytes[j]) {
-                    j += 1;
-                }
-                let name = String::from(&src[i + 1..j]);
-                i = j;
-                out.push(Token {
-                    kind: Tok::Field(name),
-                    offset: start,
-                    end: i,
-                });
-                continue;
-            }
+            interp_piece(
+                src,
+                file,
+                &mut i,
+                start,
+                &mut modes,
+                max_depth,
+                Tok::StrStart,
+                Tok::Str,
+            )?
+        } else if b.is_ascii_digit() || (b == b'.' && next.is_ascii_digit()) {
+            lex_number(src, file, &mut i)?
+        } else if b == b'~' && is_ident_start(next) {
+            lex_embed(src, file, &mut i, max_depth)?
+        } else if b == b'.' {
+            lex_dot(src, file, &mut i, start, next, after)?
+        } else if b == b'@' && is_ident_cont(next) {
             i += 1;
-            out.push(Token {
-                kind: Tok::Dot,
-                offset: start,
-                end: i,
-            });
-            continue;
-        }
-
-        // Format string `@name`
-        if b == b'@' && is_ident_cont(next) {
-            let mut j = i + 1;
-            while j < bytes.len() && is_ident_cont(bytes[j]) {
-                j += 1;
-            }
-            let name = String::from(&src[i + 1..j]);
-            i = j;
-            out.push(Token {
-                kind: Tok::Format(name),
-                offset: start,
-                end: i,
-            });
-            continue;
-        }
-
-        // Variable `$name` or `$mod::name`
-        if b == b'$' && is_ident_start(next) {
+            let s = i;
+            scan_while(bytes, &mut i, is_ident_cont);
+            Tok::Format(String::from(&src[s..i]))
+        } else if b == b'$' && is_ident_start(next) {
             i += 1;
             let name = take_qualified_ident(src, &mut i);
-            let kind = if name == "__loc__" {
+            if name == "__loc__" {
                 Tok::Loc
             } else {
                 Tok::Var(name)
-            };
-            out.push(Token {
-                kind,
-                offset: start,
-                end: i,
-            });
-            continue;
-        }
-
-        // Identifier / keyword / `mod::name`
-        if is_ident_start(b) {
+            }
+        } else if is_ident_start(b) {
             let name = take_qualified_ident(src, &mut i);
-            let kind = match name.as_str() {
+            match name.as_str() {
                 "as" => Tok::As,
                 "def" => Tok::Def,
                 "if" => Tok::If,
@@ -459,86 +284,145 @@ pub(crate) fn lex(src: &str, file: &str, max_depth: usize) -> Result<Vec<Token>,
                 "false" => Tok::False,
                 "null" => Tok::Null,
                 _ => Tok::Ident(name),
-            };
-            out.push(Token {
-                kind,
-                offset: start,
-                end: i,
-            });
-            continue;
-        }
-
-        // Multi-char and single-char operators.
-        let (kind, len) = match (b, next, after) {
-            (b'?', b'/', b'/') => (Tok::AltPattern, 3),
-            (b'/', b'/', b'=') => (Tok::UpdateAlt, 3),
-            (b'/', b'/', _) => (Tok::Alt, 2),
-            (b'|', b'=', _) => (Tok::UpdatePipe, 2),
-            (b'+', b'=', _) => (Tok::UpdateAdd, 2),
-            (b'-', b'=', _) => (Tok::UpdateSub, 2),
-            (b'*', b'=', _) => (Tok::UpdateMul, 2),
-            (b'/', b'=', _) => (Tok::UpdateDiv, 2),
-            (b'%', b'=', _) => (Tok::UpdateMod, 2),
-            (b'=', b'=', _) => (Tok::Eq, 2),
-            (b'!', b'=', _) => (Tok::Ne, 2),
-            (b'<', b'=', _) => (Tok::Le, 2),
-            (b'>', b'=', _) => (Tok::Ge, 2),
-            (b'(', _, _) => (Tok::LParen, 1),
-            (b')', _, _) => (Tok::RParen, 1),
-            (b'[', _, _) => (Tok::LBracket, 1),
-            (b']', _, _) => (Tok::RBracket, 1),
-            (b'{', _, _) => (Tok::LBrace, 1),
-            (b'}', _, _) => (Tok::RBrace, 1),
-            (b'|', _, _) => (Tok::Pipe, 1),
-            (b',', _, _) => (Tok::Comma, 1),
-            (b';', _, _) => (Tok::Semi, 1),
-            (b':', _, _) => (Tok::Colon, 1),
-            (b'?', _, _) => (Tok::Question, 1),
-            (b'=', _, _) => (Tok::Assign, 1),
-            (b'+', _, _) => (Tok::Plus, 1),
-            (b'-', _, _) => (Tok::Minus, 1),
-            (b'*', _, _) => (Tok::Star, 1),
-            (b'/', _, _) => (Tok::Slash, 1),
-            (b'%', _, _) => (Tok::Percent, 1),
-            (b'<', _, _) => (Tok::Lt, 1),
-            (b'>', _, _) => (Tok::Gt, 1),
-            _ => {
-                return Err(JqError::at(
-                    src,
-                    file,
-                    start,
-                    JqErrorKind::Syntax,
-                    alloc::format!(
-                        "unexpected character '{}'",
-                        src[start..].chars().next().unwrap_or('?')
-                    ),
-                ));
             }
+        } else {
+            let (tok, len) = match (b, next, after) {
+                (b'?', b'/', b'/') => (Tok::AltPattern, 3),
+                (b'/', b'/', b'=') => (Tok::UpdateAlt, 3),
+                (b'/', b'/', _) => (Tok::Alt, 2),
+                (b'|', b'=', _) => (Tok::UpdatePipe, 2),
+                (b'+', b'=', _) => (Tok::UpdateAdd, 2),
+                (b'-', b'=', _) => (Tok::UpdateSub, 2),
+                (b'*', b'=', _) => (Tok::UpdateMul, 2),
+                (b'/', b'=', _) => (Tok::UpdateDiv, 2),
+                (b'%', b'=', _) => (Tok::UpdateMod, 2),
+                (b'=', b'=', _) => (Tok::Eq, 2),
+                (b'!', b'=', _) => (Tok::Ne, 2),
+                (b'<', b'=', _) => (Tok::Le, 2),
+                (b'>', b'=', _) => (Tok::Ge, 2),
+                (b'(', _, _) => (Tok::LParen, 1),
+                (b')', _, _) => (Tok::RParen, 1),
+                (b'[', _, _) => (Tok::LBracket, 1),
+                (b']', _, _) => (Tok::RBracket, 1),
+                (b'{', _, _) => (Tok::LBrace, 1),
+                (b'}', _, _) => (Tok::RBrace, 1),
+                (b'|', _, _) => (Tok::Pipe, 1),
+                (b',', _, _) => (Tok::Comma, 1),
+                (b';', _, _) => (Tok::Semi, 1),
+                (b':', _, _) => (Tok::Colon, 1),
+                (b'?', _, _) => (Tok::Question, 1),
+                (b'=', _, _) => (Tok::Assign, 1),
+                (b'+', _, _) => (Tok::Plus, 1),
+                (b'-', _, _) => (Tok::Minus, 1),
+                (b'*', _, _) => (Tok::Star, 1),
+                (b'/', _, _) => (Tok::Slash, 1),
+                (b'%', _, _) => (Tok::Percent, 1),
+                (b'<', _, _) => (Tok::Lt, 1),
+                (b'>', _, _) => (Tok::Gt, 1),
+                _ => {
+                    return Err(syn_err(
+                        src,
+                        file,
+                        start,
+                        alloc::format!(
+                            "unexpected character '{}'",
+                            src[start..].chars().next().unwrap_or('?')
+                        ),
+                    ));
+                }
+            };
+            i += len;
+            tok
         };
-        i += len;
-        out.push(Token {
-            kind,
-            offset: start,
-            end: i,
-        });
+        push_tok(&mut out, kind, start, i);
     }
 
     if !modes.is_empty() {
-        return Err(JqError::at(
+        return Err(syn_err(
             src,
             file,
             bytes.len(),
-            JqErrorKind::Syntax,
             "unterminated string interpolation",
         ));
     }
 
-    out.push(Token {
-        kind: Tok::Eof,
-        offset: bytes.len(),
-        end: bytes.len(),
-    });
+    push_tok(&mut out, Tok::Eof, bytes.len(), bytes.len());
     Ok(out)
+}
+
+fn lex_dot(
+    src: &str,
+    file: &str,
+    i: &mut usize,
+    start: usize,
+    next: u8,
+    after: u8,
+) -> Result<Tok, JqError> {
+    let bytes = src.as_bytes();
+    if next == b'.' {
+        *i += 2;
+        return Ok(Tok::DotDot);
+    }
+    if next == b'@' {
+        if after == b'(' {
+            *i += 3;
+            return Ok(Tok::FactDynOpen);
+        }
+        if is_ident_cont(after) {
+            let mut j = *i + 2;
+            scan_while(bytes, &mut j, is_ident_cont);
+            let name = &src[*i + 2..j];
+            let mut k = j;
+            scan_while(bytes, &mut k, |c| c.is_ascii_whitespace());
+            if bytes.get(k) == Some(&b'"') {
+                *i += 1;
+                return Ok(Tok::Dot);
+            }
+            if !super::is_known_fact(name) {
+                return Err(syn_err(
+                    src,
+                    file,
+                    start,
+                    alloc::format!("unknown fact .@{name}"),
+                ));
+            }
+            *i = j;
+            return Ok(Tok::FactField(String::from(name)));
+        }
+    }
+    if next == b'&' {
+        if after == b'[' {
+            *i += 3;
+            return Ok(Tok::AttrDynOpen);
+        }
+        if after == b'"' {
+            *i += 3;
+            let (name, continued) = lex_string_piece(src, file, i, start)?;
+            if continued {
+                return Err(syn_err(
+                    src,
+                    file,
+                    start,
+                    "string interpolation is not allowed in .&\"attr\" (use .&[...])",
+                ));
+            }
+            return Ok(Tok::AttrField(name));
+        }
+        if is_ident_start(after) {
+            *i += 2;
+            let s = *i;
+            scan_while(bytes, i, |c| is_ident_cont(c) || c == b':' || c == b'-');
+            return Ok(Tok::AttrField(String::from(&src[s..*i])));
+        }
+    }
+    if is_ident_start(next) {
+        *i += 1;
+        let s = *i;
+        scan_while(bytes, i, is_ident_cont);
+        return Ok(Tok::Field(String::from(&src[s..*i])));
+    }
+    *i += 1;
+    Ok(Tok::Dot)
 }
 
 #[inline]
@@ -554,18 +438,14 @@ fn is_ident_cont(b: u8) -> bool {
 fn take_qualified_ident(src: &str, i: &mut usize) -> String {
     let bytes = src.as_bytes();
     let start = *i;
-    while *i < bytes.len() && is_ident_cont(bytes[*i]) {
-        *i += 1;
-    }
+    scan_while(bytes, i, is_ident_cont);
     while *i + 2 < bytes.len()
         && bytes[*i] == b':'
         && bytes[*i + 1] == b':'
         && is_ident_start(bytes[*i + 2])
     {
         *i += 2;
-        while *i < bytes.len() && is_ident_cont(bytes[*i]) {
-            *i += 1;
-        }
+        scan_while(bytes, i, is_ident_cont);
     }
     String::from(&src[start..*i])
 }
@@ -574,49 +454,32 @@ fn lex_number(src: &str, file: &str, i: &mut usize) -> Result<Tok, JqError> {
     let bytes = src.as_bytes();
     let start = *i;
     let mut is_float = false;
-    while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+    scan_while(bytes, i, |c| c.is_ascii_digit());
+    if bytes.get(*i) == Some(&b'.') && bytes.get(*i + 1).is_some_and(u8::is_ascii_digit) {
+        is_float = true;
         *i += 1;
+        scan_while(bytes, i, |c| c.is_ascii_digit());
     }
-    if *i < bytes.len() && bytes[*i] == b'.' {
-        // Only consume `.` if followed by digit (or was leading `.5`, or valid jq `1.`? No, jq allows `1.5` and `.5`, NOT `1.foo`!).
-        if bytes.get(*i + 1).is_some_and(u8::is_ascii_digit) {
-            is_float = true;
-            *i += 1;
-            while *i < bytes.len() && bytes[*i].is_ascii_digit() {
-                *i += 1;
-            }
-        }
-    }
-    if *i < bytes.len() && (bytes[*i] == b'e' || bytes[*i] == b'E') {
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
         let mut j = *i + 1;
-        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
             j += 1;
         }
-        if j < bytes.len() && bytes[j].is_ascii_digit() {
+        if bytes.get(j).is_some_and(u8::is_ascii_digit) {
             is_float = true;
             *i = j;
-            while *i < bytes.len() && bytes[*i].is_ascii_digit() {
-                *i += 1;
-            }
+            scan_while(bytes, i, |c| c.is_ascii_digit());
         }
     }
     let text = &src[start..*i];
     if !is_float {
-        if let Ok(v) = text.parse::<i64>() {
-            return Ok(Tok::Int(v));
-        }
-        return Ok(Tok::BigInt(String::from(text)));
+        return Ok(text
+            .parse::<i64>()
+            .map_or_else(|_| Tok::BigInt(String::from(text)), Tok::Int));
     }
-    let f = text.parse::<f64>().map_err(|_| {
-        JqError::at(
-            src,
-            file,
-            start,
-            JqErrorKind::Syntax,
-            "invalid numeric literal",
-        )
-    })?;
-    Ok(Tok::Float(f))
+    text.parse::<f64>()
+        .map(Tok::Float)
+        .map_err(|_| syn_err(src, file, start, "invalid numeric literal"))
 }
 
 fn lex_string_piece(
@@ -634,152 +497,90 @@ fn lex_string_piece(
             return Ok((out, false));
         }
         if b < 0x20 {
-            return Err(JqError::at(
+            return Err(syn_err(
                 src,
                 file,
                 *i,
-                JqErrorKind::Syntax,
                 "Invalid string: control characters from U+0000 through U+001F must be escaped",
             ));
         }
         if b == b'\\' {
             let esc_off = *i;
             *i += 1;
-            if *i >= bytes.len() {
-                return Err(JqError::at(
-                    src,
-                    file,
-                    esc_off,
-                    JqErrorKind::Syntax,
-                    "unterminated string escape",
-                ));
-            }
-            match bytes[*i] {
-                b'(' => {
-                    *i += 1;
-                    return Ok((out, true));
-                }
-                b'"' => {
-                    out.push('"');
-                    *i += 1;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    *i += 1;
-                }
-                b'/' => {
-                    out.push('/');
-                    *i += 1;
-                }
-                b'b' => {
-                    out.push('\x08');
-                    *i += 1;
-                }
-                b'f' => {
-                    out.push('\x0C');
-                    *i += 1;
-                }
-                b'n' => {
-                    out.push('\n');
-                    *i += 1;
-                }
-                b'r' => {
-                    out.push('\r');
-                    *i += 1;
-                }
-                b't' => {
-                    out.push('\t');
-                    *i += 1;
-                }
+            let esc = *bytes
+                .get(*i)
+                .ok_or_else(|| syn_err(src, file, esc_off, "unterminated string escape"))?;
+            *i += 1;
+            match esc {
+                b'(' => return Ok((out, true)),
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0C'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
                 b'u' => {
-                    *i += 1;
                     let u1 = read_hex4(src, file, i, esc_off)?;
                     if (0xD800..=0xDBFF).contains(&u1) {
-                        if *i + 2 <= bytes.len() && bytes[*i] == b'\\' && bytes[*i + 1] == b'u' {
-                            *i += 2;
-                            let u2 = read_hex4(src, file, i, esc_off)?;
-                            if !(0xDC00..=0xDFFF).contains(&u2) {
-                                return Err(JqError::at(
-                                    src,
-                                    file,
-                                    esc_off,
-                                    JqErrorKind::Syntax,
-                                    "Invalid \\uXXXX\\uXXXX surrogate pair escape",
-                                ));
-                            }
-                            let cp = 0x10000
-                                + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
-                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                        } else {
-                            return Err(JqError::at(
+                        if bytes.get(*i..*i + 2) != Some(b"\\u") {
+                            return Err(syn_err(
                                 src,
                                 file,
                                 esc_off,
-                                JqErrorKind::Syntax,
                                 "Invalid \\uXXXX\\uXXXX surrogate pair escape",
                             ));
                         }
+                        *i += 2;
+                        let u2 = read_hex4(src, file, i, esc_off)?;
+                        if !(0xDC00..=0xDFFF).contains(&u2) {
+                            return Err(syn_err(
+                                src,
+                                file,
+                                esc_off,
+                                "Invalid \\uXXXX\\uXXXX surrogate pair escape",
+                            ));
+                        }
+                        let cp =
+                            0x10000 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
+                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                     } else if (0xDC00..=0xDFFF).contains(&u1) {
-                        // Match jq 1.8.2 string literal behavior (`ported.test:6`): lone low surrogate -> U+FFFD.
                         out.push('\u{FFFD}');
                     } else {
                         out.push(char::from_u32(u32::from(u1)).unwrap_or('\u{FFFD}'));
                     }
                 }
                 other => {
-                    return Err(JqError::at(
+                    return Err(syn_err(
                         src,
                         file,
                         esc_off,
-                        JqErrorKind::Syntax,
                         alloc::format!("Invalid escape '\\{}'", other as char),
                     ));
                 }
             }
             continue;
         }
-        let ch = src[*i..].chars().next().ok_or_else(|| {
-            JqError::at(
-                src,
-                file,
-                *i,
-                JqErrorKind::Syntax,
-                "invalid UTF-8 in string",
-            )
-        })?;
+        let ch = src[*i..]
+            .chars()
+            .next()
+            .ok_or_else(|| syn_err(src, file, *i, "invalid UTF-8 in string"))?;
         out.push(ch);
         *i += ch.len_utf8();
     }
-    Err(JqError::at(
-        src,
-        file,
-        str_start,
-        JqErrorKind::Syntax,
-        "unterminated string literal",
-    ))
+    Err(syn_err(src, file, str_start, "unterminated string literal"))
 }
 
 fn read_hex4(src: &str, file: &str, i: &mut usize, err_off: usize) -> Result<u16, JqError> {
     let bytes = src.as_bytes();
     if *i + 4 > bytes.len() {
-        return Err(JqError::at(
-            src,
-            file,
-            err_off,
-            JqErrorKind::Syntax,
-            "Invalid \\uXXXX escape",
-        ));
+        return Err(syn_err(src, file, err_off, "Invalid \\uXXXX escape"));
     }
     let mut val = 0u16;
     for k in 0..4 {
         let Some(n) = hex_nib(bytes[*i + k]) else {
-            return Err(JqError::at(
-                src,
-                file,
-                err_off,
-                JqErrorKind::Syntax,
-                "Invalid \\uXXXX escape",
-            ));
+            return Err(syn_err(src, file, err_off, "Invalid \\uXXXX escape"));
         };
         val = (val << 4) | u16::from(n);
     }

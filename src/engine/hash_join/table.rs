@@ -2159,6 +2159,8 @@ impl JoinHashTable {
             }
             return if p_null {
                 check_all()
+            } else if !has_res {
+                Ok(true)
             } else {
                 Self::any_cand_residual_not_false(
                     store,

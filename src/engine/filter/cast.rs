@@ -1,7 +1,7 @@
 //! Vectorized `CAST` evaluation with exact `TimeUnit` temporal conversion and decimal parsing.
 
 use alloc::boxed::Box;
-use alloc::string::{String, ToString};
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -11,6 +11,7 @@ use crate::model::columnar::{
 };
 
 use super::super::EngineError;
+use super::super::eval_ops::{decimal_to_f64, format_decimal128_str, rescale_decimal128_checked};
 use super::super::row_store::{append_arena_view, flush_arena_chunk};
 use super::super::stdlib::{mark_null, parse_iso_date32, parse_iso_timestamp_us, scalar_to_string};
 use super::{
@@ -32,21 +33,7 @@ fn decimal_scale_to_int(raw: i128, scale: i8) -> Option<i128> {
         let mag = i128::try_from(rounded).ok()?;
         Some(if raw < 0 { -mag } else { mag })
     } else {
-        let mul = 10i128.checked_pow((-i32::from(scale)) as u32)?;
-        raw.checked_mul(mul)
-    }
-}
-
-#[inline]
-fn decimal_scale_to_f64(raw: i128, scale: i8) -> f64 {
-    if scale == 0 {
-        return raw as f64;
-    }
-    let factor = libm::pow(10.0, f64::from(scale.unsigned_abs()));
-    if scale > 0 {
-        (raw as f64) / factor
-    } else {
-        (raw as f64) * factor
+        raw.checked_mul(10i128.checked_pow((-i32::from(scale)) as u32)?)
     }
 }
 
@@ -55,43 +42,7 @@ fn fits_decimal_precision(val: i128, precision: u8) -> Option<i128> {
     if precision == 0 || precision > 38 {
         return Some(val);
     }
-    let lim = 10u128.pow(u32::from(precision));
-    (val.unsigned_abs() < lim).then_some(val)
-}
-
-fn format_decimal(raw: i128, scale: i8) -> String {
-    if scale == 0 {
-        return raw.to_string();
-    }
-    if scale < 0 {
-        if raw == 0 {
-            return String::from("0");
-        }
-        let mut s = raw.to_string();
-        for _ in 0..(-i32::from(scale)) {
-            s.push('0');
-        }
-        return s;
-    }
-    let sc = scale as usize;
-    let abs = raw.unsigned_abs();
-    let sign = if raw < 0 { "-" } else { "" };
-    if let Some(div) = 10u128.checked_pow(scale as u32) {
-        let int_p = abs / div;
-        let frac_p = abs % div;
-        alloc::format!("{sign}{int_p}.{frac_p:0>sc$}")
-    } else {
-        let digits = abs.to_string();
-        let pad = sc.saturating_sub(digits.len());
-        let mut s = String::with_capacity(sign.len() + 2 + pad + digits.len());
-        s.push_str(sign);
-        s.push_str("0.");
-        for _ in 0..pad {
-            s.push('0');
-        }
-        s.push_str(&digits);
-        s
-    }
+    (val.unsigned_abs() < 10u128.pow(u32::from(precision))).then_some(val)
 }
 
 fn parse_decimal_str(raw: &str, target_scale: i8) -> Option<i128> {
@@ -131,11 +82,6 @@ struct CastCtx<'a, 'b, 'src> {
 
 impl CastCtx<'_, '_, '_> {
     #[inline]
-    fn all_null(&self) -> Option<ValidityBitmap> {
-        (self.len > 0).then(|| ValidityBitmap::all_null(self.len))
-    }
-
-    #[inline]
     fn finish<'src>(&mut self, data: ColumnData<'src>) -> ColumnVector<'src> {
         ColumnVector::with_validity_and_absent(
             self.to.clone(),
@@ -143,6 +89,15 @@ impl CastCtx<'_, '_, '_> {
             self.val_bm.take(),
             self.abs_bm.take(),
         )
+    }
+
+    #[inline]
+    fn fail_all<T: Copy>(&mut self, zero: T) -> Result<Vec<T>, EngineError> {
+        self.policy
+            .record_all(self.len, EvalErrorCode::InvalidCast)?;
+        self.val_bm = (self.len > 0).then(|| ValidityBitmap::all_null(self.len));
+        self.abs_bm = None;
+        Ok(vec![zero; self.len])
     }
 
     #[inline]
@@ -202,31 +157,11 @@ impl CastCtx<'_, '_, '_> {
                         core::str::from_utf8(views[i].as_bytes(buffers)).ok()?.trim().parse::<T>().ok()
                     })?,
                     ColumnData::Constant { value, .. } if value.is_null_or_absent() => vec![zero; self.len],
-                    ColumnData::Constant {
-                        value: ScalarValue::Decimal128 { value, scale, .. },
-                        ..
-                    } => match from_dec(*value, *scale) {
-                        Some(p) => vec![p; self.len],
-                        None => {
-                            self.policy.record_all(self.len, EvalErrorCode::InvalidCast)?;
-                            self.val_bm = self.all_null();
-                            self.abs_bm = None;
-                            vec![zero; self.len]
-                        }
-                    },
                     ColumnData::Constant { value: ScalarValue::Utf8(s), .. } => match s.trim().parse::<T>() {
                         Ok(p) => vec![p; self.len],
-                        Err(_) => {
-                            self.policy.record_all(self.len, EvalErrorCode::InvalidCast)?;
-                            self.val_bm = self.all_null();
-                            self.abs_bm = None;
-                            vec![zero; self.len]
-                        }
+                        Err(_) => self.fail_all(zero)?,
                     },
-                    _ => {
-                        self.policy.record_all(self.len, EvalErrorCode::InvalidCast)?;
-                        return Ok(ColumnVector::with_validity(self.to.clone(), wrap(vec![zero; self.len]), self.all_null()));
-                    }
+                    _ => self.fail_all(zero)?,
                 }
             };
         }
@@ -272,45 +207,31 @@ pub(super) fn eval_cast<'src>(
         policy: &mut policy,
     };
 
+    macro_rules! cast_int {
+        ($ty:ty, $var:ident, $range:expr) => {
+            ctx.num(
+                0 as $ty,
+                |x| <$ty>::try_from(x).ok(),
+                |f| ($range).contains(&f).then_some(f as $ty),
+                |x, sc| decimal_scale_to_int(x, sc).and_then(|v| <$ty>::try_from(v).ok()),
+                ColumnData::$var,
+            )
+        };
+    }
+
     match to {
-        LogicalType::Int64 => ctx.num(
-            0i64,
-            |x| i64::try_from(x).ok(),
-            |f| {
-                (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
-                    .contains(&f)
-                    .then_some(f as i64)
-            },
-            |x, sc| decimal_scale_to_int(x, sc).and_then(|v| i64::try_from(v).ok()),
-            ColumnData::FlatI64,
+        LogicalType::Int64 => cast_int!(
+            i64,
+            FlatI64,
+            -9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0
         ),
-        LogicalType::UInt64 => ctx.num(
-            0u64,
-            |x| u64::try_from(x).ok(),
-            |f| {
-                (0.0..18_446_744_073_709_551_616.0)
-                    .contains(&f)
-                    .then_some(f as u64)
-            },
-            |x, sc| decimal_scale_to_int(x, sc).and_then(|v| u64::try_from(v).ok()),
-            ColumnData::FlatU64,
-        ),
-        LogicalType::Int32 => ctx.num(
-            0i32,
-            |x| i32::try_from(x).ok(),
-            |f| {
-                (f64::from(i32::MIN)..=f64::from(i32::MAX))
-                    .contains(&f)
-                    .then_some(f as i32)
-            },
-            |x, sc| decimal_scale_to_int(x, sc).and_then(|v| i32::try_from(v).ok()),
-            ColumnData::FlatI32,
-        ),
+        LogicalType::UInt64 => cast_int!(u64, FlatU64, 0.0..18_446_744_073_709_551_616.0),
+        LogicalType::Int32 => cast_int!(i32, FlatI32, f64::from(i32::MIN)..=f64::from(i32::MAX)),
         LogicalType::Float64 => ctx.num(
             0.0f64,
             |x| Some(x as f64),
             Some,
-            |x, sc| Some(decimal_scale_to_f64(x, sc)),
+            |x, sc| Some(decimal_to_f64(x, sc)),
             ColumnData::FlatF64,
         ),
         LogicalType::Timestamp64 { unit: du, .. } => {
@@ -336,52 +257,28 @@ pub(super) fn eval_cast<'src>(
         }),
         LogicalType::Decimal { precision, scale } => {
             let (prec, sc) = (*precision, *scale);
-            let mul_opt = 10i128.checked_pow(sc.unsigned_abs() as u32);
             let mul_f = libm::pow(10.0, f64::from(sc.unsigned_abs()));
-            let scale_i = |x: i128| {
-                let mul = mul_opt?;
-                let scaled = if sc >= 0 {
-                    x.checked_mul(mul)?
-                } else {
-                    x / mul
+            ctx.scalar_rows(0i128, ColumnData::FlatI128, |s| {
+                let val = match s {
+                    ScalarValue::Int32(x) => rescale_decimal128_checked(i128::from(x), 0, sc)?,
+                    ScalarValue::Int64(x) => rescale_decimal128_checked(i128::from(x), 0, sc)?,
+                    ScalarValue::UInt64(x) => rescale_decimal128_checked(i128::from(x), 0, sc)?,
+                    ScalarValue::Decimal128 {
+                        value, scale: s, ..
+                    } => rescale_decimal128_checked(value, s, sc)?,
+                    ScalarValue::Float64(f) => {
+                        let rounded = libm::round(if sc >= 0 { f * mul_f } else { f / mul_f });
+                        const I128_BOUND: f64 =
+                            170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+                        if !f.is_finite() || !(-I128_BOUND..I128_BOUND).contains(&rounded) {
+                            return None;
+                        }
+                        rounded as i128
+                    }
+                    ScalarValue::Utf8(s) => parse_decimal_str(&s, sc)?,
+                    _ => return None,
                 };
-                fits_decimal_precision(scaled, prec)
-            };
-            ctx.scalar_rows(0i128, ColumnData::FlatI128, |s| match s {
-                ScalarValue::Int32(x) => scale_i(i128::from(x)),
-                ScalarValue::Int64(x) => scale_i(i128::from(x)),
-                ScalarValue::UInt64(x) => scale_i(i128::from(x)),
-                ScalarValue::Float64(f) => {
-                    if !f.is_finite() {
-                        return None;
-                    }
-                    let scaled = if sc >= 0 { f * mul_f } else { f / mul_f };
-                    if !scaled.is_finite() {
-                        return None;
-                    }
-                    let rounded = libm::round(scaled);
-                    const I128_BOUND: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
-                    if !(-I128_BOUND..I128_BOUND).contains(&rounded) {
-                        return None;
-                    }
-                    fits_decimal_precision(rounded as i128, prec)
-                }
-                ScalarValue::Decimal128 {
-                    value, scale: s, ..
-                } => {
-                    let res = match i32::from(sc) - i32::from(s) {
-                        0 => Some(value),
-                        d if d > 0 => 10i128
-                            .checked_pow(d as u32)
-                            .and_then(|f| value.checked_mul(f)),
-                        d => 10i128.checked_pow((-d) as u32).map(|f| value / f),
-                    }?;
-                    fits_decimal_precision(res, prec)
-                }
-                ScalarValue::Utf8(s) => {
-                    parse_decimal_str(&s, sc).and_then(|v| fits_decimal_precision(v, prec))
-                }
-                _ => None,
+                fits_decimal_precision(val, prec)
             })
         }
         LogicalType::Bool => {
@@ -396,10 +293,7 @@ pub(super) fn eval_cast<'src>(
                         _ => None,
                     }
                 })?,
-                _ => {
-                    ctx.policy.record_all(len, EvalErrorCode::InvalidCast)?;
-                    return Ok(ColumnVector::with_validity(LogicalType::Bool, ColumnData::FlatBool(vec![0; len]), ctx.all_null()));
-                }
+                _ => ctx.fail_all(0u8)?,
             }};}
             let out = nz!(FlatI64: 0, FlatU64: 0, FlatI32: 0, FlatI128: 0, FlatF64: 0.0);
             Ok(ctx.finish(ColumnData::FlatBool(out)))
@@ -428,48 +322,45 @@ pub(super) fn eval_cast<'src>(
                 LogicalType::Decimal { scale, .. } if scale != 0 => Some(scale),
                 _ => None,
             };
-            macro_rules! fmt_row { ($i:expr, $($v:ident),+) => { match &flat.data {
-                ColumnData::FlatI32(v) => Some(if flat.logical_type == LogicalType::Date32 {
-                    scalar_to_string(&ScalarValue::Date32(v[$i]))
-                } else {
-                    match src_dec_scale {
-                        Some(sc) => format_decimal(i128::from(v[$i]), sc),
-                        None => v[$i].to_string(),
-                    }
-                }),
-                ColumnData::FlatI64(v) => Some(
-                    if let LogicalType::Timestamp64 { unit, .. } = flat.logical_type {
-                        scalar_to_string(&ScalarValue::Timestamp64 {
-                            ticks: v[$i],
-                            tz_id: 0,
-                            unit,
-                        })
-                    } else {
-                        match src_dec_scale {
-                            Some(sc) => format_decimal(i128::from(v[$i]), sc),
-                            None => v[$i].to_string(),
+            let fmt_dec_or = |v: i128| {
+                src_dec_scale.map_or_else(|| v.to_string(), |sc| format_decimal128_str(v, sc))
+            };
+            macro_rules! fmt_row {
+                ($i:expr) => {
+                    match &flat.data {
+                        ColumnData::FlatI32(v) if flat.logical_type == LogicalType::Date32 => {
+                            Some(scalar_to_string(&ScalarValue::Date32(v[$i])))
                         }
-                    },
-                ),
-                ColumnData::FlatI128(v) => Some(match src_dec_scale {
-                    Some(sc) => format_decimal(v[$i], sc),
-                    None => v[$i].to_string(),
-                }),
-                $(ColumnData::$v(v) => Some(v[$i].to_string()),)+
-                ColumnData::FlatBool(v) => Some((if v[$i] != 0 { "true" } else { "false" }).into()),
-                ColumnData::Constant { value: ScalarValue::Decimal128 { value, scale, .. }, .. } => {
-                    Some(format_decimal(*value, *scale))
-                }
-                ColumnData::Constant {
-                    value: v @ (ScalarValue::Utf8(_) | ScalarValue::Date32(_) | ScalarValue::Timestamp64 { .. }),
-                    ..
-                } => Some(scalar_to_string(v)),
-                _ => None,
-            }};}
+                        ColumnData::FlatI64(v) => Some(
+                            if let LogicalType::Timestamp64 { unit, .. } = flat.logical_type {
+                                scalar_to_string(&ScalarValue::Timestamp64 {
+                                    ticks: v[$i],
+                                    tz_id: 0,
+                                    unit,
+                                })
+                            } else {
+                                fmt_dec_or(i128::from(v[$i]))
+                            },
+                        ),
+                        ColumnData::FlatI32(v) => Some(fmt_dec_or(i128::from(v[$i]))),
+                        ColumnData::FlatI128(v) => Some(fmt_dec_or(v[$i])),
+                        ColumnData::FlatU64(v) => Some(v[$i].to_string()),
+                        ColumnData::FlatF64(v) => Some(v[$i].to_string()),
+                        ColumnData::FlatBool(v) => {
+                            Some((if v[$i] != 0 { "true" } else { "false" }).into())
+                        }
+                        ColumnData::Constant {
+                            value: ScalarValue::Utf8(s),
+                            ..
+                        } => Some(s.clone()),
+                        _ => None,
+                    }
+                };
+            }
             for i in 0..len {
                 if ctx.val_bm.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
                     views.push(StringView::EMPTY);
-                } else if let Some(s) = fmt_row!(i, FlatU64, FlatF64) {
+                } else if let Some(s) = fmt_row!(i) {
                     views.push(append_arena_view(
                         s.as_bytes(),
                         &mut owned,

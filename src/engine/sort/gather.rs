@@ -289,6 +289,7 @@ pub(crate) fn push_default_slot(data: &mut ColumnData<'_>) {
                 ColumnData::Struct { fields, len } => {
                     for (_, fc) in fields.iter_mut() {
                         push_default_slot(&mut fc.data);
+                        fc.push_valid_row();
                     }
                     *len += 1;
                 }
@@ -460,10 +461,16 @@ fn push_child_scalar(
 ) -> Result<(), EngineError> {
     if val.is_null_or_absent() {
         push_default_slot(&mut col.data);
-        col.set_null(row);
+        if val.is_absent() {
+            col.set_absent(row);
+        } else {
+            col.set_null(row);
+        }
         Ok(())
     } else {
-        push_scalar_into_col_data_budgeted(val, &mut col.data, arena, budget)
+        push_scalar_into_col_data_budgeted(val, &mut col.data, arena, budget)?;
+        col.push_valid_row();
+        Ok(())
     }
 }
 

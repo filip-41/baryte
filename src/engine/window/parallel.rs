@@ -5,25 +5,23 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
-use crate::ir::{
-    CmpMode, FrameBound, FrameExclude, FrameKind, NullTreatment, WindowOp, WindowSpec,
-};
+use crate::ir::{CmpMode, FrameBound, FrameExclude, FrameKind, WindowOp, WindowSpec};
 use crate::model::columnar::{
     BATCH_SIZE, ColumnData, ColumnVector, LogicalType, OwnedBatch, ValidityBitmap, VectorBatch,
 };
 
 use super::super::eval_ops::{extract_col_f64, extract_col_i128};
 use super::super::sort::{
-    col_row_is_null, copy_non_null_row, flush_col_arena, push_default_slot, split_dense_owned_batch,
+    col_row_is_null, copy_non_null_row, push_default_slot, split_dense_owned_batch,
 };
 use super::super::{EngineError, unwrap_dict_type};
 use super::agg::{
-    copy_or_null_row, eval_bounded_f64_minmax_direct, eval_bounded_f64_sum_direct,
-    eval_lag_lead_slice, eval_op_on_partition,
+    PartitionFrame, copy_or_null_row, eval_bounded_f64_minmax_direct, eval_bounded_f64_sum_direct,
+    eval_lag_lead_slice, eval_op_on_partition, finish_col_vec,
 };
 use super::frame::bounded_rows_offsets;
 use super::segtree::{CountMonoid, MinMaxRowMonoid, SumF64Monoid, SumI128Monoid, WindowMonoid};
-use super::{build_partition_batches_auto, sum_output_type};
+use super::{build_partition_batches_auto, needs_full_partition_ops, sum_output_type};
 
 /// Cache-friendly bounded-ROWS block size (`65_536` rows = 32 `BATCH_SIZE` chunks).
 pub(super) const BOUNDED_BLOCK_ROWS: usize = 65_536;
@@ -62,34 +60,14 @@ fn copy_flat_range<T: Copy>(
 #[inline]
 fn gather_flat_rows<T: Copy>(src: &[T], rows: &[u32], pool: Option<&mut Vec<Vec<T>>>) -> Vec<T> {
     let mut dst = take_vec(pool, rows.len());
-    for &r in rows {
-        dst.push(src[r as usize]);
-    }
+    dst.extend(rows.iter().map(|&r| src[r as usize]));
     dst
-}
-
-macro_rules! dispatch_flat_col {
-    ($data:expr, $pool:expr, $fn:ident, $arg:expr) => {
-        match $data {
-            ColumnData::FlatI32(v) => ColumnData::FlatI32($fn(v, $arg, $pool.map(|p| &mut p.i32s))),
-            ColumnData::FlatI64(v) => ColumnData::FlatI64($fn(v, $arg, $pool.map(|p| &mut p.i64s))),
-            ColumnData::FlatU64(v) => ColumnData::FlatU64($fn(v, $arg, $pool.map(|p| &mut p.u64s))),
-            ColumnData::FlatI128(v) => {
-                ColumnData::FlatI128($fn(v, $arg, $pool.map(|p| &mut p.i128s)))
-            }
-            ColumnData::FlatF64(v) => ColumnData::FlatF64($fn(v, $arg, $pool.map(|p| &mut p.f64s))),
-            ColumnData::FlatBool(v) => {
-                ColumnData::FlatBool($fn(v, $arg, $pool.map(|p| &mut p.bools)))
-            }
-            _ => unreachable!(),
-        }
-    };
 }
 
 impl ChunkVecPool {
     #[inline]
     pub(crate) fn recycle_col_data(&mut self, data: ColumnData<'_>) {
-        macro_rules! recycle {
+        macro_rules! rec {
             ($pool:expr, $v:expr) => {
                 if $v.capacity() == BATCH_SIZE && $pool.len() < MAX_POOLED_PER_TYPE {
                     let mut v = $v;
@@ -99,12 +77,12 @@ impl ChunkVecPool {
             };
         }
         match data {
-            ColumnData::FlatI32(v) => recycle!(self.i32s, v),
-            ColumnData::FlatI64(v) => recycle!(self.i64s, v),
-            ColumnData::FlatU64(v) => recycle!(self.u64s, v),
-            ColumnData::FlatI128(v) => recycle!(self.i128s, v),
-            ColumnData::FlatF64(v) => recycle!(self.f64s, v),
-            ColumnData::FlatBool(v) => recycle!(self.bools, v),
+            ColumnData::FlatI32(v) => rec!(self.i32s, v),
+            ColumnData::FlatI64(v) => rec!(self.i64s, v),
+            ColumnData::FlatU64(v) => rec!(self.u64s, v),
+            ColumnData::FlatI128(v) => rec!(self.i128s, v),
+            ColumnData::FlatF64(v) => rec!(self.f64s, v),
+            ColumnData::FlatBool(v) => rec!(self.bools, v),
             _ => {}
         }
     }
@@ -113,6 +91,46 @@ impl ChunkVecPool {
 #[inline]
 fn is_flat_non_null_col(col: &ColumnVector<'_>) -> bool {
     col.is_fast_all_valid() && col.is_flat_fixed()
+}
+
+#[inline]
+fn copy_or_gather_flat_col(
+    col: &ColumnVector<'_>,
+    full_order: Option<&[u32]>,
+    lo: usize,
+    hi: usize,
+    pool: Option<&mut ChunkVecPool>,
+) -> ColumnVector<'static> {
+    macro_rules! flat_map {
+        ($fn:ident, $arg:expr) => {
+            match &col.data {
+                ColumnData::FlatI32(v) => {
+                    ColumnData::FlatI32($fn(v, $arg, pool.map(|p| &mut p.i32s)))
+                }
+                ColumnData::FlatI64(v) => {
+                    ColumnData::FlatI64($fn(v, $arg, pool.map(|p| &mut p.i64s)))
+                }
+                ColumnData::FlatU64(v) => {
+                    ColumnData::FlatU64($fn(v, $arg, pool.map(|p| &mut p.u64s)))
+                }
+                ColumnData::FlatI128(v) => {
+                    ColumnData::FlatI128($fn(v, $arg, pool.map(|p| &mut p.i128s)))
+                }
+                ColumnData::FlatF64(v) => {
+                    ColumnData::FlatF64($fn(v, $arg, pool.map(|p| &mut p.f64s)))
+                }
+                ColumnData::FlatBool(v) => {
+                    ColumnData::FlatBool($fn(v, $arg, pool.map(|p| &mut p.bools)))
+                }
+                _ => unreachable!(),
+            }
+        };
+    }
+    let data = match full_order {
+        None => flat_map!(copy_flat_range, (lo, hi)),
+        Some(ord) => flat_map!(gather_flat_rows, &ord[lo..hi]),
+    };
+    ColumnVector::new(unwrap_dict_type(&col.logical_type), data)
 }
 
 /// Copies input columns over `[start..end]` (or `full_order[start..end]`) into fresh output
@@ -124,50 +142,32 @@ pub(super) fn copy_input_columns_range(
     end: usize,
 ) -> Vec<ColumnVector<'static>> {
     let block_len = end - start;
-    let mut out_cols = Vec::with_capacity(combined.columns.len());
-
-    for col in &combined.columns {
-        if is_flat_non_null_col(col) && col.absent().is_none() {
-            let data = match full_order {
-                None => dispatch_flat_col!(
-                    &col.data,
-                    None::<&mut ChunkVecPool>,
-                    copy_flat_range,
-                    (start, end)
-                ),
-                Some(ord) => dispatch_flat_col!(
-                    &col.data,
-                    None::<&mut ChunkVecPool>,
-                    gather_flat_rows,
-                    &ord[start..end]
-                ),
-            };
-            out_cols.push(ColumnVector::new(unwrap_dict_type(&col.logical_type), data));
-            continue;
-        }
-        let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), block_len);
-        let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
-        for dst_r in 0..block_len {
-            let phys = full_order.map_or(start + dst_r, |ord| ord[start + dst_r] as usize);
-            copy_or_null_row(
-                col,
-                phys,
-                dst_r,
-                block_len,
-                &mut dst.data,
-                &mut bm,
-                &mut ab,
-                &mut arena,
-            );
-        }
-        let _ = flush_col_arena(&mut dst.data, &mut arena, None);
-        dst.set_validity_and_absent(
-            bm.filter(|b| !b.all_are_valid()),
-            ab.filter(|b| b.count_valid() > 0),
-        );
-        out_cols.push(dst);
-    }
-    out_cols
+    combined
+        .columns
+        .iter()
+        .map(|col| {
+            if is_flat_non_null_col(col) && col.absent().is_none() {
+                return copy_or_gather_flat_col(col, full_order, start, end, None);
+            }
+            let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), block_len);
+            let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
+            for dst_r in 0..block_len {
+                let phys = full_order.map_or(start + dst_r, |ord| ord[start + dst_r] as usize);
+                copy_or_null_row(
+                    col,
+                    phys,
+                    dst_r,
+                    block_len,
+                    &mut dst.data,
+                    &mut bm,
+                    &mut ab,
+                    &mut arena,
+                );
+            }
+            finish_col_vec(&mut dst, bm, ab, &mut arena);
+            dst
+        })
+        .collect()
 }
 
 /// Parallel work-stealing block driver collecting one `T` per block in `0..num_blocks`.
@@ -222,49 +222,28 @@ pub(super) fn eval_single_partition_parallel(
                 FrameBound::CurrentRow
             )
         ) || matches!(bounded_rows, Some((p, 0)) if p >= n));
-    let has_non_par_ops = spec.funcs.iter().any(|op| {
-        matches!(
-            op,
-            WindowOp::Rank
-                | WindowOp::DenseRank
-                | WindowOp::FirstValue { .. }
-                | WindowOp::LastValue { .. }
-                | WindowOp::NthValue { .. }
-                | WindowOp::Lag {
-                    null_treatment: NullTreatment::IgnoreNulls,
-                    ..
-                }
-                | WindowOp::Lead {
-                    null_treatment: NullTreatment::IgnoreNulls,
-                    ..
-                }
-        )
-    });
+    let has_non_par_ops = needs_full_partition_ops(&spec.funcs)
+        || spec.funcs.iter().any(|op| {
+            matches!(
+                op,
+                WindowOp::FirstValue { .. }
+                    | WindowOp::LastValue { .. }
+                    | WindowOp::NthValue { .. }
+            )
+        });
 
     if workers <= 1 || has_non_par_ops || (small_bounded_rows.is_none() && !unbounded_prefix_rows) {
         return build_partition_batches_auto(combined, order, spec, cmp_mode, None);
     }
 
     let block_size = n.div_ceil(workers);
-    if let Some((prec, foll)) = small_bounded_rows {
+    if let Some(span) = small_bounded_rows {
         let b_sz = block_size
             .clamp(BATCH_SIZE, BOUNDED_BLOCK_ROWS)
             .next_multiple_of(BATCH_SIZE);
         let results = run_blocks_parallel(n.div_ceil(b_sz), workers, exec, cancel, |b_idx| {
-            let (start, end) = (b_idx * b_sz, ((b_idx + 1) * b_sz).min(n));
-            eval_bounded_block_split(
-                combined,
-                order,
-                start,
-                end,
-                start.saturating_sub(prec),
-                end.saturating_add(foll).min(n),
-                prec,
-                foll,
-                cmp_mode,
-                &spec.funcs,
-                None,
-            )
+            let range = (b_idx * b_sz, ((b_idx + 1) * b_sz).min(n));
+            eval_bounded_block_split(combined, order, range, span, cmp_mode, &spec.funcs, None)
         })?;
         let mut out_batches = Vec::with_capacity(n.div_ceil(BATCH_SIZE));
         for res in results {
@@ -282,152 +261,18 @@ pub(super) fn eval_single_partition_parallel(
         n,
         cmp_mode,
         &spec.funcs,
-        workers,
-        block_size,
-        n.div_ceil(block_size),
+        (workers, block_size),
         exec,
         cancel,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_bounded_win_cols(
-    combined: &OwnedBatch,
-    full_order: Option<&[u32]>,
-    start: usize,
-    end: usize,
-    halo_start: usize,
-    halo_end: usize,
-    prec: usize,
-    foll: usize,
-    cmp_mode: CmpMode,
-    funcs: &[WindowOp],
-) -> Result<Vec<ColumnVector<'static>>, EngineError> {
-    let (local_start, local_end, sub_len) =
-        (start - halo_start, end - halo_start, halo_end - halo_start);
-    let mut win_cols = Vec::with_capacity(funcs.len());
-    let mut lazy_fallback = None;
-
-    for op in funcs {
-        let col = match op {
-            WindowOp::RowNumber => ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(((start + 1) as i64..=end as i64).collect()),
-            ),
-            WindowOp::Sum(c)
-                if combined.columns[*c].is_fast_all_valid()
-                    && matches!(combined.columns[*c].data, ColumnData::FlatF64(_)) =>
-            {
-                let ColumnData::FlatF64(vals) = &combined.columns[*c].data else {
-                    unreachable!()
-                };
-                eval_bounded_f64_sum_direct(
-                    vals,
-                    full_order.map(|o| &o[halo_start..halo_end]),
-                    halo_start,
-                    sub_len,
-                    local_start,
-                    local_end,
-                    prec,
-                    foll,
-                )
-            }
-            WindowOp::Min(c) | WindowOp::Max(c)
-                if combined.columns[*c].is_fast_all_valid()
-                    && matches!(combined.columns[*c].data, ColumnData::FlatF64(_)) =>
-            {
-                let ColumnData::FlatF64(vals) = &combined.columns[*c].data else {
-                    unreachable!()
-                };
-                eval_bounded_f64_minmax_direct(
-                    vals,
-                    full_order.map(|o| &o[halo_start..halo_end]),
-                    halo_start,
-                    sub_len,
-                    local_start,
-                    local_end,
-                    prec,
-                    foll,
-                    cmp_mode,
-                    matches!(op, WindowOp::Max(_)),
-                )
-            }
-            WindowOp::Lag {
-                col,
-                offset,
-                default,
-                ..
-            }
-            | WindowOp::Lead {
-                col,
-                offset,
-                default,
-                ..
-            } => eval_lag_lead_slice(
-                &combined.columns[*col],
-                full_order,
-                full_order.map_or(combined.len(), <[u32]>::len),
-                start,
-                end,
-                *offset,
-                matches!(op, WindowOp::Lag { .. }),
-                default.as_ref(),
-            )?,
-            other => {
-                let needs_slice = local_start != 0 || local_end != sub_len;
-                let (sub_order, sub_bounds, slice_sel) = lazy_fallback.get_or_insert_with(|| {
-                    let sub_ord = full_order.map_or_else(
-                        || (halo_start as u32..halo_end as u32).collect(),
-                        |o| o[halo_start..halo_end].to_vec(),
-                    );
-                    let sb: Vec<(usize, usize)> = (0..sub_len)
-                        .map(|i| {
-                            (
-                                i.saturating_sub(prec),
-                                i.saturating_add(foll).min(sub_len - 1),
-                            )
-                        })
-                        .collect();
-                    let ss = if needs_slice {
-                        (local_start as u32..local_end as u32).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    (sub_ord, sb, ss)
-                });
-                let mut full_sub = eval_op_on_partition(
-                    combined,
-                    sub_order,
-                    &[],
-                    &[],
-                    sub_bounds,
-                    FrameKind::Rows,
-                    FrameExclude::NoOthers,
-                    cmp_mode,
-                    other,
-                )?;
-                if needs_slice {
-                    full_sub.compact_by_sel(slice_sel);
-                }
-                full_sub
-            }
-        };
-        win_cols.push(col);
-    }
-    Ok(win_cols)
-}
-
 /// Evaluates a bounded `ROWS` block directly into `BATCH_SIZE` [`OwnedBatch`]es.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_bounded_block_split(
     combined: &OwnedBatch,
     full_order: Option<&[u32]>,
-    start: usize,
-    end: usize,
-    halo_start: usize,
-    halo_end: usize,
-    prec: usize,
-    foll: usize,
+    (start, end): (usize, usize),
+    span: (usize, usize),
     cmp_mode: CmpMode,
     funcs: &[WindowOp],
     mut pool: Option<&mut ChunkVecPool>,
@@ -436,12 +281,121 @@ pub(super) fn eval_bounded_block_split(
     if block_len == 0 {
         return Ok(Vec::new());
     }
-    let all_in_flat = combined.columns.iter().all(is_flat_non_null_col);
-    let win_cols = eval_bounded_win_cols(
-        combined, full_order, start, end, halo_start, halo_end, prec, foll, cmp_mode, funcs,
-    )?;
+    let n = full_order.map_or(combined.len(), <[u32]>::len);
+    let (halo_start, halo_end) = (
+        start.saturating_sub(span.0),
+        end.saturating_add(span.1).min(n),
+    );
+    let (local, sub_len) = (
+        (start - halo_start, end - halo_start),
+        halo_end - halo_start,
+    );
+    let halo_ord = full_order.map(|o| &o[halo_start..halo_end]);
+    let mut gathered_f64: Vec<(usize, Vec<f64>)> = Vec::new();
+    let mut win_cols = Vec::with_capacity(funcs.len());
+    let mut lazy_fallback = None;
 
-    if all_in_flat && win_cols.iter().all(is_flat_non_null_col) {
+    for op in funcs {
+        let col = match *op {
+            WindowOp::RowNumber => ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(((start + 1) as i64..=end as i64).collect()),
+            ),
+            WindowOp::Sum(c) | WindowOp::Min(c) | WindowOp::Max(c)
+                if combined.columns[c].is_fast_all_valid()
+                    && matches!(combined.columns[c].data, ColumnData::FlatF64(_)) =>
+            {
+                let ColumnData::FlatF64(vals) = &combined.columns[c].data else {
+                    unreachable!()
+                };
+                // Gather each referenced non-null FlatF64 column once per indirect halo block.
+                let src = if let Some(ord) = halo_ord {
+                    let idx = match gathered_f64.iter().position(|(col, _)| *col == c) {
+                        Some(i) => i,
+                        None => {
+                            gathered_f64.push((c, gather_flat_rows(vals, ord, None)));
+                            gathered_f64.len() - 1
+                        }
+                    };
+                    gathered_f64[idx].1.as_slice()
+                } else {
+                    &vals[halo_start..halo_end]
+                };
+                if matches!(op, WindowOp::Sum(_)) {
+                    eval_bounded_f64_sum_direct(src, local, span)
+                } else {
+                    eval_bounded_f64_minmax_direct(
+                        src,
+                        local,
+                        span,
+                        cmp_mode,
+                        matches!(op, WindowOp::Max(_)),
+                    )
+                }
+            }
+            WindowOp::Lag {
+                col,
+                offset,
+                ref default,
+                ..
+            }
+            | WindowOp::Lead {
+                col,
+                offset,
+                ref default,
+                ..
+            } => eval_lag_lead_slice(
+                &combined.columns[col],
+                full_order,
+                n,
+                (start, end),
+                offset,
+                matches!(op, WindowOp::Lag { .. }),
+                default.as_ref(),
+            )?,
+            ref other => {
+                let needs_slice = local != (0, sub_len);
+                let (sub_order, sub_bounds, slice_sel) = lazy_fallback.get_or_insert_with(|| {
+                    let sub_ord = halo_ord.map_or_else(
+                        || (halo_start as u32..halo_end as u32).collect(),
+                        <[u32]>::to_vec,
+                    );
+                    let sb: Vec<(usize, usize)> = (0..sub_len)
+                        .map(|i| {
+                            (
+                                i.saturating_sub(span.0),
+                                i.saturating_add(span.1).min(sub_len - 1),
+                            )
+                        })
+                        .collect();
+                    let ss = if needs_slice {
+                        (local.0 as u32..local.1 as u32).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (sub_ord, sb, ss)
+                });
+                let pf = PartitionFrame {
+                    order: sub_order,
+                    peer_start: &[],
+                    peer_end: &[],
+                    bounds: sub_bounds,
+                    kind: FrameKind::Rows,
+                    exclude: FrameExclude::NoOthers,
+                };
+                let mut full_sub = eval_op_on_partition(combined, pf, cmp_mode, other)?;
+                if needs_slice {
+                    full_sub.compact_by_sel(slice_sel);
+                }
+                full_sub
+            }
+        };
+        win_cols.push(col);
+    }
+
+    if combined.columns.iter().all(is_flat_non_null_col)
+        && win_cols.iter().all(is_flat_non_null_col)
+    {
         let num_chunks = block_len.div_ceil(BATCH_SIZE);
         let mut out_batches = Vec::with_capacity(num_chunks);
         for chunk_idx in 0..num_chunks {
@@ -450,27 +404,31 @@ pub(super) fn eval_bounded_block_split(
                 ((chunk_idx + 1) * BATCH_SIZE).min(block_len),
             );
             let mut cols = Vec::with_capacity(combined.columns.len() + win_cols.len());
-            for col in &combined.columns {
-                let data = match full_order {
-                    None => dispatch_flat_col!(
-                        &col.data,
+            for (c_idx, col) in combined.columns.iter().enumerate() {
+                if let Some((_, gvals)) = gathered_f64.iter().find(|(c, _)| *c == c_idx) {
+                    let data = ColumnData::FlatF64(copy_flat_range(
+                        gvals,
+                        (local.0 + lo, local.0 + hi),
+                        pool.as_deref_mut().map(|p| &mut p.f64s),
+                    ));
+                    cols.push(ColumnVector::new(LogicalType::Float64, data));
+                } else {
+                    cols.push(copy_or_gather_flat_col(
+                        col,
+                        full_order,
+                        start + lo,
+                        start + hi,
                         pool.as_deref_mut(),
-                        copy_flat_range,
-                        (start + lo, start + hi)
-                    ),
-                    Some(ord) => dispatch_flat_col!(
-                        &col.data,
-                        pool.as_deref_mut(),
-                        gather_flat_rows,
-                        &ord[start + lo..start + hi]
-                    ),
-                };
-                cols.push(ColumnVector::new(unwrap_dict_type(&col.logical_type), data));
+                    ));
+                }
             }
             for wcol in &win_cols {
-                cols.push(ColumnVector::new(
-                    wcol.logical_type.clone(),
-                    dispatch_flat_col!(&wcol.data, pool.as_deref_mut(), copy_flat_range, (lo, hi)),
+                cols.push(copy_or_gather_flat_col(
+                    wcol,
+                    None,
+                    lo,
+                    hi,
+                    pool.as_deref_mut(),
                 ));
             }
             out_batches.push(VectorBatch::dense(cols, hi - lo, 0));
@@ -487,31 +445,22 @@ pub(super) fn eval_bounded_block_split(
 
 /// Generic two-pass parallel block prefix scan over any associative [`WindowMonoid`].
 #[allow(clippy::too_many_arguments)]
-fn parallel_monoid_prefix<M, FLeaf, FEmit>(
+fn parallel_monoid_prefix<M: WindowMonoid + Sync>(
     monoid: &M,
     n: usize,
-    workers: usize,
-    block_size: usize,
-    num_blocks: usize,
+    (workers, block_size, num_blocks): (usize, usize, usize),
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
-    leaf: FLeaf,
-    emit_block: FEmit,
+    leaf: impl Fn(usize) -> M::Item + Sync,
+    emit_block: impl Fn(usize, usize, M::Item) -> ColumnVector<'static> + Sync,
 ) -> Result<Vec<ColumnVector<'static>>, EngineError>
 where
-    M: WindowMonoid + Sync,
     M::Item: Send + Sync,
-    FLeaf: Fn(usize) -> M::Item + Sync,
-    FEmit: Fn(usize, usize, M::Item) -> ColumnVector<'static> + Sync,
 {
     let block_totals = run_blocks_parallel(num_blocks, workers, exec, cancel, |b| {
-        let mut acc = monoid.identity();
-        for i in b * block_size..((b + 1) * block_size).min(n) {
-            acc = monoid.combine(&acc, &leaf(i));
-        }
-        acc
+        (b * block_size..((b + 1) * block_size).min(n))
+            .fold(monoid.identity(), |acc, i| monoid.combine(&acc, &leaf(i)))
     })?;
-
     let mut running = monoid.identity();
     let prefixes: Vec<M::Item> = block_totals
         .into_iter()
@@ -521,7 +470,6 @@ where
             cur
         })
         .collect();
-
     run_blocks_parallel(num_blocks, workers, exec, cancel, |b| {
         emit_block(
             b * block_size,
@@ -538,25 +486,29 @@ fn eval_unbounded_prefix_parallel(
     n: usize,
     cmp_mode: CmpMode,
     funcs: &[WindowOp],
-    workers: usize,
-    block_size: usize,
-    num_blocks: usize,
+    (workers, block_size): (usize, usize),
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
+    let num_blocks = n.div_ceil(block_size);
     let phys_at = |i: usize| order.map_or(i, |o| o[i] as usize);
     let mut per_func_blocks: Vec<Vec<ColumnVector<'static>>> = Vec::with_capacity(funcs.len());
-
     macro_rules! run_prefix {
         ($monoid:expr, $leaf:expr, $emit:expr) => {
             parallel_monoid_prefix(
-                $monoid, n, workers, block_size, num_blocks, exec, cancel, $leaf, $emit,
+                $monoid,
+                n,
+                (workers, block_size, num_blocks),
+                exec,
+                cancel,
+                $leaf,
+                $emit,
             )?
         };
     }
 
     for op in funcs {
-        let blocks = match op {
+        let blocks = match *op {
             WindowOp::RowNumber => (0..num_blocks)
                 .map(|b| {
                     let (s, e) = (b * block_size, ((b + 1) * block_size).min(n));
@@ -567,8 +519,8 @@ fn eval_unbounded_prefix_parallel(
                 })
                 .collect(),
             WindowOp::CountStar | WindowOp::Count(_) => {
-                let col_opt = match op {
-                    WindowOp::Count(c) => Some(&combined.columns[*c]),
+                let col_opt = match *op {
+                    WindowOp::Count(c) => Some(&combined.columns[c]),
                     _ => None,
                 };
                 let is_ok = |i: usize| col_opt.is_none_or(|src| !col_row_is_null(src, phys_at(i)));
@@ -582,98 +534,83 @@ fn eval_unbounded_prefix_parallel(
                 })
             }
             WindowOp::Sum(c) | WindowOp::Avg(c) => {
-                let (is_avg, src) = (matches!(op, WindowOp::Avg(_)), &combined.columns[*c]);
+                let (is_avg, src) = (matches!(op, WindowOp::Avg(_)), &combined.columns[c]);
                 let out_ty = sum_output_type(&src.logical_type)?;
                 macro_rules! prefix_sum_avg {
-                    ($monoid:expr, $read:expr, $zero_acc:expr, $add:expr, $zero_out:expr, $ty_expr:expr, $var:ident, |$acc:ident, $cnt:ident| $emit_val:expr) => {
+                    ($monoid:expr, $extract:ident, $z_out:expr, $ty:expr, $var:ident, |$acc:ident, $cnt:ident| $emit:expr) => {{
+                        let read = |i: usize| {
+                            let p = phys_at(i);
+                            (!col_row_is_null(src, p))
+                                .then(|| $extract(src, p))
+                                .flatten()
+                        };
                         run_prefix!(
                             $monoid,
-                            |i| ($read)(i).map_or(($zero_acc, 0), |v| (v, 1)),
-                            |s, e, (mut $acc, mut $cnt)| {
-                                let len = e - s;
+                            |i| read(i).map_or(($monoid).identity(), |v| (v, 1)),
+                            |s, e, mut st| {
                                 let (mut out, mut bm, mut any_null) = (
-                                    Vec::with_capacity(len),
-                                    ValidityBitmap::all_valid(len),
+                                    Vec::with_capacity(e - s),
+                                    ValidityBitmap::all_valid(e - s),
                                     false,
                                 );
                                 for i in s..e {
-                                    if let Some(v) = ($read)(i) {
-                                        $acc = ($add)($acc, v);
-                                        $cnt += 1;
+                                    if let Some(v) = read(i) {
+                                        st = ($monoid).combine(&st, &(v, 1));
                                     }
+                                    let ($acc, $cnt) = st;
                                     if $cnt == 0 {
                                         bm.set_null(i - s);
                                         any_null = true;
-                                        out.push($zero_out);
+                                        out.push($z_out);
                                     } else {
-                                        out.push($emit_val);
+                                        out.push($emit);
                                     }
                                 }
                                 ColumnVector::with_validity(
-                                    $ty_expr,
+                                    $ty,
                                     ColumnData::$var(out),
                                     any_null.then_some(bm),
                                 )
                             }
                         )
-                    };
+                    }};
                 }
-                if matches!(out_ty, LogicalType::Float64) {
-                    let read = |i: usize| {
-                        let p = phys_at(i);
-                        (!col_row_is_null(src, p))
-                            .then(|| extract_col_f64(src, p))
-                            .flatten()
-                    };
-                    prefix_sum_avg!(
+                match (&out_ty, is_avg) {
+                    (LogicalType::Float64, _) => prefix_sum_avg!(
                         &SumF64Monoid,
-                        read,
-                        0.0f64,
-                        |a, b| a + b,
+                        extract_col_f64,
                         0.0f64,
                         LogicalType::Float64,
                         FlatF64,
                         |acc, cnt| if is_avg { acc / cnt as f64 } else { acc }
-                    )
-                } else {
-                    let read = |i: usize| {
-                        let p = phys_at(i);
-                        (!col_row_is_null(src, p))
-                            .then(|| extract_col_i128(src, p))
-                            .flatten()
-                    };
-                    let scale = match out_ty {
-                        LogicalType::Decimal { scale, .. } => scale,
-                        _ => 0,
-                    };
-                    if is_avg {
+                    ),
+                    (_, true) => {
+                        let scale = match out_ty {
+                            LogicalType::Decimal { scale, .. } => scale,
+                            _ => 0,
+                        };
                         prefix_sum_avg!(
                             &SumI128Monoid,
-                            read,
-                            0i128,
-                            i128::wrapping_add,
+                            extract_col_i128,
                             0.0f64,
                             LogicalType::Float64,
                             FlatF64,
                             |acc, cnt| super::super::eval_ops::decimal_to_f64(acc, scale)
                                 / cnt as f64
                         )
-                    } else {
-                        prefix_sum_avg!(
-                            &SumI128Monoid,
-                            read,
-                            0i128,
-                            i128::wrapping_add,
-                            0i128,
-                            out_ty.clone(),
-                            FlatI128,
-                            |acc, _cnt| acc
-                        )
                     }
+                    (_, false) => prefix_sum_avg!(
+                        &SumI128Monoid,
+                        extract_col_i128,
+                        0i128,
+                        out_ty.clone(),
+                        FlatI128,
+                        |acc, _cnt| acc
+                    ),
                 }
             }
             WindowOp::Min(c) | WindowOp::Max(c) => {
-                let src = &combined.columns[*c];
+                let src = &combined.columns[c];
                 let monoid = MinMaxRowMonoid {
                     col: src,
                     cmp_mode,
@@ -686,11 +623,10 @@ fn eval_unbounded_prefix_parallel(
                         (!col_row_is_null(src, p)).then_some(p as u32)
                     },
                     |s, e, mut best| {
-                        let len = e - s;
                         let mut dst =
-                            ColumnVector::new_empty(unwrap_dict_type(&src.logical_type), len);
+                            ColumnVector::new_empty(unwrap_dict_type(&src.logical_type), e - s);
                         let (mut bm, mut any_null, mut arena) =
-                            (ValidityBitmap::all_valid(len), false, Vec::new());
+                            (ValidityBitmap::all_valid(e - s), false, Vec::new());
                         for i in s..e {
                             let p = phys_at(i);
                             if !col_row_is_null(src, p) {
@@ -707,8 +643,7 @@ fn eval_unbounded_prefix_parallel(
                                 }
                             }
                         }
-                        let _ = flush_col_arena(&mut dst.data, &mut arena, None);
-                        dst.set_arrow_validity(any_null.then_some(bm));
+                        finish_col_vec(&mut dst, any_null.then_some(bm), None, &mut arena);
                         dst
                     }
                 )
@@ -716,36 +651,31 @@ fn eval_unbounded_prefix_parallel(
             WindowOp::Lag {
                 col,
                 offset,
-                default,
+                ref default,
                 ..
             }
             | WindowOp::Lead {
                 col,
                 offset,
-                default,
+                ref default,
                 ..
             } => {
                 let is_lag = matches!(op, WindowOp::Lag { .. });
                 (0..num_blocks)
                     .map(|b| {
                         eval_lag_lead_slice(
-                            &combined.columns[*col],
+                            &combined.columns[col],
                             order,
                             n,
-                            b * block_size,
-                            ((b + 1) * block_size).min(n),
-                            *offset,
+                            (b * block_size, ((b + 1) * block_size).min(n)),
+                            offset,
                             is_lag,
                             default.as_ref(),
                         )
                     })
                     .collect::<Result<Vec<_>, EngineError>>()?
             }
-            WindowOp::Rank
-            | WindowOp::DenseRank
-            | WindowOp::FirstValue { .. }
-            | WindowOp::LastValue { .. }
-            | WindowOp::NthValue { .. } => unreachable!(),
+            _ => unreachable!(),
         };
         per_func_blocks.push(blocks);
     }

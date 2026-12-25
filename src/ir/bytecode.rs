@@ -33,127 +33,104 @@ pub const THROW_STATIC: u8 = 1 << 0;
 /// or popped (`HALT_DYNAMIC`).
 pub const HALT_WITH_VALUE: u8 = 1 << 0;
 
-/// Binary operator sub-code carried in [`Instr::flags`] for [`Op::BinOp`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum JqBinOp {
-    /// Addition / concatenation / object merge (`+`).
-    Add = 0,
-    /// Subtraction / array difference (`-`).
-    Sub = 1,
-    /// Multiplication / string repetition / recursive object merge (`*`).
-    Mul = 2,
-    /// Division / string split (`/`).
-    Div = 3,
-    /// Modulo (`%`).
-    Mod = 4,
-    /// Equality (`==`, with `NaN != NaN`).
-    Eq = 5,
-    /// Inequality (`!=`, with `NaN != NaN` yielding `true`).
-    Ne = 6,
-    /// Less-than (`<`).
-    Lt = 7,
-    /// Less-than-or-equal (`<=`).
-    Le = 8,
-    /// Greater-than (`>`).
-    Gt = 9,
-    /// Greater-than-or-equal (`>=`).
-    Ge = 10,
+macro_rules! define_jq_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident { $($(#[$vm:meta])* $var:ident = $val:literal),* $(,)? }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum $name { $($(#[$vm])* $var = $val,)* }
+
+        impl $name {
+            /// Decodes a raw `u8` discriminant.
+            #[inline]
+            #[must_use]
+            pub const fn from_u8(v: u8) -> Option<Self> {
+                match v { $($val => Some(Self::$var),)* _ => None }
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident { $($(#[$vm:meta])* $var:ident = $val:literal => $s:literal),* $(,)? }
+    ) => {
+        define_jq_enum! { $(#[$meta])* pub enum $name { $($(#[$vm])* $var = $val),* } }
+
+        impl $name {
+            /// Resolves a jq format name (without leading `@`).
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name { $($s => Some(Self::$var),)* _ => None }
+            }
+
+            /// Decodes a raw `u32` immediate.
+            #[inline]
+            #[must_use]
+            pub const fn from_u32(v: u32) -> Option<Self> {
+                if v <= u8::MAX as u32 { Self::from_u8(v as u8) } else { None }
+            }
+        }
+    };
 }
 
-impl JqBinOp {
-    /// Decodes a raw `u8` discriminant into a [`JqBinOp`].
-    #[inline]
-    #[must_use]
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Add),
-            1 => Some(Self::Sub),
-            2 => Some(Self::Mul),
-            3 => Some(Self::Div),
-            4 => Some(Self::Mod),
-            5 => Some(Self::Eq),
-            6 => Some(Self::Ne),
-            7 => Some(Self::Lt),
-            8 => Some(Self::Le),
-            9 => Some(Self::Gt),
-            10 => Some(Self::Ge),
-            _ => None,
-        }
+define_jq_enum! {
+    /// Binary operator sub-code carried in [`Instr::flags`] for [`Op::BinOp`].
+    pub enum JqBinOp {
+        /// Addition / concatenation / object merge (`+`).
+        Add = 0,
+        /// Subtraction / array difference (`-`).
+        Sub = 1,
+        /// Multiplication / string repetition / recursive object merge (`*`).
+        Mul = 2,
+        /// Division / string split (`/`).
+        Div = 3,
+        /// Modulo (`%`).
+        Mod = 4,
+        /// Equality (`==`, with `NaN != NaN`).
+        Eq = 5,
+        /// Inequality (`!=`, with `NaN != NaN` yielding `true`).
+        Ne = 6,
+        /// Less-than (`<`).
+        Lt = 7,
+        /// Less-than-or-equal (`<=`).
+        Le = 8,
+        /// Greater-than (`>`).
+        Gt = 9,
+        /// Greater-than-or-equal (`>=`).
+        Ge = 10,
     }
 }
 
-/// Format string operator kind for `@text`, `@json`, `@uri`, `@urid`, `@csv`, `@tsv`, `@html`,
-/// `@sh`, `@base64`, `@base64d`, `@base32`, and `@base32d`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum JqFormatKind {
-    /// `@text`
-    Text = 0,
-    /// `@json`
-    Json = 1,
-    /// `@uri`
-    Uri = 2,
-    /// `@urid`
-    Urid = 3,
-    /// `@csv`
-    Csv = 4,
-    /// `@tsv`
-    Tsv = 5,
-    /// `@html`
-    Html = 6,
-    /// `@sh`
-    Sh = 7,
-    /// `@base64`
-    Base64 = 8,
-    /// `@base64d`
-    Base64d = 9,
-    /// `@base32`
-    Base32 = 10,
-    /// `@base32d`
-    Base32d = 11,
-}
-
-impl JqFormatKind {
-    /// Resolves a jq format name (without leading `@`) to its [`JqFormatKind`].
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "text" => Some(Self::Text),
-            "json" => Some(Self::Json),
-            "uri" => Some(Self::Uri),
-            "urid" => Some(Self::Urid),
-            "csv" => Some(Self::Csv),
-            "tsv" => Some(Self::Tsv),
-            "html" => Some(Self::Html),
-            "sh" => Some(Self::Sh),
-            "base64" => Some(Self::Base64),
-            "base64d" => Some(Self::Base64d),
-            "base32" => Some(Self::Base32),
-            "base32d" => Some(Self::Base32d),
-            _ => None,
-        }
-    }
-
-    /// Decodes a raw `u32` immediate into a [`JqFormatKind`].
-    #[inline]
-    #[must_use]
-    pub const fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            0 => Some(Self::Text),
-            1 => Some(Self::Json),
-            2 => Some(Self::Uri),
-            3 => Some(Self::Urid),
-            4 => Some(Self::Csv),
-            5 => Some(Self::Tsv),
-            6 => Some(Self::Html),
-            7 => Some(Self::Sh),
-            8 => Some(Self::Base64),
-            9 => Some(Self::Base64d),
-            10 => Some(Self::Base32),
-            11 => Some(Self::Base32d),
-            _ => None,
-        }
+define_jq_enum! {
+    /// Format string operator kind for `@text`, `@json`, `@uri`, `@urid`, `@csv`, `@tsv`, `@html`,
+    /// `@sh`, `@base64`, `@base64d`, `@base32`, and `@base32d`.
+    pub enum JqFormatKind {
+        /// `@text`
+        Text = 0 => "text",
+        /// `@json`
+        Json = 1 => "json",
+        /// `@uri`
+        Uri = 2 => "uri",
+        /// `@urid`
+        Urid = 3 => "urid",
+        /// `@csv`
+        Csv = 4 => "csv",
+        /// `@tsv`
+        Tsv = 5 => "tsv",
+        /// `@html`
+        Html = 6 => "html",
+        /// `@sh`
+        Sh = 7 => "sh",
+        /// `@base64`
+        Base64 = 8 => "base64",
+        /// `@base64d`
+        Base64d = 9 => "base64d",
+        /// `@base32`
+        Base32 = 10 => "base32",
+        /// `@base32d`
+        Base32d = 11 => "base32d",
     }
 }
 

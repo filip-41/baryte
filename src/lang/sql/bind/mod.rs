@@ -102,6 +102,14 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    pub(super) fn from_bare(cols: &[(&str, LogicalType)]) -> Self {
+        Self {
+            cols: cols
+                .iter()
+                .map(|(n, ty)| BoundCol::bare(*n, ty.clone()))
+                .collect(),
+        }
+    }
     pub(super) fn names(&self) -> Vec<String> {
         self.cols.iter().map(|c| c.name.clone()).collect()
     }
@@ -191,6 +199,26 @@ impl<'a> Binder<'a> {
     pub(super) fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
+    pub(super) fn with_depth<T>(
+        &mut self,
+        offset: usize,
+        f: impl FnOnce(&mut Self) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        self.enter(offset)?;
+        let res = f(self);
+        self.leave();
+        res
+    }
+    pub(super) fn with_outer_scope<T>(
+        &mut self,
+        scope: &Scope,
+        f: impl FnOnce(&mut Self) -> Result<T, SqlError>,
+    ) -> Result<(T, Vec<ColId>), SqlError> {
+        self.outer_scopes.push((scope.clone(), Vec::new()));
+        let res = f(self);
+        let (_, corr) = self.outer_scopes.pop().unwrap();
+        Ok((res?, corr))
+    }
     pub(super) fn register_param(&mut self, name: &str) {
         if !self.param_names.iter().any(|p| p == name) {
             self.param_names.push(String::from(name));
@@ -234,7 +262,10 @@ impl<'a> Binder<'a> {
             (Vec::with_capacity(order_by.len()), Vec::new(), Vec::new());
         for (oi_idx, oi) in order_by.iter().enumerate() {
             let col = if let ExprKind::Lit(ScalarValue::Int64(ord)) = oi.expr.kind {
-                let Ok(ord_u) = usize::try_from(ord) else {
+                let Some(ord_u) = usize::try_from(ord)
+                    .ok()
+                    .filter(|&u| (1..=visible_count).contains(&u))
+                else {
                     return Err(sem(
                         oi.expr.offset,
                         alloc::format!(
@@ -242,14 +273,6 @@ impl<'a> Binder<'a> {
                         ),
                     ));
                 };
-                if ord_u < 1 || ord_u > visible_count {
-                    return Err(sem(
-                        oi.expr.offset,
-                        alloc::format!(
-                            "ORDER BY position {ord} is not in select list (1..={visible_count})"
-                        ),
-                    ));
-                }
                 ord_u - 1
             } else if let Some(hcol) = hidden_order_cols.get(oi_idx).copied().flatten() {
                 hcol
@@ -315,19 +338,17 @@ impl<'a> Binder<'a> {
             })
         };
         check_cap(self.plan.len())?;
-        self.enter(offset)?;
-        let res = (|| -> Result<PlanId, SqlError> {
-            let node = self
+        self.with_depth(offset, |this| {
+            let node = this
                 .plan
                 .node(root)
                 .cloned()
                 .ok_or_else(|| sem(offset, "CTE plan node out of bounds"))?;
             let mut op = node
                 .op
-                .try_map_children(&mut |c| self.clone_plan_subtree(c, offset))?;
-            let mut expr_err = None;
+                .try_map_children(&mut |c| this.clone_plan_subtree(c, offset))?;
             let mut plan_exprs = Vec::new();
-            let _ = op.try_visit_exprs(self.plan.exprs(), &mut |_, e, in_plan| -> Result<(), ()> {
+            let _ = op.try_visit_exprs(this.plan.exprs(), &mut |_, e, in_plan| -> Result<(), ()> {
                 if in_plan {
                     plan_exprs.push(e);
                 }
@@ -335,33 +356,24 @@ impl<'a> Binder<'a> {
             });
             let mut replacements = Vec::new();
             for e in plan_exprs {
-                match self.clone_expr_subqueries(e, offset) {
-                    Ok(ne) if ne != e => replacements.push((e, ne)),
-                    Ok(_) => {}
-                    Err(err) => {
-                        expr_err = Some(err);
-                        break;
-                    }
+                let ne = this.clone_expr_subqueries(e, offset)?;
+                if ne != e {
+                    replacements.push((e, ne));
                 }
             }
-            if let Some(err) = expr_err {
-                return Err(err);
-            }
             if !replacements.is_empty() {
-                op.rewrite_exprs(self.plan.exprs_mut(), &mut |_, e| {
+                op.rewrite_exprs(this.plan.exprs_mut(), &mut |_, e| {
                     replacements
                         .iter()
                         .find(|(o, _)| *o == e)
                         .map_or(e, |(_, ne)| *ne)
                 });
             }
-            check_cap(self.plan.len())?;
-            Ok(self
+            check_cap(this.plan.len())?;
+            Ok(this
                 .plan
                 .add_named_node(node.dialect, op, node.output_schema, node.output_names))
-        })();
-        self.leave();
-        res
+        })
     }
 
     fn cast_to_scope(&mut self, input: PlanId, in_scope: &Scope, target: &Scope) -> PlanId {
@@ -391,10 +403,7 @@ impl<'a> Binder<'a> {
     }
 
     pub(super) fn bind_stmt(&mut self, stmt: &Stmt) -> Result<(PlanId, Scope), SqlError> {
-        self.enter(0)?;
-        let res = self.bind_stmt_inner(stmt);
-        self.leave();
-        res
+        self.with_depth(0, |this| this.bind_stmt_inner(stmt))
     }
 
     fn apply_cte_aliases(
@@ -423,7 +432,7 @@ impl<'a> Binder<'a> {
             } => {
                 let saved = self.ctes.len();
                 for cte in ctes {
-                    if *recursive
+                    let (id, scope) = if *recursive
                         && let Stmt::SetOp {
                             kind: SetOpKind::Union,
                             all,
@@ -513,24 +522,19 @@ impl<'a> Binder<'a> {
                             &[],
                             vis,
                         )?;
-                        self.ctes.push(BoundCte {
-                            name: cte.name.clone(),
-                            plan_id: rec,
-                            scope,
-                            is_recursive_ref: false,
-                            used: false,
-                        });
+                        (rec, scope)
                     } else {
                         let (id, mut scope) = self.bind_stmt(&cte.body)?;
                         Self::apply_cte_aliases(&mut scope, &cte.name, &cte.columns)?;
-                        self.ctes.push(BoundCte {
-                            name: cte.name.clone(),
-                            plan_id: id,
-                            scope,
-                            is_recursive_ref: false,
-                            used: false,
-                        });
-                    }
+                        (id, scope)
+                    };
+                    self.ctes.push(BoundCte {
+                        name: cte.name.clone(),
+                        plan_id: id,
+                        scope,
+                        is_recursive_ref: false,
+                        used: false,
+                    });
                 }
                 let res = self.bind_stmt(body);
                 self.ctes.truncate(saved);
@@ -664,43 +668,37 @@ impl<'a> Binder<'a> {
             Stmt::Unpivot(unp) => self.bind_unpivot(unp, None),
             Stmt::Describe(inner) => {
                 let (input, _) = self.bind_stmt(inner)?;
-                let scope = Scope {
-                    cols: vec![
-                        BoundCol::bare("column_name", LogicalType::Utf8),
-                        BoundCol::bare("column_type", LogicalType::Utf8),
-                        BoundCol::bare("null", LogicalType::Utf8),
-                    ],
-                };
+                let scope = Scope::from_bare(&[
+                    ("column_name", LogicalType::Utf8),
+                    ("column_type", LogicalType::Utf8),
+                    ("null", LogicalType::Utf8),
+                ]);
                 Ok((self.add(PlanOp::Describe { input }, &scope), scope))
             }
             Stmt::Summarize(inner) => {
                 let (input, _) = self.bind_stmt(inner)?;
-                let scope = Scope {
-                    cols: vec![
-                        BoundCol::bare("column_name", LogicalType::Utf8),
-                        BoundCol::bare("column_type", LogicalType::Utf8),
-                        BoundCol::bare("min", LogicalType::Utf8),
-                        BoundCol::bare("max", LogicalType::Utf8),
-                        BoundCol::bare("approx_unique", LogicalType::Int64),
-                        BoundCol::bare("avg", LogicalType::Utf8),
-                        BoundCol::bare("count", LogicalType::Int64),
-                        BoundCol::bare("null_percentage", LogicalType::Float64),
-                    ],
-                };
+                let scope = Scope::from_bare(&[
+                    ("column_name", LogicalType::Utf8),
+                    ("column_type", LogicalType::Utf8),
+                    ("min", LogicalType::Utf8),
+                    ("max", LogicalType::Utf8),
+                    ("approx_unique", LogicalType::Int64),
+                    ("avg", LogicalType::Utf8),
+                    ("count", LogicalType::Int64),
+                    ("null_percentage", LogicalType::Float64),
+                ]);
                 Ok((self.add(PlanOp::Summarize { input }, &scope), scope))
             }
             Stmt::Explain { analyze, inner } => {
                 let (input, _) = self.bind_stmt(inner)?;
-                let scope = Scope {
-                    cols: vec![BoundCol::bare(
-                        if *analyze {
-                            "explain_analyze"
-                        } else {
-                            "explain_plan"
-                        },
-                        LogicalType::Utf8,
-                    )],
-                };
+                let scope = Scope::from_bare(&[(
+                    if *analyze {
+                        "explain_analyze"
+                    } else {
+                        "explain_plan"
+                    },
+                    LogicalType::Utf8,
+                )]);
                 Ok((
                     self.add(
                         PlanOp::Explain {
@@ -829,11 +827,12 @@ impl<'a> Binder<'a> {
         hidden_order_cols: &[Option<usize>],
         visible_count: usize,
     ) -> Result<PlanId, SqlError> {
+        let mut work = scope.clone();
+        let mut need_limit = limit.is_some() || offset > 0;
         if !order_by.is_empty() {
             let (keys, extra_exprs, extra_cols) =
                 self.resolve_order_keys(scope, order_by, hidden_order_cols, visible_count)?;
-            let (next_cur, work) = self.append_extra_proj(cur, scope, extra_exprs, extra_cols);
-            cur = next_cur;
+            (cur, work) = self.append_extra_proj(cur, scope, extra_exprs, extra_cols);
             if let Some(lim) = limit
                 && offset == 0
             {
@@ -845,34 +844,24 @@ impl<'a> Binder<'a> {
                     },
                     &work,
                 );
+                need_limit = false;
             } else {
                 cur = self.add(PlanOp::Sort { input: cur, keys }, &work);
-                if limit.is_some() || offset > 0 {
-                    cur = self.add(
-                        PlanOp::Limit {
-                            input: cur,
-                            limit,
-                            offset,
-                        },
-                        &work,
-                    );
-                }
             }
-            if work.cols.len() > scope.cols.len() {
-                let exprs = self.col_exprs(0..scope.cols.len());
-                cur = self.add(PlanOp::Project { input: cur, exprs }, scope);
-            }
-            return Ok(cur);
         }
-        if limit.is_some() || offset > 0 {
+        if need_limit {
             cur = self.add(
                 PlanOp::Limit {
                     input: cur,
                     limit,
                     offset,
                 },
-                scope,
+                &work,
             );
+        }
+        if work.cols.len() > scope.cols.len() {
+            let exprs = self.col_exprs(0..scope.cols.len());
+            cur = self.add(PlanOp::Project { input: cur, exprs }, scope);
         }
         Ok(cur)
     }

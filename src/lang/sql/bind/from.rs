@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ir::{
-    BinaryOp, BuiltinId, ColId, ExprArena, ExprId, ExprNode, JoinKind, JoinSpec, PlanId, PlanOp,
+    BinaryOp, BuiltinId, ColId, ExprArena, ExprNode, JoinKind, JoinSpec, PlanId, PlanOp,
     ScanSourceId,
 };
 use crate::lang::CompileErrorKind;
@@ -96,21 +96,9 @@ fn expr_refs_scope(expr: &SqlExpr, scope: &Scope) -> bool {
     found
 }
 
-fn split_and_expr(arena: &ExprArena, id: ExprId, out: &mut Vec<ExprId>) {
-    if let Some(ExprNode::Binary(BinaryOp::And, l, r)) = arena.node(id) {
-        split_and_expr(arena, l, out);
-        split_and_expr(arena, r, out);
-    } else {
-        out.push(id);
-    }
-}
-
 impl<'a> Binder<'a> {
     pub(super) fn bind_table_ref(&mut self, tbl: &TableRef) -> Result<(PlanId, Scope), SqlError> {
-        self.enter(0)?;
-        let res = self.bind_table_ref_inner(tbl);
-        self.leave();
-        res
+        self.with_depth(0, |this| this.bind_table_ref_inner(tbl))
     }
 
     fn bind_table_ref_inner(&mut self, tbl: &TableRef) -> Result<(PlanId, Scope), SqlError> {
@@ -287,10 +275,8 @@ impl<'a> Binder<'a> {
                     lateral: true,
                 } = right.as_ref()
                 {
-                    self.outer_scopes.push((l_scope.clone(), Vec::new()));
-                    let r_res = self.bind_stmt(query);
-                    let (_, corr) = self.outer_scopes.pop().unwrap();
-                    let (r_id, mut r_scope) = r_res?;
+                    let ((r_id, mut r_scope), corr) =
+                        self.with_outer_scope(&l_scope, |this| this.bind_stmt(query))?;
                     apply_table_aliases(&mut r_scope, alias, col_aliases);
                     return self.bind_dependent_join(
                         l_id,
@@ -314,10 +300,8 @@ impl<'a> Binder<'a> {
                     if on.is_some()
                         && matches!(kind, JoinKind::Left | JoinKind::Right | JoinKind::Full)
                     {
-                        self.outer_scopes.push((l_scope.clone(), Vec::new()));
-                        let r_res = self.bind_table_ref(right);
-                        let (_, corr) = self.outer_scopes.pop().unwrap();
-                        let (r_id, r_scope) = r_res?;
+                        let ((r_id, r_scope), corr) =
+                            self.with_outer_scope(&l_scope, |this| this.bind_table_ref(right))?;
                         return self.bind_dependent_join(
                             l_id,
                             l_scope,
@@ -334,18 +318,11 @@ impl<'a> Binder<'a> {
                     let (u_in, col, temp_col) = match self.plan.exprs().node(eid) {
                         Some(ExprNode::Col(ColId(c))) => (l_id, c as usize, None),
                         _ => {
-                            let mut proj: Vec<ExprId> = (0..l_len)
-                                .map(|c| self.plan.exprs_mut().col(ColId(c as u32)))
-                                .collect();
-                            proj.push(eid);
-                            let mut pre_scope = l_scope.clone();
-                            pre_scope.cols.push(BoundCol::bare("_unnest_src", ty));
-                            let pid = self.add(
-                                PlanOp::Project {
-                                    input: l_id,
-                                    exprs: proj,
-                                },
-                                &pre_scope,
+                            let (pid, _) = self.append_extra_proj(
+                                l_id,
+                                &l_scope,
+                                vec![eid],
+                                vec![BoundCol::bare("_unnest_src", ty)],
                             );
                             (pid, l_len, Some(l_len))
                         }
@@ -370,10 +347,7 @@ impl<'a> Binder<'a> {
                     let mut out = l_scope;
                     out.cols.extend(u_cols);
                     if let Some(drop_c) = temp_col {
-                        let proj: Vec<ExprId> = (0..u_scope.cols.len())
-                            .filter(|&i| i != drop_c)
-                            .map(|c| self.plan.exprs_mut().col(ColId(c as u32)))
-                            .collect();
+                        let proj = self.col_exprs((0..u_scope.cols.len()).filter(|&i| i != drop_c));
                         cur = self.add(
                             PlanOp::Project {
                                 input: cur,
@@ -431,7 +405,7 @@ impl<'a> Binder<'a> {
                 } else if let Some(on_e) = on {
                     let (on_id, _) = self.bind_expr(on_e, &combined)?;
                     let mut conjs = Vec::new();
-                    split_and_expr(self.plan.exprs(), on_id, &mut conjs);
+                    self.plan.exprs().split_and(on_id, &mut conjs);
                     for c in conjs {
                         if let Some(ExprNode::Binary(BinaryOp::Eq, el, er)) =
                             self.plan.exprs().node(c)
@@ -489,73 +463,79 @@ impl<'a> Binder<'a> {
                     &join_scope,
                 );
                 if coalesce_keys {
-                    let mut proj_exprs =
-                        Vec::with_capacity(l_scope.cols.len() + r_scope.cols.len() - rkeys.len());
-                    let mut out_cols = Vec::with_capacity(proj_exprs.capacity());
-                    for (&li, &ri) in lkeys.iter().zip(&rkeys) {
-                        let ty = unify_types(&l_scope.cols[li].ty, &r_scope.cols[ri].ty);
-                        let mut col_cast = |col_idx: usize, col_ty: &LogicalType| {
-                            let mut c = self.plan.exprs_mut().col(ColId(col_idx as u32));
-                            if col_ty != &ty
-                                && !matches!(col_ty, LogicalType::Null | LogicalType::Variant)
-                                && !matches!(ty, LogicalType::Null | LogicalType::Variant)
-                            {
-                                c = self.plan.exprs_mut().cast(c, ty.clone());
-                            }
-                            c
-                        };
-                        let lc = col_cast(li, &l_scope.cols[li].ty);
-                        let rc = col_cast(l_len + ri, &r_scope.cols[ri].ty);
-                        proj_exprs.push(self.plan.exprs_mut().call(BuiltinId::Coalesce, &[lc, rc]));
-                        let mut bc = BoundCol::new(
-                            l_scope.cols[li].table.clone(),
-                            l_scope.cols[li].name.clone(),
-                            ty,
-                        );
-                        bc.extra_tables
-                            .extend(l_scope.cols[li].extra_tables.iter().cloned());
-                        for rt in r_scope.cols[ri]
-                            .table
-                            .iter()
-                            .chain(&r_scope.cols[ri].extra_tables)
-                        {
-                            if !bc.matches_table(rt) {
-                                if bc.table.is_none() {
-                                    bc.table = Some(rt.clone());
-                                } else {
-                                    bc.extra_tables.push(rt.clone());
-                                }
-                            }
-                        }
-                        out_cols.push(bc);
-                    }
-                    for (li, lc) in l_scope.cols.iter().enumerate() {
-                        if !lkeys.contains(&li) {
-                            proj_exprs.push(self.plan.exprs_mut().col(ColId(li as u32)));
-                            out_cols.push(lc.clone());
-                        }
-                    }
-                    for (ri, rc) in r_scope.cols.iter().enumerate() {
-                        if !rkeys.contains(&ri) {
-                            proj_exprs.push(self.plan.exprs_mut().col(ColId((l_len + ri) as u32)));
-                            out_cols.push(rc.clone());
-                        }
-                    }
-                    let out_scope = Scope { cols: out_cols };
-                    return Ok((
-                        self.add(
-                            PlanOp::Project {
-                                input: join_id,
-                                exprs: proj_exprs,
-                            },
-                            &out_scope,
-                        ),
-                        out_scope,
-                    ));
+                    return Ok(self
+                        .project_coalesced_join_keys(join_id, &l_scope, &r_scope, &lkeys, &rkeys));
                 }
                 Ok((join_id, join_scope))
             }
         }
+    }
+
+    fn project_coalesced_join_keys(
+        &mut self,
+        join_id: PlanId,
+        l_scope: &Scope,
+        r_scope: &Scope,
+        lkeys: &[usize],
+        rkeys: &[usize],
+    ) -> (PlanId, Scope) {
+        let l_len = l_scope.cols.len();
+        let cap = l_len + r_scope.cols.len() - rkeys.len();
+        let (mut proj_exprs, mut out_cols) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+        for (&li, &ri) in lkeys.iter().zip(rkeys) {
+            let ty = unify_types(&l_scope.cols[li].ty, &r_scope.cols[ri].ty);
+            let mut col_cast = |col_idx: usize, col_ty: &LogicalType| {
+                let c = self.plan.exprs_mut().col(ColId(col_idx as u32));
+                if col_ty != &ty
+                    && !matches!(col_ty, LogicalType::Null | LogicalType::Variant)
+                    && !matches!(ty, LogicalType::Null | LogicalType::Variant)
+                {
+                    self.plan.exprs_mut().cast(c, ty.clone())
+                } else {
+                    c
+                }
+            };
+            let (lc, rc) = (
+                col_cast(li, &l_scope.cols[li].ty),
+                col_cast(l_len + ri, &r_scope.cols[ri].ty),
+            );
+            proj_exprs.push(self.plan.exprs_mut().call(BuiltinId::Coalesce, &[lc, rc]));
+            let mut bc = l_scope.cols[li].clone();
+            bc.ty = ty;
+            for rt in r_scope.cols[ri]
+                .table
+                .iter()
+                .chain(&r_scope.cols[ri].extra_tables)
+            {
+                if !bc.matches_table(rt) {
+                    if bc.table.is_none() {
+                        bc.table = Some(rt.clone());
+                    } else {
+                        bc.extra_tables.push(rt.clone());
+                    }
+                }
+            }
+            out_cols.push(bc);
+        }
+        for (cols, keys, offset) in [(&l_scope.cols, lkeys, 0), (&r_scope.cols, rkeys, l_len)] {
+            for (i, c) in cols.iter().enumerate() {
+                if !keys.contains(&i) {
+                    proj_exprs.push(self.plan.exprs_mut().col(ColId((offset + i) as u32)));
+                    out_cols.push(c.clone());
+                }
+            }
+        }
+        let out_scope = Scope { cols: out_cols };
+        (
+            self.add(
+                PlanOp::Project {
+                    input: join_id,
+                    exprs: proj_exprs,
+                },
+                &out_scope,
+            ),
+            out_scope,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

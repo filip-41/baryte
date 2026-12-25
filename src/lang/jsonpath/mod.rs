@@ -171,21 +171,12 @@ impl<'a> Parser<'a> {
         loop {
             let (op, ni) = match self.peek() {
                 Some(b'\'' | b'"') => (
-                    NavOp::Step {
-                        axis: NavAxis::Child,
-                        test: NodeTest::key(self.parse_str()?),
-                    },
+                    wrap_json_step(false, NodeTest::key(self.parse_str()?)),
                     true,
                 ),
                 Some(b'*') => {
                     self.pos += 1;
-                    (
-                        NavOp::Step {
-                            axis: NavAxis::Child,
-                            test: NodeTest::Any,
-                        },
-                        false,
-                    )
+                    (wrap_json_step(false, NodeTest::Any), false)
                 }
                 Some(b'?') => {
                     self.pos += 1;
@@ -198,13 +189,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b':' | b'-' | b'0'..=b'9') => {
                     let (test, is_idx) = self.parse_index_or_slice()?;
-                    (
-                        NavOp::Step {
-                            axis: NavAxis::Child,
-                            test,
-                        },
-                        is_idx,
-                    )
+                    (wrap_json_step(false, test), is_idx)
                 }
                 _ => return Err(self.syn("expected selector inside '['")),
             };
@@ -262,12 +247,16 @@ impl<'a> Parser<'a> {
         Ok(String::from(&self.src[start..self.pos]))
     }
 
+    fn parse_opt_int(&mut self) -> Result<Option<i64>, CompileError> {
+        matches!(self.peek(), Some(b'-' | b'0'..=b'9'))
+            .then(|| self.parse_rfc_int())
+            .transpose()
+    }
+
     fn parse_index_or_slice(&mut self) -> Result<(NodeTest, bool), CompileError> {
-        let start = if self.peek() == Some(b':') {
-            None
-        } else {
-            Some(self.parse_rfc_int()?)
-        };
+        let start = (self.peek() != Some(b':'))
+            .then(|| self.parse_rfc_int())
+            .transpose()?;
         let saved = self.pos;
         self.skip_s();
         if self.peek() != Some(b':') {
@@ -276,21 +265,13 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         self.skip_s();
-        let end = if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
-            Some(self.parse_rfc_int()?)
-        } else {
-            None
-        };
+        let end = self.parse_opt_int()?;
         let saved2 = self.pos;
         self.skip_s();
         let step = if self.peek() == Some(b':') {
             self.pos += 1;
             self.skip_s();
-            if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
-                self.parse_rfc_int()?
-            } else {
-                1
-            }
+            self.parse_opt_int()?.unwrap_or(1)
         } else {
             self.pos = saved2;
             1
@@ -478,6 +459,17 @@ impl<'a> Parser<'a> {
         res
     }
 
+    fn maybe_cmp(&mut self, lhs: NavPred) -> Result<Option<(NavPred, ExprType)>, CompileError> {
+        let Some(op) = self.try_cmp_op() else {
+            return Ok(None);
+        };
+        self.skip_s();
+        Ok(Some((
+            NavPred::CmpJson(op, Box::new(lhs), Box::new(self.parse_comparable()?)),
+            ExprType::Logical,
+        )))
+    }
+
     fn parse_basic_inner(&mut self, allow_bare: bool) -> Result<(NavPred, ExprType), CompileError> {
         let neg = self.peek() == Some(b'!');
         if neg {
@@ -511,25 +503,17 @@ impl<'a> Parser<'a> {
         if c == b'$' || c == b'@' {
             self.pos += 1;
             let (plan, singular) = self.parse_query(c == b'$')?;
+            let q = NavPred::Query { plan, singular };
             if !neg && let Some(op) = self.try_cmp_op() {
                 if !singular {
                     return Err(self.sem("non-singular query in comparison"));
                 }
                 self.skip_s();
-                let rhs = self.parse_comparable()?;
                 return Ok((
-                    NavPred::CmpJson(
-                        op,
-                        Box::new(NavPred::Query {
-                            plan,
-                            singular: true,
-                        }),
-                        Box::new(rhs),
-                    ),
+                    NavPred::CmpJson(op, Box::new(q), Box::new(self.parse_comparable()?)),
                     ExprType::Logical,
                 ));
             }
-            let q = NavPred::Query { plan, singular };
             return Ok(if neg {
                 (NavPred::Not(Box::new(q)), ExprType::Logical)
             } else {
@@ -538,12 +522,8 @@ impl<'a> Parser<'a> {
         }
         if !neg && self.starts_literal() {
             let lit = self.parse_literal()?;
-            if let Some(op) = self.try_cmp_op() {
-                self.skip_s();
-                return Ok((
-                    NavPred::CmpJson(op, Box::new(lit), Box::new(self.parse_comparable()?)),
-                    ExprType::Logical,
-                ));
+            if let Some(cmp) = self.maybe_cmp(lit.clone())? {
+                return Ok(cmp);
             }
             return if allow_bare {
                 Ok((lit, ExprType::Value))

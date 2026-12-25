@@ -136,7 +136,7 @@ fn merge_partial_run_group(
             &batch.columns[1 + n_keys..],
             Some(&[phys as u32]),
             &[gid],
-        );
+        )?;
         rheap.advance_root(&mut cursors)?;
     }
 

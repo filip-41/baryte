@@ -124,7 +124,7 @@ impl WorkerGroupingSetsState {
         }
         for slot in &mut self.slots {
             match slot {
-                GroupingSetSlot::Ungrouped(u) => u.consume_batch(batch),
+                GroupingSetSlot::Ungrouped(u) => u.consume_batch(batch)?,
                 GroupingSetSlot::Grouped(w, sub_spec) => {
                     w.consume_batch(batch, sub_spec, seed, spilled_counter)?;
                 }
@@ -241,7 +241,7 @@ pub(crate) fn merge_grouping_sets_workers_into_sink(
             let mut combined = UngroupedState::new(&spec.aggs, input_schema)?;
             for w in &workers {
                 if let GroupingSetSlot::Ungrouped(u) = &w.slots[s_idx] {
-                    combined.merge(u);
+                    combined.merge(u)?;
                 }
             }
             let sub_out_schema = &out_schema[spec.group_by.len()..];

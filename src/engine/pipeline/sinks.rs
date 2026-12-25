@@ -470,7 +470,7 @@ impl WorkerSink for BuiltInWorker {
                 self.consume_owned(owned, ctx)
             }
             Self::UngroupedAgg(st) => {
-                st.consume_batch(batch);
+                st.consume_batch(batch)?;
                 Ok(false)
             }
             Self::GroupedAgg(st, spec) => {
@@ -775,7 +775,7 @@ impl PipelineSink for Sink {
                     let parts: Vec<UngroupedState> =
                         take_builtin!(BuiltInWorker::UngroupedAgg(st) => st);
                     for st in parts {
-                        combined.merge(&st);
+                        combined.merge(&st)?;
                     }
                     out_sink.push_batch(combined.finish(&out_schema))?;
                 } else {

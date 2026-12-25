@@ -1591,10 +1591,10 @@ fn parser_binder_guards_order_by_ambiguity_arrays_intervals_and_concat() {
     // Deeply nested PIVOT / UNPIVOT returns Depth error without stack overflow.
     let deep_pivot = "PIVOT ".repeat(50_000);
     let err = eng.compile_sql(&deep_pivot).unwrap_err();
-    assert!(err.to_string().contains("Depth"), "got: {err}");
+    assert!(err.to_string().contains("depth"), "got: {err}");
     let deep_unpivot = "UNPIVOT ".repeat(50_000);
     let err2 = eng.compile_sql(&deep_unpivot).unwrap_err();
-    assert!(err2.to_string().contains("Depth"), "got: {err2}");
+    assert!(err2.to_string().contains("depth"), "got: {err2}");
 
     // Multiple hidden ORDER BY columns preserve independent sort keys.
     let multi_ord = eng
@@ -4182,4 +4182,517 @@ fn outer_join_nested_in_case_temporal_cast_and_pivot_aliases() {
     exp_names.extend((0..22).map(|i| format!("c{i}")));
     assert_eq!(piv_res.column_names, exp_names);
     assert_eq!(piv_res.rows().len(), 1);
+}
+
+#[test]
+fn bughunt_edge_cases_sort_nan_struct_decimal_overflow() {
+    use stury::engine::{EngineError, sort_batches, topk_batches};
+    use stury::host::{InlineExecutor, NeverCancel};
+    use stury::ir::{CmpMode, SortKey};
+    use stury::model::columnar::{ColumnData, ColumnVector, ValidityBitmap, VectorBatch};
+    use stury::ops::query::QueryError;
+
+    let eng = QueryEngine::new();
+
+    // Bug #1 & #5: List sort & TopK with mixed NULL elements must not panic and must agree.
+    let list_asc = eng
+        .query_sql_serial(
+            "SELECT x FROM (VALUES ([1, 2]), ([1, NULL]), ([1, 1])) t(x) ORDER BY x ASC",
+        )
+        .unwrap();
+    assert_eq!(
+        list_asc.rows(),
+        vec![
+            vec![ScalarValue::List(vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(1),
+            ])],
+            vec![ScalarValue::List(vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(2),
+            ])],
+            vec![ScalarValue::List(vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Null,
+            ])],
+        ]
+    );
+    let list_desc = eng
+        .query_sql_serial(
+            "SELECT x FROM (VALUES ([1, 2]), ([1, NULL]), ([1, 1])) t(x) ORDER BY x DESC",
+        )
+        .unwrap();
+    let list_desc_top1 = eng
+        .query_sql_serial(
+            "SELECT x FROM (VALUES ([1, 2]), ([1, NULL]), ([1, 1])) t(x) ORDER BY x DESC LIMIT 1",
+        )
+        .unwrap();
+    let list_desc_top3 = eng
+        .query_sql_serial(
+            "SELECT x FROM (VALUES ([1, 2]), ([1, NULL]), ([1, 1])) t(x) ORDER BY x DESC LIMIT 3",
+        )
+        .unwrap();
+    assert_eq!(list_desc.rows(), list_desc_top3.rows());
+    assert_eq!(list_desc_top1.rows()[0], list_desc.rows()[0]);
+    assert_eq!(
+        list_desc_top1.rows()[0][0],
+        ScalarValue::List(vec![ScalarValue::Int64(1), ScalarValue::Null])
+    );
+
+    let dense_batch = |col: ColumnVector<'static>, raw_len: usize| VectorBatch {
+        columns: vec![col],
+        sel: None,
+        raw_len,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    // Bug #1 & #5 on Struct: mixed inner & outer NULLs must not corrupt child ValidityBitmap.
+    let mut b_bm = ValidityBitmap::all_valid(3);
+    b_bm.set_null(0);
+    let mut outer_bm = ValidityBitmap::all_valid(3);
+    outer_bm.set_null(1);
+    let st_ty = LogicalType::Struct(Arc::from([
+        ("a".into(), LogicalType::Int64),
+        ("b".into(), LogicalType::Int64),
+    ]));
+    let st_col = ColumnVector::with_validity(
+        st_ty,
+        ColumnData::Struct {
+            fields: vec![
+                (
+                    "a".into(),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 0, 1])),
+                ),
+                (
+                    "b".into(),
+                    ColumnVector::with_validity(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(vec![0, 0, 2]),
+                        Some(b_bm),
+                    ),
+                ),
+            ],
+            len: 3,
+        },
+        Some(outer_bm),
+    );
+    let st_batch = dense_batch(st_col, 3);
+    for key in [SortKey::asc(0), SortKey::desc(0)] {
+        let sorted = sort_batches(
+            std::slice::from_ref(&st_batch),
+            &[key],
+            CmpMode::Sql3vl,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let topk =
+            topk_batches(std::slice::from_ref(&st_batch), &[key], 3, CmpMode::Sql3vl).unwrap();
+        let s_vals: Vec<ScalarValue> = sorted
+            .iter()
+            .flat_map(|b| (0..b.len()).map(|r| b.columns[0].slice_row_typed_scalar(r)))
+            .collect();
+        let t_vals: Vec<ScalarValue> = topk
+            .iter()
+            .flat_map(|b| (0..b.len()).map(|r| b.columns[0].slice_row_typed_scalar(r)))
+            .collect();
+        assert_eq!(s_vals, t_vals, "Sort vs TopK struct mismatch for {key:?}");
+    }
+
+    // Bug #6: Struct comparison uses declaration order under Sql3vl and key order under JqTotalOrder.
+    let za_ty = LogicalType::Struct(Arc::from([
+        ("z".into(), LogicalType::Int64),
+        ("a".into(), LogicalType::Int64),
+    ]));
+    let za_col = ColumnVector::new(
+        za_ty,
+        ColumnData::Struct {
+            fields: vec![
+                (
+                    "z".into(),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
+                ),
+                (
+                    "a".into(),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![2, 1])),
+                ),
+            ],
+            len: 2,
+        },
+    );
+    let za_batch = dense_batch(za_col, 2);
+    let za_sql = sort_batches(
+        std::slice::from_ref(&za_batch),
+        &[SortKey::asc(0)],
+        CmpMode::Sql3vl,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let za_jq = sort_batches(
+        std::slice::from_ref(&za_batch),
+        &[SortKey::asc(0)],
+        CmpMode::JqTotalOrder,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        za_sql[0].columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Struct(vec![
+            ("z".into(), ScalarValue::Int64(1)),
+            ("a".into(), ScalarValue::Int64(2)),
+        ])
+    );
+    assert_eq!(
+        za_jq[0].columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Struct(vec![
+            ("z".into(), ScalarValue::Int64(2)),
+            ("a".into(), ScalarValue::Int64(1)),
+        ])
+    );
+
+    // Bug #3: Float64(NaN) orders -inf < finite < +inf < NaN under Sql3vl (Sort, TopK, Window),
+    // and NaN < -inf < finite < +inf under JqTotalOrder.
+    let nan_asc = eng
+        .query_sql_serial(
+            "SELECT x FROM (VALUES (1.0), (CAST('NaN' AS DOUBLE)), (NULL), \
+             (CAST('-Infinity' AS DOUBLE)), (CAST('Infinity' AS DOUBLE))) t(x) \
+             ORDER BY x ASC NULLS LAST",
+        )
+        .unwrap();
+    let asc_rows = nan_asc.rows();
+    assert_eq!(asc_rows.len(), 5);
+    assert_eq!(asc_rows[0][0], ScalarValue::Float64(f64::NEG_INFINITY));
+    assert_eq!(asc_rows[1][0], ScalarValue::Float64(1.0));
+    assert_eq!(asc_rows[2][0], ScalarValue::Float64(f64::INFINITY));
+    assert!(matches!(asc_rows[3][0], ScalarValue::Float64(v) if v.is_nan()));
+    assert_eq!(asc_rows[4][0], ScalarValue::Null);
+
+    let nan_top1_desc = eng
+        .query_sql_serial(
+            "SELECT x FROM (VALUES (1.0), (CAST('NaN' AS DOUBLE)), \
+             (CAST('-Infinity' AS DOUBLE)), (CAST('Infinity' AS DOUBLE))) t(x) \
+             ORDER BY x DESC LIMIT 1",
+        )
+        .unwrap();
+    assert!(matches!(nan_top1_desc.rows()[0][0], ScalarValue::Float64(v) if v.is_nan()));
+
+    let nan_win = eng
+        .query_sql_serial(
+            "SELECT x, SUM(x) OVER (ORDER BY x ASC RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
+             FROM (VALUES (10.0), (20.0), (CAST('NaN' AS DOUBLE))) t(x)",
+        )
+        .unwrap();
+    let wrows = nan_win.rows();
+    assert_eq!(
+        wrows[0],
+        vec![ScalarValue::Float64(10.0), ScalarValue::Float64(10.0)]
+    );
+    assert_eq!(
+        wrows[1],
+        vec![ScalarValue::Float64(20.0), ScalarValue::Float64(30.0)]
+    );
+    assert!(matches!(wrows[2][0], ScalarValue::Float64(v) if v.is_nan()));
+    assert!(matches!(wrows[2][1], ScalarValue::Float64(v) if v.is_nan()));
+
+    // JqTotalOrder keeps NaN < -inf < finite < +inf in both sort and TopK.
+    let f_batch = dense_batch(
+        ColumnVector::new(
+            LogicalType::Float64,
+            ColumnData::FlatF64(vec![1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY]),
+        ),
+        4,
+    );
+    let jq_sorted = sort_batches(
+        std::slice::from_ref(&f_batch),
+        &[SortKey::asc(0)],
+        CmpMode::JqTotalOrder,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let jq_top1 = topk_batches(
+        std::slice::from_ref(&f_batch),
+        &[SortKey::asc(0)],
+        1,
+        CmpMode::JqTotalOrder,
+    )
+    .unwrap();
+    assert!(matches!(
+        jq_sorted[0].columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Float64(v) if v.is_nan()
+    ));
+    assert!(matches!(
+        jq_top1[0].columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Float64(v) if v.is_nan()
+    ));
+
+    // Bug #4: Decimal(38, 0) SUM/AVG overflow returns EngineError::Overflow across ungrouped,
+    // grouped, DISTINCT, and window paths without silent i128 wrap-around.
+    for q in [
+        "SELECT SUM(x) FROM (VALUES \
+            (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+            (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(x)",
+        "SELECT AVG(x) FROM (VALUES \
+            (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+            (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(x)",
+        "SELECT g, SUM(x) FROM (VALUES \
+            (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+            (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(g, x) GROUP BY g",
+        "SELECT g, AVG(x) FROM (VALUES \
+            (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+            (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(g, x) GROUP BY g",
+        "SELECT SUM(DISTINCT x) FROM (VALUES \
+            (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+            (CAST('99999999999999999999999999999999999998' AS DECIMAL(38,0)))) t(x)",
+        "SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (VALUES \
+            (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+            (2, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(id, x)",
+        "SELECT AVG(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (VALUES \
+            (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+            (2, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(id, x)",
+    ] {
+        let res = eng.query_sql_serial(q);
+        assert!(
+            matches!(res, Err(QueryError::Engine(EngineError::Overflow))),
+            "expected Overflow for `{q}`, got {res:?}"
+        );
+    }
+
+    // Narrow window frame whose individual frames do not overflow still succeeds even when the
+    // full partition prefix sum exceeds i128::MAX.
+    let narrow_win = eng
+        .query_sql_serial(
+            "SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM (VALUES \
+                (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+                (2, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(id, x)",
+        )
+        .unwrap();
+    let max_d38 = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
+    assert_eq!(
+        narrow_win.rows(),
+        vec![
+            vec![ScalarValue::Decimal128 {
+                value: max_d38,
+                precision: 38,
+                scale: 0,
+            }],
+            vec![ScalarValue::Decimal128 {
+                value: max_d38,
+                precision: 38,
+                scale: 0,
+            }],
+        ]
+    );
+}
+
+#[test]
+fn partitioned_top1_window_elimination_and_duckdb_parity() {
+    use stury::ops::query::QueryError;
+    let _ = std::marker::PhantomData::<QueryError>;
+
+    let schema = TableSchema::from_pairs([
+        ("k1", LogicalType::Int64),
+        ("k2", LogicalType::Utf8),
+        ("o", LogicalType::Int64),
+        ("payload", LogicalType::Utf8),
+    ]);
+    let rows = vec![
+        // Partition (1, "a"): ties on max o=30 and min o=10, plus a NULL o.
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Int64(10),
+            ScalarValue::Utf8("p1".into()),
+        ],
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Int64(30),
+            ScalarValue::Utf8("p2".into()),
+        ],
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Int64(30),
+            ScalarValue::Utf8("p3".into()),
+        ],
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Null,
+            ScalarValue::Utf8("p_null".into()),
+        ],
+        // Partition (2, "b"): all NULL o values.
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Utf8("b".into()),
+            ScalarValue::Null,
+            ScalarValue::Utf8("b_null1".into()),
+        ],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Utf8("b".into()),
+            ScalarValue::Null,
+            ScalarValue::Utf8("b_null2".into()),
+        ],
+        // Partition (NULL, "c"): NULL partition key with non-null values.
+        vec![
+            ScalarValue::Null,
+            ScalarValue::Utf8("c".into()),
+            ScalarValue::Int64(5),
+            ScalarValue::Utf8("c1".into()),
+        ],
+        vec![
+            ScalarValue::Null,
+            ScalarValue::Utf8("c".into()),
+            ScalarValue::Int64(25),
+            ScalarValue::Utf8("c2".into()),
+        ],
+        // Partition (1, "b"): distinct second key, no NULLs.
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("b".into()),
+            ScalarValue::Int64(7),
+            ScalarValue::Utf8("x1".into()),
+        ],
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("b".into()),
+            ScalarValue::Int64(19),
+            ScalarValue::Utf8("x2".into()),
+        ],
+    ];
+    let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
+    let eng = QueryEngine::new().with_table("t", src);
+
+    // 1. Verify optimizer actually eliminates the Window into HashAggregate for legal Top-1 forms.
+    let elim_queries = [
+        "SELECT k1, o FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC NULLS LAST) AS rn FROM t) WHERE rn = 1",
+        "SELECT k1, k2, o FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k1, k2 ORDER BY o ASC NULLS FIRST) AS rn FROM t) WHERE rn <= 1",
+        "SELECT k1, o FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC NULLS FIRST) = 1",
+        "SELECT DISTINCT ON (k1) k1, o FROM t ORDER BY k1, o DESC NULLS LAST",
+        "SELECT k1, o, rn FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o ASC NULLS LAST) AS rn FROM t) WHERE 1 = rn",
+        "SELECT k1 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC, payload ASC) AS rn FROM t) WHERE rn < 2",
+    ];
+    for q in elim_queries {
+        let plan = eng.compile_sql(q).unwrap();
+        assert!(
+            plan.optimized.stats.top_n_windows_eliminated >= 1,
+            "expected partitioned Top-1 elimination for `{q}`"
+        );
+        let explain = plan.format_explain();
+        let phys = explain
+            .split("== Optimized Physical Plan ==")
+            .nth(1)
+            .unwrap_or(&explain);
+        assert!(
+            phys.contains("HashAggregate") && !phys.contains("Window"),
+            "expected HashAggregate without Window for `{q}`, got:\n{explain}"
+        );
+    }
+
+    // 2. Negative guard: when a non-key, non-order payload column is projected, Window MUST stay.
+    let guarded = "SELECT k1, o, payload FROM (SELECT k1, o, payload, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC) AS rn FROM t) WHERE rn = 1";
+    let guarded_plan = eng.compile_sql(guarded).unwrap();
+    assert_eq!(guarded_plan.optimized.stats.top_n_windows_eliminated, 0);
+    let guarded_explain = guarded_plan.format_explain();
+    let guarded_phys = guarded_explain
+        .split("== Optimized Physical Plan ==")
+        .nth(1)
+        .unwrap_or(&guarded_explain);
+    assert!(guarded_phys.contains("Window"));
+
+    // 3. Contradictory `rn = 1 AND rn = 2` must still produce 0 rows.
+    let empty = eng
+        .query_sql_serial(
+            "SELECT k1, o FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC) AS rn FROM t) WHERE rn = 1 AND rn = 2",
+        )
+        .unwrap();
+    assert_eq!(empty.row_count(), 0);
+
+    // 4. Differential cross-check against DuckDB covering NULLS FIRST/LAST, ties, NULL keys,
+    //    multi-key partitions, residual predicates, QUALIFY, and DISTINCT ON.
+    let diff_queries = [
+        "SELECT k1, o FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC NULLS LAST) AS rn FROM t) WHERE rn = 1 ORDER BY k1 NULLS LAST",
+        "SELECT k1, o FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC NULLS FIRST) AS rn FROM t) WHERE rn = 1 ORDER BY k1 NULLS LAST",
+        "SELECT k1, o FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o ASC NULLS LAST) AS rn FROM t) WHERE rn <= 1 ORDER BY k1 NULLS LAST",
+        "SELECT k1, o FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o ASC NULLS FIRST) AS rn FROM t) WHERE rn < 2 ORDER BY k1 NULLS LAST",
+        "SELECT k1, k2, o FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k1, k2 ORDER BY o DESC NULLS LAST) AS rn FROM t) WHERE rn = 1 ORDER BY k1 NULLS LAST, k2",
+        "SELECT k1, k2, o FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k1, k2 ORDER BY o ASC NULLS FIRST) AS rn FROM t) WHERE 1 = rn ORDER BY k1 NULLS LAST, k2",
+        "SELECT k1, o FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC NULLS LAST) = 1 ORDER BY k1 NULLS LAST",
+        "SELECT k1, o FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o ASC NULLS FIRST) = 1 ORDER BY k1 NULLS LAST",
+        "SELECT k1, o FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC NULLS LAST) AS rn FROM t) WHERE rn = 1 AND o >= 20 ORDER BY k1 NULLS LAST",
+        "SELECT k1, o, rn FROM (SELECT k1, o, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC NULLS LAST) AS rn FROM t) WHERE rn = 1 ORDER BY k1 NULLS LAST",
+        "SELECT k1 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC, payload ASC) AS rn FROM t) WHERE rn = 1 ORDER BY k1 NULLS LAST",
+    ];
+
+    let require = std::env::var("STURY_REQUIRE_DUCKDB").as_deref() == Ok("1");
+    let setup = "\
+        CREATE TABLE t(k1 BIGINT, k2 VARCHAR, o BIGINT, payload VARCHAR);
+        INSERT INTO t VALUES
+            (1, 'a', 10, 'p1'), (1, 'a', 30, 'p2'), (1, 'a', 30, 'p3'), (1, 'a', NULL, 'p_null'),
+            (2, 'b', NULL, 'b_null1'), (2, 'b', NULL, 'b_null2'),
+            (NULL, 'c', 5, 'c1'), (NULL, 'c', 25, 'c2'),
+            (1, 'b', 7, 'x1'), (1, 'b', 19, 'x2');";
+    let mut script = String::from(setup);
+    for (idx, q) in diff_queries.iter().enumerate() {
+        script.push_str(&format!("\nSELECT '__T1_{idx}__';\n{q};"));
+    }
+    let output = match std::process::Command::new("duckdb")
+        .args(["-csv", "-noheader", "-c", &script])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            if require {
+                panic!("STURY_REQUIRE_DUCKDB=1 set but failed to run duckdb: {e}");
+            }
+            return;
+        }
+    };
+    assert!(
+        output.status.success(),
+        "duckdb failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut duck_rows: Vec<Vec<Vec<String>>> = vec![Vec::new(); diff_queries.len()];
+    let mut cur = None;
+    for line in stdout.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("__T1_").and_then(|s| s.strip_suffix("__"))
+            && let Ok(i) = rest.parse::<usize>()
+        {
+            cur = Some(i);
+            continue;
+        }
+        if let Some(i) = cur
+            && !t.is_empty()
+        {
+            duck_rows[i].push(t.split(',').map(|s| s.trim().to_string()).collect());
+        }
+    }
+    for (idx, q) in diff_queries.iter().enumerate() {
+        let res = eng.query_sql_serial(q).unwrap();
+        let got: Vec<Vec<String>> = res
+            .rows()
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|c| match c {
+                        ScalarValue::Null => String::from("NULL"),
+                        ScalarValue::Int64(n) => n.to_string(),
+                        ScalarValue::Utf8(s) => s,
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(got, duck_rows[idx], "DuckDB mismatch on query #{idx}: {q}");
+    }
 }

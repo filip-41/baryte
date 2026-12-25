@@ -59,6 +59,20 @@ fn validate_utf8_portable(bytes: &[u8]) -> bool {
     core::str::from_utf8(bytes).is_ok()
 }
 
+#[inline(always)]
+fn scan_ascii_shufti_scalar(src: &[u8], lo_lut: &[u8; 16], hi_lut: &[u8; 16]) -> usize {
+    let mut i = 0usize;
+    let len = src.len();
+    while i < len {
+        let b = src[i];
+        if (lo_lut[(b & 0x0F) as usize] & hi_lut[(b >> 4) as usize]) == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon_impl {
     use core::arch::aarch64::*;
@@ -204,6 +218,39 @@ pub(crate) mod neon_impl {
 
             vmaxvq_u8(err) == 0
         }
+    }
+
+    #[cfg_attr(target_feature = "neon", inline(always))]
+    #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
+    pub(super) unsafe fn scan_ascii_shufti_neon(
+        src: &[u8],
+        lo_lut: &[u8; 16],
+        hi_lut: &[u8; 16],
+    ) -> usize {
+        let len = src.len();
+        let ptr = src.as_ptr();
+        let mut off = 0usize;
+        // SAFETY: NEON support verified by caller; `lo_lut`/`hi_lut` are 16-byte arrays;
+        // every 16-byte load is bounded by `off + 16 <= len`.
+        unsafe {
+            let lo_v = vld1q_u8(lo_lut.as_ptr());
+            let hi_v = vld1q_u8(hi_lut.as_ptr());
+            let mask_0f = vdupq_n_u8(0x0F);
+            while off + 16 <= len {
+                let v = vld1q_u8(ptr.add(off));
+                let lo_res = vqtbl1q_u8(lo_v, vandq_u8(v, mask_0f));
+                let hi_res = vqtbl1q_u8(hi_v, vshrq_n_u8::<4>(v));
+                let non_match = vmvnq_u8(vtstq_u8(lo_res, hi_res));
+                let nib = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(non_match),
+                )));
+                if nib != 0 {
+                    return off + (nib.trailing_zeros() as usize >> 2);
+                }
+                off += 16;
+            }
+        }
+        off + super::scan_ascii_shufti_scalar(&src[off..], lo_lut, hi_lut)
     }
 }
 
@@ -476,6 +523,87 @@ pub(crate) mod x86_impl {
             _mm256_testz_si256(err, err) != 0
         }
     }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
+    pub(super) unsafe fn scan_ascii_shufti_sse(
+        src: &[u8],
+        lo_lut: &[u8; 16],
+        hi_lut: &[u8; 16],
+    ) -> usize {
+        let len = src.len();
+        let ptr = src.as_ptr();
+        let mut off = 0usize;
+        // SAFETY: SSSE3/SSE4.2 support verified by caller; `lo_lut`/`hi_lut` are 16-byte arrays;
+        // every 16-byte load is bounded by `off + 16 <= len`.
+        unsafe {
+            let lo_v = _mm_loadu_si128(lo_lut.as_ptr().cast());
+            let hi_v = _mm_loadu_si128(hi_lut.as_ptr().cast());
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let zero = _mm_setzero_si128();
+            while off + 16 <= len {
+                let v = _mm_loadu_si128(ptr.add(off).cast());
+                let lo_res = _mm_shuffle_epi8(lo_v, _mm_and_si128(v, mask_0f));
+                let hi_res = _mm_shuffle_epi8(hi_v, _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f));
+                let zero_lanes = _mm_cmpeq_epi8(_mm_and_si128(lo_res, hi_res), zero);
+                let mask = _mm_movemask_epi8(zero_lanes) as u32;
+                if mask != 0 {
+                    return off + mask.trailing_zeros() as usize;
+                }
+                off += 16;
+            }
+        }
+        off + super::scan_ascii_shufti_scalar(&src[off..], lo_lut, hi_lut)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
+    pub(super) unsafe fn scan_ascii_shufti_avx2(
+        src: &[u8],
+        lo_lut: &[u8; 16],
+        hi_lut: &[u8; 16],
+    ) -> usize {
+        let len = src.len();
+        let ptr = src.as_ptr();
+        let mut off = 0usize;
+        // SAFETY: AVX2 support verified by caller; `lo_lut`/`hi_lut` are 16-byte arrays;
+        // every 32-byte and 16-byte load is bounds-checked against `len`.
+        unsafe {
+            let lo_128 = _mm_loadu_si128(lo_lut.as_ptr().cast());
+            let hi_128 = _mm_loadu_si128(hi_lut.as_ptr().cast());
+            let lo_v = _mm256_broadcastsi128_si256(lo_128);
+            let hi_v = _mm256_broadcastsi128_si256(hi_128);
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let zero = _mm256_setzero_si256();
+            while off + 32 <= len {
+                let v = _mm256_loadu_si256(ptr.add(off).cast());
+                let lo_res = _mm256_shuffle_epi8(lo_v, _mm256_and_si256(v, mask_0f));
+                let hi_res =
+                    _mm256_shuffle_epi8(hi_v, _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask_0f));
+                let zero_lanes = _mm256_cmpeq_epi8(_mm256_and_si256(lo_res, hi_res), zero);
+                let mask = _mm256_movemask_epi8(zero_lanes) as u32;
+                if mask != 0 {
+                    return off + mask.trailing_zeros() as usize;
+                }
+                off += 32;
+            }
+            if off + 16 <= len {
+                let mask_128 = _mm_set1_epi8(0x0F);
+                let zero_128 = _mm_setzero_si128();
+                let v = _mm_loadu_si128(ptr.add(off).cast());
+                let lo_res = _mm_shuffle_epi8(lo_128, _mm_and_si128(v, mask_128));
+                let hi_res =
+                    _mm_shuffle_epi8(hi_128, _mm_and_si128(_mm_srli_epi16(v, 4), mask_128));
+                let zero_lanes = _mm_cmpeq_epi8(_mm_and_si128(lo_res, hi_res), zero_128);
+                let mask = _mm_movemask_epi8(zero_lanes) as u32;
+                if mask != 0 {
+                    return off + mask.trailing_zeros() as usize;
+                }
+                off += 16;
+            }
+        }
+        off + super::scan_ascii_shufti_scalar(&src[off..], lo_lut, hi_lut)
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -592,6 +720,37 @@ mod wasm_impl {
             !v128_any_true(err)
         }
     }
+
+    #[inline]
+    pub(super) fn scan_ascii_shufti_wasm(
+        src: &[u8],
+        lo_lut: &[u8; 16],
+        hi_lut: &[u8; 16],
+    ) -> usize {
+        let len = src.len();
+        let ptr = src.as_ptr();
+        let mut off = 0usize;
+        // SAFETY: `+simd128` enabled; `lo_lut`/`hi_lut` are 16-byte arrays;
+        // every 16-byte load is bounded by `off + 16 <= len`.
+        unsafe {
+            let lo_v = v128_load(lo_lut.as_ptr().cast());
+            let hi_v = v128_load(hi_lut.as_ptr().cast());
+            let mask_0f = u8x16_splat(0x0F);
+            let zero = u8x16_splat(0);
+            while off + 16 <= len {
+                let v = v128_load(ptr.add(off).cast());
+                let lo_res = i8x16_swizzle(lo_v, v128_and(v, mask_0f));
+                let hi_res = i8x16_swizzle(hi_v, u8x16_shr(v, 4));
+                let zero_lanes = u8x16_eq(v128_and(lo_res, hi_res), zero);
+                let mask = u8x16_bitmask(zero_lanes);
+                if mask != 0 {
+                    return off + mask.trailing_zeros() as usize;
+                }
+                off += 16;
+            }
+        }
+        off + super::scan_ascii_shufti_scalar(&src[off..], lo_lut, hi_lut)
+    }
 }
 
 /// Returns `true` iff `bytes` is valid UTF-8, dispatching to the given [`IsaTier`] (clamped to
@@ -636,6 +795,65 @@ pub fn validate_utf8(bytes: &[u8]) -> bool {
         return is_ascii_short(bytes) || validate_utf8_portable(bytes);
     }
     validate_utf8_with_tier(bytes, detect_tier())
+}
+
+/// Scans the leading prefix of `src` whose bytes satisfy `(lo_lut[b & 0x0F] & hi_lut[b >> 4]) != 0`,
+/// returning the index of the first non-matching byte (or `src.len()` if all bytes match),
+/// dispatching to the given [`IsaTier`] (clamped to CPU capabilities).
+#[inline]
+#[must_use]
+pub fn scan_ascii_shufti_with_tier(
+    src: &[u8],
+    lo_lut: &[u8; 16],
+    hi_lut: &[u8; 16],
+    tier: IsaTier,
+) -> usize {
+    if src.len() < 16 {
+        return scan_ascii_shufti_scalar(src, lo_lut, hi_lut);
+    }
+    let tier = tier.clamp_supported();
+    #[cfg(target_arch = "aarch64")]
+    if tier == IsaTier::Arm64Neon {
+        // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+        return unsafe { neon_impl::scan_ascii_shufti_neon(src, lo_lut, hi_lut) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        IsaTier::X86V4 | IsaTier::X86V3 => {
+            // SAFETY: `tier` was clamped to CPU-supported capabilities above (`X86V4` implies `X86V3`).
+            return unsafe { x86_impl::scan_ascii_shufti_avx2(src, lo_lut, hi_lut) };
+        }
+        IsaTier::X86V2 => {
+            // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+            return unsafe { x86_impl::scan_ascii_shufti_sse(src, lo_lut, hi_lut) };
+        }
+        _ => {}
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if tier == IsaTier::WasmSimd128 {
+        return wasm_impl::scan_ascii_shufti_wasm(src, lo_lut, hi_lut);
+    }
+    let _ = tier;
+    scan_ascii_shufti_scalar(src, lo_lut, hi_lut)
+}
+
+/// Scans the leading prefix of `src` matching the Shufti nibble LUTs `(lo_lut, hi_lut)` using the
+/// highest CPU-supported [`IsaTier`].
+#[inline(always)]
+#[must_use]
+pub fn scan_ascii_shufti(src: &[u8], lo_lut: &[u8; 16], hi_lut: &[u8; 16]) -> usize {
+    if src.len() < 16 {
+        return scan_ascii_shufti_scalar(src, lo_lut, hi_lut);
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: Target compiles with mandatory `neon` feature enabled.
+        unsafe { neon_impl::scan_ascii_shufti_neon(src, lo_lut, hi_lut) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        scan_ascii_shufti_with_tier(src, lo_lut, hi_lut, detect_tier())
+    }
 }
 
 #[cfg(test)]
@@ -743,6 +961,54 @@ mod tests {
                         "tier={tier:?} bad={bad:?} at={at} (at EOF)"
                     );
                     assert!(!validate_utf8_with_tier(&eof_buf, tier));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_ascii_shufti_all_tiers_exact_across_lengths_and_non_ascii() {
+        // Build exact Shufti LUT for `[0-9a-zA-Z._/-]`.
+        let pred = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-');
+        let mut lo_lut = [0u8; 16];
+        let hi_lut: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        for b in 0u8..128 {
+            if pred(b) {
+                lo_lut[(b & 0x0F) as usize] |= 1u8 << (b >> 4);
+            }
+        }
+
+        // Verify single-byte classification across all 256 byte values.
+        for b in 0u8..=255 {
+            let want = usize::from(pred(b));
+            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+                assert_eq!(
+                    scan_ascii_shufti_with_tier(&[b], &lo_lut, &hi_lut, tier),
+                    want
+                );
+            }
+        }
+
+        // Verify stop position across boundary lengths 0..=80 with both ASCII and non-ASCII stops.
+        for len in 0..=80 {
+            let mut buf = vec![b'a'; len];
+            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+                assert_eq!(
+                    scan_ascii_shufti_with_tier(&buf, &lo_lut, &hi_lut, tier),
+                    len
+                );
+            }
+            for &stop_byte in &[b' ', b':', 0x00, 0x7F, 0x80, 0xC3, 0xFF] {
+                for stop_pos in 0..len {
+                    buf[stop_pos] = stop_byte;
+                    for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+                        assert_eq!(
+                            scan_ascii_shufti_with_tier(&buf, &lo_lut, &hi_lut, tier),
+                            stop_pos,
+                            "tier={tier:?} len={len} stop_pos={stop_pos} stop_byte={stop_byte:#x}"
+                        );
+                    }
+                    buf[stop_pos] = b'a';
                 }
             }
         }

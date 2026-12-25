@@ -244,7 +244,7 @@ impl WorkerGroupedState {
         }
         if !self.partitioned {
             if let Some(table) = self.local.as_mut() {
-                table.consume_batch(batch, &mut self.group_ids_scratch);
+                table.consume_batch(batch, &mut self.group_ids_scratch)?;
                 let est = table.estimated_bytes();
                 let over_budget = self.reservation.set_usage(est).is_err();
                 let should_spill = self.reservation.should_spill();
@@ -424,7 +424,7 @@ pub(crate) fn merge_grouped_workers_into_sink(
                 drop(w.reservation);
                 if let Some(pb) = pb_opt {
                     if runs.is_empty() {
-                        target.merge_partial_batch(&pb, &mut group_ids);
+                        target.merge_partial_batch(&pb, &mut group_ids)?;
                         if check_pressure(&target, &mut target_res, has_spill)? {
                             flush_table_to_run(
                                 &mut target,
@@ -548,9 +548,9 @@ pub(crate) fn merge_grouped_workers_into_sink(
                         return Err(EngineError::Cancelled);
                     }
                     if is_partial {
-                        table.merge_partial_batch(&batch, &mut group_ids);
+                        table.merge_partial_batch(&batch, &mut group_ids)?;
                     } else {
-                        table.consume_batch(&batch, &mut group_ids);
+                        table.consume_batch(&batch, &mut group_ids)?;
                     }
                     if check_pressure(&table, &mut part_res, has_spill)? {
                         flush_table_to_run(&mut table, &mut part_res, &mut runs, &mut appender)?;
@@ -690,10 +690,7 @@ pub fn aggregate_batches(
     }
     if spec.group_by.is_empty() {
         let mut st = UngroupedState::new(&spec.aggs, input_schema)?;
-        feed_batches(batches, cancel, |b| {
-            st.consume_batch(b);
-            Ok(())
-        })?;
+        feed_batches(batches, cancel, |b| st.consume_batch(b))?;
         return Ok((vec![st.finish(&out_schema)], 0));
     }
 
@@ -835,28 +832,37 @@ fn eval_group_agg(
             .filter_map(scalar_try_f64)
             .fold((0.0, 0usize), |(s, c), f| (s + f, c + 1))
     };
-    let sum_vals = |vals: &[ScalarValue]| -> ScalarValue {
+    let sum_vals = |vals: &[ScalarValue]| -> Result<ScalarValue, EngineError> {
         if let LogicalType::Decimal { precision, scale } = *out_ty {
-            let (sum, count) = vals
-                .iter()
-                .filter_map(|v| match *v {
-                    ScalarValue::Int32(x) => Some(i128::from(x)),
-                    ScalarValue::Int64(x) => Some(i128::from(x)),
-                    ScalarValue::UInt64(x) => Some(i128::from(x)),
-                    ScalarValue::Int128(x) | ScalarValue::Decimal128 { value: x, .. } => Some(x),
-                    _ => None,
-                })
-                .fold((0i128, 0usize), |(s, c), x| (s.wrapping_add(x), c + 1));
-            (count != 0).then_some(ScalarValue::Decimal128 {
-                value: sum,
-                precision,
-                scale,
+            let (mut sum, mut count) = (0i128, 0usize);
+            for v in vals {
+                let x = match *v {
+                    ScalarValue::Int32(x) => i128::from(x),
+                    ScalarValue::Int64(x) => i128::from(x),
+                    ScalarValue::UInt64(x) => i128::from(x),
+                    ScalarValue::Int128(x) | ScalarValue::Decimal128 { value: x, .. } => x,
+                    _ => continue,
+                };
+                sum = sum.checked_add(x).ok_or(EngineError::Overflow)?;
+                count += 1;
+            }
+            Ok(if count != 0 {
+                ScalarValue::Decimal128 {
+                    value: sum,
+                    precision,
+                    scale,
+                }
+            } else {
+                ScalarValue::Null
             })
         } else {
             let (sum, count) = f64_sum_count(vals);
-            (count != 0).then_some(ScalarValue::Float64(sum))
+            Ok(if count != 0 {
+                ScalarValue::Float64(sum)
+            } else {
+                ScalarValue::Null
+            })
         }
-        .unwrap_or(ScalarValue::Null)
     };
     let avg_vals = |vals: &[ScalarValue]| {
         let (sum, count) = f64_sum_count(vals);
@@ -874,7 +880,7 @@ fn eval_group_agg(
             ScalarValue::Int64(vals_for(c, true).len() as i64)
         }
         AggOp::Sum(c) | AggOp::SumDistinct(c) => {
-            sum_vals(&vals_for(c, matches!(agg, AggOp::SumDistinct(_))))
+            sum_vals(&vals_for(c, matches!(agg, AggOp::SumDistinct(_))))?
         }
         AggOp::Avg(c) | AggOp::AvgDistinct(c) => {
             avg_vals(&vals_for(c, matches!(agg, AggOp::AvgDistinct(_))))

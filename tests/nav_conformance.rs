@@ -259,6 +259,36 @@ fn jsonpath_nothing_vs_null_functions_iregexp_and_normalized_paths() {
     );
 }
 
+#[test]
+fn jsonpath_multi_step_filter_duplicate_keys_parity() {
+    let dup = br#"[{"a":{"x":1},"a":{"b":2}},{"a":{"b":2},"a":{"b":2}},{"a":{"b":3}}]"#;
+    let mut tape = json::build(dup).unwrap();
+
+    for hashed in [false, true] {
+        if hashed {
+            tape.ensure_key_hashes();
+        }
+        // Existence test must inspect later duplicate `"a"` members instead of breaking on the first.
+        let p_exist = jsonpath::compile("$[?@.a.b]").unwrap();
+        let p_exist_slow = jsonpath::compile(r#"$[?@["a","nonexistent"]["b"]]"#).unwrap();
+        assert_eq!(
+            eval_nodes(&tape, &p_exist).unwrap(),
+            eval_nodes(&tape, &p_exist_slow).unwrap()
+        );
+        assert_eq!(eval_nodes(&tape, &p_exist).unwrap().len(), 3);
+
+        // Singular comparison must fall back when an intermediate key is duplicated:
+        // item 0 yields exactly 1 `.a.b` node (`2`) -> match;
+        // item 1 yields 2 `.a.b` nodes (`[2, 2]`) -> Nothing -> no match;
+        // item 2 yields 1 `.a.b` node (`3`) -> != 2 -> no match.
+        let p_cmp = jsonpath::compile("$[?@.a.b == 2]").unwrap();
+        let p_cnt = jsonpath::compile("$[?count(@.a.b) == 1 && value(@.a.b) == 2]").unwrap();
+        let got = eval_nodes(&tape, &p_cmp).unwrap();
+        assert_eq!(got, eval_nodes(&tape, &p_cnt).unwrap());
+        assert_eq!(got.len(), 1);
+    }
+}
+
 // ================================================================================================
 // 2. W3C XPath 1.0 Conformance
 // ================================================================================================

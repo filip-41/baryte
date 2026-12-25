@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::host::{CancelToken, Executor};
-use crate::ir::{JoinKind, JoinSpec};
+use crate::ir::{JoinKind, JoinSpec, PlanArena};
 use crate::model::columnar::{
     BudgetAccount, LogicalType, OwnedBatch, SelectivityGate, VectorBatch,
 };
@@ -42,19 +42,9 @@ pub fn join_output_schema(
     for &rc in &spec.right_keys {
         check_col(rc, right_schema.len())?;
     }
-    let mut out: Vec<LogicalType> = left_schema.iter().map(unwrap_dict_type).collect();
-    match spec.kind {
-        JoinKind::Semi | JoinKind::Anti => {}
-        JoinKind::Mark => out.push(LogicalType::Bool),
-        JoinKind::Inner
-        | JoinKind::Left
-        | JoinKind::Right
-        | JoinKind::Full
-        | JoinKind::Single
-        | JoinKind::LeftDelim
-        | JoinKind::RightDelim => {
-            out.extend(right_schema.iter().map(unwrap_dict_type));
-        }
+    let (mut out, _) = PlanArena::join_output_meta(spec.kind, left_schema, &[], right_schema, &[]);
+    for ty in &mut out {
+        *ty = unwrap_dict_type(ty);
     }
     Ok(out)
 }

@@ -1229,3 +1229,88 @@ fn regex_is_full_match_pikevm_only_and_unicode_word_boundary() {
     assert!(!uni_re.is_full_match("foo café!".as_bytes(), &mut rs));
     assert!(!uni_re.is_full_match("foo caf".as_bytes(), &mut rs));
 }
+
+#[test]
+fn peg_shufti_skip_to_byte_and_linear_plan_edge_cases() {
+    let mut sc = PegScratch::new();
+
+    // 1. SIMD Shufti SimdSpan across short (<16B), 16B, 32B, 64B+, and non-ASCII stop boundaries.
+    let shufti_eng = PegEngine::new(peg::compile("r <- tok: [0-9a-zA-Z._/-]+ '!'").unwrap())
+        .expect("compile shufti grammar");
+    for len in [1usize, 7, 15, 16, 17, 31, 32, 33, 64, 95] {
+        let mut s = "a0._/-Z9".repeat((len / 8) + 1);
+        s.truncate(len);
+        s.push('!');
+        let m = shufti_eng
+            .parse(s.as_bytes(), false, &PegLimits::default(), &mut sc)
+            .expect("shufti match");
+        assert_eq!(m.end_pos, len + 1);
+        assert_eq!(sc.captures()[0].lo, 0);
+        assert_eq!(sc.captures()[0].hi, len as u32);
+    }
+    // Non-ASCII byte stops ASCII Shufti span cleanly (never matches UTF-8 lead bytes).
+    assert!(!shufti_eng.matches("abcdefé!".as_bytes(), &mut sc));
+
+    // 2. SkipToByte1/2/3 (`[^ ]+`, `[^ \t]+`, `[^ \t\r]+`) and fused `(!delim .)*` loops
+    //    over ASCII, valid multi-byte UTF-8, and invalid UTF-8 boundaries.
+    let skip_eng = PegEngine::new(
+        peg::compile(
+            "r <- a: [^ ]+ ' ' b: [^ \t]+ '\t' c: [^ \t\r]+ '\r' d: (!';' .)* ';' e: (![|!] .)* '|'",
+        )
+        .unwrap(),
+    )
+    .expect("compile skip grammar");
+    let ascii_in = b"/api/v2/orders/12345678901234567890 mid_token_with_length\tcol3_tail\rloop_payload_exceeding_16_bytes;after_semi_long_payload|";
+    let m = skip_eng
+        .parse(ascii_in, false, &PegLimits::default(), &mut sc)
+        .expect("ascii skip match");
+    assert_eq!(m.end_pos, ascii_in.len());
+    assert_eq!(sc.captures().len(), 5);
+
+    // Valid multi-byte UTF-8 inside negated spans and `(!delim .)*`.
+    let utf8_in = "/café/日本語/🚀 mid_é\tcol_αβγ\r日本語_loop;αβγ|".as_bytes();
+    assert!(skip_eng.matches(utf8_in, &mut sc));
+
+    // Invalid UTF-8 inside negated span or `(!delim .)*` must NOT match.
+    let bad_utf8_span = b"/bad\xFFpath mid\tcol\rloop;tail|";
+    assert!(!skip_eng.matches(bad_utf8_span, &mut sc));
+    let bad_utf8_loop = b"/ok mid\tcol\rloop\xFFbad;tail|";
+    assert!(!skip_eng.matches(bad_utf8_loop, &mut sc));
+
+    // 3. LinearPlan batch extraction parity: `:int`, `:float`, `:timestamp`, `skip_unmatched`,
+    //    `include_loc`, and exact Phase-2 error diagnostics on malformed lines.
+    let log_gram = r#"
+        line <- ip: [0-9.]+ ' [' ts: [0-9TZ:-]+ :timestamp '] ' path: [^ ]+ ' ' st: [0-9]+ :int ' ' lat: [0-9.]+ :float
+    "#;
+    let log_eng = PegEngine::new(peg::compile(log_gram).unwrap()).unwrap();
+    let src = b"10.0.0.1 [2026-12-24T12:00:01Z] /ok/path 200 12.5\n\
+                malformed line\n\
+                10.0.0.2 [2026-12-24T12:00:02Z] /err/path 503 99.25\n";
+    let opts_skip = PegBatchOptions {
+        skip_unmatched: true,
+        include_loc: true,
+        ..PegBatchOptions::default()
+    };
+    let batches = log_eng
+        .parse_lines_to_batches(src, &opts_skip, &mut sc)
+        .expect("skip_unmatched batch parse");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].raw_len, 2);
+    let ColumnData::FlatI64(ts_vals) = &batches[0].columns[1].data else {
+        panic!("expected Timestamp64 FlatI64");
+    };
+    assert_eq!(ts_vals[1] - ts_vals[0], 1_000_000);
+    let ColumnData::FlatI64(st_vals) = &batches[0].columns[3].data else {
+        panic!("expected Int64 FlatI64");
+    };
+    assert_eq!(st_vals.as_slice(), &[200, 503]);
+
+    // Strict mode must return exact Phase-2 failure diagnostics on the malformed line.
+    let err = log_eng
+        .parse_lines_to_batches(src, &PegBatchOptions::default(), &mut sc)
+        .unwrap_err();
+    assert!(
+        matches!(err, PegError::NoMatch(ref fail) if !fail.expected.is_empty()),
+        "expected Phase-2 NoMatch with expected terminals, got {err:?}"
+    );
+}

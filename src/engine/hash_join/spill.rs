@@ -15,15 +15,12 @@ use crate::model::columnar::{
 };
 
 use super::super::EngineError;
-use super::super::budget::{
-    BudgetPool, MemoryReservation, estimate_batch_untracked_bytes, logical_type_row_width,
-};
+use super::super::budget::{BudgetPool, logical_type_row_width};
 use super::super::eval_ops::hash_batch_key_cols;
-use super::super::pipeline::BatchSink;
+use super::super::pipeline::{BatchSink, BatchSpool};
 use super::super::radix_partition::{RadixBucket, RadixPartitionStore};
-use super::super::row_store::{MultiplexedSpillAppender, RowBlockStore, RowLayout};
+use super::super::row_store::{RowBlockStore, RowLayout};
 use super::super::sort::col_row_is_null;
-use super::super::spill::{SpillBatchReader, SpillSegment};
 use super::super::unwrap_dict_type;
 use super::probe::{
     JoinBuildArtifact, LeftDelimDedup, append_null_cols, build_mark_column, build_null_left_batch,
@@ -79,6 +76,13 @@ struct SpillCtx<'a> {
 }
 
 #[inline]
+fn spec_without_df(spec: &JoinSpec) -> JoinSpec {
+    let mut s = spec.clone();
+    s.dynamic_filter.enabled = false;
+    s
+}
+
+#[inline]
 fn push_seq(
     sink: &mut dyn BatchSink,
     seq: &mut u64,
@@ -115,98 +119,24 @@ fn repartition_bucket(
     drop(res);
     Ok((buckets, max_sub))
 }
+#[inline]
+fn flush_unmatched_build(
+    art: &JoinBuildArtifact,
+    left_schema: &[LogicalType],
+    seq: &mut u64,
+    budget_acct: Option<&Arc<dyn BudgetAccount>>,
+    sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
+    for ub in collect_unmatched_build_batches(art, left_schema, seq, budget_acct)? {
+        sink.push_batch(ub)?;
+    }
+    Ok(())
+}
+
 struct HorizState {
     matched_bits: Vec<u64>,
     mark_null_bits: Vec<u64>,
     single_counts: Vec<u8>,
-}
-
-/// Streaming probe spool backing multi-pass horizontal skew rounds without materializing all
-/// spilled segments into RAM at once.
-struct ProbeSpool {
-    in_memory: Vec<OwnedBatch>,
-    in_memory_bytes: usize,
-    in_memory_tracked_bytes: usize,
-    spilled: Vec<SpillSegment>,
-    appender: MultiplexedSpillAppender,
-    reservation: MemoryReservation,
-}
-
-impl ProbeSpool {
-    fn new(reservation: MemoryReservation) -> Self {
-        Self {
-            in_memory: Vec::new(),
-            in_memory_bytes: 0,
-            in_memory_tracked_bytes: 0,
-            spilled: Vec::new(),
-            appender: MultiplexedSpillAppender::new(),
-            reservation,
-        }
-    }
-
-    fn push(
-        &mut self,
-        batch: OwnedBatch,
-        spilled_counter: Option<&AtomicU64>,
-    ) -> Result<(), EngineError> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        self.in_memory_bytes = self
-            .in_memory_bytes
-            .saturating_add(estimate_batch_untracked_bytes(&batch));
-        self.in_memory_tracked_bytes = self
-            .in_memory_tracked_bytes
-            .saturating_add(batch.tracked_buffer_bytes());
-        self.in_memory.push(batch);
-        let over = self.reservation.set_usage(self.in_memory_bytes).is_err();
-        let total_held = self
-            .in_memory_bytes
-            .saturating_add(self.in_memory_tracked_bytes);
-        let should_flush = over
-            || ((self.reservation.should_spill()
-                || (self.reservation.pool().is_under_pressure()
-                    && total_held >= self.reservation.floor()))
-                && total_held > 0);
-        if should_flush {
-            if let Some(spill_io) = self.reservation.pool().spill_io().cloned() {
-                let seg =
-                    self.appender
-                        .append_batches(&self.in_memory, &spill_io, spilled_counter)?;
-                if seg.len > 0 {
-                    self.spilled.push(seg);
-                }
-                self.in_memory.clear();
-                self.in_memory_bytes = 0;
-                self.in_memory_tracked_bytes = 0;
-                self.reservation.set_usage(0)?;
-            } else if over {
-                return Err(EngineError::OutOfMemory);
-            }
-        }
-        Ok(())
-    }
-
-    fn for_each_batch(
-        &self,
-        budget_acct: Option<&Arc<dyn BudgetAccount>>,
-        mut on_batch: impl FnMut(&OwnedBatch) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
-        for seg in &self.spilled {
-            let mut reader = SpillBatchReader::from_segment(seg)?.with_budget(budget_acct.cloned());
-            while let Some(b) = reader.next_batch()? {
-                if !b.is_empty() {
-                    on_batch(&b)?;
-                }
-            }
-        }
-        for b in &self.in_memory {
-            if !b.is_empty() {
-                on_batch(b)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Executes a budgeted Grace `ProbeAndSpill` hash join over `left_batches` (probe) and
@@ -320,12 +250,15 @@ pub(crate) fn execute_grace_probe_and_spill(
 
     // Phase 2 — Round 0 (`ProbeAndSpill`): probe resident partitions on-the-fly, scatter spilled.
     {
+        let round0_no_df =
+            (any_spilled && spec.dynamic_filter.enabled).then(|| spec_without_df(spec));
+        let round0_spec = round0_no_df.as_ref().unwrap_or(spec);
         let mut resident_artifact = (!resident_batches.is_empty())
             .then(|| {
                 JoinBuildArtifact::build_from_batches(
                     &resident_batches,
                     &flat_right,
-                    spec,
+                    round0_spec,
                     seed,
                     budget,
                     Some(exec),
@@ -398,11 +331,7 @@ pub(crate) fn execute_grace_probe_and_spill(
             }
         }
         if let Some(art) = &resident_artifact {
-            for ub in
-                collect_unmatched_build_batches(art, &flat_left, &mut seq, budget_acct.as_ref())?
-            {
-                sink.push_batch(ub)?;
-            }
+            flush_unmatched_build(art, &flat_left, &mut seq, budget_acct.as_ref(), sink)?;
         }
     }
 
@@ -537,10 +466,16 @@ fn process_spilled_partition(
             b_batches.push(bb);
             Ok(())
         })?;
+        let part_no_df = ctx
+            .spec
+            .dynamic_filter
+            .enabled
+            .then(|| spec_without_df(ctx.spec));
+        let part_spec = part_no_df.as_ref().unwrap_or(ctx.spec);
         let mut art = JoinBuildArtifact::build_from_batches(
             &b_batches,
             ctx.right_schema,
-            ctx.spec,
+            part_spec,
             seed,
             ctx.budget,
             Some(ctx.exec),
@@ -557,9 +492,7 @@ fn process_spilled_partition(
             }
             probe_and_drain_to_sink(&art, &pb, &mut gate, seq, ctx.budget_acct, &mut out_q, sink)
         })?;
-        for ub in collect_unmatched_build_batches(&art, ctx.left_schema, seq, ctx.budget_acct)? {
-            sink.push_batch(ub)?;
-        }
+        flush_unmatched_build(&art, ctx.left_schema, seq, ctx.budget_acct, sink)?;
         return Ok(());
     }
 
@@ -596,7 +529,10 @@ fn process_spilled_partition(
     // `>= 80%` Heavy-Hitter Skew (or max depth): horizontal chunk-sliced rounds.
     stats.horizontal_skew_rounds += 1;
     let kind = ctx.spec.kind;
-    let mut probe_spool = ProbeSpool::new(ctx.budget.register_default_reservation());
+    let mut probe_spool = BatchSpool::new(
+        ctx.left_schema.to_vec(),
+        ctx.budget.register_default_reservation(),
+    );
     let mut total_probe_rows = 0usize;
     let mut left_delim_once =
         (kind == JoinKind::LeftDelim).then(|| LeftDelimDedup::new(ctx.left_schema, seed));
@@ -622,30 +558,19 @@ fn process_spilled_partition(
     drop(left_delim_once);
 
     let words = total_probe_rows.div_ceil(64);
+    let track_matched = matches!(
+        kind,
+        JoinKind::Left
+            | JoinKind::Full
+            | JoinKind::Semi
+            | JoinKind::Anti
+            | JoinKind::Mark
+            | JoinKind::Single
+    );
     let mut hs = HorizState {
-        matched_bits: if matches!(
-            kind,
-            JoinKind::Left
-                | JoinKind::Full
-                | JoinKind::Semi
-                | JoinKind::Anti
-                | JoinKind::Mark
-                | JoinKind::Single
-        ) {
-            vec![0u64; words]
-        } else {
-            Vec::new()
-        },
-        mark_null_bits: if kind == JoinKind::Mark {
-            vec![0u64; words]
-        } else {
-            Vec::new()
-        },
-        single_counts: if kind == JoinKind::Single {
-            vec![0u8; total_probe_rows]
-        } else {
-            Vec::new()
-        },
+        matched_bits: vec![0u64; usize::from(track_matched) * words],
+        mark_null_bits: vec![0u64; usize::from(kind == JoinKind::Mark) * words],
+        single_counts: vec![0u8; usize::from(kind == JoinKind::Single) * total_probe_rows],
     };
 
     let avail = ctx.budget.limit().saturating_sub(ctx.budget.used());
@@ -659,6 +584,9 @@ fn process_spilled_partition(
     let mut right_delim_once =
         (kind == JoinKind::RightDelim).then(|| LeftDelimDedup::new(ctx.right_schema, seed));
     let mut cur_chunk = RowBlockStore::new(RowLayout::new(ctx.right_schema));
+    let mut run_chunk = |chunk: RowBlockStore| {
+        run_horizontal_chunk(ctx, chunk, &probe_spool, &mut hs, seed, seq, stats, sink)
+    };
     for sb in sub_b_buckets {
         sb.drain_batches_into(ctx.right_schema, ctx.budget_acct, |bb| {
             for i in 0..bb.len() {
@@ -673,16 +601,7 @@ fn process_spilled_partition(
                         &mut cur_chunk,
                         RowBlockStore::new(RowLayout::new(ctx.right_schema)),
                     );
-                    run_horizontal_chunk(
-                        ctx,
-                        ready,
-                        &probe_spool,
-                        &mut hs,
-                        seed,
-                        seq,
-                        stats,
-                        sink,
-                    )?;
+                    run_chunk(ready)?;
                 }
             }
             Ok(())
@@ -690,16 +609,7 @@ fn process_spilled_partition(
     }
     drop(right_delim_once);
     if !cur_chunk.is_empty() {
-        run_horizontal_chunk(
-            ctx,
-            cur_chunk,
-            &probe_spool,
-            &mut hs,
-            seed,
-            seq,
-            stats,
-            sink,
-        )?;
+        run_chunk(cur_chunk)?;
     }
 
     // Final probe sweep for unmatched probe rows (`Left`/`Full`/`Anti`/`Single`) or `Mark`.
@@ -708,7 +618,7 @@ fn process_spilled_partition(
         JoinKind::Left | JoinKind::Full | JoinKind::Anti | JoinKind::Mark | JoinKind::Single
     ) {
         let mut base = 0usize;
-        probe_spool.for_each_batch(ctx.budget_acct, |pb| {
+        probe_spool.for_each_batch_ref(ctx.budget_acct, |pb| {
             let n = pb.len();
             if kind == JoinKind::Mark {
                 let marks: Vec<Option<bool>> = (0..n)
@@ -754,7 +664,7 @@ fn process_spilled_partition(
 fn run_horizontal_chunk(
     ctx: &SpillCtx<'_>,
     store: RowBlockStore,
-    probe_spool: &ProbeSpool,
+    probe_spool: &BatchSpool,
     hs: &mut HorizState,
     seed: u64,
     seq: &mut u64,
@@ -787,7 +697,7 @@ fn run_horizontal_chunk(
     );
     let mut base = 0usize;
 
-    probe_spool.for_each_batch(ctx.budget_acct, |pb| {
+    probe_spool.for_each_batch_ref(ctx.budget_acct, |pb| {
         if ctx.cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
@@ -892,8 +802,5 @@ fn run_horizontal_chunk(
         base += pb.len();
         Ok(())
     })?;
-    for ub in collect_unmatched_build_batches(&art, ctx.left_schema, seq, ctx.budget_acct)? {
-        sink.push_batch(ub)?;
-    }
-    Ok(())
+    flush_unmatched_build(&art, ctx.left_schema, seq, ctx.budget_acct, sink)
 }

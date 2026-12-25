@@ -8,6 +8,7 @@ use core::fmt::Write as _;
 use crate::ir::FrameInterval;
 use crate::model::columnar::parse_num::{parse_date32_ymd, parse_timestamp64_iso8601};
 use crate::model::columnar::{ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit};
+use crate::model::write::civil_from_days_i64;
 
 use super::{
     EvalContext, RowState, eval_bytes_rows, eval_flat_rows, eval_i32_rows, eval_i64_rows, req_f64,
@@ -75,25 +76,6 @@ pub(crate) const fn days_from_civil_i64(year: i64, month: i64, day: i64) -> i64 
     } else {
         d as i64
     }
-}
-
-/// Howard Hinnant `civil_from_days` in full `i64` range without `i32` truncation.
-#[inline]
-#[must_use]
-pub(crate) const fn civil_from_days_i64(z: i64) -> (i64, u32, u32) {
-    let z = z as i128 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (
-        (yoe as i128 + era * 400 + if m <= 2 { 1 } else { 0 }) as i64,
-        m,
-        d,
-    )
 }
 
 /// Howard Hinnant `days_from_civil`: converts `(year, month, day)` into days since `1970-01-01`
@@ -169,13 +151,9 @@ pub const fn iso_week(days: i32) -> u32 {
 }
 
 #[inline]
-pub(super) const fn ticks_to_us(ticks: i64, unit: TimeUnit) -> i64 {
-    match unit {
-        TimeUnit::Second => ticks.saturating_mul(1_000_000),
-        TimeUnit::Millisecond => ticks.saturating_mul(1_000),
-        TimeUnit::Microsecond => ticks,
-        TimeUnit::Nanosecond => ticks.div_euclid(1_000),
-    }
+pub(super) fn ticks_to_us(ticks: i64, unit: TimeUnit) -> i64 {
+    unit.convert_ticks(ticks, TimeUnit::Microsecond)
+        .unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX })
 }
 
 #[inline]
@@ -205,7 +183,7 @@ fn checked_compose_us_i64(days: i64, h: u32, m: u32, s: u32, micro: u32) -> Opti
 }
 
 #[inline]
-pub(super) fn write_year4(out: &mut String, y: i64) {
+fn write_year4(out: &mut String, y: i64) {
     if y < 0 {
         let _ = write!(out, "-{:04}", y.unsigned_abs());
     } else {
@@ -215,10 +193,9 @@ pub(super) fn write_year4(out: &mut String, y: i64) {
 
 pub(super) fn format_iso_timestamp_us(us: i64) -> String {
     let (days, h, m, s, micro) = split_us(us);
-    let (y, mo, d) = civil_from_days(days);
     let mut out = String::with_capacity(27);
-    write_year4(&mut out, y);
-    let _ = write!(out, "-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}");
+    crate::model::write::format_date32(days, &mut out);
+    let _ = write!(out, " {h:02}:{m:02}:{s:02}");
     if micro != 0 {
         let (mut frac, mut w) = (micro, 6usize);
         while frac % 10 == 0 && w > 1 {

@@ -4,9 +4,6 @@
 
 use alloc::{vec, vec::Vec};
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-use alloc::collections::BTreeMap;
-
 use crate::model::TreeTape;
 use crate::model::cst::driver::HoistedComment;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -30,7 +27,9 @@ use crate::model::facts::{FactKind, FactSpan, TreeFacts};
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
 use crate::model::hex_nibble;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-use crate::model::{NodeKind as NK, NodeRole as NR};
+use crate::model::write::write_quoted_escaped_str;
+#[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
+use crate::model::write::{JsonSink, WriteError, write_tape_json};
 
 macro_rules! crate_helpers {
     ($($(#[$m:meta])* fn $name:ident($($a:ident : $t:ty),* $(,)?) $(-> $r:ty)? = $b:expr;)*) => {$(
@@ -553,38 +552,9 @@ pub(crate) fn resolve_entry_in_container(
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[inline]
 pub(crate) fn format_quoted_string(s: &str, quote: QuoteStyle, out: &mut Vec<u8>) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let q = quote.byte();
-    out.push(q);
-    for &b in s.as_bytes() {
-        let esc = match b {
-            b'"' if q == b'"' => b'"',
-            b'\'' if q == b'\'' => b'\'',
-            b'\\' => b'\\',
-            0x08 => b'b',
-            0x0C => b'f',
-            b'\n' => b'n',
-            b'\r' => b'r',
-            b'\t' => b't',
-            _ => 0,
-        };
-        if esc != 0 {
-            out.extend_from_slice(&[b'\\', esc]);
-        } else if b < 0x20 || b == 0x7F {
-            out.extend_from_slice(&[
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[(b >> 4) as usize],
-                HEX[(b & 0xF) as usize],
-            ]);
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(q);
+    write_quoted_escaped_str(s.as_bytes(), quote.byte(), false, out);
 }
 
 pub(crate) fn push_indent_trivia(
@@ -721,216 +691,16 @@ fn record_token_comments_to_facts_cold(
     }
 }
 
-/// Iteratively serializes any projected [`TreeTape`] (JSON, YAML, or XML) into strict JSON bytes.
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+/// Serializes any projected [`TreeTape`] (JSON, YAML, or XML) into strict JSON bytes.
+#[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
 pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(), EE> {
-    let nodes = tape.nodes();
-    let Some(&root) = nodes.first() else {
-        return Ok(());
-    };
-    enum Act<'a> {
-        Val(usize),
-        Elem(usize),
-        Seq(usize, usize, bool, bool),
-        Lit(&'static [u8]),
-        Key(&'a [u8]),
-        StrOwned(Vec<u8>),
-    }
-    fn push_list<'a>(stack: &mut Vec<Act<'a>>, items: Vec<Act<'a>>) {
-        if items.len() == 1 {
-            return stack.extend(items);
-        }
-        stack.push(Act::Lit(b"]"));
-        for (i, act) in items.into_iter().enumerate().rev() {
-            stack.push(act);
-            if i > 0 {
-                stack.push(Act::Lit(b", "));
-            }
-        }
-        stack.push(Act::Lit(b"["));
-    }
-    let mut stack: Vec<Act<'_>> = Vec::with_capacity(32);
-    if matches!(root.kind(), Some(NK::Document | NK::Element)) {
-        let root_elem = if root.kind() == Some(NK::Element) {
-            0
-        } else {
-            let (end, mut cur) = ((root.n() as usize).min(nodes.len()), 1usize);
-            loop {
-                let &n = nodes
-                    .get(cur)
-                    .filter(|_| cur < end)
-                    .ok_or(EE::InvalidTarget)?;
-                if n.kind() == Some(NK::Element) {
-                    break cur;
-                }
-                cur = if n.kind() == Some(NK::String) && n.role() == Some(NR::Key) {
-                    cur + 2
-                } else {
-                    next_tape_sibling(tape, cur)
-                };
-            }
-        };
-        let name = tape
-            .raw_bytes(*nodes.get(root_elem + 1).ok_or(EE::InvalidTarget)?)
-            .ok_or(EE::InvalidTarget)?;
-        out.push(b'{');
-        stack.extend([Act::Lit(b"}"), Act::Elem(root_elem), Act::Key(name)]);
-    } else {
-        stack.push(Act::Val(0));
-    }
-    let (mut buf, kw_lit) = (Vec::new(), |k: NK| match k {
-        NK::True => b"true".as_slice(),
-        NK::False => b"false",
-        _ => b"null",
-    });
-    let quote = |bytes: &[u8], out: &mut Vec<u8>| -> Result<(), EE> {
-        format_quoted_string(
-            core::str::from_utf8(bytes).map_err(|_| EE::SyntaxError)?,
-            QuoteStyle::Double,
-            out,
-        );
-        Ok(())
-    };
-    let mut emit_decoded_str = |n, out: &mut Vec<u8>| -> Result<(), EE> {
-        if !matches!(tape.decode_string(n, &mut buf), Some(Ok(()))) {
-            return Err(EE::SyntaxError);
-        }
-        quote(&buf, out)
-    };
-    while let Some(act) = stack.pop() {
-        match act {
-            Act::Lit(b) => out.extend_from_slice(b),
-            Act::Key(name) => {
-                quote(name, out)?;
-                out.extend_from_slice(b": ");
-            }
-            Act::StrOwned(bytes) => quote(&bytes, out)?,
-            Act::Seq(_, 0, obj, _) => out.push(if obj { b'}' } else { b']' }),
-            Act::Seq(cur, rem, obj, first) => {
-                if !first {
-                    out.extend_from_slice(b", ");
-                }
-                let val_idx = if obj {
-                    let kn = *nodes.get(cur).ok_or(EE::InvalidTarget)?;
-                    match kn.kind() {
-                        Some(NK::String) => emit_decoded_str(kn, out)?,
-                        Some(NK::Number) => {
-                            quote(tape.raw_bytes(kn).ok_or(EE::InvalidTarget)?, out)?
-                        }
-                        Some(k @ (NK::True | NK::False | NK::Null)) => {
-                            out.push(b'"');
-                            out.extend_from_slice(kw_lit(k));
-                            out.push(b'"');
-                        }
-                        _ => return Err(EE::UnspellableValue),
-                    }
-                    out.extend_from_slice(b": ");
-                    cur + 1
-                } else {
-                    cur
-                };
-                stack.push(Act::Seq(
-                    next_tape_sibling(tape, val_idx),
-                    rem - 1,
-                    obj,
-                    false,
-                ));
-                stack.push(Act::Val(val_idx));
-            }
-            Act::Val(idx) => {
-                let node = *nodes.get(idx).ok_or(EE::InvalidTarget)?;
-                match node.kind().ok_or(EE::InvalidTarget)? {
-                    k @ (NK::Null | NK::True | NK::False) => out.extend_from_slice(kw_lit(k)),
-                    NK::Number => {
-                        out.extend_from_slice(tape.raw_bytes(node).ok_or(EE::InvalidTarget)?)
-                    }
-                    NK::Float => {
-                        let f = f64::from_bits(node.lo());
-                        if !f.is_finite() {
-                            return Err(EE::UnspellableValue);
-                        }
-                        out.extend_from_slice(alloc::format!("{f}").as_bytes());
-                    }
-                    NK::String => emit_decoded_str(node, out)?,
-                    k @ (NK::Array | NK::Object) => {
-                        let obj = k == NK::Object;
-                        let rem = tape.container_len(idx as u32).ok_or(EE::InvalidTarget)? as usize;
-                        out.push(if obj { b'{' } else { b'[' });
-                        stack.push(Act::Seq(idx + 1, rem, obj, true));
-                    }
-                    _ => return Err(EE::UnspellableValue),
-                }
-            }
-            Act::Elem(elem_idx) => {
-                let end = elem_idx + nodes.get(elem_idx).ok_or(EE::InvalidTarget)?.n() as usize;
-                let (mut groups, mut entries, mut text_runs) = (
-                    BTreeMap::<&[u8], usize>::new(),
-                    Vec::<Option<(&[u8], Vec<usize>)>>::new(),
-                    Vec::<Vec<u8>>::new(),
-                );
-                let (mut has_child, mut in_text, mut cur) = (false, false, elem_idx + 2);
-                while cur < end {
-                    let n = nodes[cur];
-                    match n.kind() {
-                        Some(NK::String) if n.role() == Some(NR::Key) => cur += 2,
-                        Some(NK::Element) => {
-                            (has_child, in_text) = (true, false);
-                            let cname = tape
-                                .raw_bytes(*nodes.get(cur + 1).ok_or(EE::InvalidTarget)?)
-                                .ok_or(EE::InvalidTarget)?;
-                            let pos = *groups.entry(cname).or_insert_with(|| {
-                                entries.push(Some((cname, Vec::new())));
-                                entries.len() - 1
-                            });
-                            if let Some((_, list)) = &mut entries[pos] {
-                                list.push(cur);
-                            }
-                            cur += n.n() as usize;
-                        }
-                        Some(NK::Text) => {
-                            if !in_text {
-                                if text_runs.is_empty() {
-                                    entries.push(None);
-                                }
-                                text_runs.push(Vec::new());
-                                in_text = true;
-                            }
-                            if let Some(run) = text_runs.last_mut() {
-                                run.extend_from_slice(tape.raw_bytes(n).ok_or(EE::InvalidTarget)?);
-                            }
-                            cur += 1;
-                        }
-                        _ => cur += 1,
-                    }
-                }
-                if !has_child {
-                    if let Some(first) = text_runs.first() {
-                        quote(first, out)?;
-                    } else {
-                        out.extend_from_slice(b"null");
-                    }
-                    continue;
-                }
-                out.push(b'{');
-                stack.push(Act::Lit(b"}"));
-                for (ei, entry) in entries.into_iter().enumerate().rev() {
-                    let key = match entry {
-                        Some((name, idxs)) => {
-                            push_list(&mut stack, idxs.into_iter().map(Act::Elem).collect());
-                            name
-                        }
-                        None => {
-                            push_list(&mut stack, text_runs.drain(..).map(Act::StrOwned).collect());
-                            b"#text"
-                        }
-                    };
-                    stack.push(Act::Key(key));
-                    if ei > 0 {
-                        stack.push(Act::Lit(b", "));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+    let mut sink = JsonSink::compact_to(out, true);
+    let mut scratch = Vec::new();
+    write_tape_json(tape, &mut sink, &mut scratch, true)
+        .and_then(|()| sink.flush_buf())
+        .map_err(|e| match e {
+            WriteError::BadOption("syntax") => EE::SyntaxError,
+            WriteError::UnsupportedValue(_) => EE::UnspellableValue,
+            _ => EE::InvalidTarget,
+        })
 }

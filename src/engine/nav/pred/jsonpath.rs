@@ -92,8 +92,9 @@ impl<'a> JsonVal<'a> {
 }
 
 /// Zero-alloc fast evaluator for singular JSONPath chains (`[Root?, (Step(Key) | Step(Index))+]`).
-/// Returns `None` if `ops` uses any other operator; returns `Some(Some(h))` on a unique hit and
-/// `Some(None)` when absent or duplicated (matching `ns.len() == 1`).
+/// Returns `None` if `ops` uses any other operator or hits duplicate keys on a non-final step
+/// (falling back cleanly to `eval_plan_from`); returns `Some(Some(h))` on a unique hit and
+/// `Some(None)` when absent or duplicated on the final step (matching `ns.len() == 1`).
 #[inline]
 fn eval_singular_fast(
     idx: &TapeIndex<'_, '_>,
@@ -104,7 +105,8 @@ fn eval_singular_fast(
     let tape = idx.tape();
     let nodes = tape.nodes();
     let mut cur = start;
-    for op in ops {
+    for (op_i, op) in ops.iter().enumerate() {
+        let is_last = op_i + 1 == ops.len();
         match op {
             NavOp::Root => cur = 0,
             NavOp::Step {
@@ -124,10 +126,10 @@ fn eval_singular_fast(
                     let v = (c + 1) as u32;
                     if match_json_key(tape, nodes[c], name, *hash16) {
                         if hit.is_some() {
-                            return Some(None);
+                            return if is_last { Some(None) } else { None };
                         }
                         hit = Some(v);
-                        if !require_unique {
+                        if !require_unique && is_last {
                             break;
                         }
                     }

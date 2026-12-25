@@ -55,6 +55,33 @@ fn check_cancel(cancel: &dyn CancelToken) -> Result<(), QueryError> {
 }
 
 #[inline]
+fn check_cancel_every(
+    cancel: &dyn CancelToken,
+    idx: usize,
+    mask: usize,
+) -> Result<(), EngineError> {
+    if (idx & mask) == 0 && cancel.is_cancelled() {
+        Err(EngineError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn resolve_budget(engine: &QueryEngine) -> Arc<BudgetPool> {
+    engine
+        .options
+        .engine
+        .budget_pool
+        .clone()
+        .unwrap_or_else(|| {
+            Arc::new(BudgetPool::new(
+                engine.options.engine.memory_limit,
+                engine.options.engine.spill_io.clone(),
+            ))
+        })
+}
+
+#[inline]
 fn col_name(names: &[String], idx: usize) -> String {
     names
         .get(idx)
@@ -266,20 +293,29 @@ pub(super) fn execute_plan_into_sink(
     clock: &dyn Clock,
     sink: &mut dyn BatchSink,
 ) -> Result<QueryStreamResult, QueryError> {
+    execute_plan_with_budget(
+        engine,
+        plan,
+        resolve_budget(engine),
+        exec,
+        cancel,
+        clock,
+        sink,
+    )
+}
+
+fn execute_plan_with_budget(
+    engine: &QueryEngine,
+    plan: &QueryPlan,
+    budget: Arc<BudgetPool>,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    clock: &dyn Clock,
+    sink: &mut dyn BatchSink,
+) -> Result<QueryStreamResult, QueryError> {
     let t0 = clock.now_ns();
     let mut run_plan = plan.optimized.plan.clone();
     substitute_params(run_plan.exprs_mut(), &engine.params)?;
-    let budget = engine
-        .options
-        .engine
-        .budget_pool
-        .clone()
-        .unwrap_or_else(|| {
-            Arc::new(BudgetPool::new(
-                engine.options.engine.memory_limit,
-                engine.options.engine.spill_io.clone(),
-            ))
-        });
     let mut state = ExecState {
         engine,
         plan_ref: plan,
@@ -293,28 +329,28 @@ pub(super) fn execute_plan_into_sink(
         force_grace_join: false,
     };
     let root = run_plan.root().ok_or_else(|| invalid_plan("empty plan"))?;
-    let (names, schema) = if can_lower_to_dag(&run_plan, root, false) {
-        let cfg = EngineConfig {
-            budget_pool: Some(Arc::clone(&state.budget)),
-            ..state.engine.options.engine.clone()
-        };
-        let mut dag = DagBuilder::new(cfg, Arc::new(run_plan.exprs().clone()));
-        let lowered = state.lower_dag_node(&run_plan, root, &mut dag, None, false)?;
-        let (out_sid, names, expected_schema) = dag.commit_lowered(lowered);
-        let graph = dag.graph.with_output_stage(out_sid);
-        let src_refs: Vec<&dyn DynMorselSource<'static>> =
-            dag.sources.iter().map(Box::as_ref).collect();
-        let (_, prof) =
-            graph.execute_dag_into_sink(&src_refs, state.exec, state.cancel, state.clock, sink)?;
-        state.profile_ops.extend(prof.ops);
-        (names, expected_schema)
-    } else {
+    let mut use_dag = can_lower_to_dag(&run_plan, root, false);
+    let (names, schema) = loop {
+        if use_dag {
+            match state.exec_dag_into_sink(&run_plan, root, sink) {
+                Ok(meta) => break meta,
+                Err(QueryError::Engine(EngineError::OutOfMemory))
+                    if state.budget.spill_io().is_some()
+                        && subtree_has_hash_join(&run_plan, root) =>
+                {
+                    state.force_grace_join = true;
+                    use_dag = false;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let (names, schema, batches) = state.eval_node(&run_plan, root)?;
         for b in batches {
             sink.push_batch(b)?;
         }
         sink.finish()?;
-        (names, schema)
+        break (names, schema);
     };
     Ok(QueryStreamResult {
         column_names: if names.is_empty() {
@@ -341,50 +377,19 @@ pub(super) fn execute_plan(
     cancel: &dyn CancelToken,
     clock: &dyn Clock,
 ) -> Result<QueryResult, QueryError> {
-    let t0 = clock.now_ns();
-    let mut run_plan = plan.optimized.plan.clone();
-    substitute_params(run_plan.exprs_mut(), &engine.params)?;
-    let budget = engine
-        .options
-        .engine
-        .budget_pool
-        .clone()
-        .unwrap_or_else(|| {
-            Arc::new(BudgetPool::new(
-                engine.options.engine.memory_limit,
-                engine.options.engine.spill_io.clone(),
-            ))
-        });
-    let mut state = ExecState {
-        engine,
-        plan_ref: plan,
-        exec,
-        cancel,
-        clock,
-        budget,
-        delim_tables: BTreeMap::new(),
-        cte_tables: BTreeMap::new(),
-        profile_ops: Vec::new(),
-        force_grace_join: false,
+    let budget = resolve_budget(engine);
+    let mut sink = if budget.spill_io().is_none() {
+        CollectBatchSink::with_reservation(budget.register_reservation(0))
+    } else {
+        CollectBatchSink::new()
     };
-    let root = run_plan.root().ok_or_else(|| invalid_plan("empty plan"))?;
-    let (names, schema, batches) = state.eval_node(&run_plan, root)?;
+    let res = execute_plan_with_budget(engine, plan, budget, exec, cancel, clock, &mut sink)?;
+    let batches = sink.into_batches();
     Ok(QueryResult {
-        column_names: if names.is_empty() {
-            plan.output_names.clone()
-        } else {
-            names
-        },
-        schema: if schema.is_empty() {
-            plan.output_schema.clone()
-        } else {
-            schema
-        },
+        column_names: res.column_names,
+        schema: infer_batch_schema(&batches, &res.schema),
         batches,
-        profile: QueryProfile {
-            ops: state.profile_ops,
-            total_ns: clock.now_ns().saturating_sub(t0),
-        },
+        profile: res.profile,
     })
 }
 
@@ -591,15 +596,23 @@ impl ExecState<'_> {
         });
     }
 
-    fn record_op(&mut self, name: &'static str, rows_in: u64, out: &[OwnedBatch], t0: u64) {
-        self.record_op_with_spill(name, rows_in, out, t0, 0);
-    }
-
     fn eval_node(&mut self, plan: &PlanArena, id: PlanId) -> Result<EvalOut, QueryError> {
         check_cancel(self.cancel)?;
         if can_lower_to_dag(plan, id, self.force_grace_join) {
-            match self.eval_dag_subtree(plan, id) {
-                Ok(res) => return Ok(res),
+            let mut collect = if self.budget.spill_io().is_none() {
+                CollectBatchSink::with_reservation(self.budget.register_reservation(0))
+            } else {
+                CollectBatchSink::new()
+            };
+            match self.exec_dag_into_sink(plan, id, &mut collect) {
+                Ok((names, expected_schema)) => {
+                    let batches = collect.into_batches();
+                    return Ok((
+                        names,
+                        infer_batch_schema(&batches, &expected_schema),
+                        batches,
+                    ));
+                }
                 Err(QueryError::Engine(EngineError::OutOfMemory))
                     if !self.force_grace_join
                         && self.budget.spill_io().is_some()
@@ -617,7 +630,12 @@ impl ExecState<'_> {
         self.eval_node_recursive(plan, id)
     }
 
-    fn eval_dag_subtree(&mut self, plan: &PlanArena, id: PlanId) -> Result<EvalOut, QueryError> {
+    fn exec_dag_into_sink(
+        &mut self,
+        plan: &PlanArena,
+        id: PlanId,
+        sink: &mut dyn BatchSink,
+    ) -> Result<(Vec<String>, Vec<LogicalType>), QueryError> {
         let cfg = EngineConfig {
             budget_pool: Some(Arc::clone(&self.budget)),
             ..self.engine.options.engine.clone()
@@ -628,25 +646,10 @@ impl ExecState<'_> {
         let graph = dag.graph.with_output_stage(out_sid);
         let src_refs: Vec<&dyn DynMorselSource<'static>> =
             dag.sources.iter().map(Box::as_ref).collect();
-        let mut collect = if self.budget.spill_io().is_none() {
-            CollectBatchSink::with_reservation(self.budget.register_reservation(0))
-        } else {
-            CollectBatchSink::new()
-        };
-        let (_, prof) = graph.execute_dag_into_sink(
-            &src_refs,
-            self.exec,
-            self.cancel,
-            self.clock,
-            &mut collect,
-        )?;
+        let (_, prof) =
+            graph.execute_dag_into_sink(&src_refs, self.exec, self.cancel, self.clock, sink)?;
         self.profile_ops.extend(prof.ops);
-        let batches = collect.into_batches();
-        Ok((
-            names,
-            infer_batch_schema(&batches, &expected_schema),
-            batches,
-        ))
+        Ok((names, expected_schema))
     }
 
     fn lower_open(
@@ -1052,20 +1055,31 @@ impl ExecState<'_> {
         Ok((out, stats.spilled_bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn finish_op(
+        &mut self,
+        name: &'static str,
+        rows_in: u64,
+        out: Vec<OwnedBatch>,
+        t0: u64,
+        spilled_bytes: u64,
+        names: Vec<String>,
+        schema: Vec<LogicalType>,
+    ) -> Result<EvalOut, QueryError> {
+        self.record_op_with_spill(name, rows_in, &out, t0, spilled_bytes);
+        Ok((names, schema, out))
+    }
+
     fn eval_node_recursive(&mut self, plan: &PlanArena, id: PlanId) -> Result<EvalOut, QueryError> {
         check_cancel(self.cancel)?;
         let node = plan
             .node(id)
             .ok_or_else(|| invalid_plan("PlanId out of bounds"))?;
         let t0 = self.clock.now_ns();
-        macro_rules! finish_op {
+        macro_rules! done_inferred {
             ($name:literal, $rin:expr, $out:expr, $sp:expr) => {{
-                self.record_op_with_spill($name, $rin, &$out, t0, $sp);
-                Ok((
-                    node.output_names.clone(),
-                    infer_batch_schema(&$out, &node.output_schema),
-                    $out,
-                ))
+                let s = infer_batch_schema(&$out, &node.output_schema);
+                self.finish_op($name, $rin, $out, t0, $sp, node.output_names.clone(), s)
             }};
         }
 
@@ -1073,14 +1087,14 @@ impl ExecState<'_> {
             PlanOp::HashAggregate { input, spec } => {
                 let (_, in_schema, batches) = self.eval_node(plan, *input)?;
                 let (out, spilled) = self.run_aggregate(&batches, &in_schema, spec)?;
-                finish_op!("HashAggregate", count_rows(&batches), out, spilled)
+                done_inferred!("HashAggregate", count_rows(&batches), out, spilled)
             }
             PlanOp::HashJoin { left, right, spec } => {
                 let (_, l_schema, l_batches) = self.eval_node(plan, *left)?;
                 let (_, r_schema, r_batches) = self.eval_node(plan, *right)?;
                 let (out, spilled) = self
                     .exec_hash_join_any_keys(&l_batches, &l_schema, &r_batches, &r_schema, spec)?;
-                finish_op!(
+                done_inferred!(
                     "HashJoin",
                     count_rows(&l_batches) + count_rows(&r_batches),
                     out,
@@ -1121,7 +1135,7 @@ impl ExecState<'_> {
                         .map(|p| l_schema.len() + p);
                     apply_null_defaults(&mut out, agg_null_defaults, match_col)?;
                 }
-                finish_op!("DelimJoin", count_rows(&l_batches), out, spilled)
+                done_inferred!("DelimJoin", count_rows(&l_batches), out, spilled)
             }
             PlanOp::DelimGet { delim_id, .. } => {
                 let (schema, batches) = self
@@ -1146,8 +1160,15 @@ impl ExecState<'_> {
                     *with_ordinality,
                     *outer,
                 )?;
-                self.record_op("Unnest", count_rows(&batches), &out, t0);
-                Ok((node.output_names.clone(), node.output_schema.clone(), out))
+                self.finish_op(
+                    "Unnest",
+                    count_rows(&batches),
+                    out,
+                    t0,
+                    0,
+                    node.output_names.clone(),
+                    node.output_schema.clone(),
+                )
             }
             PlanOp::RecursiveCte {
                 name,
@@ -1171,12 +1192,8 @@ impl ExecState<'_> {
                     *union_all,
                     using_key,
                 )?;
-                self.record_op("RecursiveCte", 0, &out, t0);
-                Ok((
-                    pick_names(&node.output_names, &names, rec_schema.len()),
-                    rec_schema,
-                    out,
-                ))
+                let out_names = pick_names(&node.output_names, &names, rec_schema.len());
+                self.finish_op("RecursiveCte", 0, out, t0, 0, out_names, rec_schema)
             }
             PlanOp::CteRef { name } => {
                 let (schema, batches) = self
@@ -1198,8 +1215,8 @@ impl ExecState<'_> {
                 let (on, os, out) = self.exec_dynamic_pivot(
                     &batches, &in_names, &in_schema, *on_col, in_values, group_by, aggs,
                 )?;
-                self.record_op("Pivot", count_rows(&batches), &out, t0);
-                Ok((pick_names(&node.output_names, &on, os.len()), os, out))
+                let out_names = pick_names(&node.output_names, &on, os.len());
+                self.finish_op("Pivot", count_rows(&batches), out, t0, 0, out_names, os)
             }
             PlanOp::Unpivot {
                 input,
@@ -1221,8 +1238,8 @@ impl ExecState<'_> {
                     value_col,
                     *include_nulls,
                 )?;
-                self.record_op("Unpivot", count_rows(&batches), &out, t0);
-                Ok((pick_names(&node.output_names, &on, os.len()), os, out))
+                let out_names = pick_names(&node.output_names, &on, os.len());
+                self.finish_op("Unpivot", count_rows(&batches), out, t0, 0, out_names, os)
             }
             PlanOp::Describe { input } => {
                 let in_node = plan
@@ -1335,18 +1352,7 @@ impl ExecState<'_> {
                 )?;
                 Ok((names, vec![LogicalType::Variant], out))
             }
-            PlanOp::Scan { .. }
-            | PlanOp::Values { .. }
-            | PlanOp::Filter { .. }
-            | PlanOp::Project { .. }
-            | PlanOp::Distinct { .. }
-            | PlanOp::Sort { .. }
-            | PlanOp::TopK { .. }
-            | PlanOp::Window { .. }
-            | PlanOp::Limit { .. }
-            | PlanOp::SetOp { .. } => {
-                Err(invalid_plan("operator must be lowered to PipelineGraph"))
-            }
+            _ => Err(invalid_plan("operator must be lowered to PipelineGraph")),
         }
     }
 
@@ -1494,10 +1500,7 @@ impl ExecState<'_> {
         (spec2.left_keys, spec2.right_keys, spec2.null_eq) =
             (vec![l_len], vec![r_len], vec![false]);
         if let Some((ref mut ra, ref mut rid)) = spec2.residual {
-            *rid = ra.rewrite_expr(*rid, &mut |a, _, n| match n {
-                ExprNode::Col(ColId(c)) if (c as usize) >= l_len => Some(a.col(ColId(c + 1))),
-                _ => None,
-            });
+            *rid = ra.remap_cols(*rid, |c| if c >= l_len { c + 1 } else { c });
         }
         let (mut out, spilled) = self.run_hash_join(&lb2, &ls2, &rb2, &rs2, &spec2)?;
         for b in &mut out {
@@ -1523,9 +1526,7 @@ impl ExecState<'_> {
         let input = BudgetedRows::from_batches(batches, &self.budget, self.cancel)?;
         let mut out = BudgetedRows::new(&self.budget);
         for (ridx, row) in input.rows.iter().enumerate() {
-            if (ridx & 1023) == 0 && self.cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
+            check_cancel_every(self.cancel, ridx, 1023)?;
             let items = match row.get(col) {
                 Some(ScalarValue::List(xs)) => xs.as_slice(),
                 _ => &[],
@@ -1636,9 +1637,7 @@ impl ExecState<'_> {
             .and_then(|b| b.checked_add(128))
             .ok_or(EngineError::OutOfMemory)?;
         for (ridx, r) in agg_rows.rows.into_iter().enumerate() {
-            if (ridx & 255) == 0 && self.cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
+            check_cancel_every(self.cancel, ridx, 255)?;
             let entry = match grouped.entry(ord_row(&r[..g_len])) {
                 alloc::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                 alloc::collections::btree_map::Entry::Vacant(v) => {
@@ -1705,9 +1704,7 @@ impl ExecState<'_> {
         let input = BudgetedRows::from_batches(batches, &self.budget, self.cancel)?;
         let mut out = BudgetedRows::new(&self.budget);
         for (ridx, r) in input.rows.iter().enumerate() {
-            if (ridx & 1023) == 0 && self.cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
+            check_cancel_every(self.cancel, ridx, 1023)?;
             for (vi, &vc) in value_cols.iter().enumerate() {
                 if !include_nulls && r[vc].is_null_or_absent() {
                     continue;
@@ -1738,9 +1735,7 @@ impl ExecState<'_> {
         let (rows, total) = (&input.rows, input.rows.len());
         let mut out = Vec::with_capacity(in_schema.len());
         for (ci, ty) in in_schema.iter().enumerate() {
-            if self.cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
+            check_cancel_every(self.cancel, ci, 0)?;
             let (mut distinct, mut min_v, mut max_v, mut sum_f, mut num_cnt, mut non_null) = (
                 BTreeSet::new(),
                 None::<OrdScalar>,
@@ -1981,9 +1976,7 @@ impl BudgetedRows {
         let mut out = Self::new(budget);
         for b in batches {
             for r in 0..b.len() {
-                if (out.rows.len() & 1023) == 0 && cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
+                check_cancel_every(cancel, out.rows.len(), 1023)?;
                 out.push(batch_row_scalars(b, r))?;
             }
         }

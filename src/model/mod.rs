@@ -349,13 +349,69 @@ impl ParseError {
     }
 }
 
+impl ParseErrorKind {
+    /// Returns a concise, human-readable description of this parse error kind.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty input",
+            Self::TrailingBytes => "trailing characters after value",
+            Self::UnexpectedByte => "unexpected character",
+            Self::UnexpectedEof => "unexpected end of input",
+            Self::InvalidLiteral => "invalid literal",
+            Self::InvalidNumber => "invalid number",
+            Self::InvalidEscape => "invalid escape sequence",
+            Self::InvalidUnicodeEscape => "invalid Unicode escape sequence",
+            Self::InvalidControlChar => "unescaped control character",
+            Self::InvalidUtf8 => "invalid UTF-8 byte sequence",
+            Self::DepthExceeded => "nesting depth limit exceeded",
+            Self::NodeLimitExceeded => "node or scalar size limit exceeded",
+            Self::DuplicateKey => "duplicate key",
+            Self::SinkAborted => "stream consumer aborted",
+            Self::Cancelled => "operation cancelled",
+            Self::BudgetExceeded => "memory budget exceeded",
+            Self::OutOfMemory => "out of memory",
+        }
+    }
+}
+
+impl fmt::Display for ParseErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?} at byte {}", self.kind, self.offset)
+        write!(f, "{} at byte {}", self.kind, self.offset)
     }
 }
 
 impl core::error::Error for ParseError {}
+
+/// Maps a zero-based byte `offset` in `src` to a 1-based `(line, col)` pair.
+///
+/// Recognizes both LF (`\n`) and CRLF (`\r\n`) line endings, clamping `offset` to `src.len()`.
+/// Columns count UTF-8 scalar values on the current line (falling back to byte count for
+/// non-UTF-8 slices) and ignore a trailing `\r` immediately preceding `\n`.
+#[must_use]
+pub fn offset_to_line_col(src: &[u8], offset: usize) -> (usize, usize) {
+    let end = offset.min(src.len());
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    for pos in memchr::memchr_iter(b'\n', &src[..end]) {
+        line += 1;
+        line_start = pos + 1;
+    }
+    let mut line_slice = &src[line_start..end];
+    if line_slice.ends_with(b"\r") && src.get(end) == Some(&b'\n') {
+        line_slice = &line_slice[..line_slice.len() - 1];
+    }
+    let col =
+        core::str::from_utf8(line_slice).map_or(line_slice.len() + 1, |s| s.chars().count() + 1);
+    (line, col)
+}
 
 /// Format-agnostic classification for errors originating in a format reader or scan source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -411,7 +467,14 @@ impl fmt::Display for SourceError {
     }
 }
 
-impl core::error::Error for SourceError {}
+impl core::error::Error for SourceError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match &self.kind {
+            SourceErrorKind::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<ParseError> for SourceError {
     fn from(err: ParseError) -> Self {
@@ -423,5 +486,60 @@ impl From<ParseError> for SourceError {
             _ => SourceErrorKind::Corrupt,
         };
         Self::new("json", kind, alloc::format!("{err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    #[test]
+    fn parse_error_display_is_human_readable() {
+        assert_eq!(
+            format!("{}", ParseError::new(5, ParseErrorKind::UnexpectedByte)),
+            "unexpected character at byte 5"
+        );
+        assert_eq!(
+            format!("{}", ParseError::new(12, ParseErrorKind::UnexpectedEof)),
+            "unexpected end of input at byte 12"
+        );
+        assert_eq!(
+            format!("{}", ParseError::new(0, ParseErrorKind::Empty)),
+            "empty input at byte 0"
+        );
+        assert_eq!(
+            format!("{}", ParseError::new(9, ParseErrorKind::InvalidNumber)),
+            "invalid number at byte 9"
+        );
+    }
+
+    #[test]
+    fn source_error_chain_delegates_io() {
+        let io_err = SourceError::new(
+            "csv",
+            SourceErrorKind::Io(crate::host::IoError::UnexpectedEof),
+            "truncated",
+        );
+        assert!(core::error::Error::source(&io_err).is_some());
+
+        let corrupt_err = SourceError::new("json", SourceErrorKind::Corrupt, "bad token");
+        assert!(core::error::Error::source(&corrupt_err).is_none());
+    }
+
+    #[test]
+    fn offset_to_line_col_handles_lf_crlf_utf8_and_clamp() {
+        assert_eq!(offset_to_line_col(b"", 0), (1, 1));
+        assert_eq!(offset_to_line_col(b"a\nb\nc", 0), (1, 1));
+        assert_eq!(offset_to_line_col(b"a\nb\nc", 4), (3, 1));
+        assert_eq!(offset_to_line_col(b"ab\r\ncd", 2), (1, 3));
+        assert_eq!(offset_to_line_col(b"ab\r\ncd", 3), (1, 3));
+        assert_eq!(offset_to_line_col(b"ab\r\ncd", 4), (2, 1));
+        assert_eq!(offset_to_line_col(b"ab\r\ncd", 5), (2, 2));
+        assert_eq!(offset_to_line_col(b"ab\r\ncd", 99), (2, 3));
+        assert_eq!(offset_to_line_col("aé\nb".as_bytes(), 3), (1, 3));
+        assert_eq!(offset_to_line_col("aé\nb".as_bytes(), 4), (2, 1));
+        assert_eq!(offset_to_line_col(b"\xff\xfe\nx", 2), (1, 3));
+        assert_eq!(offset_to_line_col(b"\xff\xfe\nx", 3), (2, 1));
     }
 }

@@ -3421,3 +3421,91 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
     assert_eq!(srows[0][0], ScalarValue::Int64(0));
     assert_eq!(srows[1][0], ScalarValue::Int64(2_000_000));
 }
+
+#[test]
+fn grace_spill_mark_join_preserves_null_marks_with_build_null() {
+    // Bug #2: Single-key non-residual Mark join under Grace spill must mark every unmatched
+    // non-NULL probe row as NULL (UNKNOWN) whenever ANY build partition contains a NULL key.
+    let probe_keys: Vec<i64> = (0..500).map(|i| i * 2).collect();
+    let probe_batch = VectorBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(probe_keys),
+        )],
+        sel: None,
+        raw_len: 500,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    let mut build_keys: Vec<i64> = (0..1200).map(|i| i * 2 + 1).collect();
+    build_keys.push(0);
+    let mut build_bm = ValidityBitmap::all_valid(1201);
+    build_bm.set_null(1200);
+    let build_batch = VectorBatch {
+        columns: vec![ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(build_keys),
+            Some(build_bm),
+        )],
+        sel: None,
+        raw_len: 1201,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    let schema = [LogicalType::Int64];
+    let spec = JoinSpec::new(JoinKind::Mark, vec![0], vec![0]);
+
+    let count_marks = |batches: &[OwnedBatch]| -> (usize, usize, usize) {
+        let (mut t, mut f, mut n) = (0usize, 0usize, 0usize);
+        for row in collect_rows(batches) {
+            match row[1] {
+                ScalarValue::Bool(true) => t += 1,
+                ScalarValue::Bool(false) => f += 1,
+                ScalarValue::Null => n += 1,
+                ref other => panic!("unexpected mark value: {other:?}"),
+            }
+        }
+        (t, f, n)
+    };
+
+    let mem_pool = BudgetPool::new(16 * 1024 * 1024, None);
+    let (mem_out, _) = hash_join_batches(
+        std::slice::from_ref(&probe_batch),
+        &schema,
+        std::slice::from_ref(&build_batch),
+        &schema,
+        &spec,
+        &mem_pool,
+        42,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(count_marks(&mem_out), (0, 0, 500));
+
+    let spill_io: Arc<dyn SpillIo> = Arc::new(MemSpillIo::new(16 * 1024 * 1024));
+    let spill_pool = BudgetPool::new(48 * 1024, Some(spill_io));
+    let (spill_out, stats) = hash_join_batches(
+        std::slice::from_ref(&probe_batch),
+        &schema,
+        std::slice::from_ref(&build_batch),
+        &schema,
+        &spec,
+        &spill_pool,
+        42,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert!(
+        stats.spilled_bytes > 0,
+        "expected Grace spill to engage, got stats={stats:?}"
+    );
+    assert_eq!(count_marks(&spill_out), (0, 0, 500));
+}

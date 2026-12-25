@@ -60,7 +60,7 @@ struct XmlParser {
     source_encoding: SourceEncoding,
     has_raw_utf8_bom: bool,
     ns: NsScopeStack,
-    open_stack: Vec<(usize, usize, bool)>,
+    open_stack: Vec<(usize, usize, bool, bool)>,
     trail_scratch: Vec<TriviaPiece>,
     lead_scratch: Vec<TriviaPiece>,
     attr_trivia: Vec<TriviaPiece>,
@@ -393,11 +393,15 @@ impl XmlParser {
         self.trail_scratch.clear();
         self.b.finish_node()?;
 
+        if let Some(parent) = self.open_stack.last_mut() {
+            parent.3 = false;
+        }
         if is_empty {
             self.b.finish_node()?;
             self.ns.pop();
         } else {
-            self.open_stack.push((ns_start, ns_end, elem_preserve));
+            self.open_stack
+                .push((ns_start, ns_end, elem_preserve, false));
         }
         Ok(())
     }
@@ -406,15 +410,26 @@ impl XmlParser {
         &mut self,
         pending_lead: &mut Vec<TriviaPiece>,
     ) -> Result<(), EE> {
-        let preserve = self.open_stack.last().is_some_and(|f| f.2);
+        let (preserve, in_char_data) = self
+            .open_stack
+            .last()
+            .map_or((false, false), |f| (f.2, f.3));
         if self.pos >= self.bytes().len() {
             return Err(EE::SyntaxError);
         }
         if self.peek() != Some(b'<') {
             let start = self.pos;
             let text_end = scan_text_end(self.bytes(), start)?.0;
-            if !preserve && self.bytes()[start..text_end].iter().all(|&b| is_xml_ws(b)) {
+            let next_is_cdata = self.bytes()[text_end..].starts_with(b"<![CDATA[");
+            if !preserve
+                && !in_char_data
+                && !next_is_cdata
+                && self.bytes()[start..text_end].iter().all(|&b| is_xml_ws(b))
+            {
                 return self.scan_ws_trivia(pending_lead);
+            }
+            if let Some(frame) = self.open_stack.last_mut() {
+                frame.3 = true;
             }
             self.pos = text_end;
             return self.emit_leaf_node(
@@ -430,6 +445,9 @@ impl XmlParser {
             return self.parse_close_tag(pending_lead);
         }
         if self.sw(b"<!--") {
+            if let Some(frame) = self.open_stack.last_mut() {
+                frame.3 = false;
+            }
             let c_end = scan_comment_end(self.bytes(), self.pos)?;
             TriviaPiece::push_split(
                 pending_lead,
@@ -442,6 +460,9 @@ impl XmlParser {
             return Ok(());
         }
         if self.sw(b"<![CDATA[") {
+            if let Some(frame) = self.open_stack.last_mut() {
+                frame.3 = true;
+            }
             let (start, end) = (self.pos, find_cdata_end(self.bytes(), self.pos + 9)?);
             self.pos = end;
             return self.emit_leaf_node(
@@ -454,6 +475,9 @@ impl XmlParser {
             );
         }
         if self.sw(b"<?") {
+            if let Some(frame) = self.open_stack.last_mut() {
+                frame.3 = false;
+            }
             return self.parse_pi(pending_lead, preserve);
         }
         if self.sw(b"<!") {

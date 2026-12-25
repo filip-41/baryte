@@ -648,56 +648,134 @@ impl ExprArena {
         let idx = Self::push_pool(&mut self.subqueries, sub, "ExprArena subqueries");
         self.add_expr(ExprNode::Subquery(idx))
     }
-    /// Visits every [`ExprId`] in the subtree rooted at `root` in preorder.
-    pub fn visit_expr(&self, root: ExprId, f: &mut impl FnMut(ExprId, ExprNode)) {
-        let Some(node) = self.node(root) else { return };
-        f(root, node);
+    /// Invokes `f` on every direct child [`ExprId`] of `id`.
+    pub fn for_each_child(&self, id: ExprId, mut f: impl FnMut(ExprId)) {
+        let Some(node) = self.node(id) else { return };
         match node {
             ExprNode::Binary(_, l, r)
             | ExprNode::TryCatch(l, r)
             | ExprNode::IsDistinctFrom(l, r, _) => {
-                self.visit_expr(l, f);
-                self.visit_expr(r, f);
+                f(l);
+                f(r);
             }
-            ExprNode::Unary(_, a) | ExprNode::Cast(a, _) | ExprNode::PathGet(a, _, _) => {
-                self.visit_expr(a, f)
-            }
+            ExprNode::Unary(_, a) | ExprNode::Cast(a, _) | ExprNode::PathGet(a, _, _) => f(a),
             ExprNode::Between(a, l, h, _, _) => {
-                self.visit_expr(a, f);
-                self.visit_expr(l, f);
-                self.visit_expr(h, f);
+                f(a);
+                f(l);
+                f(h);
             }
             ExprNode::InList(a, s, n) => {
-                self.visit_expr(a, f);
+                f(a);
                 for &x in self.args(s, n) {
-                    self.visit_expr(x, f);
+                    f(x);
                 }
             }
             ExprNode::Call(_, s, n) => {
                 for &x in self.args(s, n) {
-                    self.visit_expr(x, f);
+                    f(x);
                 }
             }
             ExprNode::Case(s, n, el) => {
                 for &x in self.args(s, n * 2) {
-                    self.visit_expr(x, f);
+                    f(x);
                 }
                 if let Some(e) = el {
-                    self.visit_expr(e, f);
+                    f(e);
                 }
             }
             ExprNode::Subquery(idx) => {
-                if let Some(sub) = self.subquery(idx) {
-                    match sub.kind {
-                        SubqueryKind::In { expr, .. } | SubqueryKind::Quantified { expr, .. } => {
-                            self.visit_expr(expr, f);
-                        }
-                        _ => {}
-                    }
+                if let Some(SubqueryExpr {
+                    kind: SubqueryKind::In { expr, .. } | SubqueryKind::Quantified { expr, .. },
+                    ..
+                }) = self.subquery(idx)
+                {
+                    f(*expr);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Visits every [`ExprId`] in the subtree rooted at `root` in preorder.
+    pub fn visit_expr(&self, root: ExprId, f: &mut impl FnMut(ExprId, ExprNode)) {
+        let Some(node) = self.node(root) else { return };
+        f(root, node);
+        self.for_each_child(root, |c| self.visit_expr(c, f));
+    }
+
+    /// Rewrites every [`ExprNode::Col`] inside `id` using `f`.
+    pub fn remap_cols(&mut self, id: ExprId, mut f: impl FnMut(usize) -> usize) -> ExprId {
+        self.rewrite_expr(id, &mut |a, _, n| match n {
+            ExprNode::Col(ColId(c)) => {
+                let nc = f(c as usize) as u32;
+                (nc != c).then(|| a.col(ColId(nc)))
+            }
+            _ => None,
+        })
+    }
+
+    /// Splits top-level `AND` conjuncts of `id` into `out`.
+    pub fn split_and(&self, id: ExprId, out: &mut Vec<ExprId>) {
+        if let Some(ExprNode::Binary(BinaryOp::And, l, r)) = self.node(id) {
+            self.split_and(l, out);
+            self.split_and(r, out);
+        } else {
+            out.push(id);
+        }
+    }
+
+    /// Splits top-level `AND` conjuncts of `root` into pushable [`ScanPredicate`]s and an optional
+    /// residual [`ExprId`].
+    pub fn extract_scan_predicates_arena(
+        &mut self,
+        root: ExprId,
+        schema: Option<&[LogicalType]>,
+        dialect: EvalDialect,
+    ) -> (Vec<ScanPredicate>, Option<ExprId>) {
+        let mut conjuncts = Vec::new();
+        self.split_and(root, &mut conjuncts);
+        let (mut pushed, mut residual) = (Vec::new(), None);
+        for cid in conjuncts {
+            let pred = try_lower_arena_conjunct(self, cid).and_then(|p| match schema {
+                Some(cols) => validate_pred_for_col(p, |c| cols.get(c), dialect),
+                None => predicate_safe_for_dialect(&p.op, dialect).then_some(p),
+            });
+            if let Some(p) = pred {
+                pushed.push(p);
+            } else {
+                residual = Some(match residual {
+                    None => cid,
+                    Some(prev) => self.binary(BinaryOp::And, prev, cid),
+                });
+            }
+        }
+        (pushed, residual)
+    }
+
+    fn lift_expr(&self, id: ExprId) -> Option<Expr> {
+        Some(match self.node(id)? {
+            ExprNode::Col(c) => Expr::col(c.0 as usize),
+            ExprNode::Lit(i) => Expr::lit(self.lit(i)?.clone()),
+            ExprNode::Binary(op, l, r) => Expr::binary(op, self.lift_expr(l)?, self.lift_expr(r)?),
+            ExprNode::Unary(op, a) => Expr::unary(op, self.lift_expr(a)?),
+            ExprNode::Between(a, l, h, li, hi) => Expr::between(
+                self.lift_expr(a)?,
+                self.lift_expr(l)?,
+                self.lift_expr(h)?,
+                li,
+                hi,
+            ),
+            ExprNode::InList(a, s, n) => Expr::in_list(
+                self.lift_expr(a)?,
+                self.args(s, n)
+                    .iter()
+                    .map(|&x| self.lift_expr(x))
+                    .collect::<Option<_>>()?,
+            ),
+            ExprNode::Cast(a, ti) => Expr::cast(self.lift_expr(a)?, self.logical_type(ti)?.clone()),
+            ExprNode::TryCatch(b, f) => Expr::try_catch(self.lift_expr(b)?, self.lift_expr(f)?),
+            _ => return None,
+        })
     }
 
     fn rewrite_slice(
@@ -729,19 +807,21 @@ impl ExprArena {
         if let Some(rep) = f(self, id, node) {
             return rep;
         }
+        macro_rules! rew1 {
+            ($a:expr, |$na:ident| $build:expr) => {{
+                let $na = self.rewrite_expr($a, f);
+                if $na == $a { id } else { $build }
+            }};
+        }
+        macro_rules! rew2 {
+            ($l:expr, $r:expr, |$nl:ident, $nr:ident| $build:expr) => {{
+                let ($nl, $nr) = (self.rewrite_expr($l, f), self.rewrite_expr($r, f));
+                if ($nl, $nr) == ($l, $r) { id } else { $build }
+            }};
+        }
         match node {
-            ExprNode::Binary(op, l, r) => {
-                let (nl, nr) = (self.rewrite_expr(l, f), self.rewrite_expr(r, f));
-                if (nl, nr) == (l, r) {
-                    id
-                } else {
-                    self.binary(op, nl, nr)
-                }
-            }
-            ExprNode::Unary(op, a) => {
-                let na = self.rewrite_expr(a, f);
-                if na == a { id } else { self.unary(op, na) }
-            }
+            ExprNode::Binary(op, l, r) => rew2!(l, r, |nl, nr| self.binary(op, nl, nr)),
+            ExprNode::Unary(op, a) => rew1!(a, |na| self.unary(op, na)),
             ExprNode::Between(a, l, h, li, hi) => {
                 let (na, nl, nh) = (
                     self.rewrite_expr(a, f),
@@ -755,42 +835,20 @@ impl ExprArena {
                 }
             }
             ExprNode::InList(a, s, n) => {
-                let na = self.rewrite_expr(a, f);
-                let (ch, next) = self.rewrite_slice(s, n, f);
+                let (na, (ch, next)) = (self.rewrite_expr(a, f), self.rewrite_slice(s, n, f));
                 if ch || na != a {
                     self.in_list(na, &next)
                 } else {
                     id
                 }
             }
-            ExprNode::Cast(a, ti) => {
-                let na = self.rewrite_expr(a, f);
-                if na == a {
-                    id
-                } else {
-                    self.add_expr(ExprNode::Cast(na, ti))
-                }
-            }
-            ExprNode::TryCatch(b, fb) => {
-                let (nb, nf) = (self.rewrite_expr(b, f), self.rewrite_expr(fb, f));
-                if (nb, nf) == (b, fb) {
-                    id
-                } else {
-                    self.try_catch(nb, nf)
-                }
-            }
+            ExprNode::Cast(a, ti) => rew1!(a, |na| self.add_expr(ExprNode::Cast(na, ti))),
+            ExprNode::TryCatch(b, fb) => rew2!(b, fb, |nb, nf| self.try_catch(nb, nf)),
             ExprNode::Call(bi, s, n) => {
                 let (ch, next) = self.rewrite_slice(s, n, f);
                 if ch { self.call(bi, &next) } else { id }
             }
-            ExprNode::PathGet(b, s, n) => {
-                let nb = self.rewrite_expr(b, f);
-                if nb == b {
-                    id
-                } else {
-                    self.add_expr(ExprNode::PathGet(nb, s, n))
-                }
-            }
+            ExprNode::PathGet(b, s, n) => rew1!(b, |nb| self.add_expr(ExprNode::PathGet(nb, s, n))),
             ExprNode::Case(s, n, el) => {
                 let (mut ch, next) = self.rewrite_slice(s, n * 2, f);
                 let nel = el.map(|e| {
@@ -806,12 +864,7 @@ impl ExprArena {
                 }
             }
             ExprNode::IsDistinctFrom(l, r, neg) => {
-                let (nl, nr) = (self.rewrite_expr(l, f), self.rewrite_expr(r, f));
-                if (nl, nr) == (l, r) {
-                    id
-                } else {
-                    self.is_distinct_from(nl, nr, neg)
-                }
+                rew2!(l, r, |nl, nr| self.is_distinct_from(nl, nr, neg))
             }
             ExprNode::Subquery(idx) => {
                 let Some(sub) = self.subquery(idx).cloned() else {
@@ -828,10 +881,7 @@ impl ExprArena {
                     }
                     _ => None,
                 };
-                match next_kind {
-                    Some(kind) => self.subquery_expr(SubqueryExpr { kind, ..sub }),
-                    None => id,
-                }
+                next_kind.map_or(id, |kind| self.subquery_expr(SubqueryExpr { kind, ..sub }))
             }
             _ => id,
         }
@@ -847,6 +897,11 @@ impl ExprArena {
         let Some(node) = src.node(root) else {
             return self.lit_expr(ScalarValue::Null);
         };
+        macro_rules! imp {
+            ($x:expr) => {
+                self.import_subtree(src, $x, map_col)
+            };
+        }
         let imp_args = |this: &mut Self, s: u32, n: u32, map_col: &mut _| -> Vec<ExprId> {
             src.args(s, n)
                 .iter()
@@ -857,43 +912,30 @@ impl ExprArena {
             ExprNode::Col(c) => self.col(map_col(c)),
             ExprNode::Lit(i) => self.lit_expr(src.lit(i).cloned().unwrap_or(ScalarValue::Null)),
             ExprNode::Binary(op, l, r) => {
-                let (nl, nr) = (
-                    self.import_subtree(src, l, map_col),
-                    self.import_subtree(src, r, map_col),
-                );
+                let (nl, nr) = (imp!(l), imp!(r));
                 self.binary(op, nl, nr)
             }
             ExprNode::Unary(op, a) => {
-                let na = self.import_subtree(src, a, map_col);
+                let na = imp!(a);
                 self.unary(op, na)
             }
             ExprNode::Between(a, l, h, li, hi) => {
-                let (na, nl, nh) = (
-                    self.import_subtree(src, a, map_col),
-                    self.import_subtree(src, l, map_col),
-                    self.import_subtree(src, h, map_col),
-                );
+                let (na, nl, nh) = (imp!(a), imp!(l), imp!(h));
                 self.between(na, nl, nh, li, hi)
             }
             ExprNode::InList(a, s, n) => {
-                let (na, items) = (
-                    self.import_subtree(src, a, map_col),
-                    imp_args(self, s, n, map_col),
-                );
+                let (na, items) = (imp!(a), imp_args(self, s, n, map_col));
                 self.in_list(na, &items)
             }
             ExprNode::Cast(a, ti) => {
-                let na = self.import_subtree(src, a, map_col);
+                let na = imp!(a);
                 self.cast(
                     na,
                     src.logical_type(ti).cloned().unwrap_or(LogicalType::Null),
                 )
             }
             ExprNode::TryCatch(b, f) => {
-                let (nb, nf) = (
-                    self.import_subtree(src, b, map_col),
-                    self.import_subtree(src, f, map_col),
-                );
+                let (nb, nf) = (imp!(b), imp!(f));
                 self.try_catch(nb, nf)
             }
             ExprNode::Call(bi, s, n) => {
@@ -901,7 +943,7 @@ impl ExprArena {
                 self.call(bi, &args)
             }
             ExprNode::PathGet(b, s, n) => {
-                let nb = self.import_subtree(src, b, map_col);
+                let nb = imp!(b);
                 let syms: Vec<SymId> = src
                     .path(s, n)
                     .iter()
@@ -912,14 +954,11 @@ impl ExprArena {
             ExprNode::Case(s, n, el) => {
                 let flat = imp_args(self, s, n * 2, map_col);
                 let pairs: Vec<_> = flat.chunks_exact(2).map(|c| (c[0], c[1])).collect();
-                let nel = el.map(|e| self.import_subtree(src, e, map_col));
+                let nel = el.map(|e| imp!(e));
                 self.case_expr(&pairs, nel)
             }
             ExprNode::IsDistinctFrom(l, r, neg) => {
-                let (nl, nr) = (
-                    self.import_subtree(src, l, map_col),
-                    self.import_subtree(src, r, map_col),
-                );
+                let (nl, nr) = (imp!(l), imp!(r));
                 self.is_distinct_from(nl, nr, neg)
             }
             ExprNode::Interval(i) => self.interval_expr(src.interval(i).unwrap_or_default()),
@@ -929,12 +968,12 @@ impl ExprArena {
                 Some(sub) => {
                     let kind = match sub.kind {
                         SubqueryKind::In { expr, negated } => SubqueryKind::In {
-                            expr: self.import_subtree(src, expr, map_col),
+                            expr: imp!(expr),
                             negated,
                         },
                         SubqueryKind::Quantified { op, expr, all } => SubqueryKind::Quantified {
                             op,
-                            expr: self.import_subtree(src, expr, map_col),
+                            expr: imp!(expr),
                             all,
                         },
                         other => other,
@@ -1097,82 +1136,65 @@ impl Expr {
 
 /// Attempts to lower a single non-`And` arena conjunct into a [`ScanPredicate`].
 fn try_lower_arena_conjunct(arena: &ExprArena, id: ExprId) -> Option<ScanPredicate> {
+    let pred = |col: ColId, op| {
+        Some(ScanPredicate {
+            col: col.0 as usize,
+            op,
+        })
+    };
     match arena.node(id)? {
         ExprNode::Binary(op, lhs, rhs) => match (arena.node(lhs)?, arena.node(rhs)?) {
-            (ExprNode::Col(col), ExprNode::Lit(li)) => Some(ScanPredicate {
-                col: col.0 as usize,
-                op: PredicateOp::Cmp(op.to_cmp_op()?, arena.lit(li)?.clone()),
-            }),
-            (ExprNode::Lit(li), ExprNode::Col(col)) => Some(ScanPredicate {
-                col: col.0 as usize,
-                op: PredicateOp::Cmp(op.flip_cmp()?, arena.lit(li)?.clone()),
-            }),
+            (ExprNode::Col(col), ExprNode::Lit(li)) => pred(
+                col,
+                PredicateOp::Cmp(op.to_cmp_op()?, arena.lit(li)?.clone()),
+            ),
+            (ExprNode::Lit(li), ExprNode::Col(col)) => pred(
+                col,
+                PredicateOp::Cmp(op.flip_cmp()?, arena.lit(li)?.clone()),
+            ),
             _ => None,
         },
         ExprNode::Between(arg, lo, hi, lo_inclusive, hi_inclusive) => {
-            match (arena.node(arg)?, arena.node(lo)?, arena.node(hi)?) {
-                (ExprNode::Col(col), ExprNode::Lit(li), ExprNode::Lit(hi_i)) => {
-                    Some(ScanPredicate {
-                        col: col.0 as usize,
-                        op: PredicateOp::Between {
-                            lo: arena.lit(li)?.clone(),
-                            hi: arena.lit(hi_i)?.clone(),
-                            lo_inclusive,
-                            hi_inclusive,
-                        },
-                    })
-                }
-                _ => None,
-            }
+            let (ExprNode::Col(col), ExprNode::Lit(li), ExprNode::Lit(hi_i)) =
+                (arena.node(arg)?, arena.node(lo)?, arena.node(hi)?)
+            else {
+                return None;
+            };
+            pred(
+                col,
+                PredicateOp::Between {
+                    lo: arena.lit(li)?.clone(),
+                    hi: arena.lit(hi_i)?.clone(),
+                    lo_inclusive,
+                    hi_inclusive,
+                },
+            )
         }
-        ExprNode::InList(arg, list_start, list_len) => {
+        ExprNode::InList(arg, s, n) => {
             let ExprNode::Col(col) = arena.node(arg)? else {
                 return None;
             };
             let vals = arena
-                .args(list_start, list_len)
+                .args(s, n)
                 .iter()
                 .map(|&item_id| match arena.node(item_id)? {
                     ExprNode::Lit(li) => arena.lit(li).cloned(),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
-            Some(ScanPredicate {
-                col: col.0 as usize,
-                op: PredicateOp::InList(vals),
-            })
+            pred(col, PredicateOp::InList(vals))
         }
         ExprNode::Unary(op, arg) => {
             let ExprNode::Col(col) = arena.node(arg)? else {
                 return None;
             };
             match op {
-                UnaryOp::IsNull => Some(ScanPredicate {
-                    col: col.0 as usize,
-                    op: PredicateOp::IsNull,
-                }),
-                UnaryOp::IsNotNull => Some(ScanPredicate {
-                    col: col.0 as usize,
-                    op: PredicateOp::IsNotNull,
-                }),
+                UnaryOp::IsNull => pred(col, PredicateOp::IsNull),
+                UnaryOp::IsNotNull => pred(col, PredicateOp::IsNotNull),
                 UnaryOp::Neg | UnaryOp::Not | UnaryOp::IsPresent => None,
             }
         }
         _ => None,
-    }
-}
-
-fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    if let Expr::Binary {
-        op: BinaryOp::And,
-        lhs,
-        rhs,
-    } = expr
-    {
-        collect_conjuncts(lhs, out);
-        collect_conjuncts(rhs, out);
-    } else {
-        out.push(expr);
     }
 }
 
@@ -1291,22 +1313,6 @@ pub(crate) fn try_lower_arena_conjunct_with<'a>(
     validate_pred_for_col(try_lower_arena_conjunct(arena, id)?, col_type, dialect)
 }
 
-fn try_lower_compatible_conjunct(
-    expr: &Expr,
-    schema: Option<&[LogicalType]>,
-    dialect: EvalDialect,
-) -> Option<ScanPredicate> {
-    let mut arena = ExprArena::new();
-    let id = arena.lower_expr(expr);
-    match schema {
-        Some(cols) => try_lower_arena_conjunct_with(&arena, id, |c| cols.get(c), dialect),
-        None => {
-            let pred = try_lower_arena_conjunct(&arena, id)?;
-            predicate_safe_for_dialect(&pred.op, dialect).then_some(pred)
-        }
-    }
-}
-
 /// Splits top-level `AND` conjuncts of `expr` into schema- and dialect-verified [`ScanPredicate`]s
 /// suitable for SQL 3VL format scan pushdown, leaving type-mismatched or non-3VL null-matching
 /// conjuncts in the residual [`Expr`].
@@ -1316,7 +1322,10 @@ pub fn extract_scan_predicates_for(
     schema: &[LogicalType],
     dialect: EvalDialect,
 ) -> (Vec<ScanPredicate>, Option<Expr>) {
-    extract_scan_predicates_inner(expr, Some(schema), dialect)
+    let mut arena = ExprArena::new();
+    let root = arena.lower_expr(expr);
+    let (pushed, res) = arena.extract_scan_predicates_arena(root, Some(schema), dialect);
+    (pushed, res.and_then(|id| arena.lift_expr(id)))
 }
 
 /// Splits top-level `AND` conjuncts of `expr` into [`ScanPredicate`]s suitable for format scan
@@ -1330,33 +1339,10 @@ pub fn extract_scan_predicates_for(
 /// - `IsNull(Col)` and `IsNotNull(Col)`
 #[must_use]
 pub fn extract_scan_predicates(expr: &Expr) -> (Vec<ScanPredicate>, Option<Expr>) {
-    extract_scan_predicates_inner(expr, None, EvalDialect::Sql3vl)
-}
-
-fn extract_scan_predicates_inner(
-    expr: &Expr,
-    schema: Option<&[LogicalType]>,
-    dialect: EvalDialect,
-) -> (Vec<ScanPredicate>, Option<Expr>) {
-    let mut conjuncts = Vec::new();
-    collect_conjuncts(expr, &mut conjuncts);
-
-    let mut pushed = Vec::new();
-    let mut residual: Option<Expr> = None;
-
-    for conj in conjuncts {
-        if let Some(pred) = try_lower_compatible_conjunct(conj, schema, dialect) {
-            pushed.push(pred);
-        } else {
-            let owned = conj.clone();
-            residual = Some(match residual {
-                None => owned,
-                Some(prev) => Expr::binary(BinaryOp::And, prev, owned),
-            });
-        }
-    }
-
-    (pushed, residual)
+    let mut arena = ExprArena::new();
+    let root = arena.lower_expr(expr);
+    let (pushed, res) = arena.extract_scan_predicates_arena(root, None, EvalDialect::Sql3vl);
+    (pushed, res.and_then(|id| arena.lift_expr(id)))
 }
 
 #[cfg(test)]

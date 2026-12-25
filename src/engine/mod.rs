@@ -161,7 +161,15 @@ impl fmt::Display for EngineError {
 }
 
 #[cfg(feature = "engine-vec")]
-impl core::error::Error for EngineError {}
+impl core::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Source(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(feature = "engine-vec")]
 impl From<IoError> for EngineError {
@@ -259,5 +267,27 @@ pub(crate) fn check_col(index: usize, num_columns: usize) -> Result<(), EngineEr
         Err(EngineError::ColumnOutOfBounds { index, num_columns })
     } else {
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "engine-vec"))]
+mod tests {
+    use super::*;
+    use crate::model::{SourceError, SourceErrorKind};
+
+    #[test]
+    fn engine_error_source_delegates_wrapped_errors() {
+        let io_err = EngineError::Io(IoError::UnexpectedEof);
+        assert!(core::error::Error::source(&io_err).is_some());
+
+        let src_err = EngineError::Source(SourceError::new(
+            "parquet",
+            SourceErrorKind::Corrupt,
+            "bad footer",
+        ));
+        assert!(core::error::Error::source(&src_err).is_some());
+
+        assert!(core::error::Error::source(&EngineError::DivisionByZero).is_none());
+        assert!(core::error::Error::source(&EngineError::OutOfMemory).is_none());
     }
 }

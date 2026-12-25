@@ -274,6 +274,28 @@ pub(crate) fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
     core::str::from_utf8(bytes).ok()?.parse::<f64>().ok()
 }
 
+const MONTH_DAYS: [u8; 16] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 0, 0, 0];
+
+/// Validates Gregorian `(year, month, day)` (`year` in `0..=9999`) and converts to days since
+/// `1970-01-01` via Howard Hinnant's civil-date formula using unsigned division.
+#[inline(always)]
+const fn civil_days_valid(year: i32, month: u32, day: u32) -> Option<i32> {
+    if month.wrapping_sub(1) > 11 {
+        return None;
+    }
+    let is_leap = (year & 3 == 0) && (year % 100 != 0 || year % 400 == 0);
+    let max_day = (MONTH_DAYS[month as usize] as u32) + if month == 2 && is_leap { 1 } else { 0 };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let ya = (year + 400 - if month <= 2 { 1 } else { 0 }) as u32;
+    let era = (ya / 400) as i32 - 1;
+    let yoe = ya % 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1;
+    Some(era * 146_097 + doe as i32 - 719_468)
+}
+
 /// Parses an ISO-8601 `YYYY-MM-DD` calendar date into days since `1970-01-01` (`Date32`).
 ///
 /// Validates Gregorian month lengths and leap years exactly and converts via Howard Hinnant's
@@ -281,28 +303,27 @@ pub(crate) fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
 #[inline]
 #[must_use]
 pub(crate) fn parse_date32_ymd(bytes: &[u8]) -> Option<i32> {
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() != 10 {
         return None;
     }
-    let year =
-        (parse_2_digits(bytes[0], bytes[1])? * 100 + parse_2_digits(bytes[2], bytes[3])?) as i32;
-    let month = parse_2_digits(bytes[5], bytes[6])?;
-    let day = parse_2_digits(bytes[8], bytes[9])?;
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => 28 + u32::from((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)),
-        _ => return None,
-    };
-    if day == 0 || day > max_day {
+    let w0 = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let delim_err = (w0 & 0xFF00_00FF_0000_0000) ^ 0x2D00_002D_0000_0000;
+    let d0 = (w0 & 0x00FF_FF00_FFFF_FFFF) | 0x3000_0030_0000_0000;
+    let hi_err = (d0 & 0xF0F0_F0F0_F0F0_F0F0) ^ 0x3030_3030_3030_3030;
+    let lo0 = d0 & 0x0F0F_0F0F_0F0F_0F0F;
+    let gt9_err = (lo0 + 0x0606_0606_0606_0606) & 0x1010_1010_1010_1010;
+    let dd0 = bytes[8].wrapping_sub(b'0');
+    let dd1 = bytes[9].wrapping_sub(b'0');
+    if (delim_err | hi_err | gt9_err) != 0 || dd0 > 9 || dd1 > 9 {
         return None;
     }
-    let y = year - i32::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u32;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1;
-    Some(era * 146_097 + doe as i32 - 719_468)
+    let y_pairs = ((lo0 & 0x00FF_00FF_00FF_00FF) * 10) + ((lo0 >> 8) & 0x00FF_00FF_00FF_00FF);
+    let year = (((y_pairs & 0xFFFF) * 100) + ((y_pairs >> 16) & 0xFFFF)) as i32;
+    let month = (((lo0 >> 40) & 0xFF) * 10 + ((lo0 >> 48) & 0xFF)) as u32;
+    let day = u32::from(dd0) * 10 + u32::from(dd1);
+    civil_days_valid(year, month, day)
 }
 
 #[inline(always)]
@@ -315,6 +336,50 @@ fn parse_2_digits(a: u8, b: u8) -> Option<u32> {
     Some(u32::from(d0) * 10 + u32::from(d1))
 }
 
+/// Branch-lean SWAR parser for the 19-byte `YYYY-MM-DD[T|t| ]HH:MM:SS` ISO-8601 prefix.
+#[inline(always)]
+fn parse_iso8601_prefix_swar(bytes: &[u8]) -> Option<(i32, u32)> {
+    let w0 = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let w1 = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    let sep = bytes[10];
+    let s0 = bytes[17].wrapping_sub(b'0');
+    let s1 = bytes[18].wrapping_sub(b'0');
+    let delim_err = ((w0 & 0xFF00_00FF_0000_0000) ^ 0x2D00_002D_0000_0000)
+        | ((w1 & 0x0000_FF00_0000_0000) ^ 0x0000_3A00_0000_0000)
+        | u64::from(bytes[16] ^ b':');
+    let d0 = (w0 & 0x00FF_FF00_FFFF_FFFF) | 0x3000_0030_0000_0000;
+    let d1 = (w1 & 0xFFFF_00FF_FF00_FFFF) | 0x0000_3000_0030_0000;
+    let hi_err = ((d0 & 0xF0F0_F0F0_F0F0_F0F0) ^ 0x3030_3030_3030_3030)
+        | ((d1 & 0xF0F0_F0F0_F0F0_F0F0) ^ 0x3030_3030_3030_3030);
+    let lo0 = d0 & 0x0F0F_0F0F_0F0F_0F0F;
+    let lo1 = d1 & 0x0F0F_0F0F_0F0F_0F0F;
+    let gt9_err =
+        ((lo0 + 0x0606_0606_0606_0606) | (lo1 + 0x0606_0606_0606_0606)) & 0x1010_1010_1010_1010;
+    if (delim_err | hi_err | gt9_err) != 0
+        || ((sep | 0x20) != b't' && sep != b' ')
+        || s0 > 9
+        || s1 > 9
+    {
+        return None;
+    }
+    let y_pairs = ((lo0 & 0x00FF_00FF_00FF_00FF) * 10) + ((lo0 >> 8) & 0x00FF_00FF_00FF_00FF);
+    let year = (((y_pairs & 0xFFFF) * 100) + ((y_pairs >> 16) & 0xFFFF)) as i32;
+    let month = (((lo0 >> 40) & 0xFF) * 10 + ((lo0 >> 48) & 0xFF)) as u32;
+    let day = ((lo1 & 0xFF) * 10 + ((lo1 >> 8) & 0xFF)) as u32;
+    let hour = (((lo1 >> 24) & 0xFF) * 10 + ((lo1 >> 32) & 0xFF)) as u32;
+    let min = (((lo1 >> 48) & 0xFF) * 10 + ((lo1 >> 56) & 0xFF)) as u32;
+    let sec = u32::from(s0) * 10 + u32::from(s1);
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let days = civil_days_valid(year, month, day)?;
+    Some((days, hour * 3600 + min * 60 + sec))
+}
+
 /// Parses an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.f{1..9}][Z|±HH[:]MM]`)
 /// into exact `i64` ticks in `unit` since the Unix epoch (`1970-01-01T00:00:00Z`).
 #[inline]
@@ -324,21 +389,14 @@ pub(crate) fn parse_timestamp64_iso8601(
     unit: TimeUnit,
     require_tz: bool,
 ) -> Option<i64> {
-    if bytes.len() < 19
-        || !matches!(bytes[10], b'T' | b't' | b' ')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
+    if bytes.len() < 19 {
         return None;
     }
-    let days = parse_date32_ymd(&bytes[..10])?;
-    let (h, m, s) = (
-        parse_2_digits(bytes[11], bytes[12])?,
-        parse_2_digits(bytes[14], bytes[15])?,
-        parse_2_digits(bytes[17], bytes[18])?,
-    );
-    if h > 23 || m > 59 || s > 59 {
-        return None;
+    let (days, tod_secs) = parse_iso8601_prefix_swar(bytes)?;
+    // Canonical 20-byte RFC 3339 (`...Z`/`...z`) and 19-byte naive fast path: avoids `i128` math.
+    if (bytes.len() == 20 && (bytes[19] | 0x20) == b'z') || (bytes.len() == 19 && !require_tz) {
+        let secs = i64::from(days) * 86_400 + i64::from(tod_secs);
+        return secs.checked_mul(unit.ticks_per_sec() as i64);
     }
     let (mut pos, mut nanos) = (19usize, 0u32);
     if bytes.get(pos) == Some(&b'.') {
@@ -378,7 +436,7 @@ pub(crate) fn parse_timestamp64_iso8601(
         }
         _ => return None,
     };
-    let secs = i128::from(days) * 86_400 + i128::from(h * 3600 + m * 60 + s) - i128::from(tz_secs);
+    let secs = i128::from(days) * 86_400 + i128::from(tod_secs) - i128::from(tz_secs);
     let tps = unit.ticks_per_sec();
     let ticks = secs
         .checked_mul(tps)?
@@ -698,6 +756,47 @@ mod tests {
             parse_timestamp64_iso8601(b"2024-02-29T12:30:45.Z", TimeUnit::Second, true),
             None
         );
+        // SWAR canonical 20B RFC 3339 & boundary validation checks.
+        assert_eq!(
+            parse_timestamp64_iso8601(b"1970-01-01t00:00:00z", TimeUnit::Nanosecond, true),
+            Some(0)
+        );
+        assert_eq!(
+            parse_timestamp64_iso8601(b"0000-01-01T00:00:00Z", TimeUnit::Second, true),
+            Some(-62_167_219_200)
+        );
+        assert_eq!(
+            parse_timestamp64_iso8601(b"9999-12-31T23:59:59Z", TimeUnit::Second, true),
+            Some(253_402_300_799)
+        );
+        // Nanosecond overflow outside ~1677..2262 must return None rather than wrap.
+        assert_eq!(
+            parse_timestamp64_iso8601(b"9999-12-31T23:59:59Z", TimeUnit::Nanosecond, true),
+            None
+        );
+        // Leap-year, month-bound, and HMS bounds rejections.
+        for bad in [
+            b"1900-02-29T00:00:00Z" as &[u8],
+            b"2023-02-29T00:00:00Z",
+            b"2024-04-31T00:00:00Z",
+            b"2024-00-01T00:00:00Z",
+            b"2024-13-01T00:00:00Z",
+            b"2024-01-00T00:00:00Z",
+            b"2024-01-01T24:00:00Z",
+            b"2024-01-01T00:60:00Z",
+            b"2024-01-01T00:00:60Z",
+            b"2024/01/01T00:00:00Z",
+            b"2024-01-01X00:00:00Z",
+            b"2024-01-01T00-00:00Z",
+            b"2024-01-01T00:00:00Q",
+        ] {
+            assert_eq!(
+                parse_timestamp64_iso8601(bad, TimeUnit::Microsecond, true),
+                None,
+                "expected None for {:?}",
+                core::str::from_utf8(bad)
+            );
+        }
 
         assert_eq!(parse_decimal128_exact(b"123.45", 10, 2), Some(12345));
         assert_eq!(parse_decimal128_exact(b"-0.0500", 10, 2), Some(-5));

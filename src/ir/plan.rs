@@ -1062,3 +1062,31 @@ impl<Op> PlanArena<Op> {
         self.nodes.get_mut(id.0 as usize)
     }
 }
+
+impl PlanArena {
+    /// Computes output `(schema, names)` for a join of `kind` over left and right metadata.
+    #[must_use]
+    pub fn join_output_meta(
+        kind: JoinKind,
+        left_schema: &[LogicalType],
+        left_names: &[String],
+        right_schema: &[LogicalType],
+        right_names: &[String],
+    ) -> (Vec<LogicalType>, Vec<String>) {
+        let (mut s, mut n) = (left_schema.to_vec(), left_names.to_vec());
+        match kind {
+            JoinKind::Semi | JoinKind::Anti => {}
+            JoinKind::Mark => {
+                s.push(LogicalType::Bool);
+                if !left_names.is_empty() || !right_names.is_empty() {
+                    n.push(String::from("_mark"));
+                }
+            }
+            _ => {
+                s.extend_from_slice(right_schema);
+                n.extend_from_slice(right_names);
+            }
+        }
+        (s, n)
+    }
+}

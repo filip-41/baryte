@@ -641,7 +641,7 @@ impl Compiler {
                         rhs,
                     } = &update.kind
                     && matches!(lhs.kind, EK::Identity)
-                    && let Some(path) = extract_var_field_path(rhs, vn)
+                    && let Some(path) = extract_field_path(rhs, Some(vn))
                 {
                     let code = (*bop as i64) | (i64::from(*iopt) << 8);
                     let is = self.alloc_local();
@@ -737,7 +737,7 @@ impl Compiler {
             {
                 if name == "sort_by"
                     && self.is_unshadowed("sort_by", 1)
-                    && let Some(path) = extract_pure_field_path(&args[0])
+                    && let Some(path) = extract_field_path(&args[0], None)
                     && let Some(k) = match_top_k_slice(stages[i + 1])
                 {
                     emit!(self; CheckPath, c(SV::Int64(k)));
@@ -749,7 +749,7 @@ impl Compiler {
                 if name == "map"
                     && self.is_unshadowed("map", 1)
                     && self.is_unshadowed("add", 0)
-                    && let Some(path) = extract_pure_field_path(&args[0])
+                    && let Some(path) = extract_field_path(&args[0], None)
                     && matches!(&stages[i + 1].kind, EK::Call { name: n2, args: a2 } if n2 == "add" && a2.is_empty())
                 {
                     self.op(Op::CheckPath);
@@ -973,42 +973,38 @@ impl Compiler {
                     Expr::new(off, EK::Var(tmp.clone())),
                     Expr::new(off, EK::Identity),
                 );
-                let comb = match op {
-                    UpdateOp::Alt => Expr::new(off, EK::Alt(Box::new(ie), Box::new(ve))),
-                    _ => {
-                        let bop = match op {
-                            UpdateOp::Add => JqBinOp::Add,
-                            UpdateOp::Sub => JqBinOp::Sub,
-                            UpdateOp::Mul => JqBinOp::Mul,
-                            UpdateOp::Div => JqBinOp::Div,
-                            _ => JqBinOp::Mod,
-                        };
-                        Expr::new(
-                            off,
-                            EK::Binary {
-                                op: bop,
-                                lhs: Box::new(ie),
-                                rhs: Box::new(ve),
-                            },
-                        )
-                    }
-                };
-                let desug = Expr::new(
+                let comb = Expr::new(
                     off,
-                    EK::Bind(Box::new((
-                        rhs.clone(),
-                        vec![Pattern::Var(tmp)],
-                        Expr::new(
-                            off,
-                            EK::Update {
-                                op: UpdateOp::Modify,
-                                lhs: Box::new(lhs.clone()),
-                                rhs: Box::new(comb),
+                    match op {
+                        UpdateOp::Alt => EK::Alt(Box::new(ie), Box::new(ve)),
+                        _ => EK::Binary {
+                            op: match op {
+                                UpdateOp::Add => JqBinOp::Add,
+                                UpdateOp::Sub => JqBinOp::Sub,
+                                UpdateOp::Mul => JqBinOp::Mul,
+                                UpdateOp::Div => JqBinOp::Div,
+                                _ => JqBinOp::Mod,
                             },
-                        ),
-                    ))),
+                            lhs: Box::new(ie),
+                            rhs: Box::new(ve),
+                        },
+                    },
                 );
-                self.compile_expr(&desug, false)?;
+                let upd = Expr::new(
+                    off,
+                    EK::Update {
+                        op: UpdateOp::Modify,
+                        lhs: Box::new(lhs.clone()),
+                        rhs: Box::new(comb),
+                    },
+                );
+                self.compile_expr(
+                    &Expr::new(
+                        off,
+                        EK::Bind(Box::new((rhs.clone(), vec![Pattern::Var(tmp)], upd))),
+                    ),
+                    false,
+                )?;
             }
         }
         Ok(())
@@ -1092,7 +1088,7 @@ impl Compiler {
                 return self.compile_array_collect(&ip);
             }
             ("sort_by" | "group_by" | "unique_by" | "min_by" | "max_by", 1) => {
-                if let Some(path) = extract_pure_field_path(&args[0]) {
+                if let Some(path) = extract_field_path(&args[0], None) {
                     let (bn, extra) = match name {
                         "sort_by" => ("_sort_field", Some(SV::Int64(-1))),
                         "group_by" => ("_group_field", None),
@@ -1164,40 +1160,26 @@ impl Compiler {
     }
 }
 
-fn extract_pure_field_path(mut expr: &Expr) -> Option<Vec<String>> {
+fn extract_field_path(mut expr: &Expr, base_var: Option<&str>) -> Option<Vec<String>> {
     let mut rev = Vec::new();
     loop {
-        match &expr.kind {
-            EK::Identity => {
+        match (&expr.kind, base_var) {
+            (EK::Identity, None) => {
                 rev.reverse();
                 return Some(rev);
             }
-            EK::Field {
-                target,
-                name,
-                opt: false,
-            } => {
-                rev.push(name.clone());
-                expr = target;
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn extract_var_field_path(mut expr: &Expr, var_name: &str) -> Option<Vec<String>> {
-    let mut rev = Vec::new();
-    loop {
-        match &expr.kind {
-            EK::Var(v) if v == var_name => {
+            (EK::Var(v), Some(vn)) if v == vn => {
                 rev.reverse();
                 return Some(rev);
             }
-            EK::Field {
-                target,
-                name,
-                opt: false,
-            } => {
+            (
+                EK::Field {
+                    target,
+                    name,
+                    opt: false,
+                },
+                _,
+            ) => {
                 rev.push(name.clone());
                 expr = target;
             }

@@ -2,7 +2,6 @@
 //! SQL `WINDOW` (`PARTITION BY ...`) queries backed by shared [`RadixPartitionStore`].
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
@@ -20,7 +19,7 @@ use super::super::radix_partition::{RadixBucket, RadixPartitionStore, materializ
 use super::parallel::ChunkVecPool;
 use super::{
     PARTITION_BUCKETS, SINGLE_PART_PAR_MIN_ROWS, build_partition_batches_auto,
-    eval_single_partition_dispatch, hash_partition_row, partition_rows_equal, sort_subset_rows,
+    eval_single_partition_dispatch, hash_partition_row, partition_rows_equal, sort_partition_rows,
 };
 
 /// Per-worker streaming radix-partitioned collector for multi-partition `Sink::Window` queries.
@@ -54,99 +53,106 @@ impl WindowPartitionCollector {
     }
 }
 
-/// Inline-then-open-addressed grouper for one radix bucket.
-struct BucketGroupIndex {
-    groups: Vec<(u64, Vec<u32>)>,
-    index_table: Vec<u32>,
-    index_mask: usize,
-    seed: u64,
+/// Worker-reusable 2-pass contiguous counting-scatter grouper for one radix bucket.
+#[derive(Default)]
+struct BucketScratch {
+    row_gids: Vec<u32>,
+    /// `(key_or_hash, rep_row, count_or_cursor)` per group.
+    groups: Vec<(u64, u32, u32)>,
+    table: Vec<u32>,
+    table_mask: usize,
+    row_ids: Vec<u32>,
+    offsets: Vec<usize>,
 }
 
-impl BucketGroupIndex {
-    #[inline]
-    fn new(seed: u64) -> Self {
-        Self {
-            groups: Vec::new(),
-            index_table: Vec::new(),
-            index_mask: 0,
-            seed,
+impl BucketScratch {
+    #[inline(always)]
+    fn hash_key(key: u64, is_raw_i64: bool, seed: u64) -> u64 {
+        if is_raw_i64 {
+            hash_i64(key as i64, seed)
+        } else {
+            key
         }
     }
 
-    fn rebuild(&mut self, is_raw_i64: bool) {
+    fn rebuild(&mut self, is_raw_i64: bool, seed: u64) {
         let cap = (self.groups.len() * 4).next_power_of_two().max(64);
-        self.index_table.clear();
-        self.index_table.resize(cap, u32::MAX);
-        self.index_mask = cap - 1;
-        for (gid, &(k, _)) in self.groups.iter().enumerate() {
-            let h = if is_raw_i64 {
-                hash_i64(k as i64, self.seed)
-            } else {
-                k
-            };
-            let mut slot = (h as usize) & self.index_mask;
-            while self.index_table[slot] != u32::MAX {
-                slot = (slot + 1) & self.index_mask;
+        self.table.clear();
+        self.table.resize(cap, u32::MAX);
+        self.table_mask = cap - 1;
+        for (gid, &(key, _, _)) in self.groups.iter().enumerate() {
+            let mut slot = (Self::hash_key(key, is_raw_i64, seed) as usize) & self.table_mask;
+            while self.table[slot] != u32::MAX {
+                slot = (slot + 1) & self.table_mask;
             }
-            self.index_table[slot] = gid as u32;
+            self.table[slot] = gid as u32;
         }
     }
 
     #[inline(always)]
-    fn push_with(
+    fn assign(
         &mut self,
         key: u64,
-        hash: u64,
         is_raw_i64: bool,
+        seed: u64,
         row: u32,
-        matches_group: impl Fn(u64, &[u32]) -> bool,
-    ) {
-        if self.index_table.is_empty() {
-            if let Some((_, grows)) = self
+        matches: impl Fn(u64, u32) -> bool,
+    ) -> u32 {
+        if self.table.is_empty() {
+            if let Some((gid, g)) = self
                 .groups
                 .iter_mut()
-                .find(|(gk, gr)| matches_group(*gk, gr))
+                .enumerate()
+                .find(|(_, g)| matches(g.0, g.1))
             {
-                grows.push(row);
-            } else {
-                self.groups.push((key, vec![row]));
-                if self.groups.len() >= 16 {
-                    self.rebuild(is_raw_i64);
-                }
+                g.2 += 1;
+                return gid as u32;
             }
-            return;
+            let gid = self.groups.len() as u32;
+            self.groups.push((key, row, 1));
+            if self.groups.len() >= 16 {
+                self.rebuild(is_raw_i64, seed);
+            }
+            return gid;
         }
-        if self.groups.len() * 2 >= self.index_table.len() {
-            self.rebuild(is_raw_i64);
+        if self.groups.len() * 2 >= self.table.len() {
+            self.rebuild(is_raw_i64, seed);
         }
-        let mut slot = (hash as usize) & self.index_mask;
+        let mut slot = (Self::hash_key(key, is_raw_i64, seed) as usize) & self.table_mask;
         loop {
-            let entry = self.index_table[slot];
+            let entry = self.table[slot];
             if entry == u32::MAX {
-                self.index_table[slot] = self.groups.len() as u32;
-                self.groups.push((key, vec![row]));
-                return;
+                let gid = self.groups.len() as u32;
+                self.table[slot] = gid;
+                self.groups.push((key, row, 1));
+                return gid;
             }
-            let (gk, grows) = &mut self.groups[entry as usize];
-            if matches_group(*gk, grows) {
-                grows.push(row);
-                return;
+            let g = &mut self.groups[entry as usize];
+            if matches(g.0, g.1) {
+                g.2 += 1;
+                return entry;
             }
-            slot = (slot + 1) & self.index_mask;
+            slot = (slot + 1) & self.table_mask;
         }
     }
 
-    #[inline]
-    fn push_i64(&mut self, k_bits: u64, row: u32) {
-        let h = hash_i64(k_bits as i64, self.seed);
-        self.push_with(k_bits, h, true, row, |gk, _| gk == k_bits);
-    }
-
-    #[inline]
-    fn push_general(&mut self, batch: &OwnedBatch, partition_by: &[usize], h: u64, row: u32) {
-        self.push_with(h, h, false, row, |gh, grows| {
-            gh == h && partition_rows_equal(batch, grows[0] as usize, row as usize, partition_by)
-        });
+    fn scatter_contiguous(&mut self, n: usize) {
+        self.offsets.clear();
+        self.offsets.reserve(self.groups.len() + 1);
+        let mut cur = 0usize;
+        for g in &mut self.groups {
+            self.offsets.push(cur);
+            let cnt = g.2 as usize;
+            g.2 = cur as u32;
+            cur += cnt;
+        }
+        self.offsets.push(cur);
+        self.row_ids.resize(n, 0);
+        for (r, &gid) in self.row_gids.iter().enumerate() {
+            let c = &mut self.groups[gid as usize].2;
+            self.row_ids[*c as usize] = r as u32;
+            *c += 1;
+        }
     }
 }
 
@@ -157,42 +163,87 @@ fn eval_materialized_bucket(
     seed: u64,
     cancel: &dyn CancelToken,
     mut pool: Option<&mut ChunkVecPool>,
+    sc: &mut BucketScratch,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
     let n = bucket_batch.len();
     if n == 0 {
         return Ok(Vec::new());
     }
-    let mut grouper = BucketGroupIndex::new(seed);
-    if spec.partition_by.len() == 1
+    sc.row_gids.clear();
+    sc.groups.clear();
+    sc.table.clear();
+    sc.table_mask = 0;
+    let single_group = if spec.partition_by.len() == 1
         && bucket_batch.columns[spec.partition_by[0]].is_fast_all_valid()
         && let ColumnData::FlatI64(vals) = &bucket_batch.columns[spec.partition_by[0]].data
     {
-        for (r, &k) in vals[..n].iter().enumerate() {
-            grouper.push_i64(k as u64, r as u32);
+        let k0 = vals[0];
+        if vals[1..n].iter().all(|&v| v == k0) {
+            true
+        } else {
+            sc.row_gids.reserve(n);
+            for (r, &kv) in vals[..n].iter().enumerate() {
+                let k = kv as u64;
+                let g = sc.assign(k, true, seed, r as u32, |gk, _| gk == k);
+                sc.row_gids.push(g);
+            }
+            false
         }
     } else {
+        sc.row_gids.reserve(n);
         for r in 0..n {
             let h = hash_partition_row(&bucket_batch, r, &spec.partition_by, seed);
-            grouper.push_general(&bucket_batch, &spec.partition_by, h, r as u32);
+            let g = sc.assign(h, false, seed, r as u32, |gh, rep| {
+                gh == h && partition_rows_equal(&bucket_batch, rep as usize, r, &spec.partition_by)
+            });
+            sc.row_gids.push(g);
         }
-    }
-    let single_group = grouper.groups.len() == 1;
-    let mut bucket_batches = Vec::new();
-    for (_, mut rows) in grouper.groups {
+        sc.groups.len() == 1
+    };
+
+    if single_group {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        let already_sorted = sort_subset_rows(&bucket_batch, &mut rows, &spec.order_by, cmp_mode);
-        let ord_opt = (!(single_group && already_sorted)).then_some(rows.as_slice());
-        bucket_batches.extend(build_partition_batches_auto(
+        let sorted = sort_partition_rows(
             &bucket_batch,
-            ord_opt,
+            &spec.order_by,
+            cmp_mode,
+            &mut sc.row_ids,
+            None,
+        );
+        return build_partition_batches_auto(
+            &bucket_batch,
+            (!sorted).then_some(sc.row_ids.as_slice()),
+            spec,
+            cmp_mode,
+            pool,
+        );
+    }
+
+    sc.scatter_contiguous(n);
+    let mut out = Vec::new();
+    for g in 0..sc.groups.len() {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let (lo, hi) = (sc.offsets[g], sc.offsets[g + 1]);
+        let _ = sort_partition_rows(
+            &bucket_batch,
+            &spec.order_by,
+            cmp_mode,
+            &mut sc.row_ids,
+            Some((lo, hi)),
+        );
+        out.extend(build_partition_batches_auto(
+            &bucket_batch,
+            Some(&sc.row_ids[lo..hi]),
             spec,
             cmp_mode,
             pool.as_deref_mut(),
         )?);
     }
-    Ok(bucket_batches)
+    Ok(out)
 }
 
 /// Finalizes streaming worker-local [`WindowPartitionCollector`]s across a single outer parallel
@@ -215,11 +266,20 @@ pub(crate) fn eval_window_partitioned_into_sink(
     };
     let (schema, seed) = (first.store.schema().to_vec(), first.seed);
     let (mut bucket_totals, mut any_spilled) = ([0usize; PARTITION_BUCKETS], false);
-    for col in &collectors {
-        for (b, sb) in col.store.buckets().iter().enumerate() {
-            bucket_totals[b] += sb.total_rows();
+    let mut per_bucket_raw: Vec<Vec<(usize, RadixBucket)>> = (0..PARTITION_BUCKETS)
+        .map(|_| Vec::with_capacity(collectors.len()))
+        .collect();
+    let mut input_reservations = Vec::with_capacity(collectors.len());
+    for (w_idx, col) in collectors.into_iter().enumerate() {
+        let (buckets, res) = col.store.into_parts();
+        for (b, sb) in buckets.into_iter().enumerate() {
             any_spilled |= sb.has_spilled();
+            if sb.total_rows() > 0 {
+                bucket_totals[b] += sb.total_rows();
+                per_bucket_raw[b].push((w_idx, sb));
+            }
         }
+        input_reservations.push(res);
     }
     let total_rows: usize = bucket_totals.iter().sum();
     if total_rows == 0 {
@@ -230,20 +290,15 @@ pub(crate) fn eval_window_partitioned_into_sink(
     let non_empty_buckets: Vec<usize> = (0..PARTITION_BUCKETS)
         .filter(|&b| bucket_totals[b] > 0)
         .collect();
-
-    let mut per_bucket_raw: Vec<Vec<(usize, RadixBucket)>> = (0..PARTITION_BUCKETS)
-        .map(|_| Vec::with_capacity(collectors.len()))
-        .collect();
-    let mut input_reservations = Vec::with_capacity(collectors.len());
-    for (w_idx, col) in collectors.into_iter().enumerate() {
-        let (buckets, res) = col.store.into_parts();
-        for (b, sb) in buckets.into_iter().enumerate() {
-            if sb.total_rows() > 0 {
-                per_bucket_raw[b].push((w_idx, sb));
-            }
+    let mut seq = 0u64;
+    let mut push_all = |batches: Vec<OwnedBatch>| -> Result<(), EngineError> {
+        for mut b in batches {
+            b.batch_seq = seq;
+            seq += 1;
+            sink.push_batch(b)?;
         }
-        input_reservations.push(res);
-    }
+        Ok(())
+    };
 
     if non_empty_buckets.len() == 1
         && total_rows >= SINGLE_PART_PAR_MIN_ROWS
@@ -273,13 +328,18 @@ pub(crate) fn eval_window_partitioned_into_sink(
         let batches = if all_same {
             eval_single_partition_dispatch(&bucket_batch, spec, cmp_mode, exec, cancel)?
         } else {
-            eval_materialized_bucket(bucket_batch, spec, cmp_mode, seed, cancel, None)?
+            let mut scratch = BucketScratch::default();
+            eval_materialized_bucket(
+                bucket_batch,
+                spec,
+                cmp_mode,
+                seed,
+                cancel,
+                None,
+                &mut scratch,
+            )?
         };
-        for (seq, mut b) in batches.into_iter().enumerate() {
-            b.batch_seq = seq as u64;
-            sink.push_batch(b)?;
-        }
-        return Ok(());
+        return push_all(batches);
     }
 
     let per_bucket: Vec<SyncLock<Vec<(usize, RadixBucket)>>> =
@@ -296,6 +356,7 @@ pub(crate) fn eval_window_partitioned_into_sink(
 
     let eval_slot = |slot: usize,
                      pool: &mut ChunkVecPool,
+                     scratch: &mut BucketScratch,
                      out_res: &mut Option<MemoryReservation>,
                      track_out: bool|
      -> Result<Vec<OwnedBatch>, EngineError> {
@@ -316,8 +377,15 @@ pub(crate) fn eval_window_partitioned_into_sink(
         for (w_idx, bytes) in freed {
             input_reservations[w_idx].release(bytes);
         }
-        let batches =
-            eval_materialized_bucket(bucket_batch, spec, cmp_mode, seed, cancel, Some(pool))?;
+        let batches = eval_materialized_bucket(
+            bucket_batch,
+            spec,
+            cmp_mode,
+            seed,
+            cancel,
+            Some(pool),
+            scratch,
+        )?;
         if track_out && let Some(res) = out_res.as_mut() {
             res.track_add(
                 batches
@@ -329,9 +397,8 @@ pub(crate) fn eval_window_partitioned_into_sink(
         Ok(batches)
     };
 
-    let mut seq = 0u64;
     if workers <= 1 || any_spilled {
-        let mut pool = ChunkVecPool::default();
+        let (mut pool, mut scratch) = (ChunkVecPool::default(), BucketScratch::default());
         let mut out_res = (!any_spilled)
             .then(|| budget.map(|b| b.register_reservation(0)))
             .flatten();
@@ -339,11 +406,13 @@ pub(crate) fn eval_window_partitioned_into_sink(
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            for mut b in eval_slot(slot, &mut pool, &mut out_res, !any_spilled)? {
-                b.batch_seq = seq;
-                seq += 1;
-                sink.push_batch(b)?;
-            }
+            push_all(eval_slot(
+                slot,
+                &mut pool,
+                &mut scratch,
+                &mut out_res,
+                !any_spilled,
+            )?)?;
         }
         return Ok(());
     }
@@ -353,7 +422,7 @@ pub(crate) fn eval_window_partitioned_into_sink(
     let worker_reservations: SyncLock<Vec<MemoryReservation>> =
         SyncLock::new(Vec::with_capacity(workers));
     exec.run_parallel(workers, &|_, _| {
-        let mut pool = ChunkVecPool::default();
+        let (mut pool, mut scratch) = (ChunkVecPool::default(), BucketScratch::default());
         let mut out_res = budget.map(|b| b.register_reservation(0));
         loop {
             if cancel.is_cancelled() || aborted.load(AtomicOrdering::Relaxed) {
@@ -364,7 +433,7 @@ pub(crate) fn eval_window_partitioned_into_sink(
                 break;
             }
             let slot = work_order[work_i];
-            let res = eval_slot(slot, &mut pool, &mut out_res, true);
+            let res = eval_slot(slot, &mut pool, &mut scratch, &mut out_res, true);
             if res.is_err() {
                 aborted.store(true, AtomicOrdering::Relaxed);
             }
@@ -383,11 +452,7 @@ pub(crate) fn eval_window_partitioned_into_sink(
         return Err(EngineError::Cancelled);
     }
     for res in results.into_inner().into_iter().flatten() {
-        for mut b in res? {
-            b.batch_seq = seq;
-            seq += 1;
-            sink.push_batch(b)?;
-        }
+        push_all(res?)?;
     }
     drop(worker_reservations);
     Ok(())

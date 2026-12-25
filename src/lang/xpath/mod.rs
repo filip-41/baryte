@@ -105,32 +105,18 @@ enum Tok {
 fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, CompileError> {
     let (bytes, mut i, mut out) = (src.as_bytes(), 0usize, Vec::new());
     let forces_name = |v: &[(Tok, usize)]| {
-        v.last().is_none_or(|(k, _)| {
-            matches!(
-                k,
-                Tok::At
-                    | Tok::ColonColon
-                    | Tok::LParen
-                    | Tok::LBracket
-                    | Tok::Comma
-                    | Tok::Slash
-                    | Tok::SlashSlash
-                    | Tok::Pipe
-                    | Tok::Plus
-                    | Tok::Minus
-                    | Tok::Star
-                    | Tok::Eq
-                    | Tok::Ne
-                    | Tok::Lt
-                    | Tok::Le
-                    | Tok::Gt
-                    | Tok::Ge
-                    | Tok::And
-                    | Tok::Or
-                    | Tok::Div
-                    | Tok::Mod
+        !matches!(
+            v.last().map(|(k, _)| k),
+            Some(
+                Tok::Dot
+                    | Tok::DotDot
+                    | Tok::RParen
+                    | Tok::RBracket
+                    | Tok::Num(_)
+                    | Tok::Str(_)
+                    | Tok::Name(_)
             )
-        })
+        )
     };
     while i < bytes.len() {
         let b = bytes[i];
@@ -294,12 +280,17 @@ impl<'a> Parser<'a> {
             .map_or(0, |t| t.1)
     }
 
+    #[inline]
+    fn err(&self, kind: CompileErrorKind, msg: &'static str) -> CompileError {
+        CompileError::new(self.off(), kind, msg)
+    }
+
     fn expect(&mut self, want: Tok, msg: &'static str) -> Result<(), CompileError> {
         if self.peek() == Some(&want) {
             self.pos += 1;
             Ok(())
         } else {
-            Err(CompileError::new(self.off(), CompileErrorKind::Syntax, msg))
+            Err(self.err(CompileErrorKind::Syntax, msg))
         }
     }
 
@@ -314,23 +305,13 @@ impl<'a> Parser<'a> {
             .iter()
             .find(|(p, _)| p == pfx)
             .map(|(_, u)| u.clone())
-            .ok_or_else(|| {
-                CompileError::new(
-                    self.off(),
-                    CompileErrorKind::Semantic,
-                    "unbound namespace prefix",
-                )
-            })
+            .ok_or_else(|| self.err(CompileErrorKind::Semantic, "unbound namespace prefix"))
     }
 
     fn parse_expr(&mut self) -> Result<NavPred, CompileError> {
         self.depth += 1;
         if self.depth > self.opts.max_depth {
-            return Err(CompileError::new(
-                self.off(),
-                CompileErrorKind::Depth,
-                "XPath exceeds max depth",
-            ));
+            return Err(self.err(CompileErrorKind::Depth, "XPath exceeds max depth"));
         }
         let r = self.parse_prec(1);
         self.depth -= 1;
@@ -348,20 +329,21 @@ impl<'a> Parser<'a> {
             let op = self.tokens[self.pos].0.clone();
             self.pos += 1;
             let rhs = self.parse_prec(prec + 1)?;
+            let (l, r) = (Box::new(lhs), Box::new(rhs));
             lhs = match op {
-                Tok::Or => NavPred::Or(Box::new(lhs), Box::new(rhs)),
-                Tok::And => NavPred::And(Box::new(lhs), Box::new(rhs)),
-                Tok::Eq => lower_xpath_eq(lhs, rhs),
-                Tok::Ne => NavPred::CmpXPath(NavCmpOp::Ne, Box::new(lhs), Box::new(rhs)),
-                Tok::Lt => NavPred::CmpXPath(NavCmpOp::Lt, Box::new(lhs), Box::new(rhs)),
-                Tok::Le => NavPred::CmpXPath(NavCmpOp::Le, Box::new(lhs), Box::new(rhs)),
-                Tok::Gt => NavPred::CmpXPath(NavCmpOp::Gt, Box::new(lhs), Box::new(rhs)),
-                Tok::Ge => NavPred::CmpXPath(NavCmpOp::Ge, Box::new(lhs), Box::new(rhs)),
-                Tok::Plus => NavPred::Arith(NavArithOp::Add, Box::new(lhs), Box::new(rhs)),
-                Tok::Minus => NavPred::Arith(NavArithOp::Sub, Box::new(lhs), Box::new(rhs)),
-                Tok::Star => NavPred::Arith(NavArithOp::Mul, Box::new(lhs), Box::new(rhs)),
-                Tok::Div => NavPred::Arith(NavArithOp::Div, Box::new(lhs), Box::new(rhs)),
-                Tok::Mod => NavPred::Arith(NavArithOp::Mod, Box::new(lhs), Box::new(rhs)),
+                Tok::Or => NavPred::Or(l, r),
+                Tok::And => NavPred::And(l, r),
+                Tok::Eq => lower_xpath_eq(*l, *r),
+                Tok::Ne => NavPred::CmpXPath(NavCmpOp::Ne, l, r),
+                Tok::Lt => NavPred::CmpXPath(NavCmpOp::Lt, l, r),
+                Tok::Le => NavPred::CmpXPath(NavCmpOp::Le, l, r),
+                Tok::Gt => NavPred::CmpXPath(NavCmpOp::Gt, l, r),
+                Tok::Ge => NavPred::CmpXPath(NavCmpOp::Ge, l, r),
+                Tok::Plus => NavPred::Arith(NavArithOp::Add, l, r),
+                Tok::Minus => NavPred::Arith(NavArithOp::Sub, l, r),
+                Tok::Star => NavPred::Arith(NavArithOp::Mul, l, r),
+                Tok::Div => NavPred::Arith(NavArithOp::Div, l, r),
+                Tok::Mod => NavPred::Arith(NavArithOp::Mod, l, r),
                 _ => unreachable!(),
             };
         }
@@ -373,11 +355,7 @@ impl<'a> Parser<'a> {
         while self.peek() == Some(&Tok::Minus) {
             neg_count += 1;
             if self.depth + neg_count > self.opts.max_depth {
-                return Err(CompileError::new(
-                    self.off(),
-                    CompileErrorKind::Depth,
-                    "XPath exceeds max depth",
-                ));
+                return Err(self.err(CompileErrorKind::Depth, "XPath exceeds max depth"));
             }
             self.pos += 1;
         }
@@ -482,39 +460,33 @@ impl<'a> Parser<'a> {
                 }
                 Ok(NavPred::XPathFunc(func, args))
             }
-            _ => Err(CompileError::new(
-                self.off(),
-                CompileErrorKind::Syntax,
-                "expected primary expression",
-            )),
+            _ => Err(self.err(CompileErrorKind::Syntax, "expected primary expression")),
         }
     }
 
     fn parse_loc_path(&mut self) -> Result<NavPlan, CompileError> {
         let mut ops = Vec::new();
-        match self.peek() {
+        let after_ss = match self.peek() {
             Some(Tok::Slash) => {
                 self.pos += 1;
                 ops.push(NavOp::Root);
-                if matches!(
+                if !matches!(
                     self.peek(),
                     Some(Tok::Dot | Tok::DotDot | Tok::At | Tok::Name(_))
                 ) {
-                    self.parse_step(&mut ops, false)?;
-                    self.parse_trailing_steps(&mut ops)?;
+                    return Ok(NavPlan::with_ops(NavDialect::XPath, ops));
                 }
+                false
             }
             Some(Tok::SlashSlash) => {
                 self.pos += 1;
                 ops.push(NavOp::Root);
-                self.parse_step(&mut ops, true)?;
-                self.parse_trailing_steps(&mut ops)?;
+                true
             }
-            _ => {
-                self.parse_step(&mut ops, false)?;
-                self.parse_trailing_steps(&mut ops)?;
-            }
-        }
+            _ => false,
+        };
+        self.parse_step(&mut ops, after_ss)?;
+        self.parse_trailing_steps(&mut ops)?;
         Ok(NavPlan::with_ops(NavDialect::XPath, ops))
     }
 
@@ -553,13 +525,7 @@ impl<'a> Parser<'a> {
                 (ax, self.parse_node_test(ax)?)
             }
             Some(Tok::Name(_)) => (NavAxis::Child, self.parse_node_test(NavAxis::Child)?),
-            _ => {
-                return Err(CompileError::new(
-                    self.off(),
-                    CompileErrorKind::Syntax,
-                    "expected step",
-                ));
-            }
+            _ => return Err(self.err(CompileErrorKind::Syntax, "expected step")),
         };
         let mut preds = Vec::new();
         while self.peek() == Some(&Tok::LBracket) {
@@ -596,11 +562,7 @@ impl<'a> Parser<'a> {
 
     fn parse_node_test(&mut self, axis: NavAxis) -> Result<NodeTest, CompileError> {
         let Some(Tok::Name(name)) = self.peek().cloned() else {
-            return Err(CompileError::new(
-                self.off(),
-                CompileErrorKind::Syntax,
-                "expected node test",
-            ));
+            return Err(self.err(CompileErrorKind::Syntax, "expected node test"));
         };
         if self.peek_n(1) == Some(&Tok::LParen)
             && matches!(

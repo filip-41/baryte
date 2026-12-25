@@ -190,6 +190,25 @@ impl From<IoError> for CsvError {
     }
 }
 
+fn fmt_logical_type_name(f: &mut fmt::Formatter<'_>, ty: &LogicalType) -> fmt::Result {
+    match ty.unwrap_dict() {
+        LogicalType::Null => f.write_str("null"),
+        LogicalType::Bool => f.write_str("boolean"),
+        LogicalType::Int32 | LogicalType::Int64 => f.write_str("integer"),
+        LogicalType::UInt64 => f.write_str("unsigned integer"),
+        LogicalType::Float64 => f.write_str("float"),
+        LogicalType::Decimal { precision, scale } => write!(f, "decimal({precision}, {scale})"),
+        LogicalType::Date32 => f.write_str("date"),
+        LogicalType::Timestamp64 { .. } => f.write_str("timestamp"),
+        LogicalType::Utf8 => f.write_str("string"),
+        LogicalType::Binary => f.write_str("binary"),
+        LogicalType::Variant => f.write_str("variant"),
+        LogicalType::Struct(_) => f.write_str("struct"),
+        LogicalType::List(_) => f.write_str("list"),
+        LogicalType::Dict { .. } => unreachable!("unwrap_dict strips Dict"),
+    }
+}
+
 impl fmt::Display for CsvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -211,10 +230,13 @@ impl fmt::Display for CsvError {
                 offset,
                 column,
                 expected,
-            } => write!(
-                f,
-                "CSV cell at byte offset {offset} (column {column}) failed to parse as {expected:?}"
-            ),
+            } => {
+                write!(
+                    f,
+                    "CSV cell at byte offset {offset} (column {column}) failed to parse as "
+                )?;
+                fmt_logical_type_name(f, expected)
+            }
             Self::InvalidUtf8 { offset } => {
                 write!(f, "invalid UTF-8 in CSV field at byte offset {offset}")
             }
@@ -232,7 +254,14 @@ impl fmt::Display for CsvError {
     }
 }
 
-impl core::error::Error for CsvError {}
+impl core::error::Error for CsvError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<CsvError> for crate::model::SourceError {
     fn from(err: CsvError) -> Self {
@@ -1204,5 +1233,61 @@ mod tests {
         drop(ext_st);
         drop(ext_src);
         assert_eq!(ext_budget.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn csv_error_source_and_type_parse_display() {
+        let io_err = CsvError::Io(IoError::UnexpectedEof);
+        assert!(core::error::Error::source(&io_err).is_some());
+        assert!(core::error::Error::source(&CsvError::Cancelled).is_none());
+
+        let int_err = CsvError::TypeParseError {
+            offset: 10,
+            column: 1,
+            expected: LogicalType::Int64,
+        };
+        assert_eq!(
+            format!("{int_err}"),
+            "CSV cell at byte offset 10 (column 1) failed to parse as integer"
+        );
+        let ts_err = CsvError::TypeParseError {
+            offset: 20,
+            column: 2,
+            expected: LogicalType::Timestamp64 {
+                unit: crate::model::columnar::TimeUnit::Microsecond,
+                tz_id: 0,
+            },
+        };
+        assert_eq!(
+            format!("{ts_err}"),
+            "CSV cell at byte offset 20 (column 2) failed to parse as timestamp"
+        );
+        let float_err = CsvError::TypeParseError {
+            offset: 30,
+            column: 3,
+            expected: LogicalType::Float64,
+        };
+        assert_eq!(
+            format!("{float_err}"),
+            "CSV cell at byte offset 30 (column 3) failed to parse as float"
+        );
+        let bool_err = CsvError::TypeParseError {
+            offset: 40,
+            column: 4,
+            expected: LogicalType::Bool,
+        };
+        assert_eq!(
+            format!("{bool_err}"),
+            "CSV cell at byte offset 40 (column 4) failed to parse as boolean"
+        );
+        let date_err = CsvError::TypeParseError {
+            offset: 50,
+            column: 5,
+            expected: LogicalType::Date32,
+        };
+        assert_eq!(
+            format!("{date_err}"),
+            "CSV cell at byte offset 50 (column 5) failed to parse as date"
+        );
     }
 }

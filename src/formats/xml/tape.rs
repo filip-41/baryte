@@ -630,7 +630,9 @@ impl<'a> DirectXmlParser<'a> {
             let start = self.pos;
             let (end, asc, amp_or_cr, ws) = scan_text_end(self.src, start)?;
             self.pos = end;
-            if !preserve && ws {
+            let in_char_data = self.st.text_span.is_some() || self.st.text_buf_on;
+            let next_is_cdata = self.src[end..].starts_with(b"<![CDATA[");
+            if !preserve && ws && !in_char_data && !next_is_cdata {
                 return Ok(());
             }
             if self.st.text_span.is_none() && !self.st.text_buf_on && !amp_or_cr {

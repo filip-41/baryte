@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, SortKey};
-use crate::model::columnar::hash::f64_to_sortable_u64;
+use crate::model::columnar::hash::{f64_to_minmax_u64, f64_to_sortable_u64};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, LogicalType, OwnedBatch, ScalarValue, VectorBatch,
 };
@@ -15,7 +15,7 @@ use super::super::EngineError;
 use super::super::budget::MemoryReservation;
 use super::super::unwrap_dict_type;
 use super::gather::scalars_rows_to_owned_batch_with_budget;
-use super::{check_sort_keys, cmp_col_row_vs_scalar, cmp_scalars};
+use super::{check_sort_keys, cmp_col_row_vs_scalar, cmp_scalars, f64_sort_key};
 
 #[derive(Debug, Clone)]
 struct TopKEntry {
@@ -92,6 +92,7 @@ fn extract_single_cutoff(
     ty: &LogicalType,
     data: &ColumnData<'_>,
     worst_val: &ScalarValue,
+    cmp_mode: CmpMode,
 ) -> Option<SingleKeyCutoff> {
     match (ty, data, worst_val) {
         (LogicalType::Int64, ColumnData::FlatI64(_), ScalarValue::Int64(v)) => {
@@ -105,7 +106,7 @@ fn extract_single_cutoff(
             Some(SingleKeyCutoff::I32(*v))
         }
         (LogicalType::Float64, ColumnData::FlatF64(_), ScalarValue::Float64(v)) => {
-            Some(SingleKeyCutoff::F64(f64_to_sortable_u64(*v)))
+            Some(SingleKeyCutoff::F64(f64_sort_key(*v, cmp_mode)))
         }
         (LogicalType::Utf8, ColumnData::StringView { .. }, ScalarValue::Utf8(s)) => {
             Some(SingleKeyCutoff::BytesPrefix4(prefix4_be(s.as_bytes())))
@@ -240,11 +241,17 @@ impl TopKCollector {
             let col = &batch.columns[k0.col];
             if col.is_fast_all_valid() {
                 let desc = k0.descending;
+                let cmp_mode = self.cmp_mode;
                 let mut cutoff = (self.heap.len() >= self.limit)
                     .then(|| self.heap.peek())
                     .flatten()
                     .and_then(|w| {
-                        extract_single_cutoff(&col.logical_type, &col.data, &w.row[k0.col])
+                        extract_single_cutoff(
+                            &col.logical_type,
+                            &col.data,
+                            &w.row[k0.col],
+                            cmp_mode,
+                        )
                     });
 
                 macro_rules! fast_scalar_loop {
@@ -275,6 +282,7 @@ impl TopKCollector {
                                         &col.logical_type,
                                         &col.data,
                                         &w.row[k0.col],
+                                        cmp_mode,
                                     )
                                 });
                             }
@@ -296,9 +304,10 @@ impl TopKCollector {
                     (LogicalType::Int32 | LogicalType::Date32, ColumnData::FlatI32(vals)) => {
                         fast_scalar_loop!(vals, I32, |x| x);
                     }
-                    (LogicalType::Float64, ColumnData::FlatF64(vals)) => {
-                        fast_scalar_loop!(vals, F64, f64_to_sortable_u64);
-                    }
+                    (LogicalType::Float64, ColumnData::FlatF64(vals)) => match cmp_mode {
+                        CmpMode::Sql3vl => fast_scalar_loop!(vals, F64, f64_to_minmax_u64),
+                        CmpMode::JqTotalOrder => fast_scalar_loop!(vals, F64, f64_to_sortable_u64),
+                    },
                     (
                         LogicalType::Utf8 | LogicalType::Binary,
                         ColumnData::StringView { views, buffers },
@@ -347,6 +356,7 @@ impl TopKCollector {
                                         &col.logical_type,
                                         &col.data,
                                         &w.row[k0.col],
+                                        cmp_mode,
                                     )
                                 });
                             }

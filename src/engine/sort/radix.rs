@@ -6,7 +6,9 @@ use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::host::Executor;
 use crate::ir::{CmpMode, SortKey};
-use crate::model::columnar::hash::{f64_to_sortable_u64, i32_to_sortable_u32, i64_to_sortable_u64};
+use crate::model::columnar::hash::{
+    f64_to_minmax_u64, f64_to_sortable_u64, i32_to_sortable_u32, i64_to_sortable_u64,
+};
 use crate::model::columnar::{BufferBacking, ColumnData, ColumnVector, StringView, VectorBatch};
 
 use super::super::EngineError;
@@ -16,9 +18,9 @@ use super::{check_sort_keys, cmp_multi_keys, col_row_is_null, effective_nulls_fi
 const RADIX_THRESHOLD: usize = 64;
 
 /// Dispatches all five fixed-width radix-sortable flat column variants to a shared body
-/// receiving `(slice, key_fn)` where `key_fn: Fn(T) -> u64`.
+/// receiving `(slice, key_fn)` where `key_fn: Fn(T) -> u64`, hoisting `CmpMode` outside the loop.
 macro_rules! dispatch_sortable_flat {
-    ($data:expr, |$vals:ident, $key_fn:ident| $body:expr, _ => $fallback:expr) => {
+    ($data:expr, $mode:expr, |$vals:ident, $key_fn:ident| $body:expr, _ => $fallback:expr) => {
         match $data {
             ColumnData::FlatI64($vals) => {
                 let $key_fn = i64_to_sortable_u64;
@@ -32,10 +34,16 @@ macro_rules! dispatch_sortable_flat {
                 let $key_fn = |x: i32| u64::from(i32_to_sortable_u32(x));
                 $body
             }
-            ColumnData::FlatF64($vals) => {
-                let $key_fn = f64_to_sortable_u64;
-                $body
-            }
+            ColumnData::FlatF64($vals) => match $mode {
+                CmpMode::Sql3vl => {
+                    let $key_fn = f64_to_minmax_u64;
+                    $body
+                }
+                CmpMode::JqTotalOrder => {
+                    let $key_fn = f64_to_sortable_u64;
+                    $body
+                }
+            },
             ColumnData::FlatBool($vals) => {
                 let $key_fn = |x: u8| u64::from(x != 0);
                 $body
@@ -110,11 +118,17 @@ pub(crate) fn radix_sort_pairs(pairs: &mut Vec<(u64, u32)>) {
 }
 
 #[inline]
-fn try_encode_fixed_key(col: &ColumnVector<'_>, row: usize, descending: bool) -> Option<u64> {
+fn try_encode_fixed_key(
+    col: &ColumnVector<'_>,
+    row: usize,
+    descending: bool,
+    mode: CmpMode,
+) -> Option<u64> {
     if let ColumnData::Dictionary { keys, values } = &col.data {
-        return try_encode_fixed_key(values, keys.get(row), descending);
+        return try_encode_fixed_key(values, keys.get(row), descending, mode);
     }
-    let raw = dispatch_sortable_flat!(&col.data, |v, key_fn| key_fn(v[row]), _ => return None);
+    let raw =
+        dispatch_sortable_flat!(&col.data, mode, |v, key_fn| key_fn(v[row]), _ => return None);
     Some(if descending { !raw } else { raw })
 }
 
@@ -175,7 +189,7 @@ fn is_slice_sorted_by<T: Copy>(s: &[T], desc: bool, mut key: impl FnMut(T) -> u6
 }
 
 /// Checks in O(N) (zero allocations) whether a dense `batch` is already sorted by `keys`.
-pub(crate) fn is_dense_sorted(batch: &VectorBatch<'_>, keys: &[SortKey], _mode: CmpMode) -> bool {
+pub(crate) fn is_dense_sorted(batch: &VectorBatch<'_>, keys: &[SortKey], mode: CmpMode) -> bool {
     let n = batch.len();
     if n <= 1 || keys.is_empty() {
         return true;
@@ -186,6 +200,7 @@ pub(crate) fn is_dense_sorted(batch: &VectorBatch<'_>, keys: &[SortKey], _mode: 
     let desc = keys[0].descending;
     dispatch_sortable_flat!(
         &batch.columns[keys[0].col].data,
+        mode,
         |v, key_fn| is_slice_sorted_by(&v[..n], desc, key_fn),
         _ => false
     )
@@ -231,6 +246,7 @@ pub(crate) fn is_dense_sorted_parallel(
     let workers = exec.parallelism().min(n / 16_384).max(1);
     dispatch_sortable_flat!(
         &col.data,
+        cmp_mode,
         |v, key_fn| is_slice_sorted_parallel(&v[..n], keys[0].descending, workers, exec, key_fn),
         _ => is_dense_sorted(batch, keys, cmp_mode)
     )
@@ -259,6 +275,7 @@ pub(crate) fn sort_dense_indices(
             let desc = primary.descending;
             dispatch_sortable_flat!(
                 &primary_col.data,
+                cmp_mode,
                 |vals, key_fn| {
                     for (i, &v) in vals[..n].iter().enumerate() {
                         let k = key_fn(v);
@@ -271,7 +288,9 @@ pub(crate) fn sort_dense_indices(
             for r in 0..n {
                 if col_row_is_null(primary_col, r) {
                     nulls.push(r as u32);
-                } else if let Some(k) = try_encode_fixed_key(primary_col, r, primary.descending) {
+                } else if let Some(k) =
+                    try_encode_fixed_key(primary_col, r, primary.descending, cmp_mode)
+                {
                     non_null.push((k, r as u32));
                 }
             }

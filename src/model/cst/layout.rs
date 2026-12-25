@@ -25,6 +25,7 @@ use crate::model::cst::{CstLimitError, TokenKind};
 
 /// High-level refusal category explaining why a structural edit was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum RefusalGroup {
     /// Target format cannot represent the value, name, comment, or root shape.
     FormatImpossible,
@@ -120,7 +121,14 @@ impl fmt::Display for EditError {
     }
 }
 
-impl core::error::Error for EditError {}
+impl core::error::Error for EditError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Limit(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// Scalar edit payload distinguishing logical text from pre-formatted raw lexemes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1266,5 +1274,12 @@ mod tests {
             core::str::from_utf8(&tree.render()).unwrap(),
             "a: 1\n# detached\n\n"
         );
+    }
+
+    #[test]
+    fn edit_error_source_delegates_limit() {
+        let err = EditError::Limit(CstLimitError::NodeLimitExceeded);
+        assert!(core::error::Error::source(&err).is_some());
+        assert!(core::error::Error::source(&EditError::NotFound).is_none());
     }
 }

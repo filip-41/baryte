@@ -20,25 +20,38 @@ use crate::model::columnar::hash::mix64;
 use super::eval_ops::cmp_scalars;
 use super::spill::{decode_scalar_slice, encode_scalar_into};
 
-#[inline]
-fn take_bytes<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
-    let s = bytes.get(*pos..*pos + n)?;
-    *pos += n;
-    Some(s)
+macro_rules! push_le {
+    ($out:expr, $($v:expr),+ $(,)?) => { $($out.extend_from_slice(&($v).to_le_bytes());)+ };
 }
 
-#[inline]
-fn take_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        take_bytes(bytes, pos, 4)?.try_into().ok()?,
-    ))
+fn push_scalar(out: &mut Vec<u8>, v: &ScalarValue, tmp: &mut Vec<u8>) {
+    tmp.clear();
+    let _ = encode_scalar_into(tmp, v);
+    push_le!(out, tmp.len() as u32);
+    out.extend_from_slice(tmp);
 }
 
-#[inline]
-fn take_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        take_bytes(bytes, pos, 8)?.try_into().ok()?,
-    ))
+struct LeReader<'a>(&'a [u8]);
+
+impl<'a> LeReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.0.split_at_checked(n)?;
+        self.0 = tail;
+        Some(head)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn scalar(&mut self) -> Option<ScalarValue> {
+        let len = self.u32()? as usize;
+        decode_scalar_slice(self.take(len)?).ok()
+    }
 }
 
 // ============================================================================
@@ -67,6 +80,49 @@ const K2_D0_WEIGHT: f64 = 0.930_604_859_102_099_6;
 const K2_D2_WEIGHT: f64 = core::f64::consts::FRAC_1_SQRT_2;
 
 #[inline(always)]
+const fn pow2_neg(shift: u32) -> f64 {
+    f64::from_bits((1023u64 - shift as u64) << 52)
+}
+
+const fn build_ull_phi_lut() -> [f64; 256] {
+    let mut lut = [0.0f64; 256];
+    lut[0] = 1.0;
+    let mut r = 1usize;
+    while r < 256 {
+        let k = r >> 2;
+        let d = r & 0b11;
+        lut[r] = if k == 1 {
+            K1_WEIGHT
+        } else if k == 2 {
+            if (d & 0b10) != 0 {
+                K2_D2_WEIGHT
+            } else {
+                K2_D0_WEIGHT
+            }
+        } else {
+            POW2_NEG_QUARTER[k & 3] * pow2_neg((k >> 2) as u32) * AREA_MULT_QUARTER[d]
+        };
+        r += 1;
+    }
+    lut
+}
+
+const fn build_ull_scale_lut() -> [f64; 45] {
+    let mut lut = [0.0f64; 45];
+    let mut k = 0usize;
+    while k < 45 {
+        lut[k] = POW2_NEG_QUARTER[k & 3] * pow2_neg((k >> 2) as u32);
+        k += 1;
+    }
+    lut
+}
+
+/// Precomputed `phi(r)` lookup table for all 256 possible 8-bit UltraLogLog register states.
+const ULL_PHI_LUT: [f64; 256] = build_ull_phi_lut();
+/// Precomputed `2^(-k/4)` scale table for `ull_expected_phi` bisection iterations (`k in 0..45`).
+const ULL_SCALE_LUT: [f64; 45] = build_ull_scale_lut();
+
+#[inline(always)]
 const fn ull_update_reg(r: u8, nlz: u8) -> u8 {
     let k = r >> 2;
     if nlz > k {
@@ -88,38 +144,21 @@ const fn ull_update_reg(r: u8, nlz: u8) -> u8 {
     }
 }
 
+/// Branchless, auto-vectorizable byte-wise merge of two 8-bit UltraLogLog registers.
 #[inline(always)]
 const fn ull_merge_reg(a: u8, b: u8) -> u8 {
     let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-    let (kh, kl) = (hi >> 2, lo >> 2);
+    let kh = hi >> 2;
+    let kl = lo >> 2;
     let diff = kh - kl;
-    let contrib = if kl == 0 || diff > 2 {
-        0
-    } else if diff == 0 {
-        lo & 0b11
-    } else {
-        ((0b100 | (lo & 0b11)) >> diff) & 0b11
-    };
-    hi | contrib
-}
-
-#[inline(always)]
-fn ull_reg_phi(r: u8) -> f64 {
-    if r == 0 {
-        return 1.0;
-    }
-    let (k, d) = ((r >> 2) as usize, (r & 0b11) as usize);
-    if k == 1 {
-        return K1_WEIGHT;
-    }
-    if k == 2 {
-        return if (d & 0b10) != 0 {
-            K2_D2_WEIGHT
-        } else {
-            K2_D0_WEIGHT
-        };
-    }
-    libm::ldexp(POW2_NEG_QUARTER[k & 3], -((k >> 2) as i32)) * AREA_MULT_QUARTER[d]
+    let nz_mask = ((kl != 0) as u8).wrapping_neg();
+    let m0 = ((diff == 0) as u8).wrapping_neg();
+    let m1 = ((diff == 1) as u8).wrapping_neg();
+    let m2 = ((diff == 2) as u8).wrapping_neg();
+    let c0 = lo & 0b11;
+    let c1 = 0b10 | ((lo >> 1) & 0b01);
+    let c2 = 0b01;
+    hi | (nz_mask & ((m0 & c0) | (m1 & c1) | (m2 & c2)))
 }
 
 fn ull_expected_phi(lam: f64) -> f64 {
@@ -136,14 +175,13 @@ fn ull_expected_phi(lam: f64) -> f64 {
         + p1 * (1.0 - p1) * K1_WEIGHT
         + base2 * (p1 * K2_D0_WEIGHT + (1.0 - p1) * K2_D2_WEIGHT);
     let mut u = lam * 0.125;
-    for k in 3..45usize {
+    for &scale in &ULL_SCALE_LUT[3..] {
         if u < 1e-12 {
             break;
         }
         let eu = libm::exp(-u);
         let e2u = eu * eu;
         let e4u = e2u * e2u;
-        let scale = libm::ldexp(POW2_NEG_QUARTER[k & 3], -((k >> 2) as i32));
         let w = e2u * (e4u * AREA_MULT_QUARTER[0] + (1.0 - e4u) * AREA_MULT_QUARTER[1])
             + (1.0 - e2u) * (e4u * AREA_MULT_QUARTER[2] + (1.0 - e4u) * AREA_MULT_QUARTER[3]);
         s += eu * (1.0 - eu) * scale * w;
@@ -209,15 +247,20 @@ impl UltraLogLog {
         }
     }
 
-    fn promote_to_dense(&mut self) {
-        let UllRepr::Sparse(tokens) = &mut self.repr else {
-            return;
-        };
-        let mut regs = Box::new([0u8; ULL_M]);
-        for &tok in tokens.iter() {
+    #[inline]
+    fn apply_tokens(tokens: &[u32], regs: &mut [u8; ULL_M]) {
+        for &tok in tokens {
             let idx = (tok >> 8) as usize;
             regs[idx] = ull_update_reg(regs[idx], (tok & 0xff) as u8);
         }
+    }
+
+    fn promote_to_dense(&mut self) {
+        let UllRepr::Sparse(tokens) = &self.repr else {
+            return;
+        };
+        let mut regs = Box::new([0u8; ULL_M]);
+        Self::apply_tokens(tokens, &mut regs);
         self.repr = UllRepr::Dense(regs);
     }
 
@@ -225,55 +268,26 @@ impl UltraLogLog {
     pub fn merge(&mut self, other: &Self) {
         match (&mut self.repr, &other.repr) {
             (UllRepr::Dense(a), UllRepr::Dense(b)) => {
-                for (da, &sb) in a.iter_mut().zip(b.iter()) {
-                    *da = ull_merge_reg(*da, sb);
+                for i in 0..ULL_M {
+                    a[i] = ull_merge_reg(a[i], b[i]);
                 }
             }
-            (UllRepr::Dense(a), UllRepr::Sparse(tokens)) => {
-                for &tok in tokens {
-                    let idx = (tok >> 8) as usize;
-                    a[idx] = ull_update_reg(a[idx], (tok & 0xff) as u8);
-                }
-            }
+            (UllRepr::Dense(a), UllRepr::Sparse(tokens)) => Self::apply_tokens(tokens, a),
             (UllRepr::Sparse(_), UllRepr::Dense(_)) => {
                 self.promote_to_dense();
                 self.merge(other);
             }
-            (UllRepr::Sparse(a), UllRepr::Sparse(b)) => {
-                if b.is_empty() {
-                    return;
-                }
+            (UllRepr::Sparse(a), UllRepr::Sparse(b)) if !b.is_empty() => {
                 if a.len() + b.len() > ULL_SPARSE_LIMIT {
                     self.promote_to_dense();
                     self.merge(other);
                     return;
                 }
-                let mut merged = Vec::with_capacity(a.len() + b.len());
-                let (mut i, mut j) = (0usize, 0usize);
-                while i < a.len() && j < b.len() {
-                    match a[i].cmp(&b[j]) {
-                        Ordering::Less => {
-                            merged.push(a[i]);
-                            i += 1;
-                        }
-                        Ordering::Greater => {
-                            merged.push(b[j]);
-                            j += 1;
-                        }
-                        Ordering::Equal => {
-                            merged.push(a[i]);
-                            i += 1;
-                            j += 1;
-                        }
-                    }
-                }
-                merged.extend_from_slice(&a[i..]);
-                merged.extend_from_slice(&b[j..]);
-                *a = merged;
-                if a.len() > ULL_SPARSE_LIMIT {
-                    self.promote_to_dense();
-                }
+                a.extend_from_slice(b);
+                a.sort_unstable();
+                a.dedup();
             }
+            (UllRepr::Sparse(_), UllRepr::Sparse(_)) => {}
         }
     }
 
@@ -281,15 +295,10 @@ impl UltraLogLog {
     #[must_use]
     pub fn estimate(&self) -> f64 {
         match &self.repr {
+            UllRepr::Sparse(tokens) if tokens.is_empty() => 0.0,
             UllRepr::Sparse(tokens) => {
-                if tokens.is_empty() {
-                    return 0.0;
-                }
                 let mut regs = [0u8; ULL_M];
-                for &tok in tokens {
-                    let idx = (tok >> 8) as usize;
-                    regs[idx] = ull_update_reg(regs[idx], (tok & 0xff) as u8);
-                }
+                Self::apply_tokens(tokens, &mut regs);
                 Self::estimate_dense(&regs)
             }
             UllRepr::Dense(regs) => Self::estimate_dense(regs),
@@ -297,20 +306,23 @@ impl UltraLogLog {
     }
 
     fn estimate_dense(regs: &[u8; ULL_M]) -> f64 {
-        let (mut z, mut empty) = (0.0f64, 0usize);
+        let mut hist = [0u16; 256];
         for &r in regs {
-            if r == 0 {
-                empty += 1;
-                z += 1.0;
-            } else {
-                z += ull_reg_phi(r);
-            }
+            hist[r as usize] += 1;
         }
+        let empty = usize::from(hist[0]);
         if empty == ULL_M {
             return 0.0;
         }
         if empty > (ULL_M * 7) / 8 {
             return -(ULL_M as f64) * libm::log((empty as f64) / (ULL_M as f64));
+        }
+        let mut z = empty as f64;
+        for r in 1..256usize {
+            let c = hist[r];
+            if c != 0 {
+                z += f64::from(c) * ULL_PHI_LUT[r];
+            }
         }
         let mean_phi = z / (ULL_M as f64);
         let r2 = (ULL_FGRA_C / mean_phi) * (ULL_FGRA_C / mean_phi);
@@ -352,9 +364,9 @@ impl UltraLogLog {
         match &self.repr {
             UllRepr::Sparse(tokens) => {
                 out.push(0);
-                out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+                push_le!(out, tokens.len() as u32);
                 for &t in tokens {
-                    out.extend_from_slice(&t.to_le_bytes());
+                    push_le!(out, t);
                 }
             }
             UllRepr::Dense(regs) => {
@@ -367,33 +379,28 @@ impl UltraLogLog {
     /// Deserializes a sketch previously written by [`Self::encode`].
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut pos = 1usize;
-        match *bytes.first()? {
+        let mut r = LeReader(bytes);
+        let repr = match r.u8()? {
             0 => {
-                let len = take_u32(bytes, &mut pos)? as usize;
-                let byte_len = len.checked_mul(4)?;
-                let data = take_bytes(bytes, &mut pos, byte_len)?;
-                let mut tokens = Vec::with_capacity(len);
-                for c in data.chunks_exact(4) {
-                    let tok = u32::from_le_bytes(c.try_into().unwrap());
-                    if ((tok >> 8) as usize) >= ULL_M {
-                        return None;
-                    }
-                    tokens.push(tok);
-                }
-                Some(Self {
-                    repr: UllRepr::Sparse(tokens),
-                })
+                let n_bytes = (r.u32()? as usize).checked_mul(4)?;
+                let data = r.take(n_bytes)?;
+                let tokens = data
+                    .chunks_exact(4)
+                    .map(|c| {
+                        let tok = u32::from_le_bytes(c.try_into().ok()?);
+                        (((tok >> 8) as usize) < ULL_M).then_some(tok)
+                    })
+                    .collect::<Option<Vec<u32>>>()?;
+                UllRepr::Sparse(tokens)
             }
             1 => {
                 let mut regs = Box::new([0u8; ULL_M]);
-                regs.copy_from_slice(take_bytes(bytes, &mut pos, ULL_M)?);
-                Some(Self {
-                    repr: UllRepr::Dense(regs),
-                })
+                regs.copy_from_slice(r.take(ULL_M)?);
+                UllRepr::Dense(regs)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(Self { repr })
     }
 }
 
@@ -404,15 +411,260 @@ impl UltraLogLog {
 /// Default KLL accuracy parameter (`K = 200` gives `±1.33%` normalized rank error at 99% confidence).
 pub(crate) const KLL_DEFAULT_K: usize = 200;
 
-/// Deterministic mergeable KLL quantile sketch over arbitrary ordered [`ScalarValue`]s.
-#[derive(Debug, Clone, PartialEq)]
+#[inline]
+fn kll_capacity_at(k: usize, num_levels: usize, level: usize) -> usize {
+    let depth = num_levels.saturating_sub(1).saturating_sub(level);
+    let mut cap = k as f64;
+    for _ in 0..depth {
+        cap *= 2.0 / 3.0;
+        if cap <= 2.0 {
+            return 2;
+        }
+    }
+    let c = cap as usize;
+    (if (c as f64) < cap { c + 1 } else { c }).max(2)
+}
+
+/// Contiguous single-buffer KLL compactor store (`items` laid out top-level-first so level 0
+/// appends at the tail with `O(1)` push and zero-allocation in-place compaction).
+#[derive(Debug, Clone)]
+struct FlatKll<T: Copy> {
+    items: Vec<T>,
+    /// Start offset in `items` for each level `0..num_levels`; level `lvl` occupies
+    /// `items[level_starts[lvl]..level_end(lvl)]`, with `level_end(0) = items.len()` and
+    /// `level_end(lvl) = level_starts[lvl - 1]` for `lvl > 0`.
+    level_starts: Vec<usize>,
+    min_val: T,
+    max_val: T,
+}
+
+impl<T: Copy> FlatKll<T> {
+    #[inline]
+    fn from_first(val: T) -> Self {
+        let mut items = Vec::with_capacity(32);
+        items.push(val);
+        Self {
+            items,
+            level_starts: vec![0],
+            min_val: val,
+            max_val: val,
+        }
+    }
+
+    #[inline]
+    fn num_levels(&self) -> usize {
+        self.level_starts.len()
+    }
+
+    #[inline]
+    fn level_range(&self, lvl: usize) -> (usize, usize) {
+        let start = self.level_starts[lvl];
+        let end = if lvl == 0 {
+            self.items.len()
+        } else {
+            self.level_starts[lvl - 1]
+        };
+        (start, end)
+    }
+
+    #[inline]
+    fn level_slice(&self, lvl: usize) -> &[T] {
+        let (s, e) = self.level_range(lvl);
+        &self.items[s..e]
+    }
+
+    #[inline]
+    fn level_len(&self, lvl: usize) -> usize {
+        let (s, e) = self.level_range(lvl);
+        e - s
+    }
+
+    #[inline]
+    fn update(&mut self, val: T, k: usize, rng_state: &mut u64, key: fn(T) -> u64) {
+        let vk = key(val);
+        if vk < key(self.min_val) {
+            self.min_val = val;
+        }
+        if vk > key(self.max_val) {
+            self.max_val = val;
+        }
+        self.items.push(val);
+        if self.level_len(0) >= kll_capacity_at(k, self.num_levels(), 0) {
+            self.compact_from(0, k, rng_state, key);
+        }
+    }
+
+    fn compact_from(&mut self, mut lvl: usize, k: usize, rng_state: &mut u64, key: fn(T) -> u64) {
+        while lvl < self.num_levels()
+            && self.level_len(lvl) >= kll_capacity_at(k, self.num_levels(), lvl)
+        {
+            if lvl + 1 == self.num_levels() {
+                self.level_starts.push(0);
+            }
+            *rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let coin = (mix64(*rng_state) & 1) as usize;
+            let (s, e) = self.level_range(lvl);
+            let len = e - s;
+            let half = len >> 1;
+            let odd = len & 1;
+            self.items[s..e].sort_unstable_by_key(|&x| key(x));
+            let last = self.items[e - 1];
+            for i in 0..half {
+                self.items[s + i] = self.items[s + (i << 1) + coin];
+            }
+            if odd != 0 {
+                self.items[s + half] = last;
+            }
+            let new_e = s + half + odd;
+            let old_len = self.items.len();
+            if e < old_len {
+                self.items.copy_within(e..old_len, new_e);
+            }
+            let removed = e - new_e;
+            self.level_starts[lvl] = s + half;
+            for lower in &mut self.level_starts[..lvl] {
+                *lower -= removed;
+            }
+            self.items.truncate(old_len - removed);
+            lvl += 1;
+        }
+    }
+
+    fn merge(&mut self, other: &Self, k: usize, rng_state: &mut u64, key: fn(T) -> u64) {
+        if key(other.min_val) < key(self.min_val) {
+            self.min_val = other.min_val;
+        }
+        if key(other.max_val) > key(self.max_val) {
+            self.max_val = other.max_val;
+        }
+        let max_lvls = self.num_levels().max(other.num_levels());
+        let mut new_items = Vec::with_capacity(self.items.len() + other.items.len());
+        let mut new_starts = vec![0usize; max_lvls];
+        for lvl in (0..max_lvls).rev() {
+            new_starts[lvl] = new_items.len();
+            if lvl < self.num_levels() {
+                new_items.extend_from_slice(self.level_slice(lvl));
+            }
+            if lvl < other.num_levels() {
+                new_items.extend_from_slice(other.level_slice(lvl));
+            }
+        }
+        self.items = new_items;
+        self.level_starts = new_starts;
+        let mut lvl = 0usize;
+        while lvl < self.num_levels() {
+            if self.level_len(lvl) >= kll_capacity_at(k, self.num_levels(), lvl) {
+                self.compact_from(lvl, k, rng_state, key);
+            }
+            lvl += 1;
+        }
+    }
+
+    fn quantile(&self, q: f64, key: fn(T) -> u64) -> T {
+        if q <= 0.0 {
+            return self.min_val;
+        }
+        if q >= 1.0 {
+            return self.max_val;
+        }
+        let mut weighted = Vec::with_capacity(self.items.len());
+        let mut total_w = 0u64;
+        for lvl in 0..self.num_levels() {
+            let w = 1u64 << lvl.min(62);
+            for &item in self.level_slice(lvl) {
+                weighted.push((key(item), item, w));
+                total_w = total_w.saturating_add(w);
+            }
+        }
+        if weighted.is_empty() {
+            return self.min_val;
+        }
+        weighted.sort_unstable_by_key(|&(k_ord, _, _)| k_ord);
+        let target = ((q * (total_w as f64)) as u64).clamp(1, total_w);
+        let mut acc = 0u64;
+        for (_, val, w) in weighted {
+            acc = acc.saturating_add(w);
+            if acc >= target {
+                return val;
+            }
+        }
+        self.max_val
+    }
+
+    fn to_generic_levels(&self, wrap: fn(T) -> ScalarValue) -> Vec<Vec<ScalarValue>> {
+        (0..self.num_levels())
+            .map(|lvl| self.level_slice(lvl).iter().map(|&v| wrap(v)).collect())
+            .collect()
+    }
+
+    fn from_levels(levels: &[Vec<T>], min_val: T, max_val: T) -> Self {
+        let num_levels = levels.len().max(1);
+        let total: usize = levels.iter().map(Vec::len).sum();
+        let mut items = Vec::with_capacity(total);
+        let mut level_starts = vec![0usize; num_levels];
+        for lvl in (0..num_levels).rev() {
+            level_starts[lvl] = items.len();
+            if let Some(src) = levels.get(lvl) {
+                items.extend_from_slice(src);
+            }
+        }
+        Self {
+            items,
+            level_starts,
+            min_val,
+            max_val,
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.items.capacity() * core::mem::size_of::<T>()
+            + self.level_starts.capacity() * core::mem::size_of::<usize>()
+    }
+}
+
+#[inline(always)]
+fn f64_kll_key(v: f64) -> u64 {
+    crate::model::columnar::hash::f64_to_minmax_u64(v)
+}
+
+#[inline(always)]
+fn i64_kll_key(v: i64) -> u64 {
+    crate::model::columnar::hash::i64_to_sortable_u64(v)
+}
+
+#[derive(Debug, Clone)]
+enum KllStore {
+    Empty,
+    F64(FlatKll<f64>),
+    I64(FlatKll<i64>),
+    Generic {
+        compactors: Vec<Vec<ScalarValue>>,
+        min_val: Option<ScalarValue>,
+        max_val: Option<ScalarValue>,
+    },
+}
+
+/// Deterministic mergeable KLL quantile sketch over arbitrary ordered [`ScalarValue`]s, with a
+/// contiguous zero-allocation flat buffer fast path for numeric `Float64` / `Int64` streams.
+#[derive(Debug, Clone)]
 pub(crate) struct KllSketch {
     k: usize,
     n: u64,
     rng_state: u64,
-    compactors: Vec<Vec<ScalarValue>>,
-    min_val: Option<ScalarValue>,
-    max_val: Option<ScalarValue>,
+    store: KllStore,
+}
+
+impl PartialEq for KllSketch {
+    fn eq(&self, other: &Self) -> bool {
+        if self.k != other.k || self.n != other.n || self.rng_state != other.rng_state {
+            return false;
+        }
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        self.encode(&mut a);
+        other.encode(&mut b);
+        a == b
+    }
 }
 
 impl Default for KllSketch {
@@ -425,13 +677,60 @@ impl Default for KllSketch {
 #[inline]
 fn cmp_kll(a: &ScalarValue, b: &ScalarValue) -> Ordering {
     match (a, b) {
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
-            crate::model::columnar::hash::f64_to_minmax_u64(*x)
-                .cmp(&crate::model::columnar::hash::f64_to_minmax_u64(*y))
-        }
+        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => f64_kll_key(*x).cmp(&f64_kll_key(*y)),
         (ScalarValue::Float64(x), _) if x.is_nan() => Ordering::Greater,
         (_, ScalarValue::Float64(y)) if y.is_nan() => Ordering::Less,
         _ => cmp_scalars(a, b, &SortKey::asc(0), CmpMode::Sql3vl),
+    }
+}
+
+fn generic_update_bounds(
+    min_val: &mut Option<ScalarValue>,
+    max_val: &mut Option<ScalarValue>,
+    val: &ScalarValue,
+) {
+    if min_val
+        .as_ref()
+        .is_none_or(|m| cmp_kll(val, m) == Ordering::Less)
+    {
+        *min_val = Some(val.clone());
+    }
+    if max_val
+        .as_ref()
+        .is_none_or(|m| cmp_kll(val, m) == Ordering::Greater)
+    {
+        *max_val = Some(val.clone());
+    }
+}
+
+fn generic_compact_from(
+    compactors: &mut Vec<Vec<ScalarValue>>,
+    mut lvl: usize,
+    k: usize,
+    rng_state: &mut u64,
+) {
+    while lvl < compactors.len()
+        && compactors[lvl].len() >= kll_capacity_at(k, compactors.len(), lvl)
+    {
+        if lvl + 1 == compactors.len() {
+            compactors.push(Vec::new());
+        }
+        *rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let coin = (mix64(*rng_state) & 1) as usize;
+        let mut sorted = core::mem::take(&mut compactors[lvl]);
+        sorted.sort_unstable_by(cmp_kll);
+        let pair_end = sorted.len() & !1;
+        let (mut promoted, mut kept) = (Vec::with_capacity(sorted.len() / 2), Vec::new());
+        for (idx, item) in sorted.into_iter().enumerate() {
+            if idx >= pair_end {
+                kept.push(item);
+            } else if (idx & 1) == coin {
+                promoted.push(item);
+            }
+        }
+        compactors[lvl] = kept;
+        compactors[lvl + 1].extend(promoted);
+        lvl += 1;
     }
 }
 
@@ -444,85 +743,70 @@ impl KllSketch {
             k: k.max(8),
             n: 0,
             rng_state: mix64(seed ^ 0x243f_6a88_85a3_08d3),
-            compactors: vec![Vec::new()],
-            min_val: None,
-            max_val: None,
+            store: KllStore::Empty,
         }
     }
 
-    #[inline]
-    fn capacity_at(&self, level: usize) -> usize {
-        let depth = self
-            .compactors
-            .len()
-            .saturating_sub(1)
-            .saturating_sub(level);
-        let mut cap = self.k as f64;
-        for _ in 0..depth {
-            cap *= 2.0 / 3.0;
-            if cap <= 2.0 {
-                return 2;
-            }
-        }
-        let c = cap as usize;
-        (if (c as f64) < cap { c + 1 } else { c }).max(2)
-    }
-
-    #[inline]
-    fn update_bounds(&mut self, val: &ScalarValue) {
-        if self
-            .min_val
-            .as_ref()
-            .is_none_or(|m| cmp_kll(val, m) == Ordering::Less)
-        {
-            self.min_val = Some(val.clone());
-        }
-        if self
-            .max_val
-            .as_ref()
-            .is_none_or(|m| cmp_kll(val, m) == Ordering::Greater)
-        {
-            self.max_val = Some(val.clone());
-        }
+    fn upgrade_to_generic(&mut self) {
+        let prev = core::mem::replace(&mut self.store, KllStore::Empty);
+        self.store = match prev {
+            KllStore::Empty => KllStore::Generic {
+                compactors: vec![Vec::new()],
+                min_val: None,
+                max_val: None,
+            },
+            KllStore::F64(f) => KllStore::Generic {
+                compactors: f.to_generic_levels(ScalarValue::Float64),
+                min_val: Some(ScalarValue::Float64(f.min_val)),
+                max_val: Some(ScalarValue::Float64(f.max_val)),
+            },
+            KllStore::I64(i) => KllStore::Generic {
+                compactors: i.to_generic_levels(ScalarValue::Int64),
+                min_val: Some(ScalarValue::Int64(i.min_val)),
+                max_val: Some(ScalarValue::Int64(i.max_val)),
+            },
+            g @ KllStore::Generic { .. } => g,
+        };
     }
 
     /// Inserts a non-null [`ScalarValue`] into the sketch.
+    #[inline]
     pub fn update(&mut self, val: ScalarValue) {
         if val.is_null_or_absent() {
             return;
         }
-        self.update_bounds(&val);
         self.n += 1;
-        if self.compactors.is_empty() {
-            self.compactors.push(Vec::new());
-        }
-        self.compactors[0].push(val);
-        if self.compactors[0].len() >= self.capacity_at(0) {
-            self.compact_from(0);
-        }
-    }
-
-    fn compact_from(&mut self, mut lvl: usize) {
-        while lvl < self.compactors.len() && self.compactors[lvl].len() >= self.capacity_at(lvl) {
-            if lvl + 1 == self.compactors.len() {
-                self.compactors.push(Vec::new());
+        match (&mut self.store, val) {
+            (KllStore::F64(f), ScalarValue::Float64(x)) => {
+                f.update(x, self.k, &mut self.rng_state, f64_kll_key);
             }
-            self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let coin = (mix64(self.rng_state) & 1) as usize;
-            let mut sorted = core::mem::take(&mut self.compactors[lvl]);
-            sorted.sort_unstable_by(cmp_kll);
-            let pair_end = sorted.len() & !1;
-            let (mut promoted, mut kept) = (Vec::with_capacity(sorted.len() / 2), Vec::new());
-            for (idx, item) in sorted.into_iter().enumerate() {
-                if idx >= pair_end {
-                    kept.push(item);
-                } else if (idx & 1) == coin {
-                    promoted.push(item);
+            (KllStore::I64(i), ScalarValue::Int64(x)) => {
+                i.update(x, self.k, &mut self.rng_state, i64_kll_key);
+            }
+            (KllStore::Empty, ScalarValue::Float64(x)) => {
+                self.store = KllStore::F64(FlatKll::from_first(x));
+            }
+            (KllStore::Empty, ScalarValue::Int64(x)) => {
+                self.store = KllStore::I64(FlatKll::from_first(x));
+            }
+            (_, other) => {
+                self.upgrade_to_generic();
+                if let KllStore::Generic {
+                    compactors,
+                    min_val,
+                    max_val,
+                } = &mut self.store
+                {
+                    generic_update_bounds(min_val, max_val, &other);
+                    if compactors.is_empty() {
+                        compactors.push(Vec::new());
+                    }
+                    compactors[0].push(other);
+                    if compactors[0].len() >= kll_capacity_at(self.k, compactors.len(), 0) {
+                        generic_compact_from(compactors, 0, self.k, &mut self.rng_state);
+                    }
                 }
             }
-            self.compactors[lvl] = kept;
-            self.compactors[lvl + 1].extend(promoted);
-            lvl += 1;
         }
     }
 
@@ -532,22 +816,63 @@ impl KllSketch {
             return;
         }
         self.n += other.n;
-        if let Some(om) = &other.min_val {
-            self.update_bounds(om);
-        }
-        if let Some(om) = &other.max_val {
-            self.update_bounds(om);
-        }
-        if self.compactors.len() < other.compactors.len() {
-            self.compactors
-                .resize_with(other.compactors.len(), Vec::new);
-        }
-        for (lvl, src) in other.compactors.iter().enumerate() {
-            self.compactors[lvl].extend(src.iter().cloned());
-        }
-        for lvl in 0..self.compactors.len() {
-            if self.compactors[lvl].len() >= self.capacity_at(lvl) {
-                self.compact_from(lvl);
+        match (&mut self.store, &other.store) {
+            (KllStore::Empty, _) => {
+                self.store = other.store.clone();
+            }
+            (_, KllStore::Empty) => {}
+            (KllStore::F64(a), KllStore::F64(b)) => {
+                a.merge(b, self.k, &mut self.rng_state, f64_kll_key);
+            }
+            (KllStore::I64(a), KllStore::I64(b)) => {
+                a.merge(b, self.k, &mut self.rng_state, i64_kll_key);
+            }
+            _ => {
+                self.upgrade_to_generic();
+                let (other_levels, other_min, other_max) = match &other.store {
+                    KllStore::Empty => return,
+                    KllStore::F64(f) => (
+                        f.to_generic_levels(ScalarValue::Float64),
+                        Some(ScalarValue::Float64(f.min_val)),
+                        Some(ScalarValue::Float64(f.max_val)),
+                    ),
+                    KllStore::I64(i) => (
+                        i.to_generic_levels(ScalarValue::Int64),
+                        Some(ScalarValue::Int64(i.min_val)),
+                        Some(ScalarValue::Int64(i.max_val)),
+                    ),
+                    KllStore::Generic {
+                        compactors,
+                        min_val,
+                        max_val,
+                    } => (compactors.clone(), min_val.clone(), max_val.clone()),
+                };
+                if let KllStore::Generic {
+                    compactors,
+                    min_val,
+                    max_val,
+                } = &mut self.store
+                {
+                    if let Some(om) = &other_min {
+                        generic_update_bounds(min_val, max_val, om);
+                    }
+                    if let Some(om) = &other_max {
+                        generic_update_bounds(min_val, max_val, om);
+                    }
+                    if compactors.len() < other_levels.len() {
+                        compactors.resize_with(other_levels.len(), Vec::new);
+                    }
+                    for (lvl, src) in other_levels.into_iter().enumerate() {
+                        compactors[lvl].extend(src);
+                    }
+                    let mut lvl = 0usize;
+                    while lvl < compactors.len() {
+                        if compactors[lvl].len() >= kll_capacity_at(self.k, compactors.len(), lvl) {
+                            generic_compact_from(compactors, lvl, self.k, &mut self.rng_state);
+                        }
+                        lvl += 1;
+                    }
+                }
             }
         }
     }
@@ -558,71 +883,117 @@ impl KllSketch {
         if self.n == 0 || q.is_nan() {
             return None;
         }
-        if q <= 0.0 {
-            return self.min_val.clone();
-        }
-        if q >= 1.0 {
-            return self.max_val.clone();
-        }
-        let mut weighted = Vec::new();
-        let mut total_w = 0u64;
-        for (lvl, items) in self.compactors.iter().enumerate() {
-            let w = 1u64 << lvl.min(62);
-            for item in items {
-                weighted.push((item, w));
-                total_w = total_w.saturating_add(w);
+        match &self.store {
+            KllStore::Empty => None,
+            KllStore::F64(f) => Some(ScalarValue::Float64(f.quantile(q, f64_kll_key))),
+            KllStore::I64(i) => Some(ScalarValue::Int64(i.quantile(q, i64_kll_key))),
+            KllStore::Generic {
+                compactors,
+                min_val,
+                max_val,
+            } => {
+                if q <= 0.0 {
+                    return min_val.clone();
+                }
+                if q >= 1.0 {
+                    return max_val.clone();
+                }
+                let mut weighted = Vec::new();
+                let mut total_w = 0u64;
+                for (lvl, items) in compactors.iter().enumerate() {
+                    let w = 1u64 << lvl.min(62);
+                    for item in items {
+                        weighted.push((item, w));
+                        total_w = total_w.saturating_add(w);
+                    }
+                }
+                if weighted.is_empty() {
+                    return min_val.clone();
+                }
+                weighted.sort_unstable_by(|a, b| cmp_kll(a.0, b.0));
+                let target = ((q * (total_w as f64)) as u64).clamp(1, total_w);
+                let mut acc = 0u64;
+                for (val, w) in weighted {
+                    acc = acc.saturating_add(w);
+                    if acc >= target {
+                        return Some(val.clone());
+                    }
+                }
+                max_val.clone()
             }
         }
-        if weighted.is_empty() {
-            return self.min_val.clone();
-        }
-        weighted.sort_unstable_by(|a, b| cmp_kll(a.0, b.0));
-        let target = ((q * (total_w as f64)) as u64).clamp(1, total_w);
-        let mut acc = 0u64;
-        for (val, w) in weighted {
-            acc = acc.saturating_add(w);
-            if acc >= target {
-                return Some(val.clone());
-            }
-        }
-        self.max_val.clone()
     }
 
     /// Returns estimated heap bytes occupied by this sketch.
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
-        self.compactors
-            .iter()
-            .map(|c| 24 + c.capacity() * core::mem::size_of::<ScalarValue>())
-            .sum()
+        match &self.store {
+            KllStore::Empty => 0,
+            KllStore::F64(f) => f.estimated_bytes(),
+            KllStore::I64(i) => i.estimated_bytes(),
+            KllStore::Generic { compactors, .. } => compactors
+                .iter()
+                .map(|c| 24 + c.capacity() * core::mem::size_of::<ScalarValue>())
+                .sum(),
+        }
     }
 
     /// Serializes this sketch into compact binary bytes for partial batches / spill.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(self.k as u32).to_le_bytes());
-        out.extend_from_slice(&self.n.to_le_bytes());
-        out.extend_from_slice(&self.rng_state.to_le_bytes());
+        push_le!(out, self.k as u32, self.n, self.rng_state);
         let mut tmp = Vec::new();
-        for opt in [&self.min_val, &self.max_val] {
-            match opt {
-                Some(v) => {
-                    out.push(1);
-                    tmp.clear();
-                    let _ = encode_scalar_into(&mut tmp, v);
-                    out.extend_from_slice(&(tmp.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&tmp);
-                }
-                None => out.push(0),
+        match &self.store {
+            KllStore::Empty => {
+                out.push(0);
+                out.push(0);
+                push_le!(out, 1u32, 0u32);
             }
-        }
-        out.extend_from_slice(&(self.compactors.len() as u32).to_le_bytes());
-        for c in &self.compactors {
-            out.extend_from_slice(&(c.len() as u32).to_le_bytes());
-            for item in c {
-                tmp.clear();
-                let _ = encode_scalar_into(&mut tmp, item);
-                out.extend_from_slice(&(tmp.len() as u32).to_le_bytes());
-                out.extend_from_slice(&tmp);
+            KllStore::F64(f) => {
+                for v in [f.min_val, f.max_val] {
+                    out.push(1);
+                    push_scalar(out, &ScalarValue::Float64(v), &mut tmp);
+                }
+                push_le!(out, f.num_levels() as u32);
+                for lvl in 0..f.num_levels() {
+                    let sl = f.level_slice(lvl);
+                    push_le!(out, sl.len() as u32);
+                    for &item in sl {
+                        push_scalar(out, &ScalarValue::Float64(item), &mut tmp);
+                    }
+                }
+            }
+            KllStore::I64(i) => {
+                for v in [i.min_val, i.max_val] {
+                    out.push(1);
+                    push_scalar(out, &ScalarValue::Int64(v), &mut tmp);
+                }
+                push_le!(out, i.num_levels() as u32);
+                for lvl in 0..i.num_levels() {
+                    let sl = i.level_slice(lvl);
+                    push_le!(out, sl.len() as u32);
+                    for &item in sl {
+                        push_scalar(out, &ScalarValue::Int64(item), &mut tmp);
+                    }
+                }
+            }
+            KllStore::Generic {
+                compactors,
+                min_val,
+                max_val,
+            } => {
+                for opt in [min_val, max_val] {
+                    out.push(u8::from(opt.is_some()));
+                    if let Some(v) = opt {
+                        push_scalar(out, v, &mut tmp);
+                    }
+                }
+                push_le!(out, compactors.len() as u32);
+                for c in compactors {
+                    push_le!(out, c.len() as u32);
+                    for item in c {
+                        push_scalar(out, item, &mut tmp);
+                    }
+                }
             }
         }
     }
@@ -630,45 +1001,80 @@ impl KllSketch {
     /// Deserializes a sketch previously written by [`Self::encode`].
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut pos = 0usize;
-        let k = take_u32(bytes, &mut pos)? as usize;
-        let n = take_u64(bytes, &mut pos)?;
-        let rng_state = take_u64(bytes, &mut pos)?;
-        let read_scalar = |p: &mut usize| -> Option<ScalarValue> {
-            let len = take_u32(bytes, p)? as usize;
-            decode_scalar_slice(take_bytes(bytes, p, len)?).ok()
+        let mut r = LeReader(bytes);
+        let (k, n, rng_state) = (r.u32()? as usize, r.u64()?, r.u64()?);
+        let read_opt = |r: &mut LeReader<'_>| match r.u8()? {
+            0 => Some(None),
+            1 => Some(Some(r.scalar()?)),
+            _ => None,
         };
-        let read_opt = |p: &mut usize| -> Option<Option<ScalarValue>> {
-            match *take_bytes(bytes, p, 1)?.first()? {
-                0 => Some(None),
-                1 => Some(Some(read_scalar(p)?)),
-                _ => None,
-            }
-        };
-        let (min_val, max_val) = (read_opt(&mut pos)?, read_opt(&mut pos)?);
-        let n_levels = take_u32(bytes, &mut pos)? as usize;
-        if n_levels > 64 || n_levels > (bytes.len() - pos) / 4 {
+        let (min_val, max_val) = (read_opt(&mut r)?, read_opt(&mut r)?);
+        let n_levels = r.u32()? as usize;
+        if n_levels > 64 || n_levels > r.0.len() / 4 {
             return None;
         }
         let mut compactors = Vec::with_capacity(n_levels);
         for _ in 0..n_levels {
-            let len = take_u32(bytes, &mut pos)? as usize;
-            if len > (bytes.len() - pos) / 4 {
+            let len = r.u32()? as usize;
+            if len > r.0.len() / 4 {
                 return None;
             }
-            let mut items = Vec::with_capacity(len);
-            for _ in 0..len {
-                items.push(read_scalar(&mut pos)?);
-            }
-            compactors.push(items);
+            compactors.push((0..len).map(|_| r.scalar()).collect::<Option<Vec<_>>>()?);
         }
+        let store = if n == 0
+            && min_val.is_none()
+            && max_val.is_none()
+            && compactors.iter().all(Vec::is_empty)
+        {
+            KllStore::Empty
+        } else if let (Some(ScalarValue::Float64(lo)), Some(ScalarValue::Float64(hi))) =
+            (&min_val, &max_val)
+            && compactors
+                .iter()
+                .all(|c| c.iter().all(|v| matches!(v, ScalarValue::Float64(_))))
+        {
+            let lvls: Vec<Vec<f64>> = compactors
+                .iter()
+                .map(|c| {
+                    c.iter()
+                        .map(|v| match *v {
+                            ScalarValue::Float64(x) => x,
+                            _ => unreachable!(),
+                        })
+                        .collect()
+                })
+                .collect();
+            KllStore::F64(FlatKll::from_levels(&lvls, *lo, *hi))
+        } else if let (Some(ScalarValue::Int64(lo)), Some(ScalarValue::Int64(hi))) =
+            (&min_val, &max_val)
+            && compactors
+                .iter()
+                .all(|c| c.iter().all(|v| matches!(v, ScalarValue::Int64(_))))
+        {
+            let lvls: Vec<Vec<i64>> = compactors
+                .iter()
+                .map(|c| {
+                    c.iter()
+                        .map(|v| match *v {
+                            ScalarValue::Int64(x) => x,
+                            _ => unreachable!(),
+                        })
+                        .collect()
+                })
+                .collect();
+            KllStore::I64(FlatKll::from_levels(&lvls, *lo, *hi))
+        } else {
+            KllStore::Generic {
+                compactors,
+                min_val,
+                max_val,
+            }
+        };
         Some(Self {
             k: k.max(8),
             n,
             rng_state,
-            compactors,
-            min_val,
-            max_val,
+            store,
         })
     }
 }
@@ -731,28 +1137,23 @@ impl CollapsingStore {
             self.counts[rel] = count;
         } else {
             let shift = (rel + 1) - self.max_bins;
+            let mut next = vec![0u64; self.max_bins];
             if shift >= self.counts.len() {
-                let collapsed = self.total.saturating_sub(count);
-                self.counts.clear();
-                self.counts.resize(self.max_bins, 0);
-                self.counts[0] = collapsed;
-                self.counts[self.max_bins - 1] = count;
+                next[0] = self.total.saturating_sub(count);
                 self.offset = index.saturating_sub(self.max_bins as i32 - 1);
             } else {
-                let collapsed = self.counts[..=shift]
+                next[0] = self.counts[..=shift]
                     .iter()
                     .copied()
                     .fold(0u64, u64::saturating_add);
-                let mut next = vec![0u64; self.max_bins];
-                next[0] = collapsed;
                 let tail = self.counts.len() - (shift + 1);
                 next[1..1 + tail].copy_from_slice(&self.counts[shift + 1..]);
-                next[self.max_bins - 1] = count;
-                self.counts = next;
                 self.offset = self
                     .offset
                     .saturating_add(shift.min(i32::MAX as usize) as i32);
             }
+            next[self.max_bins - 1] = count;
+            self.counts = next;
         }
     }
 
@@ -777,27 +1178,24 @@ impl CollapsingStore {
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(self.max_bins as u32).to_le_bytes());
-        out.extend_from_slice(&self.offset.to_le_bytes());
-        out.extend_from_slice(&(self.counts.len() as u32).to_le_bytes());
+        push_le!(
+            out,
+            self.max_bins as u32,
+            self.offset,
+            self.counts.len() as u32
+        );
         for &c in &self.counts {
-            out.extend_from_slice(&c.to_le_bytes());
+            push_le!(out, c);
         }
     }
 
-    fn decode(bytes: &[u8], pos: &mut usize) -> Option<Self> {
-        let max_bins = take_u32(bytes, pos)? as usize;
-        let offset = take_u32(bytes, pos)? as i32;
-        let len = take_u32(bytes, pos)? as usize;
-        if len > DDSKETCH_MAX_BINS || len > (bytes.len() - *pos) / 8 {
+    fn decode(r: &mut LeReader<'_>) -> Option<Self> {
+        let (max_bins, offset, len) = (r.u32()? as usize, r.u32()? as i32, r.u32()? as usize);
+        if len > DDSKETCH_MAX_BINS || len > r.0.len() / 8 {
             return None;
         }
-        let (mut counts, mut total) = (Vec::with_capacity(len), 0u64);
-        for _ in 0..len {
-            let c = take_u64(bytes, pos)?;
-            total = total.saturating_add(c);
-            counts.push(c);
-        }
+        let counts: Vec<u64> = (0..len).map(|_| r.u64()).collect::<Option<_>>()?;
+        let total = counts.iter().copied().fold(0u64, u64::saturating_add);
         Some(Self {
             max_bins: max_bins.max(8),
             offset,
@@ -913,8 +1311,7 @@ impl DdSketch {
 
     /// Serializes this sketch into compact binary bytes for partial batches / spill.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.alpha.to_le_bytes());
-        out.extend_from_slice(&self.zero_count.to_le_bytes());
+        push_le!(out, self.alpha, self.zero_count);
         self.pos.encode(out);
         self.neg.encode(out);
     }
@@ -922,15 +1319,11 @@ impl DdSketch {
     /// Deserializes a sketch previously written by [`Self::encode`].
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut pos = 0usize;
-        let alpha = f64::from_bits(take_u64(bytes, &mut pos)?);
-        let zero_count = take_u64(bytes, &mut pos)?;
-        let pos_store = CollapsingStore::decode(bytes, &mut pos)?;
-        let neg_store = CollapsingStore::decode(bytes, &mut pos)?;
-        let mut out = Self::new(alpha);
-        out.zero_count = zero_count;
-        out.pos = pos_store;
-        out.neg = neg_store;
+        let mut r = LeReader(bytes);
+        let mut out = Self::new(f64::from_bits(r.u64()?));
+        out.zero_count = r.u64()?;
+        out.pos = CollapsingStore::decode(&mut r)?;
+        out.neg = CollapsingStore::decode(&mut r)?;
         Some(out)
     }
 }
@@ -1122,5 +1515,88 @@ mod tests {
         sat.zero_count = u64::MAX;
         sat.update(5.0);
         assert_eq!(sat.count(), u64::MAX);
+    }
+
+    #[test]
+    fn ull_lut_and_branchless_merge_match_reference_exhaustively() {
+        // 1. Verify all 256 ULL_PHI_LUT entries match libm::ldexp bit-for-bit.
+        for r in 0u8..=255 {
+            let want = if r == 0 {
+                1.0
+            } else {
+                let (k, d) = ((r >> 2) as usize, (r & 0b11) as usize);
+                if k == 1 {
+                    K1_WEIGHT
+                } else if k == 2 {
+                    if (d & 0b10) != 0 {
+                        K2_D2_WEIGHT
+                    } else {
+                        K2_D0_WEIGHT
+                    }
+                } else {
+                    libm::ldexp(POW2_NEG_QUARTER[k & 3], -((k >> 2) as i32)) * AREA_MULT_QUARTER[d]
+                }
+            };
+            assert_eq!(ULL_PHI_LUT[r as usize].to_bits(), want.to_bits(), "r={r}");
+        }
+
+        // 2. Verify all 65,536 (a, b) pairs for branchless `ull_merge_reg`.
+        for a in 0u8..=255 {
+            for b in 0u8..=255 {
+                let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+                let (kh, kl) = (hi >> 2, lo >> 2);
+                let diff = kh - kl;
+                let contrib = if kl == 0 || diff > 2 {
+                    0
+                } else if diff == 0 {
+                    lo & 0b11
+                } else {
+                    ((0b100 | (lo & 0b11)) >> diff) & 0b11
+                };
+                assert_eq!(ull_merge_reg(a, b), hi | contrib, "a={a} b={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn kll_flat_f64_and_mixed_upgrade_preserve_accuracy_and_wire_format() {
+        let (mut a, mut b) = (
+            KllSketch::new(KLL_DEFAULT_K, 42),
+            KllSketch::new(KLL_DEFAULT_K, 42),
+        );
+        for i in 0..20_000 {
+            let v = (i as f64) * 0.5;
+            if i % 2 == 0 {
+                a.update(ScalarValue::Float64(v));
+            } else {
+                b.update(ScalarValue::Float64(v));
+            }
+        }
+        a.merge(&b);
+        assert!(matches!(a.store, KllStore::F64(_)));
+        let ScalarValue::Float64(p50) = a.quantile(0.50).unwrap() else {
+            panic!("expected Float64");
+        };
+        let ScalarValue::Float64(p95) = a.quantile(0.95).unwrap() else {
+            panic!("expected Float64");
+        };
+        assert!((p50 - 5_000.0).abs() <= 200.0, "p50={p50}");
+        assert!((p95 - 9_500.0).abs() <= 200.0, "p95={p95}");
+
+        // Wire roundtrip preserves FlatKll<f64> representation and exact quantiles.
+        let mut buf = Vec::new();
+        a.encode(&mut buf);
+        let dec = KllSketch::decode(&buf).unwrap();
+        assert!(matches!(dec.store, KllStore::F64(_)));
+        assert_eq!(a, dec);
+        assert_eq!(a.quantile(0.95), dec.quantile(0.95));
+
+        // Mixed-type update seamlessly upgrades from flat f64 to Generic without losing data.
+        let mut mixed = KllSketch::new(KLL_DEFAULT_K, 7);
+        mixed.update(ScalarValue::Float64(1.0));
+        mixed.update(ScalarValue::Float64(2.0));
+        mixed.update(ScalarValue::Int64(3));
+        assert!(matches!(mixed.store, KllStore::Generic { .. }));
+        assert_eq!(mixed.n, 3);
     }
 }

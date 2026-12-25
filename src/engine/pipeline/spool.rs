@@ -130,6 +130,21 @@ pub struct BatchSpool {
     reservation: MemoryReservation,
 }
 
+fn merge_null_schema<'a>(
+    dst: &mut Vec<LogicalType>,
+    src: impl ExactSizeIterator<Item = &'a LogicalType> + Clone,
+) {
+    if dst.is_empty() && src.len() > 0 {
+        *dst = src.cloned().collect();
+    } else if dst.len() == src.len() {
+        for (d, s) in dst.iter_mut().zip(src) {
+            if *d == LogicalType::Null && *s != LogicalType::Null {
+                *d = s.clone();
+            }
+        }
+    }
+}
+
 impl BatchSpool {
     /// Creates an empty [`BatchSpool`] tracked under `reservation`.
     #[inline]
@@ -161,19 +176,10 @@ impl BatchSpool {
         mut batch: OwnedBatch,
         spilled_counter: Option<&AtomicU64>,
     ) -> Result<(), EngineError> {
-        if self.schema.is_empty() && !batch.columns.is_empty() {
-            self.schema = batch
-                .columns
-                .iter()
-                .map(|c| c.logical_type.clone())
-                .collect();
-        } else if self.schema.len() == batch.columns.len() {
-            for (dst, col) in self.schema.iter_mut().zip(&batch.columns) {
-                if *dst == LogicalType::Null && col.logical_type != LogicalType::Null {
-                    *dst = col.logical_type.clone();
-                }
-            }
-        }
+        merge_null_schema(
+            &mut self.schema,
+            batch.columns.iter().map(|c| &c.logical_type),
+        );
         if batch.is_empty() {
             return Ok(());
         }
@@ -215,22 +221,48 @@ impl BatchSpool {
         Ok(())
     }
 
+    fn for_each_spilled_with(
+        &self,
+        acct: Option<&Arc<dyn BudgetAccount>>,
+        mut f: impl FnMut(OwnedBatch) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        for seg in &self.spilled {
+            let mut r = SpillBatchReader::from_segment(seg)?.with_budget(acct.cloned());
+            while let Some(b) = r.next_batch()? {
+                f(b)?;
+            }
+        }
+        Ok(())
+    }
+
     fn for_each_spilled(
         &self,
-        mut f: impl FnMut(OwnedBatch) -> Result<(), EngineError>,
+        f: impl FnMut(OwnedBatch) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         if self.spilled.is_empty() {
             return Ok(());
         }
         let acct: Arc<dyn BudgetAccount> =
             Arc::new(SpillableBudgetAccount(self.reservation.pool().clone()));
-        for seg in &self.spilled {
-            let mut r = SpillBatchReader::from_segment(seg)?.with_budget(Some(Arc::clone(&acct)));
-            while let Some(b) = r.next_batch()? {
-                f(b)?;
+        self.for_each_spilled_with(Some(&acct), f)
+    }
+
+    /// Streams every non-empty batch in this spool by reference into `on_batch`.
+    pub fn for_each_batch_ref(
+        &self,
+        budget_acct: Option<&Arc<dyn BudgetAccount>>,
+        mut on_batch: impl FnMut(&OwnedBatch) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.for_each_spilled_with(budget_acct, |b| {
+            if !b.is_empty() {
+                on_batch(&b)?;
             }
-        }
-        Ok(())
+            Ok(())
+        })?;
+        self.in_memory
+            .iter()
+            .filter(|b| !b.is_empty())
+            .try_for_each(on_batch)
     }
 
     /// Streams every batch in this spool into `sink` and releases its reservation.
@@ -276,18 +308,9 @@ pub(super) struct MultiSpoolSource<'a> {
 
 impl<'a> MultiSpoolSource<'a> {
     pub(super) fn new(spools: Vec<&'a BatchSpool>, budget: Arc<dyn BudgetAccount>) -> Self {
-        let mut schema = spools
-            .iter()
-            .find(|s| !s.schema.is_empty())
-            .map_or_else(Vec::new, |s| s.schema.clone());
+        let mut schema = Vec::new();
         for sp in &spools {
-            if sp.schema.len() == schema.len() {
-                for (dst, src_ty) in schema.iter_mut().zip(&sp.schema) {
-                    if *dst == LogicalType::Null && *src_ty != LogicalType::Null {
-                        *dst = src_ty.clone();
-                    }
-                }
-            }
+            merge_null_schema(&mut schema, sp.schema.iter());
         }
         let mut chunks = Vec::new();
         for (si, sp) in spools.iter().enumerate() {

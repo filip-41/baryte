@@ -410,11 +410,73 @@ impl PegScratch {
     }
 }
 
+/// Precomputed 16-byte Shufti nibble lookup tables for an ASCII [`CharClass`].
+#[derive(Debug, Clone, Copy)]
+struct ShuftiLut {
+    lo: [u8; 16],
+    hi: [u8; 16],
+    /// Optional single contiguous ASCII range `(lo, len)` (`b.wrapping_sub(lo) <= len`) for fast
+    /// `< 16 B` tails (e.g. `[0-9]`, `[A-Z]`).
+    range: Option<(u8, u8)>,
+}
+
+/// Internal accelerated VM instruction stream (1:1 PC-aligned with [`PegProgram::insts`]).
+#[derive(Debug, Clone, Copy)]
+enum ExecInstr {
+    /// Original bytecode instruction executed as-is.
+    Raw(PegInstr),
+    /// SIMD Shufti ASCII span (`class_idx`, `min_count`).
+    ShuftiSpan(u32, u8),
+    /// Negated 1-byte ASCII span (`b0`, `min_count`, `class_idx`) via `memchr`.
+    SkipToByte1(u8, u8, u32),
+    /// Negated 2-byte ASCII span (`b0`, `b1`, `min_count`, `class_idx`) via `memchr2`.
+    SkipToByte2(u8, u8, u8, u32),
+    /// Negated 3-byte ASCII span (`b0`, `b1`, `b2`, `min_count`, `class_idx`) via `memchr3`.
+    SkipToByte3(u8, u8, u8, u8, u32),
+    /// Peephole-fused `(!b0 .)*` loop jumping straight to `next_pc`.
+    SkipLoop1(u8, u32),
+    /// Peephole-fused `(![b0 b1] .)*` loop jumping straight to `next_pc`.
+    SkipLoop2(u8, u8, u32),
+    /// Peephole-fused `(![b0 b1 b2] .)*` loop jumping straight to `next_pc`.
+    SkipLoop3(u8, u8, u8, u32),
+}
+
+const MAX_LINEAR_FIELDS: usize = 32;
+
+/// Fused straight-line instruction for deterministic flat record grammars (`fill_lines_batch`).
+#[derive(Debug, Clone, Copy)]
+enum LinearOp {
+    Char(u8),
+    Literal(u32, u32),
+    ShuftiSpan(u32, u8),
+    Skip1(u8, u8, u32),
+    Skip2(u8, u8, u8, u32),
+    Skip3(u8, u8, u8, u8, u32),
+    OpenCap,
+    CloseCap(u16, CoerceKind),
+    CapShufti(u16, CoerceKind, u32, u8),
+    CapSkip1(u16, CoerceKind, u8, u8, u32),
+    CapSkip2(u16, CoerceKind, u8, u8, u8, u32),
+    CapSkip3(u16, CoerceKind, u8, u8, u8, u8, u32),
+}
+
+/// Precompiled straight-line record plan bypassing VM stack/capture-slot overhead in batch scans.
+#[derive(Debug)]
+struct LinearPlan {
+    ops: Vec<LinearOp>,
+    step_count: u64,
+    cap_count: usize,
+    all_fields_present: bool,
+}
+
 /// Immutable, thread-safe (`Send + Sync`) cut-bounded `~peg` execution engine.
 #[derive(Debug)]
 pub struct PegEngine {
     program: PegProgram,
     regexes: Vec<CompiledRegex>,
+    shufti: Vec<ShuftiLut>,
+    exec_insts: Vec<ExecInstr>,
+    linear_plan: Option<LinearPlan>,
 }
 
 struct VmCfg {
@@ -640,14 +702,24 @@ impl<'src> TapeOut<'src> {
 }
 
 impl PegEngine {
-    /// Builds a [`PegEngine`] from a compiled [`PegProgram`], precompiling embedded anchored DFAs.
+    /// Builds a [`PegEngine`] from a compiled [`PegProgram`], precompiling embedded anchored DFAs,
+    /// Shufti nibble lookup tables for ASCII character classes, and `memchr` skip instructions.
     pub fn new(program: PegProgram) -> Result<Self, PegError> {
         let regexes = program
             .regexes
             .iter()
             .map(|s| CompiledRegex::compile(&s.pattern, &RegexOptions::from_spec(s)))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { program, regexes })
+        let shufti: Vec<ShuftiLut> = program.classes.iter().map(build_shufti_lut).collect();
+        let exec_insts = compile_exec_insts(&program);
+        let linear_plan = compile_linear_plan(&program, &exec_insts);
+        Ok(Self {
+            program,
+            regexes,
+            shufti,
+            exec_insts,
+            linear_plan,
+        })
     }
     /// Returns `true` if `input` matches the entry rule in full with zero capture materialization.
     pub fn matches(&self, input: &[u8], sc: &mut PegScratch) -> bool {
@@ -885,7 +957,7 @@ impl PegEngine {
                 match_class_at(inp, pos, &self.program.classes[c as usize]).map(|w| pos + w)
             }
             PegInstr::SimdSpan(c, m) => {
-                let end = scan_ascii_class(inp, pos, &self.program.classes[c as usize]);
+                let end = self.scan_shufti(c, inp, pos);
                 (end - pos >= usize::from(m)).then_some(end)
             }
             PegInstr::Span(c, m) => {
@@ -923,6 +995,63 @@ impl PegEngine {
         }
     }
 
+    #[inline(always)]
+    fn scan_shufti(&self, c: u32, inp: &[u8], pos: usize) -> usize {
+        let lut = &self.shufti[c as usize];
+        let tail = &inp[pos..];
+        if tail.len() >= 16 {
+            return pos + crate::kern::utf8::scan_ascii_shufti(tail, &lut.lo, &lut.hi);
+        }
+        if let Some((lo, span)) = lut.range {
+            let mut i = 0usize;
+            while i < tail.len() && tail[i].wrapping_sub(lo) <= span {
+                i += 1;
+            }
+            return pos + i;
+        }
+        pos + crate::kern::utf8::scan_ascii_shufti(tail, &lut.lo, &lut.hi)
+    }
+
+    #[inline(always)]
+    fn scan_skip_bytes(
+        &self,
+        rel_opt: Option<usize>,
+        inp: &[u8],
+        pos: usize,
+        min: u8,
+        cls_idx: u32,
+    ) -> Option<usize> {
+        let tail = &inp[pos..];
+        let rel = rel_opt.unwrap_or(tail.len());
+        if tail[..rel].is_ascii() {
+            return (rel >= usize::from(min)).then_some(pos + rel);
+        }
+        let cls = &self.program.classes[cls_idx as usize];
+        let (mut cur, mut cnt) = (pos, 0usize);
+        while let Some(w) = match_class_at(inp, cur, cls) {
+            (cur, cnt) = (cur + w, cnt + 1);
+        }
+        (cnt >= usize::from(min)).then_some(cur)
+    }
+
+    #[inline(always)]
+    fn scan_skip_loop(rel_opt: Option<usize>, inp: &[u8], pos: usize) -> usize {
+        let tail = &inp[pos..];
+        let rel = rel_opt.unwrap_or(tail.len());
+        if tail[..rel].is_ascii() {
+            return pos + rel;
+        }
+        let limit = pos + rel;
+        let mut cur = pos;
+        while cur < limit {
+            let Some(w) = utf8_char_width(inp, cur) else {
+                break;
+            };
+            cur += w;
+        }
+        cur
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn vm_loop(
         &self,
@@ -934,7 +1063,7 @@ impl PegEngine {
         sc: &mut PegScratch,
         tr: &mut Tracker<'_>,
     ) -> VmOut {
-        let (insts, rules, (bc, bch)) = (&self.program.insts, &self.program.rules, cfg.base);
+        let (exec_insts, rules, (bc, bch)) = (&self.exec_insts, &self.program.rules, cfg.base);
         let (mut rule, mut fail) = (cfg.entry, false);
         loop {
             if fail {
@@ -958,12 +1087,92 @@ impl PegEngine {
             if tr.steps > cfg.lim.max_steps {
                 return tr.done(PegStatus::StepsLimit, pos);
             }
-            let Some(&inst) = insts.get(pc as usize) else {
+            let Some(&einst) = exec_insts.get(pc as usize) else {
                 return tr.done(PegStatus::InvalidRule, pos);
             };
             let (p32, emit) = (pos as u32, cfg.emit && sup == 0);
-            match inst {
-                PegInstr::TestChar(_, alt) | PegInstr::TestCharset(_, alt) => {
+            match einst {
+                ExecInstr::ShuftiSpan(c, m) => {
+                    let end = self.scan_shufti(c, inp, pos);
+                    if end - pos >= usize::from(m) {
+                        (pos, pc) = (end, pc + 1);
+                    } else {
+                        tr.fail_at(sup, pos, rule, || {
+                            self.program.classes[c as usize].raw.clone()
+                        });
+                        fail = true;
+                    }
+                }
+                ExecInstr::SkipToByte1(b0, m, c) => {
+                    let rel = memchr::memchr(b0, &inp[pos..]);
+                    if let Some(next) = self.scan_skip_bytes(rel, inp, pos, m, c) {
+                        (pos, pc) = (next, pc + 1);
+                    } else {
+                        tr.fail_at(sup, pos, rule, || {
+                            self.program.classes[c as usize].raw.clone()
+                        });
+                        fail = true;
+                    }
+                }
+                ExecInstr::SkipToByte2(b0, b1, m, c) => {
+                    let rel = memchr::memchr2(b0, b1, &inp[pos..]);
+                    if let Some(next) = self.scan_skip_bytes(rel, inp, pos, m, c) {
+                        (pos, pc) = (next, pc + 1);
+                    } else {
+                        tr.fail_at(sup, pos, rule, || {
+                            self.program.classes[c as usize].raw.clone()
+                        });
+                        fail = true;
+                    }
+                }
+                ExecInstr::SkipToByte3(b0, b1, b2, m, c) => {
+                    let rel = memchr::memchr3(b0, b1, b2, &inp[pos..]);
+                    if let Some(next) = self.scan_skip_bytes(rel, inp, pos, m, c) {
+                        (pos, pc) = (next, pc + 1);
+                    } else {
+                        tr.fail_at(sup, pos, rule, || {
+                            self.program.classes[c as usize].raw.clone()
+                        });
+                        fail = true;
+                    }
+                }
+                ExecInstr::SkipLoop1(b0, next_pc) => {
+                    let rel = memchr::memchr(b0, &inp[pos..]);
+                    pos = Self::scan_skip_loop(rel, inp, pos);
+                    pc = next_pc;
+                }
+                ExecInstr::SkipLoop2(b0, b1, next_pc) => {
+                    let rel = memchr::memchr2(b0, b1, &inp[pos..]);
+                    pos = Self::scan_skip_loop(rel, inp, pos);
+                    pc = next_pc;
+                }
+                ExecInstr::SkipLoop3(b0, b1, b2, next_pc) => {
+                    let rel = memchr::memchr3(b0, b1, b2, &inp[pos..]);
+                    pos = Self::scan_skip_loop(rel, inp, pos);
+                    pc = next_pc;
+                }
+                ExecInstr::Raw(PegInstr::Char(b)) => {
+                    if inp.get(pos) == Some(&b) {
+                        (pos, pc) = (pos + 1, pc + 1);
+                    } else {
+                        tr.fail_at(sup, pos, rule, || format!("'{}'", esc_byte(b)));
+                        fail = true;
+                    }
+                }
+                ExecInstr::Raw(PegInstr::Literal(o, l)) => {
+                    let lit = self.program.literal_bytes(o, l);
+                    if inp[pos..].starts_with(lit) {
+                        (pos, pc) = (pos + lit.len(), pc + 1);
+                    } else {
+                        tr.fail_at(sup, pos, rule, || {
+                            format!("'{}'", String::from_utf8_lossy(lit))
+                        });
+                        fail = true;
+                    }
+                }
+                ExecInstr::Raw(
+                    inst @ (PegInstr::TestChar(_, alt) | PegInstr::TestCharset(_, alt)),
+                ) => {
                     if self
                         .match_term(inst, inp, pos, &mut sc.regex_scratch)
                         .is_some()
@@ -974,13 +1183,13 @@ impl PegEngine {
                         pc = alt;
                     }
                 }
-                PegInstr::Char(_)
-                | PegInstr::Charset(_)
-                | PegInstr::SimdSpan(..)
-                | PegInstr::Span(..)
-                | PegInstr::Literal(..)
-                | PegInstr::Any
-                | PegInstr::RegexMatch(_) => {
+                ExecInstr::Raw(
+                    inst @ (PegInstr::Charset(_)
+                    | PegInstr::SimdSpan(..)
+                    | PegInstr::Span(..)
+                    | PegInstr::Any
+                    | PegInstr::RegexMatch(_)),
+                ) => {
                     if let Some(next) = self.match_term(inst, inp, pos, &mut sc.regex_scratch) {
                         (pos, pc) = (next, pc + 1);
                     } else {
@@ -988,7 +1197,7 @@ impl PegEngine {
                         fail = true;
                     }
                 }
-                PegInstr::Choice(alt, pred) => {
+                ExecInstr::Raw(PegInstr::Choice(alt, pred)) => {
                     if sc.choices.len() >= cfg.lim.max_depth * 4 {
                         return tr.done(PegStatus::DepthLimit, pos);
                     }
@@ -1006,13 +1215,13 @@ impl PegEngine {
                     ));
                     pc += 1;
                 }
-                PegInstr::Commit(t) => {
+                ExecInstr::Raw(PegInstr::Commit(t)) => {
                     if sc.choices.len() > bch {
                         sup = sc.choices.pop().unwrap().5;
                     }
                     pc = t;
                 }
-                PegInstr::PartialCommit(t) => {
+                ExecInstr::Raw(PegInstr::PartialCommit(t)) => {
                     if sc.choices.len() > bch
                         && let Some(ch) = sc.choices.last_mut()
                         && pos > ch.0 as usize
@@ -1024,16 +1233,16 @@ impl PegEngine {
                         fail = true;
                     }
                 }
-                PegInstr::BackCommit(t) => {
+                ExecInstr::Raw(PegInstr::BackCommit(t)) => {
                     let _ = sc.pop_restore(bch, &mut pos, &mut rule, &mut sup);
                     pc = t;
                 }
-                PegInstr::FailTwice => {
+                ExecInstr::Raw(PegInstr::FailTwice) => {
                     let _ = sc.pop_restore(bch, &mut pos, &mut rule, &mut sup);
                     fail = true;
                 }
-                PegInstr::Fail => fail = true,
-                PegInstr::Cut => {
+                ExecInstr::Raw(PegInstr::Fail) => fail = true,
+                ExecInstr::Raw(PegInstr::Cut) => {
                     let d = sc.calls.len() as u32;
                     if sc.choices.len() > bch
                         && let Some(ch) = sc.choices.last_mut()
@@ -1048,8 +1257,8 @@ impl PegEngine {
                     }
                     pc += 1;
                 }
-                PegInstr::Jump(t) => pc = t,
-                PegInstr::Call(rid) => {
+                ExecInstr::Raw(PegInstr::Jump(t)) => pc = t,
+                ExecInstr::Raw(PegInstr::Call(rid)) => {
                     let info = &rules[rid as usize];
                     let allow_memo = cfg.memo && tr.rp.as_deref().is_none_or(|r| pos < r.pos);
                     let memo = allow_memo.then_some(info.memo_slot).flatten();
@@ -1072,7 +1281,7 @@ impl PegEngine {
                     sc.calls.push(CallFrame(pc + 1, p32, rule, memo, ok_m));
                     (rule, pc) = (rid, info.entry_pc);
                 }
-                PegInstr::Return => {
+                ExecInstr::Raw(PegInstr::Return) => {
                     if sc.calls.len() <= bc {
                         return tr.done(PegStatus::NoMatch, pos);
                     }
@@ -1102,14 +1311,14 @@ impl PegEngine {
                     }
                     pc = cf.0;
                 }
-                PegInstr::OpenCap(fi, c) => {
+                ExecInstr::Raw(PegInstr::OpenCap(fi, c)) => {
                     let s = CapSlot::new(p32, p32, u32::from(fi), CapEventKind::Capture, c as u8);
                     if !sc.open_slot(cfg.lim.max_captures, emit, s, CapMode::Emit, c) {
                         return tr.done(PegStatus::CapturesLimit, pos);
                     }
                     pc += 1;
                 }
-                PegInstr::CloseCap => {
+                ExecInstr::Raw(PegInstr::CloseCap) => {
                     if let Some(OpenCap(idx, mode, c)) = sc.open_caps.pop() {
                         let (lo, coerce) = match mode {
                             CapMode::Emit => {
@@ -1137,8 +1346,8 @@ impl PegEngine {
                     }
                     pc += 1;
                 }
-                PegInstr::OpenObj | PegInstr::OpenArr => {
-                    let k = if matches!(inst, PegInstr::OpenObj) {
+                ExecInstr::Raw(PegInstr::OpenObj | PegInstr::OpenArr) => {
+                    let k = if matches!(einst, ExecInstr::Raw(PegInstr::OpenObj)) {
                         CapEventKind::OpenObj
                     } else {
                         CapEventKind::OpenArr
@@ -1155,7 +1364,7 @@ impl PegEngine {
                     }
                     pc += 1;
                 }
-                PegInstr::CloseContainer => {
+                ExecInstr::Raw(PegInstr::CloseContainer) => {
                     if let Some(OpenCap(idx, CapMode::Container, _)) = sc.open_caps.pop() {
                         if sc.caps.len() >= cfg.lim.max_captures {
                             return tr.done(PegStatus::CapturesLimit, pos);
@@ -1169,7 +1378,7 @@ impl PegEngine {
                     }
                     pc += 1;
                 }
-                PegInstr::EmitConst(fi, cid) => {
+                ExecInstr::Raw(PegInstr::EmitConst(fi, cid)) => {
                     if emit {
                         if sc.caps.len() >= cfg.lim.max_captures {
                             return tr.done(PegStatus::CapturesLimit, pos);
@@ -1185,7 +1394,7 @@ impl PegEngine {
                     }
                     pc += 1;
                 }
-                PegInstr::End => return tr.done(PegStatus::Ok, pos),
+                ExecInstr::Raw(PegInstr::End) => return tr.done(PegStatus::Ok, pos),
             }
         }
     }
@@ -1208,6 +1417,115 @@ impl PegEngine {
         tb.out.finish(end_pos)
     }
 
+    #[inline]
+    fn exec_linear_line(
+        &self,
+        plan: &LinearPlan,
+        line: &[u8],
+        partial: bool,
+        spans: &mut [(u32, u32); MAX_LINEAR_FIELDS],
+        parsed: &mut [ParsedCapVal; MAX_LINEAR_FIELDS],
+    ) -> Option<usize> {
+        let mut pos = 0usize;
+        let mut cap_lo = 0usize;
+        for &op in &plan.ops {
+            match op {
+                LinearOp::Char(b) => {
+                    if line.get(pos) != Some(&b) {
+                        return None;
+                    }
+                    pos += 1;
+                }
+                LinearOp::Literal(o, l) => {
+                    let lit = self.program.literal_bytes(o, l);
+                    if !line[pos..].starts_with(lit) {
+                        return None;
+                    }
+                    pos += lit.len();
+                }
+                LinearOp::ShuftiSpan(c, m) => {
+                    let end = self.scan_shufti(c, line, pos);
+                    if end - pos < usize::from(m) {
+                        return None;
+                    }
+                    pos = end;
+                }
+                LinearOp::Skip1(b0, m, c) => {
+                    let rel = memchr::memchr(b0, &line[pos..]);
+                    pos = self.scan_skip_bytes(rel, line, pos, m, c)?;
+                }
+                LinearOp::Skip2(b0, b1, m, c) => {
+                    let rel = memchr::memchr2(b0, b1, &line[pos..]);
+                    pos = self.scan_skip_bytes(rel, line, pos, m, c)?;
+                }
+                LinearOp::Skip3(b0, b1, b2, m, c) => {
+                    let rel = memchr::memchr3(b0, b1, b2, &line[pos..]);
+                    pos = self.scan_skip_bytes(rel, line, pos, m, c)?;
+                }
+                LinearOp::OpenCap => {
+                    cap_lo = pos;
+                }
+                LinearOp::CloseCap(fi, coerce) => {
+                    let f = fi as usize;
+                    spans[f] = (cap_lo as u32, pos as u32);
+                    if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
+                        parsed[f] = parse_coercion(&line[cap_lo..pos], coerce)?;
+                    }
+                }
+                LinearOp::CapShufti(fi, coerce, c, m) => {
+                    let lo = pos;
+                    let end = self.scan_shufti(c, line, lo);
+                    if end - lo < usize::from(m) {
+                        return None;
+                    }
+                    let f = fi as usize;
+                    spans[f] = (lo as u32, end as u32);
+                    if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
+                        parsed[f] = parse_coercion(&line[lo..end], coerce)?;
+                    }
+                    pos = end;
+                }
+                LinearOp::CapSkip1(fi, coerce, b0, m, c) => {
+                    let lo = pos;
+                    let rel = memchr::memchr(b0, &line[lo..]);
+                    let end = self.scan_skip_bytes(rel, line, lo, m, c)?;
+                    let f = fi as usize;
+                    spans[f] = (lo as u32, end as u32);
+                    if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
+                        parsed[f] = parse_coercion(&line[lo..end], coerce)?;
+                    }
+                    pos = end;
+                }
+                LinearOp::CapSkip2(fi, coerce, b0, b1, m, c) => {
+                    let lo = pos;
+                    let rel = memchr::memchr2(b0, b1, &line[lo..]);
+                    let end = self.scan_skip_bytes(rel, line, lo, m, c)?;
+                    let f = fi as usize;
+                    spans[f] = (lo as u32, end as u32);
+                    if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
+                        parsed[f] = parse_coercion(&line[lo..end], coerce)?;
+                    }
+                    pos = end;
+                }
+                LinearOp::CapSkip3(fi, coerce, b0, b1, b2, m, c) => {
+                    let lo = pos;
+                    let rel = memchr::memchr3(b0, b1, b2, &line[lo..]);
+                    let end = self.scan_skip_bytes(rel, line, lo, m, c)?;
+                    let f = fi as usize;
+                    spans[f] = (lo as u32, end as u32);
+                    if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
+                        parsed[f] = parse_coercion(&line[lo..end], coerce)?;
+                    }
+                    pos = end;
+                }
+            }
+        }
+        if !partial && pos != line.len() {
+            return None;
+        }
+        Some(pos)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fill_lines_batch<'src>(
         &self,
@@ -1222,9 +1540,82 @@ impl PegEngine {
         cancel: &dyn CancelToken,
     ) -> Result<(), ScanErr> {
         let nf = self.program.fields.len();
-        sc.batch_seen.resize(nf, None);
         sc.batch_full_buf.clear();
         sc.batch_full_buf.resize(nf, None);
+
+        let lim = opts.limits.resolved();
+        if let Some(plan) = &self.linear_plan
+            && plan.all_fields_present
+            && plan.step_count <= lim.max_steps
+            && plan.cap_count <= lim.max_captures
+        {
+            let mut spans = [(0u32, 0u32); MAX_LINEAR_FIELDS];
+            let mut parsed = [ParsedCapVal::None; MAX_LINEAR_FIELDS];
+            while *pos < end && out.raw_len < bsz {
+                if cancel.is_cancelled() {
+                    return Err(ScanErr::Cancel);
+                }
+                let st = *pos;
+                let nl = memchr::memchr(b'\n', &src[st..end]).map_or(end, |r| st + r);
+                let line = &src[st..nl - usize::from(nl > st && src[nl - 1] == b'\r')];
+                let cur_lno = *lno;
+                (*lno, *pos) = (cur_lno + 1, (nl + 1).min(end));
+                if line.is_empty() {
+                    continue;
+                }
+                if line.len() <= u32::MAX as usize
+                    && let Some(end_pos) =
+                        self.exec_linear_line(plan, line, opts.partial, &mut spans, &mut parsed)
+                {
+                    let row = out.raw_len;
+                    for (fi, col) in out.columns.iter_mut().take(nf).enumerate() {
+                        let (lo, hi) = spans[fi];
+                        let abs_lo = st + lo as usize;
+                        let abs_hi = st + hi as usize;
+                        append_slice_col(
+                            col,
+                            row,
+                            src,
+                            abs_lo,
+                            &src[abs_lo..abs_hi],
+                            parsed[fi],
+                            &mut sc.batch_full_buf[fi],
+                        );
+                    }
+                    if opts.include_loc
+                        && let Some(lc) = out.columns.get_mut(nf)
+                        && let ColumnData::Struct { fields, len } = &mut lc.data
+                    {
+                        for (i, v) in [st as i64, end_pos as i64, cur_lno as i64, 1]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if let ColumnData::FlatI64(col) = &mut fields[i].1.data {
+                                col.push(v);
+                            }
+                        }
+                        *len = row + 1;
+                    }
+                    out.raw_len = row + 1;
+                } else if !opts.skip_unmatched {
+                    // Replay single failing line through full VM for exact Phase-2 diagnostics.
+                    if let Err(e) = self.run_rule(
+                        line,
+                        self.program.entry_rule,
+                        opts.partial,
+                        true,
+                        true,
+                        &opts.limits,
+                        sc,
+                    ) {
+                        return Err(ScanErr::Peg(e));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        sc.batch_seen.resize(nf, None);
         while *pos < end && out.raw_len < bsz {
             if cancel.is_cancelled() {
                 return Err(ScanErr::Cancel);
@@ -1276,7 +1667,9 @@ impl PegEngine {
                                         &self.program.consts[s.payload as usize],
                                     );
                                 } else {
-                                    let cached = if s.coerce > CoerceKind::Str as u8 {
+                                    let cached = if s.coerce >= CoerceKind::Int as u8
+                                        && s.coerce <= CoerceKind::Timestamp as u8
+                                    {
                                         sc.coerced_vals[..sc.coerced_len as usize]
                                             .iter()
                                             .rev()
@@ -1371,7 +1764,7 @@ fn append_slice_col<'src>(
 ) {
     let ok = match &mut col.data {
         ColumnData::FlatI64(v) => {
-            let p = match (col.logical_type.clone(), cached) {
+            let p = match (&col.logical_type, cached) {
                 (LogicalType::Int64, ParsedCapVal::Int(n)) => Some(n),
                 (LogicalType::Int64, _) => parse_i64_fast(sl),
                 (
@@ -1382,7 +1775,7 @@ fn append_slice_col<'src>(
                     ParsedCapVal::Timestamp(ts),
                 ) => Some(ts),
                 (LogicalType::Timestamp64 { unit, .. }, _) => {
-                    parse_timestamp64_iso8601(sl, unit, false)
+                    parse_timestamp64_iso8601(sl, *unit, false)
                 }
                 _ => None,
             };
@@ -1776,18 +2169,217 @@ fn parse_coercion(sl: &[u8], c: CoerceKind) -> Option<ParsedCapVal> {
     }
 }
 
-fn scan_ascii_class(inp: &[u8], mut pos: usize, cls: &CharClass) -> usize {
-    while pos + 8 <= inp.len() {
-        let w = u64::from_le_bytes(inp[pos..pos + 8].try_into().unwrap());
-        if (w & 0x8080_8080_8080_8080) != 0 || !(0..8).all(|k| cls.matches_ascii(inp[pos + k])) {
-            break;
+fn build_shufti_lut(cls: &CharClass) -> ShuftiLut {
+    let mut lo = [0u8; 16];
+    let hi: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+    let (mut first, mut last, mut count) = (128u8, 0u8, 0u8);
+    if cls.is_ascii_only() {
+        for b in 0u8..128 {
+            if cls.matches_ascii(b) {
+                lo[(b & 0x0F) as usize] |= 1u8 << (b >> 4);
+                if first == 128 {
+                    first = b;
+                }
+                last = b;
+                count += 1;
+            }
         }
-        pos += 8;
     }
-    while pos < inp.len() && inp[pos] < 128 && cls.matches_ascii(inp[pos]) {
-        pos += 1;
+    let range = (count > 0 && last - first + 1 == count).then(|| (first, last - first));
+    ShuftiLut { lo, hi, range }
+}
+
+/// Extracts up to 3 raw ASCII bytes set in `cls.ascii` (ignoring `negated`), returning `None` if
+/// `cls.ranges` is non-empty or the ASCII bitset has 0 or > 3 bytes.
+fn extract_small_ascii_set(cls: &CharClass) -> Option<(u8, [u8; 3])> {
+    if !cls.ranges.is_empty() {
+        return None;
     }
-    pos
+    let mut out = [0u8; 3];
+    let mut n = 0usize;
+    for (word_idx, &mut_w) in cls.ascii.iter().enumerate() {
+        let mut w = mut_w;
+        while w != 0 {
+            if n == 3 {
+                return None;
+            }
+            let bit = w.trailing_zeros() as usize;
+            out[n] = (word_idx * 64 + bit) as u8;
+            n += 1;
+            w &= w - 1;
+        }
+    }
+    (n > 0).then_some((n as u8, out))
+}
+
+fn compile_exec_insts(prog: &PegProgram) -> Vec<ExecInstr> {
+    let insts = &prog.insts;
+    let mut out: Vec<ExecInstr> = insts
+        .iter()
+        .map(|&inst| match inst {
+            PegInstr::SimdSpan(c, m) => ExecInstr::ShuftiSpan(c, m),
+            PegInstr::Span(c, m) => {
+                let cls = &prog.classes[c as usize];
+                if cls.negated
+                    && let Some((n, bs)) = extract_small_ascii_set(cls)
+                {
+                    match n {
+                        1 => ExecInstr::SkipToByte1(bs[0], m, c),
+                        2 => ExecInstr::SkipToByte2(bs[0], bs[1], m, c),
+                        3 => ExecInstr::SkipToByte3(bs[0], bs[1], bs[2], m, c),
+                        _ => ExecInstr::Raw(inst),
+                    }
+                } else {
+                    ExecInstr::Raw(inst)
+                }
+            }
+            other => ExecInstr::Raw(other),
+        })
+        .collect();
+
+    // Peephole-fuse `(!delim .)*` loops:
+    //   pc+0: Choice(pc+6, 0)
+    //   pc+1: Choice(pc+4, 2)
+    //   pc+2: Char(b) | Charset(c) (1..=3 positive ASCII bytes)
+    //   pc+3: FailTwice
+    //   pc+4: Any
+    //   pc+5: PartialCommit(pc+1)
+    let len = insts.len();
+    for pc in 0..len.saturating_sub(5) {
+        let p = pc as u32;
+        if insts[pc] == PegInstr::Choice(p + 6, 0)
+            && insts[pc + 1] == PegInstr::Choice(p + 4, 2)
+            && insts[pc + 3] == PegInstr::FailTwice
+            && insts[pc + 4] == PegInstr::Any
+            && insts[pc + 5] == PegInstr::PartialCommit(p + 1)
+        {
+            match insts[pc + 2] {
+                PegInstr::Char(b0) if b0 < 128 => {
+                    out[pc] = ExecInstr::SkipLoop1(b0, p + 6);
+                }
+                PegInstr::Charset(c) => {
+                    let cls = &prog.classes[c as usize];
+                    if !cls.negated
+                        && let Some((n, bs)) = extract_small_ascii_set(cls)
+                    {
+                        out[pc] = match n {
+                            1 => ExecInstr::SkipLoop1(bs[0], p + 6),
+                            2 => ExecInstr::SkipLoop2(bs[0], bs[1], p + 6),
+                            3 => ExecInstr::SkipLoop3(bs[0], bs[1], bs[2], p + 6),
+                            _ => continue,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn compile_linear_plan(prog: &PegProgram, exec_insts: &[ExecInstr]) -> Option<LinearPlan> {
+    let nf = prog.fields.len();
+    if prog.skip_pc.is_some()
+        || prog.memo_count > 0
+        || nf == 0
+        || nf > MAX_LINEAR_FIELDS
+        || (prog.entry_rule as usize) >= prog.rules.len()
+    {
+        return None;
+    }
+    let mut pc = prog.rules[prog.entry_rule as usize].entry_pc as usize;
+    let mut ops = Vec::new();
+    let mut step_count = 0u64;
+    let mut cap_count = 0usize;
+    let mut open_field: Option<(u16, CoerceKind)> = None;
+    let mut seen_mask = 0u32;
+
+    while pc < exec_insts.len() {
+        step_count += 1;
+        match exec_insts[pc] {
+            ExecInstr::Raw(PegInstr::Return) => {
+                if open_field.is_some() {
+                    return None;
+                }
+                let full_mask = if nf == 32 { u32::MAX } else { (1u32 << nf) - 1 };
+                return Some(LinearPlan {
+                    ops,
+                    step_count,
+                    cap_count,
+                    all_fields_present: seen_mask == full_mask,
+                });
+            }
+            ExecInstr::Raw(PegInstr::OpenCap(fi, coerce)) => {
+                if open_field.is_some()
+                    || fi == UNNAMED_FIELD
+                    || (fi as usize) >= nf
+                    || (seen_mask & (1u32 << fi)) != 0
+                {
+                    return None;
+                }
+                seen_mask |= 1u32 << fi;
+                cap_count += 1;
+                // Fuse `OpenCap + single span/skip + CloseCap` into one op.
+                if pc + 2 < exec_insts.len()
+                    && matches!(exec_insts[pc + 2], ExecInstr::Raw(PegInstr::CloseCap))
+                {
+                    let fused = match exec_insts[pc + 1] {
+                        ExecInstr::ShuftiSpan(c, m) => Some(LinearOp::CapShufti(fi, coerce, c, m)),
+                        ExecInstr::SkipToByte1(b0, m, c) => {
+                            Some(LinearOp::CapSkip1(fi, coerce, b0, m, c))
+                        }
+                        ExecInstr::SkipToByte2(b0, b1, m, c) => {
+                            Some(LinearOp::CapSkip2(fi, coerce, b0, b1, m, c))
+                        }
+                        ExecInstr::SkipToByte3(b0, b1, b2, m, c) => {
+                            Some(LinearOp::CapSkip3(fi, coerce, b0, b1, b2, m, c))
+                        }
+                        _ => None,
+                    };
+                    if let Some(fop) = fused {
+                        ops.push(fop);
+                        step_count += 2;
+                        pc += 3;
+                        continue;
+                    }
+                }
+                open_field = Some((fi, coerce));
+                ops.push(LinearOp::OpenCap);
+                pc += 1;
+            }
+            ExecInstr::Raw(PegInstr::CloseCap) => {
+                let (fi, coerce) = open_field.take()?;
+                ops.push(LinearOp::CloseCap(fi, coerce));
+                pc += 1;
+            }
+            ExecInstr::Raw(PegInstr::Char(b)) => {
+                ops.push(LinearOp::Char(b));
+                pc += 1;
+            }
+            ExecInstr::Raw(PegInstr::Literal(o, l)) => {
+                ops.push(LinearOp::Literal(o, l));
+                pc += 1;
+            }
+            ExecInstr::ShuftiSpan(c, m) => {
+                ops.push(LinearOp::ShuftiSpan(c, m));
+                pc += 1;
+            }
+            ExecInstr::SkipToByte1(b0, m, c) => {
+                ops.push(LinearOp::Skip1(b0, m, c));
+                pc += 1;
+            }
+            ExecInstr::SkipToByte2(b0, b1, m, c) => {
+                ops.push(LinearOp::Skip2(b0, b1, m, c));
+                pc += 1;
+            }
+            ExecInstr::SkipToByte3(b0, b1, b2, m, c) => {
+                ops.push(LinearOp::Skip3(b0, b1, b2, m, c));
+                pc += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn match_class_at(inp: &[u8], pos: usize, cls: &CharClass) -> Option<usize> {

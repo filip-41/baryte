@@ -12,8 +12,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ir::{
-    BinaryOp, EvalDialect, Expr as IrExpr, JqBinOp, JqProgram, PlanArena, PlanId, PlanOp,
-    ScanSourceId, UnaryOp,
+    BinaryOp, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JqBinOp, JqProgram, PlanArena,
+    PlanId, PlanOp, ScanSourceId, UnaryOp,
 };
 use crate::model::columnar::{LogicalType, ScalarValue};
 
@@ -25,17 +25,17 @@ use super::{JqCompileOptions, JqError};
 /// Single pure columnar stage extracted from a jq pipeline prefix.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrefixOp {
-    /// Row-level `select(pred)` filter lowered to dialect-neutral [`IrExpr`].
+    /// Row-level `select(pred)` filter lowered into [`ColumnarPrefix::exprs`].
     Filter {
         /// Predicate referencing column indices in [`ColumnarPrefix::referenced_cols`].
-        predicate: IrExpr,
+        predicate: ExprId,
     },
     /// Row-level projection producing named fields `{k: expr, ...}` or a single column `.field`.
     Project {
         /// Output field names (single `"_"` for bare scalar projection).
         names: Vec<String>,
-        /// Output expressions referencing columns of the preceding stage.
-        exprs: Vec<IrExpr>,
+        /// Output expressions inside [`ColumnarPrefix::exprs`] referencing the preceding stage.
+        exprs: Vec<ExprId>,
         /// `true` when the projection materializes an object `{...}`; `false` for a single value.
         is_object: bool,
     },
@@ -54,6 +54,8 @@ pub struct ColumnarPrefix {
     /// Columns that participate in null-intolerant arithmetic (`-`, `*`, unary `-`) where jq raises
     /// a `TypeError` on `null` (so any batch containing nulls in these columns must fall back to VM).
     pub non_null_guarded_cols: Vec<String>,
+    /// Shared expression arena backing all [`PrefixOp`] expressions.
+    pub exprs: ExprArena,
     /// Ordered pure columnar stages (`Filter` / `Project`).
     pub ops: Vec<PrefixOp>,
 }
@@ -79,13 +81,10 @@ impl ColumnarPrefix {
         &self,
         source_cols: &[(String, LogicalType)],
     ) -> Option<(PlanArena, Vec<String>, Vec<LogicalType>, bool)> {
-        // Step 2 runtime schema drift guard: map each referenced field to a concrete source column.
-        let mut src_indices: Vec<usize> = Vec::with_capacity(self.referenced_cols.len());
+        let mut src_indices = Vec::with_capacity(self.referenced_cols.len());
         for name in &self.referenced_cols {
             let idx = source_cols.iter().position(|(n, _)| n == name)?;
             let ty = &source_cols[idx].1;
-            // Strict column-type allowlist: reject Binary, Decimal, Date32, Timestamp64, UInt64,
-            // Dict, Variant, List, Struct, etc. from raw split comparisons/projections.
             if !matches!(
                 ty,
                 LogicalType::Bool
@@ -94,47 +93,44 @@ impl ColumnarPrefix {
                     | LogicalType::Float64
                     | LogicalType::Utf8
                     | LogicalType::Null
-            ) {
-                return None;
-            }
-            if self.numeric_guarded_cols.contains(name)
+            ) || (self.numeric_guarded_cols.contains(name)
                 && !matches!(
                     ty,
                     LogicalType::Int32 | LogicalType::Int64 | LogicalType::Float64
-                )
+                ))
             {
                 return None;
             }
             src_indices.push(idx);
         }
 
-        // Column projection is sound whenever the prefix ends with a `Project` stage (replacing
-        // the row with only its projected columns, so downstream stages never observe unprojected
-        // source fields). Without a `Project`, callers or `residual_tail` require the full row.
+        // Column projection is sound whenever the prefix contains a `Project` stage (replacing the
+        // row with only its projected columns). Without `Project`, callers or `residual_tail` need
+        // the full row.
         let has_project = self
             .ops
             .iter()
             .any(|op| matches!(op, PrefixOp::Project { .. }));
-        let (scan_projection, scan_names, scan_types, mut col_remap) = if has_project {
+        let (scan_projection, scan_names, scan_types, mut col_remap): (
+            Option<Vec<usize>>,
+            Vec<String>,
+            Vec<LogicalType>,
+            Vec<usize>,
+        ) = if has_project {
             let mut proj_cols = src_indices.clone();
             proj_cols.sort_unstable();
             proj_cols.dedup();
-            let names: Vec<String> = proj_cols
+            let (names, types) = proj_cols
                 .iter()
-                .map(|&idx| source_cols[idx].0.clone())
-                .collect();
-            let types: Vec<LogicalType> = proj_cols
-                .iter()
-                .map(|&idx| source_cols[idx].1.clone())
-                .collect();
-            let remap: Vec<usize> = src_indices
+                .map(|&i| (source_cols[i].0.clone(), source_cols[i].1.clone()))
+                .unzip();
+            let remap = src_indices
                 .iter()
                 .map(|idx| proj_cols.binary_search(idx).unwrap_or(0))
                 .collect();
             (Some(proj_cols), names, types, remap)
         } else {
-            let names: Vec<String> = source_cols.iter().map(|(n, _)| n.clone()).collect();
-            let types: Vec<LogicalType> = source_cols.iter().map(|(_, t)| t.clone()).collect();
+            let (names, types) = source_cols.iter().cloned().unzip();
             (None, names, types, src_indices)
         };
 
@@ -149,20 +145,41 @@ impl ColumnarPrefix {
             scan_types.clone(),
             scan_names.clone(),
         );
-        let mut cur_names = scan_names;
-        let mut cur_types = scan_types;
-        let mut is_object_out = true;
+        let (mut cur_names, mut cur_types, mut is_object_out) = (scan_names, scan_types, true);
 
-        // Combine consecutive `Filter` stages into a single left-to-right `And` predicate so
+        // Fuse consecutive `Filter` stages into one left-to-right `And` predicate so
         // `PipelineStage` evaluates all filters in one parallel pass preserving short-circuit order.
-        let mut pending_filter: Option<IrExpr> = None;
+        let mut pending_filter: Option<ExprId> = None;
+        let flush_filter = |plan: &mut PlanArena,
+                            cur: &mut PlanId,
+                            pending: &mut Option<ExprId>,
+                            types: &[LogicalType],
+                            names: &[String]| {
+            if let Some(predicate) = pending.take() {
+                *cur = plan.add_named_node(
+                    EvalDialect::Jq2vl,
+                    PlanOp::Filter {
+                        input: *cur,
+                        predicate,
+                    },
+                    types.to_vec(),
+                    names.to_vec(),
+                );
+            }
+        };
         for op in &self.ops {
             match op {
                 PrefixOp::Filter { predicate } => {
-                    let remapped = remap_expr_cols(predicate, &col_remap);
+                    let remapped = plan.exprs_mut().import_subtree(
+                        &self.exprs,
+                        *predicate,
+                        &mut |ColId(c)| {
+                            ColId(col_remap.get(c as usize).copied().unwrap_or(c as usize) as u32)
+                        },
+                    );
                     pending_filter = Some(match pending_filter {
                         None => remapped,
-                        Some(prev) => IrExpr::binary(BinaryOp::And, prev, remapped),
+                        Some(prev) => plan.exprs_mut().binary(BinaryOp::And, prev, remapped),
                     });
                 }
                 PrefixOp::Project {
@@ -170,24 +187,24 @@ impl ColumnarPrefix {
                     exprs,
                     is_object,
                 } => {
-                    if let Some(pred) = pending_filter.take() {
-                        let pid = plan.exprs_mut().lower_expr(&pred);
-                        cur = plan.add_named_node(
-                            EvalDialect::Jq2vl,
-                            PlanOp::Filter {
-                                input: cur,
-                                predicate: pid,
-                            },
-                            cur_types.clone(),
-                            cur_names.clone(),
-                        );
-                    }
+                    flush_filter(
+                        &mut plan,
+                        &mut cur,
+                        &mut pending_filter,
+                        &cur_types,
+                        &cur_names,
+                    );
                     let mut ids = Vec::with_capacity(exprs.len());
                     let mut out_types = Vec::with_capacity(exprs.len());
-                    for ex in exprs {
-                        let remapped = remap_expr_cols(ex, &col_remap);
-                        out_types.push(infer_ir_expr_type(&remapped, &cur_types));
-                        ids.push(plan.exprs_mut().lower_expr(&remapped));
+                    for &ex in exprs {
+                        let id =
+                            plan.exprs_mut()
+                                .import_subtree(&self.exprs, ex, &mut |ColId(c)| {
+                                    ColId(col_remap.get(c as usize).copied().unwrap_or(c as usize)
+                                        as u32)
+                                });
+                        out_types.push(infer_arena_expr_type(plan.exprs(), id, &cur_types));
+                        ids.push(id);
                     }
                     cur = plan.add_named_node(
                         EvalDialect::Jq2vl,
@@ -198,28 +215,144 @@ impl ColumnarPrefix {
                         out_types.clone(),
                         names.clone(),
                     );
-                    cur_names = names.clone();
-                    cur_types = out_types;
-                    is_object_out = *is_object;
-                    // After projection, downstream columns are 0..names.len().
+                    (cur_names, cur_types, is_object_out) = (names.clone(), out_types, *is_object);
                     col_remap = (0..cur_names.len()).collect();
                 }
             }
         }
-        if let Some(pred) = pending_filter {
-            let pid = plan.exprs_mut().lower_expr(&pred);
-            cur = plan.add_named_node(
-                EvalDialect::Jq2vl,
-                PlanOp::Filter {
-                    input: cur,
-                    predicate: pid,
-                },
-                cur_types.clone(),
-                cur_names.clone(),
-            );
-        }
+        flush_filter(
+            &mut plan,
+            &mut cur,
+            &mut pending_filter,
+            &cur_types,
+            &cur_names,
+        );
         plan.set_root(cur);
         Some((plan, cur_names, cur_types, is_object_out))
+    }
+}
+
+struct SplitState {
+    arena: ExprArena,
+    cols: Vec<String>,
+    num_cols: BTreeSet<String>,
+    non_null_cols: BTreeSet<String>,
+}
+
+impl SplitState {
+    fn intern_col(&mut self, name: &str) -> ColId {
+        let idx = self.cols.iter().position(|n| n == name).unwrap_or_else(|| {
+            self.cols.push(String::from(name));
+            self.cols.len() - 1
+        });
+        ColId(idx as u32)
+    }
+
+    fn lower_object(&mut self, entries: &[ObjEntry]) -> Option<(Vec<String>, Vec<ExprId>)> {
+        let (mut names, mut exprs, mut seen) = (
+            Vec::with_capacity(entries.len()),
+            Vec::with_capacity(entries.len()),
+            BTreeSet::new(),
+        );
+        for ent in entries {
+            let key = match &ent.key {
+                ObjKey::Ident(s)
+                | ObjKey::Expr(Expr {
+                    kind: ExprKind::Str(s),
+                    ..
+                }) => s.clone(),
+                _ => return None,
+            };
+            if !seen.insert(key.clone()) {
+                return None;
+            }
+            let ex = match &ent.value {
+                Some(v) => self.lower_expr(v)?,
+                None => {
+                    let cid = self.intern_col(&key);
+                    self.arena.col(cid)
+                }
+            };
+            names.push(key);
+            exprs.push(ex);
+        }
+        Some((names, exprs))
+    }
+
+    /// Lowers a guaranteed cardinality-1 pure jq expression directly into `self.arena`.
+    fn lower_expr(&mut self, e: &Expr) -> Option<ExprId> {
+        match &e.kind {
+            ExprKind::Null => Some(self.arena.lit_expr(ScalarValue::Null)),
+            ExprKind::Bool(b) => Some(self.arena.lit_expr(ScalarValue::Bool(*b))),
+            ExprKind::Num(NumLit::Int(n)) => Some(self.arena.lit_expr(ScalarValue::Int64(*n))),
+            ExprKind::Num(NumLit::Float(f)) if !f.is_nan() => {
+                Some(self.arena.lit_expr(ScalarValue::Float64(*f)))
+            }
+            ExprKind::Str(s) => Some(self.arena.lit_expr(ScalarValue::Utf8(s.clone()))),
+            ExprKind::Field {
+                target,
+                name,
+                opt: false,
+            } if matches!(target.kind, ExprKind::Identity) => {
+                let cid = self.intern_col(name);
+                Some(self.arena.col(cid))
+            }
+            ExprKind::Neg(inner) => {
+                if matches!(inner.kind, ExprKind::Null) {
+                    return None;
+                }
+                mark_numeric_cols(inner, &mut self.num_cols);
+                mark_numeric_cols(inner, &mut self.non_null_cols);
+                let a = self.lower_expr(inner)?;
+                Some(self.arena.unary(UnaryOp::Neg, a))
+            }
+            ExprKind::And(a, b) | ExprKind::Or(a, b) => {
+                let op = if matches!(e.kind, ExprKind::And(..)) {
+                    BinaryOp::And
+                } else {
+                    BinaryOp::Or
+                };
+                let (l, r) = (self.lower_expr(a)?, self.lower_expr(b)?);
+                Some(self.arena.binary(op, l, r))
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let ir_op = match op {
+                    JqBinOp::Add => {
+                        if !(is_num_lit(lhs) || is_num_lit(rhs)) {
+                            return None;
+                        }
+                        mark_numeric_cols(lhs, &mut self.num_cols);
+                        mark_numeric_cols(rhs, &mut self.num_cols);
+                        BinaryOp::Add
+                    }
+                    JqBinOp::Sub | JqBinOp::Mul => {
+                        if matches!(lhs.kind, ExprKind::Null) || matches!(rhs.kind, ExprKind::Null)
+                        {
+                            return None;
+                        }
+                        for side in [lhs.as_ref(), rhs.as_ref()] {
+                            mark_numeric_cols(side, &mut self.num_cols);
+                            mark_numeric_cols(side, &mut self.non_null_cols);
+                        }
+                        if *op == JqBinOp::Sub {
+                            BinaryOp::Sub
+                        } else {
+                            BinaryOp::Mul
+                        }
+                    }
+                    JqBinOp::Div | JqBinOp::Mod => return None,
+                    JqBinOp::Eq => BinaryOp::Eq,
+                    JqBinOp::Ne => BinaryOp::Ne,
+                    JqBinOp::Lt => BinaryOp::Lt,
+                    JqBinOp::Le => BinaryOp::Le,
+                    JqBinOp::Gt => BinaryOp::Gt,
+                    JqBinOp::Ge => BinaryOp::Ge,
+                };
+                let (l, r) = (self.lower_expr(lhs)?, self.lower_expr(rhs)?);
+                Some(self.arena.binary(ir_op, l, r))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -230,75 +363,62 @@ pub(crate) fn try_split_jq_prefix(
     src: &str,
     opts: &JqCompileOptions<'_>,
 ) -> Result<Option<HybridSplit>, JqError> {
-    let mut stages: Vec<&Expr> = Vec::new();
+    let mut stages = Vec::new();
     flatten_pipe(root, &mut stages);
     if stages.is_empty() {
         return Ok(None);
     }
 
-    let mut idx = 0usize;
-    let mut iterates_root = false;
-    if matches!(
+    let iterates_root = matches!(
         &stages[0].kind,
         ExprKind::Iter { target, opt: false } if matches!(target.kind, ExprKind::Identity)
-    ) {
-        iterates_root = true;
-        idx = 1;
-    }
-
-    let mut cols: Vec<String> = Vec::new();
-    let mut num_cols: BTreeSet<String> = BTreeSet::new();
-    let mut non_null_cols: BTreeSet<String> = BTreeSet::new();
-    let mut ops: Vec<PrefixOp> = Vec::new();
+    );
+    let mut idx = usize::from(iterates_root);
+    let mut st = SplitState {
+        arena: ExprArena::new(),
+        cols: Vec::new(),
+        num_cols: BTreeSet::new(),
+        non_null_cols: BTreeSet::new(),
+    };
+    let mut ops = Vec::new();
 
     while idx < stages.len() {
-        let st = stages[idx];
-        // Pure `select(pred)` stage.
-        if let ExprKind::Call { name, args } = &st.kind
-            && name == "select"
-            && args.len() == 1
-        {
-            if let Some(pred) =
-                lower_pure_expr(&args[0], &mut cols, &mut num_cols, &mut non_null_cols)
-            {
-                ops.push(PrefixOp::Filter { predicate: pred });
+        match &stages[idx].kind {
+            ExprKind::Call { name, args } if name == "select" && args.len() == 1 => {
+                let Some(predicate) = st.lower_expr(&args[0]) else {
+                    break;
+                };
+                ops.push(PrefixOp::Filter { predicate });
                 idx += 1;
-                continue;
             }
-            break;
+            ExprKind::Field {
+                target,
+                name,
+                opt: false,
+            } if matches!(target.kind, ExprKind::Identity) => {
+                let cid = st.intern_col(name);
+                let eid = st.arena.col(cid);
+                ops.push(PrefixOp::Project {
+                    names: vec![name.clone()],
+                    exprs: vec![eid],
+                    is_object: false,
+                });
+                idx += 1;
+                break;
+            }
+            ExprKind::Object(entries) if !entries.is_empty() => {
+                if let Some((names, exprs)) = st.lower_object(entries) {
+                    ops.push(PrefixOp::Project {
+                        names,
+                        exprs,
+                        is_object: true,
+                    });
+                    idx += 1;
+                }
+                break;
+            }
+            _ => break,
         }
-        // Pure single-field `.foo` projection.
-        if let ExprKind::Field {
-            target,
-            name,
-            opt: false,
-        } = &st.kind
-            && matches!(target.kind, ExprKind::Identity)
-        {
-            let cid = intern_col(&mut cols, name);
-            ops.push(PrefixOp::Project {
-                names: vec![name.clone()],
-                exprs: vec![IrExpr::col(cid)],
-                is_object: false,
-            });
-            idx += 1;
-            break;
-        }
-        // Pure object constructor `{a: expr, b: expr}` projection.
-        if let ExprKind::Object(entries) = &st.kind
-            && !entries.is_empty()
-            && let Some((names, exprs)) =
-                lower_pure_object(entries, &mut cols, &mut num_cols, &mut non_null_cols)
-        {
-            ops.push(PrefixOp::Project {
-                names,
-                exprs,
-                is_object: true,
-            });
-            idx += 1;
-            break;
-        }
-        break;
     }
 
     if ops.is_empty() {
@@ -306,31 +426,34 @@ pub(crate) fn try_split_jq_prefix(
     }
 
     let residual_tail = if idx < stages.len() {
-        let mut tail_ast = stages[idx].clone();
-        for s in &stages[idx + 1..] {
-            tail_ast = Expr::new(
-                s.offset,
-                ExprKind::Pipe(
-                    alloc::boxed::Box::new(tail_ast),
-                    alloc::boxed::Box::new((*s).clone()),
-                ),
-            );
-        }
+        let tail_ast = stages[idx + 1..]
+            .iter()
+            .fold(stages[idx].clone(), |acc, s| {
+                Expr::new(
+                    s.offset,
+                    ExprKind::Pipe(
+                        alloc::boxed::Box::new(acc),
+                        alloc::boxed::Box::new((*s).clone()),
+                    ),
+                )
+            });
         let parsed_tail = super::ast::ParsedProgram {
             module_meta_json: None,
             imports: Vec::new(),
             body: tail_ast,
             is_library_only: false,
         };
-        let (prog, _) = compile_program(
-            &parsed_tail,
-            &LinkedModules::default(),
-            src,
-            opts.file_name,
-            opts,
-            opts.max_depth,
-        )?;
-        Some(prog)
+        Some(
+            compile_program(
+                &parsed_tail,
+                &LinkedModules::default(),
+                src,
+                opts.file_name,
+                opts,
+                opts.max_depth,
+            )?
+            .0,
+        )
     } else {
         None
     };
@@ -338,9 +461,10 @@ pub(crate) fn try_split_jq_prefix(
     Ok(Some(HybridSplit {
         prefix: ColumnarPrefix {
             iterates_root,
-            referenced_cols: cols,
-            numeric_guarded_cols: num_cols.into_iter().collect(),
-            non_null_guarded_cols: non_null_cols.into_iter().collect(),
+            referenced_cols: st.cols,
+            numeric_guarded_cols: st.num_cols.into_iter().collect(),
+            non_null_guarded_cols: st.non_null_cols.into_iter().collect(),
+            exprs: st.arena,
             ops,
         },
         residual_tail,
@@ -357,144 +481,6 @@ fn flatten_pipe<'a>(root: &'a Expr, out: &mut Vec<&'a Expr>) {
             }
             _ => out.push(e),
         }
-    }
-}
-
-fn intern_col(cols: &mut Vec<String>, name: &str) -> usize {
-    if let Some(p) = cols.iter().position(|n| n == name) {
-        return p;
-    }
-    let idx = cols.len();
-    cols.push(String::from(name));
-    idx
-}
-
-fn lower_pure_object(
-    entries: &[ObjEntry],
-    cols: &mut Vec<String>,
-    num_cols: &mut BTreeSet<String>,
-    non_null_cols: &mut BTreeSet<String>,
-) -> Option<(Vec<String>, Vec<IrExpr>)> {
-    let mut names = Vec::with_capacity(entries.len());
-    let mut exprs = Vec::with_capacity(entries.len());
-    let mut seen = BTreeSet::new();
-    for ent in entries {
-        let key = match &ent.key {
-            ObjKey::Ident(s) => s.clone(),
-            ObjKey::Expr(Expr {
-                kind: ExprKind::Str(s),
-                ..
-            }) => s.clone(),
-            _ => return None,
-        };
-        if !seen.insert(key.clone()) {
-            return None; // duplicate keys: let VM handle overwrite semantics
-        }
-        let ex = match &ent.value {
-            Some(v) => lower_pure_expr(v, cols, num_cols, non_null_cols)?,
-            None => IrExpr::col(intern_col(cols, &key)),
-        };
-        names.push(key);
-        exprs.push(ex);
-    }
-    Some((names, exprs))
-}
-
-/// Lowers a guaranteed cardinality-1 pure jq expression into a columnar [`IrExpr`].
-/// Rejects any non-deterministic, multi-output, BigInt, or polymorphic construct.
-fn lower_pure_expr(
-    e: &Expr,
-    cols: &mut Vec<String>,
-    num_cols: &mut BTreeSet<String>,
-    non_null_cols: &mut BTreeSet<String>,
-) -> Option<IrExpr> {
-    match &e.kind {
-        ExprKind::Null => Some(IrExpr::lit(ScalarValue::Null)),
-        ExprKind::Bool(b) => Some(IrExpr::lit(ScalarValue::Bool(*b))),
-        ExprKind::Num(NumLit::Int(n)) => Some(IrExpr::lit(ScalarValue::Int64(*n))),
-        ExprKind::Num(NumLit::Float(f)) if !f.is_nan() => {
-            Some(IrExpr::lit(ScalarValue::Float64(*f)))
-        }
-        ExprKind::Str(s) => Some(IrExpr::lit(ScalarValue::Utf8(s.clone()))),
-        ExprKind::Field {
-            target,
-            name,
-            opt: false,
-        } if matches!(target.kind, ExprKind::Identity) => Some(IrExpr::col(intern_col(cols, name))),
-        ExprKind::Neg(inner) => {
-            if matches!(inner.kind, ExprKind::Null) {
-                return None;
-            }
-            mark_numeric_cols(inner, num_cols);
-            mark_numeric_cols(inner, non_null_cols);
-            Some(IrExpr::unary(
-                UnaryOp::Neg,
-                lower_pure_expr(inner, cols, num_cols, non_null_cols)?,
-            ))
-        }
-        ExprKind::And(a, b) => Some(IrExpr::binary(
-            BinaryOp::And,
-            lower_pure_expr(a, cols, num_cols, non_null_cols)?,
-            lower_pure_expr(b, cols, num_cols, non_null_cols)?,
-        )),
-        ExprKind::Or(a, b) => Some(IrExpr::binary(
-            BinaryOp::Or,
-            lower_pure_expr(a, cols, num_cols, non_null_cols)?,
-            lower_pure_expr(b, cols, num_cols, non_null_cols)?,
-        )),
-        ExprKind::Binary { op, lhs, rhs } => {
-            let ir_op = match op {
-                JqBinOp::Add => {
-                    // Drift guard: `+` in jq is polymorphic (string concat, array concat, null
-                    // identity, object merge). Only split when at least one side is a numeric
-                    // literal and both sides are numeric-guarded!
-                    if !(is_num_lit(lhs) || is_num_lit(rhs)) {
-                        return None;
-                    }
-                    mark_numeric_cols(lhs, num_cols);
-                    mark_numeric_cols(rhs, num_cols);
-                    BinaryOp::Add
-                }
-                JqBinOp::Sub => {
-                    if matches!(lhs.kind, ExprKind::Null) || matches!(rhs.kind, ExprKind::Null) {
-                        return None;
-                    }
-                    mark_numeric_cols(lhs, num_cols);
-                    mark_numeric_cols(rhs, num_cols);
-                    mark_numeric_cols(lhs, non_null_cols);
-                    mark_numeric_cols(rhs, non_null_cols);
-                    BinaryOp::Sub
-                }
-                JqBinOp::Mul => {
-                    if matches!(lhs.kind, ExprKind::Null) || matches!(rhs.kind, ExprKind::Null) {
-                        return None;
-                    }
-                    mark_numeric_cols(lhs, num_cols);
-                    mark_numeric_cols(rhs, num_cols);
-                    mark_numeric_cols(lhs, non_null_cols);
-                    mark_numeric_cols(rhs, non_null_cols);
-                    BinaryOp::Mul
-                }
-                JqBinOp::Div => {
-                    // Drift guard: jq `/` returns Float64 even for Int/Int; keep in VM.
-                    return None;
-                }
-                JqBinOp::Mod => return None,
-                JqBinOp::Eq => BinaryOp::Eq,
-                JqBinOp::Ne => BinaryOp::Ne,
-                JqBinOp::Lt => BinaryOp::Lt,
-                JqBinOp::Le => BinaryOp::Le,
-                JqBinOp::Gt => BinaryOp::Gt,
-                JqBinOp::Ge => BinaryOp::Ge,
-            };
-            Some(IrExpr::binary(
-                ir_op,
-                lower_pure_expr(lhs, cols, num_cols, non_null_cols)?,
-                lower_pure_expr(rhs, cols, num_cols, non_null_cols)?,
-            ))
-        }
-        ExprKind::Call { name, args } if name == "not" && args.is_empty() => None,
-        _ => None,
     }
 }
 
@@ -520,54 +506,37 @@ fn mark_numeric_cols(e: &Expr, num_cols: &mut BTreeSet<String>) {
     }
 }
 
-fn remap_expr_cols(e: &IrExpr, remap: &[usize]) -> IrExpr {
-    match e {
-        IrExpr::Col(c) => IrExpr::Col(remap.get(*c).copied().unwrap_or(*c)),
-        IrExpr::Lit(v) => IrExpr::Lit(v.clone()),
-        IrExpr::Unary { op, arg } => IrExpr::unary(*op, remap_expr_cols(arg, remap)),
-        IrExpr::Binary { op, lhs, rhs } => IrExpr::binary(
-            *op,
-            remap_expr_cols(lhs, remap),
-            remap_expr_cols(rhs, remap),
-        ),
-        other => other.clone(),
-    }
-}
-
-fn infer_ir_expr_type(e: &IrExpr, schema: &[LogicalType]) -> LogicalType {
-    match e {
-        IrExpr::Col(c) => schema.get(*c).cloned().unwrap_or(LogicalType::Variant),
-        IrExpr::Lit(ScalarValue::Bool(_)) => LogicalType::Bool,
-        IrExpr::Lit(ScalarValue::Int64(_)) => LogicalType::Int64,
-        IrExpr::Lit(ScalarValue::Float64(_)) => LogicalType::Float64,
-        IrExpr::Lit(ScalarValue::Utf8(_)) => LogicalType::Utf8,
-        IrExpr::Binary {
-            op:
-                BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::And
-                | BinaryOp::Or,
-            ..
-        } => LogicalType::Bool,
-        IrExpr::Binary { lhs, rhs, .. } => {
-            let lt = infer_ir_expr_type(lhs, schema);
-            let rt = infer_ir_expr_type(rhs, schema);
-            if lt == LogicalType::Float64 || rt == LogicalType::Float64 {
-                LogicalType::Float64
-            } else if lt == rt {
-                lt
+fn infer_arena_expr_type(arena: &ExprArena, id: ExprId, schema: &[LogicalType]) -> LogicalType {
+    match arena.node(id) {
+        Some(ExprNode::Col(ColId(c))) => schema
+            .get(c as usize)
+            .cloned()
+            .unwrap_or(LogicalType::Variant),
+        Some(ExprNode::Lit(li)) => match arena.lit(li) {
+            Some(ScalarValue::Bool(_)) => LogicalType::Bool,
+            Some(ScalarValue::Int64(_)) => LogicalType::Int64,
+            Some(ScalarValue::Float64(_)) => LogicalType::Float64,
+            Some(ScalarValue::Utf8(_)) => LogicalType::Utf8,
+            _ => LogicalType::Variant,
+        },
+        Some(ExprNode::Binary(op, lhs, rhs)) => {
+            if op.to_cmp_op().is_some() || matches!(op, BinaryOp::And | BinaryOp::Or) {
+                LogicalType::Bool
             } else {
-                LogicalType::Variant
+                let (lt, rt) = (
+                    infer_arena_expr_type(arena, lhs, schema),
+                    infer_arena_expr_type(arena, rhs, schema),
+                );
+                if lt == LogicalType::Float64 || rt == LogicalType::Float64 {
+                    LogicalType::Float64
+                } else if lt == rt {
+                    lt
+                } else {
+                    LogicalType::Variant
+                }
             }
         }
-        IrExpr::Unary {
-            op: UnaryOp::Neg,
-            arg,
-        } => infer_ir_expr_type(arg, schema),
+        Some(ExprNode::Unary(UnaryOp::Neg, arg)) => infer_arena_expr_type(arena, arg, schema),
         _ => LogicalType::Variant,
     }
 }

@@ -74,27 +74,46 @@ impl<'src> CoalesceBatches<'src> {
         batch
     }
 
-    /// Consumes one incoming `batch`, returning zero or more coalesced, dead-buffer-compacted batches.
+    /// Consumes one incoming `batch`, returning zero or more coalesced, dead-buffer-compacted
+    /// batches.
+    ///
+    /// Uses adaptive chunk compaction (SIGMOD '25 threshold): dense `SelVec` batches (`>= 50%`
+    /// active) avoid redundant `compact()` memcpys when passed through or held unmerged, while
+    /// sparse `SelVec` batches (`< 50%` active) compact before buffering to reclaim dead rows.
+    /// Exact `batch_seq` / `batch_sub_seq` ordering is always preserved.
     pub fn push(&mut self, mut batch: VectorBatch<'src>) -> Vec<VectorBatch<'src>> {
         let mut emitted = Vec::new();
-        if batch.is_empty() {
+        let active = batch.len();
+        if active == 0 {
             return emitted;
         }
-        batch.compact();
         let incoming_seq = batch.batch_seq;
+        // Dense `SelVec` batch that is already >= 75% of target batch size cannot meaningfully
+        // coalesce with another full-sized batch; pass it through without compacting.
+        let is_dense_sel = batch.sel.is_some() && active.saturating_mul(2) >= batch.raw_len;
+        if is_dense_sel && active.saturating_mul(4) >= self.target_batch_size.saturating_mul(3) {
+            if let Some(acc) = self.pending.take() {
+                emitted.push(self.emit(acc));
+            }
+            emitted.push(self.emit(batch));
+            return emitted;
+        }
+        // Only compact sparse `SelVec` batches eagerly to drop dead rows before buffering.
+        batch.compact_if_sparse(1, 2);
         if let Some(mut acc) = self.pending.take() {
+            let acc_len = acc.len();
             let contiguous_seq = incoming_seq == self.pending_last_seq
                 || incoming_seq == self.pending_last_seq.saturating_add(1);
-            if !contiguous_seq
-                || (acc.raw_len + batch.raw_len > self.target_batch_size && acc.raw_len > 0)
-            {
+            if !contiguous_seq || (acc_len + active > self.target_batch_size && acc_len > 0) {
                 emitted.push(self.emit(acc));
             } else {
+                acc.compact();
+                batch.compact();
                 append_batch_into(&mut acc, batch, self.drift_mode, self.budget.as_ref());
                 batch = acc;
             }
         }
-        if batch.raw_len >= self.target_batch_size {
+        if batch.len() >= self.target_batch_size {
             emitted.push(self.emit(batch));
         } else {
             self.pending_last_seq = incoming_seq;
@@ -178,5 +197,42 @@ mod tests {
         let tail = coal.finish().unwrap();
         assert_eq!(tail.batch_seq, 3);
         assert_eq!(tail.len(), 1);
+    }
+
+    #[test]
+    fn coalesce_adaptive_compaction_skips_dense_selvec_and_compacts_sparse() {
+        let make_sel = |seq: u64, raw: usize, keep: usize| VectorBatch {
+            columns: vec![ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64((0..raw as i64).collect()),
+            )],
+            sel: Some((0..keep as u32).collect()),
+            raw_len: raw,
+            batch_seq: seq,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        let mut coal = CoalesceBatches::with_target_rows(100, NumericDriftMode::Sql3vl);
+        // 1) Dense >= 75% of target (80/100): emitted directly with `sel` intact (zero memcpy).
+        let out = coal.push(make_sel(0, 100, 80));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 80);
+        assert!(out[0].sel.is_some());
+        assert_eq!(out[0].batch_seq, 0);
+
+        // 2) Sparse (20/100) + sparse (25/100): compacted and coalesced into one 45-row batch.
+        assert!(coal.push(make_sel(1, 100, 20)).is_empty());
+        assert!(coal.push(make_sel(2, 100, 25)).is_empty());
+        // 3) Dense >= 75% (85/100) flushes pending [1, 2] first, preserving exact seq ordering.
+        let out2 = coal.push(make_sel(3, 100, 85));
+        assert_eq!(out2.len(), 2);
+        assert_eq!(out2[0].batch_seq, 1);
+        assert_eq!(out2[0].len(), 45);
+        assert!(out2[0].sel.is_none());
+        assert_eq!(out2[1].batch_seq, 3);
+        assert_eq!(out2[1].len(), 85);
+        assert!(out2[1].sel.is_some());
+        assert!(coal.finish().is_none());
     }
 }

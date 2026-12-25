@@ -56,7 +56,14 @@ impl fmt::Display for ParquetError {
     }
 }
 
-impl core::error::Error for ParquetError {}
+impl core::error::Error for ParquetError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<ParquetError> for crate::model::SourceError {
     fn from(err: ParquetError) -> Self {
@@ -190,4 +197,16 @@ pub(crate) fn read_zigzag_i32(src: &[u8], pos: &mut usize) -> Result<i32, Parque
 pub(crate) fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, ParquetError> {
     let n = read_uleb128_u64(src, pos)?;
     Ok(((n >> 1) as i64) ^ -((n & 1) as i64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parquet_error_source_delegates_io() {
+        let io_err = ParquetError::Io(IoError::UnexpectedEof);
+        assert!(core::error::Error::source(&io_err).is_some());
+        assert!(core::error::Error::source(&ParquetError::Corrupt("bad magic")).is_none());
+    }
 }

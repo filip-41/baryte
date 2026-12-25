@@ -10,8 +10,9 @@ use stury::engine::WriterBatchSink;
 use stury::engine::{EngineConfig, EngineError};
 use stury::formats::make_batch_writer;
 use stury::host::{
-    ByteRead, ByteWrite, InlineExecutor, IoError, MonotonicClock, NeverCancel, ReadAt,
+    ByteRead, ByteWrite, Executor, InlineExecutor, IoError, MonotonicClock, NeverCancel, ReadAt,
 };
+use stury::model::TreeTape;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::{FormatWriter, WriteError};
@@ -36,37 +37,303 @@ impl Read for ByteReadStd<'_> {
     }
 }
 
-fn check_broken_pipe(err: &WriteError) -> Option<RunExit> {
-    matches!(err, WriteError::Io(IoError::BrokenPipe)).then_some(RunExit::BrokenPipe)
-}
-
 fn map_write_err(err: WriteError) -> Result<RunExit, CliError> {
-    if let Some(bp) = check_broken_pipe(&err) {
-        return Ok(bp);
+    if matches!(err, WriteError::Io(IoError::BrokenPipe)) {
+        return Ok(RunExit::BrokenPipe);
     }
     Err(CliError::runtime(format!("stury: {err}")))
 }
 
+fn input_files(opts: &CliOptions) -> Vec<Option<&str>> {
+    if opts.files.is_empty() {
+        vec![None]
+    } else {
+        opts.files.iter().map(|s| Some(s.as_str())).collect()
+    }
+}
+
+fn finish_output(
+    out: &mut OutWriter,
+    exit_status: bool,
+    emitted: u64,
+    last_truthy: Option<bool>,
+) -> Result<RunExit, CliError> {
+    if let Err(e) = out.flush_final() {
+        return map_write_err(WriteError::Io(e));
+    }
+    Ok(RunExit::Code(if !exit_status {
+        EXIT_OK
+    } else {
+        match last_truthy {
+            None if emitted == 0 => EXIT_NO_OUTPUT,
+            Some(false) => EXIT_FALSE_OR_DIRTY,
+            _ => EXIT_OK,
+        }
+    }))
+}
+
+fn detect_source_format(
+    src: &InputSource,
+    explicit: Option<FormatId>,
+    fpath: Option<&str>,
+) -> FormatId {
+    match src {
+        InputSource::Random { reader, .. } => {
+            let head = peek_read_at(reader.as_ref(), 8192).unwrap_or_default();
+            detect_format(explicit, fpath, &head)
+        }
+        InputSource::Stream { .. } => explicit.unwrap_or_else(|| detect_format(None, fpath, &[])),
+    }
+}
+
+fn into_read_at(src: InputSource, max_memory: Option<usize>) -> Result<Arc<dyn ReadAt>, CliError> {
+    match src {
+        InputSource::Random { reader, .. } => Ok(reader),
+        InputSource::Stream { .. } => {
+            let bytes = src.read_all_bounded(max_memory)?;
+            Ok(Arc::new(stury::host::OwnedReadAt::from_vec(bytes)))
+        }
+    }
+}
+
+fn into_byte_read(src: InputSource) -> Box<dyn ByteRead> {
+    match src {
+        InputSource::Random { reader, .. } => Box::new(stury::host::ReadAtByteRead::new(reader)),
+        InputSource::Stream { reader, .. } => reader,
+    }
+}
+
+fn for_each_input_line(
+    reader: &mut dyn ByteRead,
+    fname: &str,
+    strip_bom_and_blanks: bool,
+    mut f: impl FnMut(i64, &[u8]) -> Result<Option<RunExit>, CliError>,
+) -> Result<Option<RunExit>, CliError> {
+    let mut br = BufReader::new(ByteReadStd(reader));
+    let (mut line, mut line_no) = (String::new(), 0i64);
+    loop {
+        line.clear();
+        if br
+            .read_line(&mut line)
+            .map_err(|e| CliError::usage(format!("stury: {fname}: {e}")))?
+            == 0
+        {
+            return Ok(None);
+        }
+        line_no += 1;
+        let bytes = if strip_bom_and_blanks {
+            let b = if line_no == 1 {
+                line.as_bytes()
+                    .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                    .unwrap_or(line.as_bytes())
+            } else {
+                line.as_bytes()
+            };
+            if b.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            b
+        } else {
+            line.trim_end_matches('\n')
+                .trim_end_matches('\r')
+                .as_bytes()
+        };
+        if let Some(exit) = f(line_no, bytes)? {
+            return Ok(Some(exit));
+        }
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+fn json_parse_err(
+    fname: &str,
+    buf: &[u8],
+    off: usize,
+    kind: impl std::fmt::Debug,
+    usage_err: bool,
+) -> CliError {
+    let (l, c) = line_col(buf, off);
+    let msg = format!("stury: {fname}:{l}:{c}: parse error: {kind:?}");
+    if usage_err {
+        CliError::usage(msg)
+    } else {
+        CliError::parse_with_snippet(msg, buf, off)
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+fn json_line_parse_err(
+    fname: &str,
+    line_no: i64,
+    bytes: &[u8],
+    off: u64,
+    kind: impl std::fmt::Debug,
+) -> CliError {
+    CliError::parse_with_snippet(
+        format!(
+            "stury: {fname}:{line_no}:{}: parse error: {kind:?}",
+            off + 1
+        ),
+        bytes,
+        off as usize,
+    )
+}
+
+#[cfg(feature = "fmt-json")]
+fn json_parse_opts(
+    max_depth: Option<usize>,
+    allow_trailing: bool,
+) -> stury::formats::json::ParseOptions {
+    stury::formats::json::ParseOptions {
+        max_depth: max_depth.unwrap_or(10_000),
+        allow_bom: false,
+        allow_trailing,
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+fn for_each_json_doc(
+    raw: &[u8],
+    fname: &str,
+    max_depth: Option<usize>,
+    usage_err: bool,
+    mut f: impl FnMut(&[u8], &TreeTape<'_>, i64) -> Result<Option<RunExit>, CliError>,
+) -> Result<Option<RunExit>, CliError> {
+    let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let popts = json_parse_opts(max_depth, true);
+    let mut pos = 0usize;
+    while pos < body.len() {
+        while pos < body.len() && body[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= body.len() {
+            break;
+        }
+        let slice = &body[pos..];
+        let tape = stury::formats::json::build_with_options(slice, popts)
+            .map_err(|e| json_parse_err(fname, body, pos + e.offset as usize, e.kind, usage_err))?;
+        let adv = (tape.root_close() as usize).max(1);
+        let line_no = line_col(body, pos).0 as i64;
+        if let Some(exit) = f(slice, &tape, line_no)? {
+            return Ok(Some(exit));
+        }
+        pos = pos.saturating_add(adv);
+    }
+    Ok(None)
+}
+
+#[inline]
+fn col_name(schema: &stury::lang::sql::TableSchema, ci: usize) -> String {
+    schema
+        .columns
+        .get(ci)
+        .map_or_else(|| format!("col_{ci}"), |cd| cd.name.clone())
+}
+
+#[cfg(feature = "lang-jq")]
+fn scan_table_to_scalar_rows(
+    tbl: &dyn TableSource,
+    exec: &dyn Executor,
+    label: &str,
+    out: &mut Vec<ScalarValue>,
+) -> Result<(), CliError> {
+    let batches = tbl
+        .scan(None, &[], exec, &NeverCancel)
+        .map_err(|e| CliError::runtime(format!("stury: {label}: {e}")))?;
+    let schema = tbl.table_schema();
+    for b in &batches {
+        for r in 0..b.len() {
+            let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+            let fields = b
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| {
+                    (
+                        col_name(&schema, ci).into_boxed_str(),
+                        c.slice_row_typed_scalar(phys),
+                    )
+                })
+                .collect();
+            out.push(ScalarValue::Struct(fields));
+        }
+    }
+    Ok(())
+}
+
+fn with_parsed_doc_tape<R>(
+    raw: &[u8],
+    fmt: FormatId,
+    fname: &str,
+    err_ctx: Option<&str>,
+    f: impl FnOnce(&TreeTape<'_>) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    match fmt {
+        #[cfg(feature = "fmt-json")]
+        FormatId::Json if err_ctx.is_some() => {
+            let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+            let tape = stury::formats::json::build(body)
+                .map_err(|e| json_parse_err(fname, body, e.offset as usize, e.kind, false))?;
+            f(&tape)
+        }
+        #[cfg(all(feature = "cst", feature = "fmt-json"))]
+        FormatId::Jsonc | FormatId::Json5 => {
+            let sb = stury::model::cst::SourceBuf::from_utf8(raw.to_vec())
+                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
+            let dialect = stury::formats::json::cst::JsonDialect::from_format_id(fmt)
+                .ok_or_else(|| CliError::runtime("unsupported json dialect"))?;
+            let tree = stury::formats::json::cst::parse_json_cst(sb, dialect)
+                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
+            let (tape, _, _) = stury::formats::json::cst::project_json_tape(&tree)
+                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
+            f(&tape)
+        }
+        #[cfg(feature = "fmt-yaml")]
+        FormatId::Yaml => {
+            let sb = stury::model::cst::SourceBuf::from_utf8(raw.to_vec())
+                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
+            let tree = stury::formats::yaml::cst::parse_yaml_cst(sb)
+                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
+            let (tape, _, _) = stury::formats::yaml::cst::project_yaml_tape(&tree)
+                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
+            f(&tape)
+        }
+        #[cfg(feature = "fmt-xml")]
+        FormatId::Xml => {
+            let (tape, _) = stury::formats::xml::parse_xml_to_tape(raw).map_err(|e| {
+                CliError::runtime(format!("stury: {fname}: XML parse error: {e:?}"))
+            })?;
+            f(&tape)
+        }
+        #[cfg(feature = "fmt-xml")]
+        FormatId::Html if err_ctx.is_some() => {
+            let (tape, _) = stury::formats::xml::parse_xml_to_tape(raw).map_err(|e| {
+                CliError::runtime(format!("stury: {fname}: XML parse error: {e:?}"))
+            })?;
+            f(&tape)
+        }
+        _ => Err(CliError::usage(match err_ctx {
+            Some(lang) => format!(
+                "stury: --{lang} does not support input format '{}'",
+                fmt.name()
+            ),
+            None => format!("stury: unsupported input format '{}'", fmt.name()),
+        })),
+    }
+}
+
 fn make_csv_opts(opts: &CliOptions, fmt: FormatId) -> stury::formats::csv::CsvOptions {
-    let mut c = stury::formats::csv::CsvOptions::default();
-    if let Some(d) = opts.delimiter {
-        c.delimiter = Some(d);
-    } else if fmt == FormatId::Tsv {
-        c.delimiter = Some(b'\t');
+    stury::formats::csv::CsvOptions {
+        delimiter: opts.delimiter.or((fmt == FormatId::Tsv).then_some(b'\t')),
+        has_header: opts.no_header.then_some(false),
+        reject_errors: !opts.ragged,
+        ..Default::default()
     }
-    if opts.no_header {
-        c.has_header = Some(false);
-    }
-    if opts.ragged {
-        c.reject_errors = false;
-    }
-    c
 }
 
 fn resolve_filter(opts: &CliOptions) -> Result<(String, String), CliError> {
     if let Some(ref fpath) = opts.filter_file {
-        let src = read_text_file(fpath, opts.max_memory)?;
-        return Ok((src, fpath.clone()));
+        return Ok((read_text_file(fpath, opts.max_memory)?, fpath.clone()));
     }
     if let Some(ref flt) = opts.filter {
         return Ok((flt.clone(), String::from("<top-level>")));
@@ -80,12 +347,12 @@ fn resolve_filter(opts: &CliOptions) -> Result<(String, String), CliError> {
             "stury: no filter or input provided (run 'stury --help' for usage)",
         ));
     }
-    let Some(id) = opts.lang.default_identity() else {
-        return Err(CliError::usage(format!(
+    let id = opts.lang.default_identity().ok_or_else(|| {
+        CliError::usage(format!(
             "stury: --{} requires a filter/grammar argument",
             opts.lang.name()
-        )));
-    };
+        ))
+    })?;
     Ok((String::from(id), String::from("<default>")))
 }
 
@@ -109,24 +376,18 @@ pub(crate) fn run_query(opts: &CliOptions) -> Result<RunExit, CliError> {
     if opts.in_place || opts.check {
         return run_edit(opts);
     }
-
     if opts.stream {
         return run_json_stream(opts);
     }
-
     match opts.lang {
-        QueryLang::Sq => run_sq(opts),
+        QueryLang::Sq => Err(CliError::usage(
+            "stury: default 'sq' language is not enabled in this build; pass --jq, --sql, --jsonpath, --xpath, --css, or --peg",
+        )),
         QueryLang::Jq => run_jq(opts),
         QueryLang::Sql => run_sql(opts),
         QueryLang::JsonPath | QueryLang::XPath | QueryLang::Css => run_nav(opts),
         QueryLang::Peg => run_peg(opts),
     }
-}
-
-fn run_sq(_opts: &CliOptions) -> Result<RunExit, CliError> {
-    Err(CliError::usage(
-        "stury: default 'sq' language is not enabled in this build; pass --jq, --sql, --jsonpath, --xpath, --css, or --peg",
-    ))
 }
 
 // ============================================================================
@@ -136,20 +397,18 @@ fn run_sq(_opts: &CliOptions) -> Result<RunExit, CliError> {
 #[cfg(feature = "fmt-json")]
 fn stream_event_to_scalar(ev: &stury::ops::query::StreamEvent) -> ScalarValue {
     use stury::ops::query::StreamEvent;
-    match ev {
-        StreamEvent::Leaf { path, value } => {
-            let p = ScalarValue::List(path.iter().map(|s| s.to_scalar()).collect());
-            ScalarValue::List(vec![p, value.clone()])
+    let p = match ev {
+        StreamEvent::Leaf { path, .. }
+        | StreamEvent::Close { path }
+        | StreamEvent::Error { path, .. } => {
+            ScalarValue::List(path.iter().map(|s| s.to_scalar()).collect())
         }
-        StreamEvent::Close { path } => {
-            let p = ScalarValue::List(path.iter().map(|s| s.to_scalar()).collect());
-            ScalarValue::List(vec![p])
-        }
-        StreamEvent::Error { message, path } => {
-            let p = ScalarValue::List(path.iter().map(|s| s.to_scalar()).collect());
-            ScalarValue::List(vec![ScalarValue::Utf8(message.clone()), p])
-        }
-    }
+    };
+    ScalarValue::List(match ev {
+        StreamEvent::Leaf { value, .. } => vec![p, value.clone()],
+        StreamEvent::Close { .. } => vec![p],
+        StreamEvent::Error { message, .. } => vec![ScalarValue::Utf8(message.clone()), p],
+    })
 }
 
 #[cfg(feature = "fmt-json")]
@@ -161,41 +420,29 @@ fn run_json_stream(opts: &CliOptions) -> Result<RunExit, CliError> {
     let mut out = OutWriter::new(opts.unbuffered);
     let mut writer = JsonWriter::new(out_fmt, wopts.clone())
         .map_err(|e| CliError::usage(format!("stury: {e}")))?;
-
     let cfg = JsonStreamConfig {
         stream_errors: opts.stream_errors,
         max_depth: opts.max_depth.unwrap_or(512),
         max_nodes: opts.max_nodes.unwrap_or(0),
     };
 
-    let files: Vec<Option<&str>> = if opts.files.is_empty() {
-        vec![None]
-    } else {
-        opts.files.iter().map(|s| Some(s.as_str())).collect()
-    };
-
-    // Optional jq filter applied to stream events.
     #[cfg(feature = "lang-jq")]
     let jq_prog = if let Some(ref f) = opts.filter
         && f != "."
     {
-        let compiled = stury::lang::jq::compile_jq(f)
-            .map_err(|e| CliError::compile(format!("{e}"), Some(f), Some(e.offset)))?;
-        Some(compiled)
+        Some(
+            stury::lang::jq::compile_jq(f)
+                .map_err(|e| CliError::compile(format!("{e}"), Some(f), Some(e.offset)))?,
+        )
     } else {
         None
     };
 
-    let mut valid_events = 0u64;
-    let mut error_events = 0u64;
-    let mut emitted = 0u64;
-    let mut last_truthy: Option<bool> = None;
-    let mut broken_pipe = false;
-    let mut write_err: Option<CliError> = None;
+    let (mut valid_events, mut error_events, mut emitted) = (0u64, 0u64, 0u64);
+    let (mut last_truthy, mut broken_pipe, mut write_err) = (None, false, None);
 
-    for fpath in files {
-        let src = open_input(fpath)?;
-        let bytes = src.read_all_bounded(opts.max_memory)?;
+    for fpath in input_files(opts) {
+        let bytes = open_input(fpath)?.read_all_bounded(opts.max_memory)?;
         let res = stream_json_zero_dom(&bytes, cfg, |ev| {
             match &ev {
                 StreamEvent::Error { .. } => error_events += 1,
@@ -209,18 +456,15 @@ fn run_json_stream(opts: &CliOptions) -> Result<RunExit, CliError> {
                 let h = store.from_scalar(&sc);
                 let mut session = stury::engine::vm::JqSession::new(&compiled.program);
                 let mut hooks = stury::engine::vm::JqRuntimeHooks::default();
-                let mut fmt = super::render::HandleFormatter::new(out_fmt, wopts.clone())
-                    .map_err(|e| CliError::usage(format!("stury: {e}")))
-                    .ok();
-                let Some(ref mut fmt) = fmt else {
+                let Ok(mut fmt) = super::render::HandleFormatter::new(out_fmt, wopts.clone())
+                else {
                     return false;
                 };
-                let jcfg = make_jq_run_config(opts);
                 let outcome = engine.eval_jq_stream(
                     &mut session,
                     h,
                     &mut store,
-                    jcfg,
+                    make_jq_run_config(opts),
                     &mut hooks,
                     64,
                     |vh, st| fmt.emit(vh, st, &mut out),
@@ -267,20 +511,13 @@ fn run_json_stream(opts: &CliOptions) -> Result<RunExit, CliError> {
         }
     }
 
-    if let Err(e) = out.flush_final() {
-        return map_write_err(WriteError::Io(e));
-    }
     if opts.stream_errors && error_events > 0 && valid_events == 0 {
+        if let Err(e) = out.flush_final() {
+            return map_write_err(WriteError::Io(e));
+        }
         return Ok(RunExit::Code(EXIT_RUNTIME));
     }
-    if opts.exit_status {
-        return Ok(RunExit::Code(match last_truthy {
-            None if emitted == 0 => EXIT_NO_OUTPUT,
-            Some(false) => EXIT_FALSE_OR_DIRTY,
-            _ => EXIT_OK,
-        }));
-    }
-    Ok(RunExit::Code(EXIT_OK))
+    finish_output(&mut out, opts.exit_status, emitted, last_truthy)
 }
 
 #[cfg(not(feature = "fmt-json"))]
@@ -315,36 +552,11 @@ fn parse_json_values_to_scalars(
     src_name: &str,
     usage_err: bool,
 ) -> Result<Vec<ScalarValue>, CliError> {
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let mut pos = 0usize;
     let mut out = Vec::new();
-    let popts = stury::formats::json::ParseOptions {
-        max_depth: 10_000,
-        allow_bom: false,
-        allow_trailing: true,
-    };
-    while pos < body.len() {
-        while pos < body.len() && body[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= body.len() {
-            break;
-        }
-        let slice = &body[pos..];
-        let tape = stury::formats::json::build_with_options(slice, popts).map_err(|e| {
-            let abs = pos + e.offset as usize;
-            let (l, c) = line_col(body, abs);
-            let msg = format!("stury: {src_name}:{l}:{c}: parse error: {:?}", e.kind);
-            if usage_err {
-                CliError::usage(msg)
-            } else {
-                CliError::parse_with_snippet(msg, body, abs)
-            }
-        })?;
+    for_each_json_doc(bytes, src_name, None, usage_err, |_, tape, _| {
         out.push(tape.to_scalar(0));
-        let adv = (tape.root_close() as usize).max(1);
-        pos = pos.saturating_add(adv);
-    }
+        Ok(None)
+    })?;
     Ok(out)
 }
 
@@ -352,8 +564,7 @@ fn parse_json_values_to_scalars(
 fn build_jq_bindings(
     opts: &CliOptions,
 ) -> Result<(BTreeMap<String, ScalarValue>, Vec<String>), CliError> {
-    let mut vars: BTreeMap<String, ScalarValue> = BTreeMap::new();
-    let mut named_fields: Vec<(Box<str>, ScalarValue)> = Vec::new();
+    let (mut vars, mut named_fields) = (BTreeMap::new(), Vec::<(Box<str>, ScalarValue)>::new());
 
     for b in &opts.bindings {
         let (name, val) = match b {
@@ -368,14 +579,16 @@ fn build_jq_bindings(
                 }
                 (k.clone(), vals.remove(0))
             }
-            ArgBinding::RawFile(k, path) => {
-                let text = read_text_file(path, opts.max_memory)?;
-                (k.clone(), ScalarValue::Utf8(text))
-            }
+            ArgBinding::RawFile(k, path) => (
+                k.clone(),
+                ScalarValue::Utf8(read_text_file(path, opts.max_memory)?),
+            ),
             ArgBinding::SlurpFile(k, path) => {
                 let text = read_text_file(path, opts.max_memory)?;
-                let vals = parse_json_values_to_scalars(text.as_bytes(), path, true)?;
-                (k.clone(), ScalarValue::List(vals))
+                (
+                    k.clone(),
+                    ScalarValue::List(parse_json_values_to_scalars(text.as_bytes(), path, true)?),
+                )
             }
         };
         if let Some(slot) = named_fields.iter_mut().find(|(n, _)| n.as_ref() == name) {
@@ -386,10 +599,12 @@ fn build_jq_bindings(
         vars.insert(name, val);
     }
 
-    let mut pos_vals: Vec<ScalarValue> = Vec::new();
-    for s in &opts.positional_args {
-        pos_vals.push(ScalarValue::Utf8(s.clone()));
-    }
+    let mut pos_vals: Vec<ScalarValue> = opts
+        .positional_args
+        .iter()
+        .cloned()
+        .map(ScalarValue::Utf8)
+        .collect();
     for raw in &opts.positional_jsonargs {
         let mut vals = parse_json_values_to_scalars(raw.as_bytes(), "--jsonargs", true)?;
         if vals.len() != 1 {
@@ -400,13 +615,14 @@ fn build_jq_bindings(
         pos_vals.push(vals.remove(0));
     }
 
-    let args_obj = ScalarValue::Struct(vec![
-        (Box::from("positional"), ScalarValue::List(pos_vals)),
-        (Box::from("named"), ScalarValue::Struct(named_fields)),
-    ]);
-    vars.insert(String::from("ARGS"), args_obj);
-
-    let names: Vec<String> = vars.keys().cloned().collect();
+    vars.insert(
+        String::from("ARGS"),
+        ScalarValue::Struct(vec![
+            (Box::from("positional"), ScalarValue::List(pos_vals)),
+            (Box::from("named"), ScalarValue::Struct(named_fields)),
+        ]),
+    );
+    let names = vars.keys().cloned().collect();
     Ok((vars, names))
 }
 
@@ -424,29 +640,13 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
     for w in &opts.with_tables {
         let tbl = load_table_source(&w.path, w.format, opts, &lazy_exec)?;
         engine = engine.with_table(&w.name, Arc::clone(&tbl));
-        let batches = tbl
-            .scan(None, &[], &InlineExecutor, &NeverCancel)
-            .map_err(|e| CliError::runtime(format!("stury: --with {}: {e}", w.name)))?;
-        let schema = tbl.table_schema();
         let mut rows = Vec::new();
-        for b in &batches {
-            for r in 0..b.len() {
-                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                let fields: Vec<(Box<str>, ScalarValue)> = b
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, c)| {
-                        let k = schema
-                            .columns
-                            .get(ci)
-                            .map_or_else(|| format!("col_{ci}"), |cd| cd.name.clone());
-                        (k.into_boxed_str(), c.slice_row_typed_scalar(phys))
-                    })
-                    .collect();
-                rows.push(ScalarValue::Struct(fields));
-            }
-        }
+        scan_table_to_scalar_rows(
+            tbl.as_ref(),
+            &InlineExecutor,
+            &format!("--with {}", w.name),
+            &mut rows,
+        )?;
         bound_vars.insert(w.name.clone(), ScalarValue::List(rows));
         if !var_names.iter().any(|n| n == &w.name) {
             var_names.push(w.name.clone());
@@ -477,14 +677,13 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
         .map_err(|e| CliError::compile(format!("{e}"), Some(&filter), Some(e.offset)))?;
 
     if opts.explain || opts.explain_analyze {
-        let mut stderr = io::stderr().lock();
         let hybrid_note = if compiled.hybrid.is_some() {
             "hybrid-columnar-prefix"
         } else {
             "jq-vm"
         };
         let _ = writeln!(
-            stderr,
+            io::stderr().lock(),
             "== jq Route ==\nmode={hybrid_note} instructions={} globals={}",
             compiled.program.code.len(),
             compiled.program.globals.len()
@@ -545,8 +744,7 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
                             if let Some(err) = outcome.error
                                 && !err.message.is_empty()
                             {
-                                let mut stderr = io::stderr().lock();
-                                let _ = writeln!(stderr, "{err}");
+                                let _ = writeln!(io::stderr().lock(), "{err}");
                             }
                             let _ = out.flush_final();
                             return Ok(RunExit::Code(outcome.exit_code as u8));
@@ -573,9 +771,7 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
     let mut formatter = super::render::HandleFormatter::new(out_fmt, wopts)
         .map_err(|e| CliError::usage(format!("stury: {e}")))?;
     let chunk_yield = if opts.unbuffered { 1 } else { 64 };
-
-    let needs_env = compiled.program.globals.iter().any(|g| g == "ENV");
-    let env_map: BTreeMap<String, String> = if needs_env {
+    let env_map: BTreeMap<String, String> = if compiled.program.globals.iter().any(|g| g == "ENV") {
         env::vars().collect()
     } else {
         BTreeMap::new()
@@ -593,22 +789,19 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
         inspect_module_meta(name, &mo).map_err(|e| format!("{e}"))
     };
 
-    let mut total_emitted = 0u64;
-    let mut last_truthy: Option<bool> = None;
-
-    let mut run_one_handle = |h: ValueHandle,
-                              store: &mut VmStore<'_>,
-                              filename: Option<&str>,
-                              doc_idx: i64,
-                              file_idx: i64,
-                              line_no: i64,
-                              extra_inputs: Vec<ValueHandle>|
+    let (mut total_emitted, mut last_truthy, mut doc_idx) = (0u64, None, 0i64);
+    let mut run_one = |h: ValueHandle,
+                       store: &mut VmStore<'_>,
+                       filename: Option<&str>,
+                       file_idx: i64,
+                       line_no: i64,
+                       extra_inputs: Vec<ValueHandle>|
      -> Result<Option<RunExit>, CliError> {
         let mut session = JqSession::new(&compiled.program);
-        let mut vars_h = BTreeMap::new();
-        for (k, v) in &bound_vars {
-            vars_h.insert(k.clone(), store.from_scalar(v));
-        }
+        let vars_h = bound_vars
+            .iter()
+            .map(|(k, v)| (k.clone(), store.from_scalar(v)))
+            .collect();
         let mut hooks = JqRuntimeHooks {
             clock: Some(&clock),
             cancel: Some(&NeverCancel),
@@ -632,6 +825,7 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
             chunk_yield,
             |vh, st| formatter.emit(vh, st, &mut out),
         );
+        doc_idx += 1;
         if !hooks.debug_out.is_empty() {
             let mut stderr = io::stderr().lock();
             for line in &hooks.debug_out {
@@ -649,8 +843,7 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
             if let Some(err) = outcome.error
                 && !err.message.is_empty()
             {
-                let mut stderr = io::stderr().lock();
-                let _ = writeln!(stderr, "{err}");
+                let _ = writeln!(io::stderr().lock(), "{err}");
             }
             let _ = out.flush_final();
             return Ok(Some(RunExit::Code(outcome.exit_code as u8)));
@@ -674,234 +867,134 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
 
     if opts.null_input && !uses_inputs {
         let mut store = VmStore::new(b"");
-        if let Some(exit) =
-            run_one_handle(ValueHandle::NULL, &mut store, None, 0, 0, 1, Vec::new())?
-        {
-            return Ok(exit);
-        }
-    } else if uses_inputs {
-        let file_list: Vec<Option<&str>> = if opts.files.is_empty() {
-            vec![None]
-        } else {
-            opts.files.iter().map(|s| Some(s.as_str())).collect()
-        };
-        let first_name = file_list.first().copied().flatten().unwrap_or("<stdin>");
-        let mut all_vals: Vec<ScalarValue> = Vec::new();
-        if opts.raw_input {
-            for fpath in &file_list {
-                let src = open_input(*fpath)?;
-                let raw = src.read_all_bounded(opts.max_memory)?;
-                let text = String::from_utf8_lossy(&raw);
-                for line in text.lines() {
-                    all_vals.push(ScalarValue::Utf8(String::from(line)));
-                }
-            }
-        } else {
-            for fpath in &file_list {
-                collect_input_as_scalars(*fpath, opts, &lazy_exec, &mut all_vals)?;
-            }
-        }
-        let mut store = VmStore::new(b"");
-        let (first_h, extra): (ValueHandle, Vec<ValueHandle>) = if opts.null_input {
-            let ex = all_vals.iter().map(|v| store.from_scalar(v)).collect();
-            (ValueHandle::NULL, ex)
-        } else if let Some((first, rest)) = all_vals.split_first() {
-            let fh = store.from_scalar(first);
-            let ex = rest.iter().map(|v| store.from_scalar(v)).collect();
-            (fh, ex)
-        } else {
-            (ValueHandle::NULL, Vec::new())
-        };
-        if (opts.null_input || !all_vals.is_empty())
-            && let Some(exit) =
-                run_one_handle(first_h, &mut store, Some(first_name), 0, 0, 1, extra)?
-        {
+        if let Some(exit) = run_one(ValueHandle::NULL, &mut store, None, 0, 1, Vec::new())? {
             return Ok(exit);
         }
     } else {
-        let file_list: Vec<Option<&str>> = if opts.files.is_empty() {
-            vec![None]
-        } else {
-            opts.files.iter().map(|s| Some(s.as_str())).collect()
-        };
-
-        if opts.raw_input && opts.slurp {
-            let mut all_text = String::new();
-            let first_name = file_list.first().copied().flatten().unwrap_or("<stdin>");
+        let file_list = input_files(opts);
+        let first_name = file_list.first().copied().flatten().unwrap_or("<stdin>");
+        if uses_inputs {
+            let mut all_vals = Vec::new();
             for fpath in &file_list {
-                let src = open_input(*fpath)?;
-                let bytes = src.read_all_bounded(opts.max_memory)?;
+                if opts.raw_input {
+                    let raw = open_input(*fpath)?.read_all_bounded(opts.max_memory)?;
+                    all_vals.extend(
+                        String::from_utf8_lossy(&raw)
+                            .lines()
+                            .map(|l| ScalarValue::Utf8(String::from(l))),
+                    );
+                } else {
+                    collect_input_as_scalars(*fpath, opts, &lazy_exec, &mut all_vals)?;
+                }
+            }
+            let mut store = VmStore::new(b"");
+            let (first_h, extra) = if opts.null_input {
+                (
+                    ValueHandle::NULL,
+                    all_vals.iter().map(|v| store.from_scalar(v)).collect(),
+                )
+            } else if let Some((first, rest)) = all_vals.split_first() {
+                (
+                    store.from_scalar(first),
+                    rest.iter().map(|v| store.from_scalar(v)).collect(),
+                )
+            } else {
+                (ValueHandle::NULL, Vec::new())
+            };
+            if (opts.null_input || !all_vals.is_empty())
+                && let Some(exit) = run_one(first_h, &mut store, Some(first_name), 0, 1, extra)?
+            {
+                return Ok(exit);
+            }
+        } else if opts.raw_input && opts.slurp {
+            let mut all_text = String::new();
+            for fpath in &file_list {
+                let bytes = open_input(*fpath)?.read_all_bounded(opts.max_memory)?;
                 all_text.push_str(&String::from_utf8_lossy(&bytes));
             }
             let mut store = VmStore::new(b"");
             let h = store.alloc_owned_str(all_text.as_bytes());
-            if let Some(exit) =
-                run_one_handle(h, &mut store, Some(first_name), 0, 0, 1, Vec::new())?
-            {
+            if let Some(exit) = run_one(h, &mut store, Some(first_name), 0, 1, Vec::new())? {
                 return Ok(exit);
             }
         } else if opts.raw_input {
-            let mut doc_idx = 0i64;
             for (fidx, fpath) in file_list.iter().enumerate() {
                 let src = open_input(*fpath)?;
                 let fname = src.name().to_owned();
-                let mut reader: Box<dyn ByteRead> = match src {
-                    InputSource::Random { reader, .. } => {
-                        Box::new(stury::host::ReadAtByteRead::new(reader))
-                    }
-                    InputSource::Stream { reader, .. } => reader,
-                };
-                let mut br = BufReader::new(ByteReadStd(&mut *reader));
-                let mut line = String::new();
-                let mut line_no = 0i64;
-                loop {
-                    line.clear();
-                    let n = br
-                        .read_line(&mut line)
-                        .map_err(|e| CliError::usage(format!("stury: {fname}: {e}")))?;
-                    if n == 0 {
-                        break;
-                    }
-                    line_no += 1;
-                    if line.ends_with('\n') {
-                        line.pop();
-                        if line.ends_with('\r') {
-                            line.pop();
-                        }
-                    }
-                    let mut store = VmStore::new(b"");
-                    let h = store.alloc_owned_str(line.as_bytes());
-                    if let Some(exit) = run_one_handle(
-                        h,
-                        &mut store,
-                        Some(&fname),
-                        doc_idx,
-                        fidx as i64,
-                        line_no,
-                        Vec::new(),
-                    )? {
-                        return Ok(exit);
-                    }
-                    doc_idx += 1;
+                let mut reader = into_byte_read(src);
+                if let Some(exit) =
+                    for_each_input_line(&mut *reader, &fname, false, |line_no, bytes| {
+                        let mut store = VmStore::new(b"");
+                        let h = store.alloc_owned_str(bytes);
+                        run_one(
+                            h,
+                            &mut store,
+                            Some(&fname),
+                            fidx as i64,
+                            line_no,
+                            Vec::new(),
+                        )
+                    })?
+                {
+                    return Ok(exit);
                 }
             }
         } else if opts.slurp {
-            let mut slurped: Vec<ScalarValue> = Vec::new();
-            let first_name = file_list.first().copied().flatten().unwrap_or("<stdin>");
+            let mut slurped = Vec::new();
             for fpath in &file_list {
                 collect_input_as_scalars(*fpath, opts, &lazy_exec, &mut slurped)?;
             }
             let mut store = VmStore::new(b"");
             let h = store.from_scalar(&ScalarValue::List(slurped));
-            if let Some(exit) =
-                run_one_handle(h, &mut store, Some(first_name), 0, 0, 1, Vec::new())?
-            {
+            if let Some(exit) = run_one(h, &mut store, Some(first_name), 0, 1, Vec::new())? {
                 return Ok(exit);
             }
         } else {
-            let mut doc_idx = 0i64;
             for (fidx, fpath) in file_list.iter().enumerate() {
                 let src = open_input(*fpath)?;
                 let fname = src.name().to_owned();
-                let fmt = match &src {
-                    InputSource::Random { reader, .. } => {
-                        let head = peek_read_at(reader.as_ref(), 8192).unwrap_or_default();
-                        detect_format(opts.from, *fpath, &head)
-                    }
-                    InputSource::Stream { .. } => opts
-                        .from
-                        .unwrap_or_else(|| detect_format(None, *fpath, &[])),
+                let fmt = detect_source_format(&src, opts.from, *fpath);
+                let mut eval_tape = |slice: &[u8], tape: &TreeTape<'_>, line_no: i64| {
+                    let mut store = VmStore::new(slice);
+                    let tid = store.attach_tape(tape);
+                    run_one(
+                        ValueHandle::from_tree_node(tid, 0),
+                        &mut store,
+                        Some(&fname),
+                        fidx as i64,
+                        line_no,
+                        Vec::new(),
+                    )
                 };
                 match fmt {
                     FormatId::Ndjson => {
-                        let mut reader: Box<dyn ByteRead> = match src {
-                            InputSource::Random { reader, .. } => {
-                                Box::new(stury::host::ReadAtByteRead::new(reader))
-                            }
-                            InputSource::Stream { reader, .. } => reader,
-                        };
-                        let mut br = BufReader::new(ByteReadStd(&mut *reader));
-                        let mut line = String::new();
-                        let mut line_no = 0i64;
-                        let popts = stury::formats::json::ParseOptions {
-                            max_depth: opts.max_depth.unwrap_or(10_000),
-                            allow_bom: false,
-                            allow_trailing: false,
-                        };
-                        loop {
-                            line.clear();
-                            let n = br
-                                .read_line(&mut line)
-                                .map_err(|e| CliError::usage(format!("stury: {fname}: {e}")))?;
-                            if n == 0 {
-                                break;
-                            }
-                            line_no += 1;
-                            let bytes = if line_no == 1 {
-                                line.as_bytes()
-                                    .strip_prefix(&[0xEF, 0xBB, 0xBF])
-                                    .unwrap_or(line.as_bytes())
-                            } else {
-                                line.as_bytes()
-                            };
-                            if bytes.iter().all(u8::is_ascii_whitespace) {
-                                continue;
-                            }
-                            let tape = stury::formats::json::build_with_options(bytes, popts)
-                                .map_err(|e| {
-                                    CliError::parse_with_snippet(
-                                        format!(
-                                            "stury: {fname}:{line_no}:{}: parse error: {:?}",
-                                            e.offset + 1,
-                                            e.kind
-                                        ),
-                                        bytes,
-                                        e.offset as usize,
-                                    )
+                        let popts = json_parse_opts(opts.max_depth, false);
+                        let mut reader = into_byte_read(src);
+                        if let Some(exit) =
+                            for_each_input_line(&mut *reader, &fname, true, |line_no, bytes| {
+                                let tape = stury::formats::json::build_with_options(bytes, popts)
+                                    .map_err(|e| {
+                                    json_line_parse_err(&fname, line_no, bytes, e.offset, e.kind)
                                 })?;
-                            let mut store = VmStore::new(bytes);
-                            let tid = store.attach_tape(&tape);
-                            if let Some(exit) = run_one_handle(
-                                ValueHandle::from_tree_node(tid, 0),
-                                &mut store,
-                                Some(&fname),
-                                doc_idx,
-                                fidx as i64,
-                                line_no,
-                                Vec::new(),
-                            )? {
-                                return Ok(exit);
-                            }
-                            doc_idx += 1;
+                                eval_tape(bytes, &tape, line_no)
+                            })?
+                        {
+                            return Ok(exit);
                         }
                     }
                     FormatId::Rfc7464 => {
                         let bytes = src.read_all_bounded(opts.max_memory)?;
-                        let popts = stury::formats::json::ParseOptions {
-                            max_depth: opts.max_depth.unwrap_or(10_000),
-                            allow_bom: false,
-                            allow_trailing: false,
-                        };
-                        for seg in bytes.split(|&b| b == 0x1E) {
-                            if seg.iter().all(u8::is_ascii_whitespace) {
-                                continue;
-                            }
+                        let popts = json_parse_opts(opts.max_depth, false);
+                        for (ri, seg) in bytes
+                            .split(|&b| b == 0x1E)
+                            .filter(|s| !s.iter().all(u8::is_ascii_whitespace))
+                            .enumerate()
+                        {
                             match stury::formats::json::build_with_options(seg, popts) {
                                 Ok(tape) => {
-                                    let mut store = VmStore::new(seg);
-                                    let tid = store.attach_tape(&tape);
-                                    if let Some(exit) = run_one_handle(
-                                        ValueHandle::from_tree_node(tid, 0),
-                                        &mut store,
-                                        Some(&fname),
-                                        doc_idx,
-                                        fidx as i64,
-                                        doc_idx + 1,
-                                        Vec::new(),
-                                    )? {
+                                    if let Some(exit) = eval_tape(seg, &tape, ri as i64 + 1)? {
                                         return Ok(exit);
                                     }
-                                    doc_idx += 1;
                                 }
                                 Err(e) => {
                                     let _ = writeln!(
@@ -914,14 +1007,15 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
                         }
                     }
                     FormatId::Csv | FormatId::Tsv | FormatId::Parquet => {
-                        let tbl = table_source_from_input(src, fmt, opts, &lazy_exec)?;
-                        let exec = lazy_exec.select(None);
+                        let tbl = table_source_from_input(src, fmt, opts)?;
                         let batches = tbl
-                            .scan(None, &[], exec, &NeverCancel)
+                            .scan(None, &[], lazy_exec.select(None), &NeverCancel)
                             .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
                         let schema = tbl.table_schema();
+                        let mut row_no = 0i64;
                         for b in &batches {
                             for r in 0..b.len() {
+                                row_no += 1;
                                 let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
                                 let mut store = VmStore::new(b"");
                                 let entries = b
@@ -929,99 +1023,50 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
                                     .iter()
                                     .enumerate()
                                     .map(|(ci, c)| {
-                                        let k = schema.columns.get(ci).map_or_else(
-                                            || format!("col_{ci}"),
-                                            |cd| cd.name.clone(),
-                                        );
                                         (
-                                            store.alloc_owned_str(k.as_bytes()),
+                                            store.alloc_owned_str(col_name(&schema, ci).as_bytes()),
                                             store.from_column_row(c, phys),
                                         )
                                     })
                                     .collect();
                                 let row_h = store.alloc_object(entries);
-                                if let Some(exit) = run_one_handle(
+                                if let Some(exit) = run_one(
                                     row_h,
                                     &mut store,
                                     Some(&fname),
-                                    doc_idx,
                                     fidx as i64,
-                                    doc_idx + 1,
+                                    row_no,
                                     Vec::new(),
                                 )? {
                                     return Ok(exit);
                                 }
-                                doc_idx += 1;
                             }
                         }
                     }
                     FormatId::Json => {
                         let raw = src.read_all_bounded(opts.max_memory)?;
-                        let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-                        let popts = stury::formats::json::ParseOptions {
-                            max_depth: opts.max_depth.unwrap_or(10_000),
-                            allow_bom: false,
-                            allow_trailing: true,
-                        };
-                        let mut pos = 0usize;
-                        while pos < body.len() {
-                            while pos < body.len() && body[pos].is_ascii_whitespace() {
-                                pos += 1;
-                            }
-                            if pos >= body.len() {
-                                break;
-                            }
-                            let slice = &body[pos..];
-                            let tape = stury::formats::json::build_with_options(slice, popts)
-                                .map_err(|e| {
-                                    let abs = pos + e.offset as usize;
-                                    let (l, c) = line_col(body, abs);
-                                    CliError::parse_with_snippet(
-                                        format!(
-                                            "stury: {fname}:{l}:{c}: parse error: {:?}",
-                                            e.kind
-                                        ),
-                                        body,
-                                        abs,
-                                    )
-                                })?;
-                            let adv = (tape.root_close() as usize).max(1);
-                            let (l, _) = line_col(body, pos);
-                            let mut store = VmStore::new(slice);
-                            let tid = store.attach_tape(&tape);
-                            if let Some(exit) = run_one_handle(
-                                ValueHandle::from_tree_node(tid, 0),
-                                &mut store,
-                                Some(&fname),
-                                doc_idx,
-                                fidx as i64,
-                                l as i64,
-                                Vec::new(),
-                            )? {
-                                return Ok(exit);
-                            }
-                            doc_idx += 1;
-                            pos = pos.saturating_add(adv);
+                        if let Some(exit) =
+                            for_each_json_doc(&raw, &fname, opts.max_depth, false, eval_tape)?
+                        {
+                            return Ok(exit);
                         }
                     }
                     other => {
                         let raw = src.read_all_bounded(opts.max_memory)?;
-                        let scalars = parse_non_json_doc_scalars(&raw, other, &fname)?;
-                        for sc in scalars {
-                            let mut store = VmStore::new(b"");
-                            let h = store.from_scalar(&sc);
-                            if let Some(exit) = run_one_handle(
-                                h,
-                                &mut store,
-                                Some(&fname),
-                                doc_idx,
-                                fidx as i64,
-                                doc_idx + 1,
-                                Vec::new(),
-                            )? {
-                                return Ok(exit);
-                            }
-                            doc_idx += 1;
+                        let sc =
+                            with_parsed_doc_tape(
+                                &raw,
+                                other,
+                                &fname,
+                                None,
+                                |t| Ok(t.to_scalar(0)),
+                            )?;
+                        let mut store = VmStore::new(b"");
+                        let h = store.from_scalar(&sc);
+                        if let Some(exit) =
+                            run_one(h, &mut store, Some(&fname), fidx as i64, 1, Vec::new())?
+                        {
+                            return Ok(exit);
                         }
                     }
                 }
@@ -1029,18 +1074,7 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
         }
     }
 
-    if let Err(e) = out.flush_final() {
-        return map_write_err(WriteError::Io(e));
-    }
-
-    if opts.exit_status {
-        return Ok(RunExit::Code(match last_truthy {
-            None if total_emitted == 0 => EXIT_NO_OUTPUT,
-            Some(false) => EXIT_FALSE_OR_DIRTY,
-            _ => EXIT_OK,
-        }));
-    }
-    Ok(RunExit::Code(EXIT_OK))
+    finish_output(&mut out, opts.exit_status, total_emitted, last_truthy)
 }
 
 #[cfg(not(feature = "lang-jq"))]
@@ -1059,102 +1093,34 @@ fn collect_input_as_scalars(
 ) -> Result<(), CliError> {
     let src = open_input(fpath)?;
     let fname = src.name().to_owned();
-    let fmt = match &src {
-        InputSource::Random { reader, .. } => {
-            let head = peek_read_at(reader.as_ref(), 8192).unwrap_or_default();
-            detect_format(opts.from, fpath, &head)
-        }
-        InputSource::Stream { .. } => opts.from.unwrap_or_else(|| detect_format(None, fpath, &[])),
-    };
+    let fmt = detect_source_format(&src, opts.from, fpath);
     match fmt {
         FormatId::Json | FormatId::Ndjson => {
             let bytes = src.read_all_bounded(opts.max_memory)?;
-            let vals = parse_json_values_to_scalars(&bytes, &fname, false)?;
-            out.extend(vals);
+            out.extend(parse_json_values_to_scalars(&bytes, &fname, false)?);
         }
         FormatId::Rfc7464 => {
             let bytes = src.read_all_bounded(opts.max_memory)?;
             for seg in bytes.split(|&b| b == 0x1E) {
-                if seg.iter().all(u8::is_ascii_whitespace) {
-                    continue;
-                }
-                if let Ok(vals) = parse_json_values_to_scalars(seg, &fname, false) {
+                if !seg.iter().all(u8::is_ascii_whitespace)
+                    && let Ok(vals) = parse_json_values_to_scalars(seg, &fname, false)
+                {
                     out.extend(vals);
                 }
             }
         }
         FormatId::Csv | FormatId::Tsv | FormatId::Parquet => {
-            let tbl = table_source_from_input(src, fmt, opts, lazy_exec)?;
-            let batches = tbl
-                .scan(None, &[], lazy_exec.select(None), &NeverCancel)
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
-            let schema = tbl.table_schema();
-            for b in &batches {
-                for r in 0..b.len() {
-                    let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                    let fields: Vec<(Box<str>, ScalarValue)> = b
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .map(|(ci, c)| {
-                            let k = schema
-                                .columns
-                                .get(ci)
-                                .map_or_else(|| format!("col_{ci}"), |cd| cd.name.clone());
-                            (k.into_boxed_str(), c.slice_row_typed_scalar(phys))
-                        })
-                        .collect();
-                    out.push(ScalarValue::Struct(fields));
-                }
-            }
+            let tbl = table_source_from_input(src, fmt, opts)?;
+            scan_table_to_scalar_rows(tbl.as_ref(), lazy_exec.select(None), &fname, out)?;
         }
         other => {
             let raw = src.read_all_bounded(opts.max_memory)?;
-            out.extend(parse_non_json_doc_scalars(&raw, other, &fname)?);
+            out.push(with_parsed_doc_tape(&raw, other, &fname, None, |t| {
+                Ok(t.to_scalar(0))
+            })?);
         }
     }
     Ok(())
-}
-
-fn parse_non_json_doc_scalars(
-    raw: &[u8],
-    fmt: FormatId,
-    fname: &str,
-) -> Result<Vec<ScalarValue>, CliError> {
-    match fmt {
-        #[cfg(all(feature = "cst", feature = "fmt-json"))]
-        FormatId::Jsonc | FormatId::Json5 => {
-            let sb = stury::model::cst::SourceBuf::from_utf8(raw.to_vec())
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
-            let dialect = stury::formats::json::cst::JsonDialect::from_format_id(fmt)
-                .ok_or_else(|| CliError::runtime("unsupported json dialect"))?;
-            let tree = stury::formats::json::cst::parse_json_cst(sb, dialect)
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
-            let (tape, _, _) = stury::formats::json::cst::project_json_tape(&tree)
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
-            Ok(vec![tape.to_scalar(0)])
-        }
-        #[cfg(feature = "fmt-yaml")]
-        FormatId::Yaml => {
-            let sb = stury::model::cst::SourceBuf::from_utf8(raw.to_vec())
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
-            let tree = stury::formats::yaml::cst::parse_yaml_cst(sb)
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
-            let (tape, _, _) = stury::formats::yaml::cst::project_yaml_tape(&tree)
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
-            Ok(vec![tape.to_scalar(0)])
-        }
-        #[cfg(feature = "fmt-xml")]
-        FormatId::Xml => {
-            let (tape, _) = stury::formats::xml::parse_xml_to_tape(raw)
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
-            Ok(vec![tape.to_scalar(0)])
-        }
-        _ => Err(CliError::usage(format!(
-            "stury: unsupported input format '{}'",
-            fmt.name()
-        ))),
-    }
 }
 
 // ============================================================================
@@ -1165,65 +1131,40 @@ fn load_table_source(
     path: &str,
     explicit_fmt: Option<FormatId>,
     opts: &CliOptions,
-    lazy_exec: &LazyExecutor,
+    _lazy_exec: &LazyExecutor,
 ) -> Result<Arc<dyn TableSource>, CliError> {
     let src = open_input(Some(path))?;
-    let fmt = match &src {
-        InputSource::Random { reader, .. } => {
-            let head = peek_read_at(reader.as_ref(), 8192).unwrap_or_default();
-            detect_format(explicit_fmt, Some(path), &head)
-        }
-        InputSource::Stream { .. } => {
-            explicit_fmt.unwrap_or_else(|| detect_format(None, Some(path), &[]))
-        }
-    };
-    table_source_from_input(src, fmt, opts, lazy_exec)
+    let fmt = detect_source_format(&src, explicit_fmt, Some(path));
+    table_source_from_input(src, fmt, opts)
 }
 
 fn table_source_from_input(
     src: InputSource,
     fmt: FormatId,
     opts: &CliOptions,
-    _lazy_exec: &LazyExecutor,
 ) -> Result<Arc<dyn TableSource>, CliError> {
     let fname = src.name().to_owned();
     match fmt {
         #[cfg(feature = "fmt-parquet")]
         FormatId::Parquet => {
-            let reader: Arc<dyn ReadAt> = match src {
-                InputSource::Random { reader, .. } => reader,
-                InputSource::Stream { .. } => {
-                    let bytes = src.read_all_bounded(opts.max_memory)?;
-                    Arc::new(stury::host::OwnedReadAt::from_vec(bytes))
-                }
-            };
+            let reader = into_read_at(src, opts.max_memory)?;
             let p = stury::ops::query::ParquetTableSource::from_read_at(reader)
                 .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
             Ok(Arc::new(p))
         }
         #[cfg(feature = "fmt-csv")]
         FormatId::Csv | FormatId::Tsv => {
-            let copts = make_csv_opts(opts, fmt);
-            let reader: Arc<dyn ReadAt> = match src {
-                InputSource::Random { reader, .. } => reader,
-                InputSource::Stream { .. } => {
-                    let bytes = src.read_all_bounded(opts.max_memory)?;
-                    Arc::new(stury::host::OwnedReadAt::from_vec(bytes))
-                }
-            };
-            let c = stury::ops::query::CsvTableSource::from_read_at_with_options(reader, copts)
-                .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
+            let reader = into_read_at(src, opts.max_memory)?;
+            let c = stury::ops::query::CsvTableSource::from_read_at_with_options(
+                reader,
+                make_csv_opts(opts, fmt),
+            )
+            .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
             Ok(Arc::new(c))
         }
         #[cfg(feature = "fmt-json")]
         FormatId::Ndjson => {
-            let reader: Arc<dyn ReadAt> = match src {
-                InputSource::Random { reader, .. } => reader,
-                InputSource::Stream { .. } => {
-                    let bytes = src.read_all_bounded(opts.max_memory)?;
-                    Arc::new(stury::host::OwnedReadAt::from_vec(bytes))
-                }
-            };
+            let reader = into_read_at(src, opts.max_memory)?;
             let n = stury::ops::query::NdjsonTableSource::from_read_at(reader)
                 .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
             Ok(Arc::new(n))
@@ -1232,22 +1173,15 @@ fn table_source_from_input(
         FormatId::Json => {
             let raw = src.read_all_bounded(opts.max_memory)?;
             let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-            let tape = stury::formats::json::build(body).map_err(|e| {
-                let (l, c) = line_col(body, e.offset as usize);
-                CliError::parse_with_snippet(
-                    format!("stury: {fname}:{l}:{c}: parse error: {:?}", e.kind),
-                    body,
-                    e.offset as usize,
-                )
-            })?;
+            let tape = stury::formats::json::build(body)
+                .map_err(|e| json_parse_err(&fname, body, e.offset as usize, e.kind, false))?;
             let b = BatchTableSource::from_tree_tape(&tape)
                 .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
             Ok(Arc::new(b))
         }
         other => {
             let raw = src.read_all_bounded(opts.max_memory)?;
-            let scalars = parse_non_json_doc_scalars(&raw, other, &fname)?;
-            let first = scalars.into_iter().next().unwrap_or(ScalarValue::Null);
+            let first = with_parsed_doc_tape(&raw, other, &fname, None, |t| Ok(t.to_scalar(0)))?;
             let schema =
                 stury::lang::sql::TableSchema::from_pairs([("value", first.logical_type())]);
             let b = BatchTableSource::from_rows(schema, &[vec![first]])
@@ -1262,7 +1196,6 @@ fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
     let mut engine = make_query_engine(opts);
     let lazy_exec = LazyExecutor::new(opts.threads);
 
-    // Bind --arg / --argjson as SQL $params.
     for b in &opts.bindings {
         match b {
             ArgBinding::Str(k, v) => engine = engine.with_param(k, ScalarValue::Utf8(v.clone())),
@@ -1273,8 +1206,8 @@ fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
                 engine = engine.with_param(k, tape.to_scalar(0));
             }
             ArgBinding::RawFile(k, path) => {
-                let text = read_text_file(path, opts.max_memory)?;
-                engine = engine.with_param(k, ScalarValue::Utf8(text));
+                engine =
+                    engine.with_param(k, ScalarValue::Utf8(read_text_file(path, opts.max_memory)?));
             }
             ArgBinding::SlurpFile(k, path) => {
                 let text = read_text_file(path, opts.max_memory)?;
@@ -1291,20 +1224,10 @@ fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
         if let Some(first) = opts.files.first() {
             let src = open_input(Some(first))?;
             primary_len = src.byte_len();
-            let fmt = match &src {
-                InputSource::Random { reader, .. } => {
-                    let head = peek_read_at(reader.as_ref(), 8192).unwrap_or_default();
-                    detect_format(opts.from, Some(first), &head)
-                }
-                InputSource::Stream { .. } => opts
-                    .from
-                    .unwrap_or_else(|| detect_format(None, Some(first), &[])),
-            };
-            let tbl = table_source_from_input(src, fmt, opts, &lazy_exec)?;
-            engine = engine.with_primary(tbl);
+            let fmt = detect_source_format(&src, opts.from, Some(first));
+            engine = engine.with_primary(table_source_from_input(src, fmt, opts)?);
         } else if !io::stdin().is_terminal() {
-            let src = open_input(None)?;
-            let bytes = src.read_all_bounded(opts.max_memory)?;
+            let bytes = open_input(None)?.read_all_bounded(opts.max_memory)?;
             if !bytes.is_empty() {
                 let fmt = detect_format(opts.from, None, &bytes[..bytes.len().min(8192)]);
                 let owned_src = InputSource::Random {
@@ -1313,8 +1236,7 @@ fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
                     name: String::from("<stdin>"),
                 };
                 primary_len = owned_src.byte_len();
-                let tbl = table_source_from_input(owned_src, fmt, opts, &lazy_exec)?;
-                engine = engine.with_primary(tbl);
+                engine = engine.with_primary(table_source_from_input(owned_src, fmt, opts)?);
             }
         }
     }
@@ -1340,17 +1262,21 @@ fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
     let (out_fmt, wopts) = build_write_options(opts);
     let writer =
         make_batch_writer(out_fmt, wopts).map_err(|e| CliError::usage(format!("stury: {e}")))?;
-    let out = OutWriter::new(opts.unbuffered);
     let mut sink = WriterBatchSink::new(
         writer,
-        out,
+        OutWriter::new(opts.unbuffered),
         plan.output_names.clone(),
         plan.output_schema.clone(),
     );
 
-    let exec = lazy_exec.select(primary_len);
     let clock = MonotonicClock::new();
-    let res = match engine.execute_into_sink(&plan, exec, &NeverCancel, &clock, &mut sink) {
+    let res = match engine.execute_into_sink(
+        &plan,
+        lazy_exec.select(primary_len),
+        &NeverCancel,
+        &clock,
+        &mut sink,
+    ) {
         Ok(r) => r,
         Err(QueryError::Engine(EngineError::Io(IoError::BrokenPipe))) => {
             return Ok(RunExit::BrokenPipe);
@@ -1361,10 +1287,13 @@ fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
     if opts.explain_analyze {
         let _ = writeln!(io::stderr().lock(), "{}", res.format_explain_analyze(&plan));
     }
-    if opts.exit_status && sink.rows_written() == 0 {
-        return Ok(RunExit::Code(EXIT_NO_OUTPUT));
-    }
-    Ok(RunExit::Code(EXIT_OK))
+    Ok(RunExit::Code(
+        if opts.exit_status && sink.rows_written() == 0 {
+            EXIT_NO_OUTPUT
+        } else {
+            EXIT_OK
+        },
+    ))
 }
 
 // ============================================================================
@@ -1376,27 +1305,26 @@ fn run_nav(opts: &CliOptions) -> Result<RunExit, CliError> {
     use stury::engine::nav::{NavOptions, eval_plan};
 
     let (query, _) = resolve_filter(opts)?;
+    let max_depth = opts
+        .max_depth
+        .unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH);
     let plan = match opts.lang {
         QueryLang::JsonPath => stury::lang::jsonpath::compile(&query),
-        QueryLang::XPath => {
-            let xopts = stury::lang::xpath::XPathOptions {
+        QueryLang::XPath => stury::lang::xpath::compile_with_options(
+            &query,
+            &stury::lang::xpath::XPathOptions {
                 namespaces: opts.xpath_ns.clone(),
-                max_depth: opts
-                    .max_depth
-                    .unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH),
-            };
-            stury::lang::xpath::compile_with_options(&query, &xopts)
-        }
-        QueryLang::Css => {
-            let copts = stury::lang::css::CssOptions {
+                max_depth,
+            },
+        ),
+        QueryLang::Css => stury::lang::css::compile_with_options(
+            &query,
+            &stury::lang::css::CssOptions {
                 namespaces: opts.xpath_ns.clone(),
-                max_depth: opts
-                    .max_depth
-                    .unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH),
+                max_depth,
                 ..stury::lang::css::CssOptions::default()
-            };
-            stury::lang::css::compile_with_options(&query, &copts)
-        }
+            },
+        ),
         _ => unreachable!(),
     }
     .map_err(|e| {
@@ -1428,67 +1356,20 @@ fn run_nav(opts: &CliOptions) -> Result<RunExit, CliError> {
         ..NavOptions::default()
     };
 
-    let files: Vec<Option<&str>> = if opts.files.is_empty() {
-        vec![None]
-    } else {
-        opts.files.iter().map(|s| Some(s.as_str())).collect()
-    };
-
-    let mut total_emitted = 0u64;
-    let mut last_truthy = None;
-
-    for fpath in files {
+    let (mut total_emitted, mut last_truthy) = (0u64, None);
+    for fpath in input_files(opts) {
         let src = open_input(fpath)?;
         let fname = src.name().to_owned();
         let raw = src.read_all_bounded(opts.max_memory)?;
         let fmt = detect_format(opts.from, fpath, &raw[..raw.len().min(8192)]);
 
-        let res = match fmt {
-            #[cfg(feature = "fmt-xml")]
-            FormatId::Xml | FormatId::Html => {
-                let (tape, _) = stury::formats::xml::parse_xml_to_tape(&raw).map_err(|e| {
-                    CliError::runtime(format!("stury: {fname}: XML parse error: {e:?}"))
-                })?;
-                let nav_res = eval_plan(&tape, &plan, &nav_opts)
-                    .map_err(|e| CliError::runtime(format!("stury: {e}")))?;
-                super::render::write_nav_result(&nav_res, &tape, out_fmt, &wopts, &mut out)
-            }
-            #[cfg(feature = "fmt-json")]
-            FormatId::Json => {
-                let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-                let tape = stury::formats::json::build(body).map_err(|e| {
-                    let (l, c) = line_col(body, e.offset as usize);
-                    CliError::parse_with_snippet(
-                        format!("stury: {fname}:{l}:{c}: parse error: {:?}", e.kind),
-                        body,
-                        e.offset as usize,
-                    )
-                })?;
-                let nav_res = eval_plan(&tape, &plan, &nav_opts)
-                    .map_err(|e| CliError::runtime(format!("stury: {e}")))?;
-                super::render::write_nav_result(&nav_res, &tape, out_fmt, &wopts, &mut out)
-            }
-            #[cfg(feature = "fmt-yaml")]
-            FormatId::Yaml => {
-                let sb = stury::model::cst::SourceBuf::from_utf8(raw)
-                    .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
-                let tree = stury::formats::yaml::cst::parse_yaml_cst(sb)
-                    .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
-                let (tape, _, _) = stury::formats::yaml::cst::project_yaml_tape(&tree)
-                    .map_err(|e| CliError::runtime(format!("stury: {fname}: {e:?}")))?;
-                let nav_res = eval_plan(&tape, &plan, &nav_opts)
-                    .map_err(|e| CliError::runtime(format!("stury: {e}")))?;
-                super::render::write_nav_result(&nav_res, &tape, out_fmt, &wopts, &mut out)
-            }
-            _ => {
-                return Err(CliError::usage(format!(
-                    "stury: --{} does not support input format '{}'",
-                    opts.lang.name(),
-                    fmt.name()
-                )));
-            }
-        };
-
+        let res = with_parsed_doc_tape(&raw, fmt, &fname, Some(opts.lang.name()), |tape| {
+            let nav_res = eval_plan(tape, &plan, &nav_opts)
+                .map_err(|e| CliError::runtime(format!("stury: {e}")))?;
+            Ok(super::render::write_nav_result(
+                &nav_res, tape, out_fmt, &wopts, &mut out,
+            ))
+        })?;
         match res {
             Ok((em, tr)) => {
                 total_emitted += em;
@@ -1500,17 +1381,7 @@ fn run_nav(opts: &CliOptions) -> Result<RunExit, CliError> {
         }
     }
 
-    if let Err(e) = out.flush_final() {
-        return map_write_err(WriteError::Io(e));
-    }
-    if opts.exit_status {
-        return Ok(RunExit::Code(match last_truthy {
-            None if total_emitted == 0 => EXIT_NO_OUTPUT,
-            Some(false) => EXIT_FALSE_OR_DIRTY,
-            _ => EXIT_OK,
-        }));
-    }
-    Ok(RunExit::Code(EXIT_OK))
+    finish_output(&mut out, opts.exit_status, total_emitted, last_truthy)
 }
 
 #[cfg(not(all(feature = "engine-nav", feature = "lang-nav")))]
@@ -1554,18 +1425,10 @@ fn run_peg(opts: &CliOptions) -> Result<RunExit, CliError> {
         JsonWriter::new(out_fmt, wopts).map_err(|e| CliError::usage(format!("stury: {e}")))?;
     let mut scratch = PegScratch::new();
 
-    let files: Vec<Option<&str>> = if opts.files.is_empty() {
-        vec![None]
-    } else {
-        opts.files.iter().map(|s| Some(s.as_str())).collect()
-    };
-
     let mut emitted = 0u64;
-    for fpath in files {
-        let src = open_input(fpath)?;
-        let raw = src.read_all_bounded(opts.max_memory)?;
-        let res = peg.parse_to_tape(&raw, true, &limits, &mut scratch);
-        match res {
+    for fpath in input_files(opts) {
+        let raw = open_input(fpath)?.read_all_bounded(opts.max_memory)?;
+        match peg.parse_to_tape(&raw, true, &limits, &mut scratch) {
             Ok(tr) if !tr.tape.nodes().is_empty() => {
                 if let Err(e) = writer.write_tree(&tr.tape, None, &mut out) {
                     return map_write_err(e);
@@ -1594,13 +1457,12 @@ fn run_peg(opts: &CliOptions) -> Result<RunExit, CliError> {
         }
     }
 
-    if let Err(e) = out.flush_final() {
-        return map_write_err(WriteError::Io(e));
-    }
-    if opts.exit_status && emitted == 0 {
-        return Ok(RunExit::Code(EXIT_NO_OUTPUT));
-    }
-    Ok(RunExit::Code(EXIT_OK))
+    finish_output(
+        &mut out,
+        opts.exit_status,
+        emitted,
+        (emitted > 0).then_some(true),
+    )
 }
 
 #[cfg(not(all(feature = "engine-peg", feature = "lang-peg", feature = "fmt-json")))]
@@ -1614,27 +1476,34 @@ fn run_peg(_opts: &CliOptions) -> Result<RunExit, CliError> {
 // `validate` / `check` Subcommand
 // ============================================================================
 
+#[cfg(feature = "fmt-json")]
+fn validate_json_framed(
+    raw: &[u8],
+    fname: &str,
+    framing: stury::formats::json::Framing,
+    max_depth: Option<usize>,
+    exec: &dyn Executor,
+) -> Result<(), CliError> {
+    let sopts = stury::formats::json::StreamOptions {
+        parse: stury::formats::json::ParseOptions {
+            max_depth: max_depth.unwrap_or(10_000),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    stury::formats::json::validate_stream(raw, framing, sopts, exec, &NeverCancel)
+        .map(|_| ())
+        .map_err(|e| json_parse_err(fname, raw, e.offset as usize, e.kind, false))
+}
+
 pub(crate) fn run_validate(opts: &CliOptions) -> Result<RunExit, CliError> {
     let lazy_exec = LazyExecutor::new(opts.threads);
-    let files: Vec<Option<&str>> = if opts.files.is_empty() {
-        vec![None]
-    } else {
-        opts.files.iter().map(|s| Some(s.as_str())).collect()
-    };
 
-    for fpath in files {
+    for fpath in input_files(opts) {
         let src = open_input(fpath)?;
         let fname = src.name().to_owned();
         let len_hint = src.byte_len();
-        let fmt = match &src {
-            InputSource::Random { reader, .. } => {
-                let head = peek_read_at(reader.as_ref(), 8192).unwrap_or_default();
-                detect_format(opts.from, fpath, &head)
-            }
-            InputSource::Stream { .. } => {
-                opts.from.unwrap_or_else(|| detect_format(None, fpath, &[]))
-            }
-        };
+        let fmt = detect_source_format(&src, opts.from, fpath);
         let exec = lazy_exec.select(len_hint);
 
         match fmt {
@@ -1645,127 +1514,46 @@ pub(crate) fn run_validate(opts: &CliOptions) -> Result<RunExit, CliError> {
                     max_depth: opts.max_depth.unwrap_or(10_000),
                     ..Default::default()
                 };
-                stury::formats::json::validate_parallel(&raw, popts, exec, &NeverCancel).map_err(
-                    |e| {
-                        let (l, c) = line_col(&raw, e.offset as usize);
-                        CliError::parse_with_snippet(
-                            format!("stury: {fname}:{l}:{c}: parse error: {:?}", e.kind),
-                            &raw,
-                            e.offset as usize,
-                        )
-                    },
-                )?;
+                stury::formats::json::validate_parallel(&raw, popts, exec, &NeverCancel)
+                    .map_err(|e| json_parse_err(&fname, &raw, e.offset as usize, e.kind, false))?;
             }
             #[cfg(feature = "fmt-json")]
-            FormatId::Ndjson => {
-                match src {
-                    InputSource::Random { .. } => {
-                        let raw = src.read_all_bounded(opts.max_memory)?;
-                        let sopts = stury::formats::json::StreamOptions {
-                            parse: stury::formats::json::ParseOptions {
-                                max_depth: opts.max_depth.unwrap_or(10_000),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        };
-                        stury::formats::json::validate_stream(
-                            &raw,
-                            stury::formats::json::Framing::Ndjson,
-                            sopts,
-                            exec,
-                            &NeverCancel,
-                        )
-                        .map_err(|e| {
-                            let (l, c) = line_col(&raw, e.offset as usize);
-                            CliError::parse_with_snippet(
-                                format!("stury: {fname}:{l}:{c}: parse error: {:?}", e.kind),
-                                &raw,
-                                e.offset as usize,
-                            )
-                        })?;
-                    }
-                    InputSource::Stream { mut reader, .. } => {
-                        // Stream line-by-line on pipes without `read_to_end`.
-                        let mut br = BufReader::new(ByteReadStd(&mut *reader));
-                        let mut line = String::new();
-                        let mut line_no = 0usize;
-                        let popts = stury::formats::json::ParseOptions {
-                            max_depth: opts.max_depth.unwrap_or(10_000),
-                            allow_bom: false,
-                            allow_trailing: false,
-                        };
-                        loop {
-                            line.clear();
-                            let n = br
-                                .read_line(&mut line)
-                                .map_err(|e| CliError::usage(format!("stury: {fname}: {e}")))?;
-                            if n == 0 {
-                                break;
-                            }
-                            line_no += 1;
-                            let bytes = if line_no == 1 {
-                                line.as_bytes()
-                                    .strip_prefix(&[0xEF, 0xBB, 0xBF])
-                                    .unwrap_or(line.as_bytes())
-                            } else {
-                                line.as_bytes()
-                            };
-                            if bytes.iter().all(u8::is_ascii_whitespace) {
-                                continue;
-                            }
-                            stury::formats::json::validate_with_options(bytes, popts).map_err(
-                                |e| {
-                                    CliError::parse_with_snippet(
-                                        format!(
-                                            "stury: {fname}:{line_no}:{}: parse error: {:?}",
-                                            e.offset + 1,
-                                            e.kind
-                                        ),
-                                        bytes,
-                                        e.offset as usize,
-                                    )
-                                },
-                            )?;
-                        }
-                    }
+            FormatId::Ndjson => match src {
+                InputSource::Random { .. } => {
+                    let raw = src.read_all_bounded(opts.max_memory)?;
+                    validate_json_framed(
+                        &raw,
+                        &fname,
+                        stury::formats::json::Framing::Ndjson,
+                        opts.max_depth,
+                        exec,
+                    )?;
                 }
-            }
+                InputSource::Stream { mut reader, .. } => {
+                    let popts = json_parse_opts(opts.max_depth, false);
+                    for_each_input_line(&mut *reader, &fname, true, |line_no, bytes| {
+                        stury::formats::json::validate_with_options(bytes, popts).map_err(|e| {
+                            json_line_parse_err(&fname, line_no, bytes, e.offset, e.kind)
+                        })?;
+                        Ok(None)
+                    })?;
+                }
+            },
             #[cfg(feature = "fmt-json")]
             FormatId::Rfc7464 => {
                 let raw = src.read_all_bounded(opts.max_memory)?;
-                let sopts = stury::formats::json::StreamOptions {
-                    parse: stury::formats::json::ParseOptions {
-                        max_depth: opts.max_depth.unwrap_or(10_000),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                stury::formats::json::validate_stream(
+                validate_json_framed(
                     &raw,
+                    &fname,
                     stury::formats::json::Framing::Rfc7464,
-                    sopts,
+                    opts.max_depth,
                     exec,
-                    &NeverCancel,
-                )
-                .map_err(|e| {
-                    let (l, c) = line_col(&raw, e.offset as usize);
-                    CliError::parse_with_snippet(
-                        format!("stury: {fname}:{l}:{c}: parse error: {:?}", e.kind),
-                        &raw,
-                        e.offset as usize,
-                    )
-                })?;
+                )?;
             }
             #[cfg(all(feature = "cst", feature = "fmt-json"))]
             FormatId::Jsonc | FormatId::Json5 => {
                 let raw = src.read_all_bounded(opts.max_memory)?;
-                let sb = stury::model::cst::SourceBuf::from_utf8(raw.clone())
-                    .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
-                let dialect = stury::formats::json::cst::JsonDialect::from_format_id(fmt)
-                    .ok_or_else(|| CliError::runtime("unsupported json dialect"))?;
-                stury::formats::json::cst::parse_json_cst(sb, dialect).map_err(|e| {
-                    CliError::runtime(format!("stury: {fname}: parse error: {e:?}"))
-                })?;
+                with_parsed_doc_tape(&raw, fmt, &fname, None, |_| Ok(()))?;
             }
             #[cfg(feature = "fmt-yaml")]
             FormatId::Yaml => {
@@ -1778,22 +1566,14 @@ pub(crate) fn run_validate(opts: &CliOptions) -> Result<RunExit, CliError> {
             #[cfg(feature = "fmt-xml")]
             FormatId::Xml => {
                 let raw = src.read_all_bounded(opts.max_memory)?;
-                stury::formats::xml::parse_xml_to_tape(&raw)
-                    .map_err(|e| CliError::runtime(format!("stury: {fname}: XML error: {e:?}")))?;
+                with_parsed_doc_tape(&raw, fmt, &fname, None, |_| Ok(()))?;
             }
             #[cfg(feature = "fmt-csv")]
             FormatId::Csv | FormatId::Tsv => {
-                let copts = make_csv_opts(opts, fmt);
-                let reader: Arc<dyn ReadAt> = match src {
-                    InputSource::Random { reader, .. } => reader,
-                    InputSource::Stream { .. } => {
-                        let bytes = src.read_all_bounded(opts.max_memory)?;
-                        Arc::new(stury::host::OwnedReadAt::from_vec(bytes))
-                    }
-                };
+                let reader = into_read_at(src, opts.max_memory)?;
                 stury::formats::csv::read_csv_read_at_batches(
                     reader,
-                    copts,
+                    make_csv_opts(opts, fmt),
                     None,
                     Vec::new(),
                     exec,
@@ -1803,13 +1583,7 @@ pub(crate) fn run_validate(opts: &CliOptions) -> Result<RunExit, CliError> {
             }
             #[cfg(feature = "fmt-parquet")]
             FormatId::Parquet => {
-                let reader: Arc<dyn ReadAt> = match src {
-                    InputSource::Random { reader, .. } => reader,
-                    InputSource::Stream { .. } => {
-                        let bytes = src.read_all_bounded(opts.max_memory)?;
-                        Arc::new(stury::host::OwnedReadAt::from_vec(bytes))
-                    }
-                };
+                let reader = into_read_at(src, opts.max_memory)?;
                 stury::formats::parquet::read_parquet_batches(
                     reader,
                     None,
@@ -1856,6 +1630,16 @@ enum OwnedStep {
 }
 
 #[cfg(feature = "cst")]
+fn to_edit_steps(path: &[OwnedStep]) -> Vec<stury::ops::edit::EditStep<'_>> {
+    path.iter()
+        .map(|s| match s {
+            OwnedStep::Key(k) => stury::ops::edit::EditStep::Key(k.as_str()),
+            OwnedStep::Index(i) => stury::ops::edit::EditStep::Index(*i),
+        })
+        .collect()
+}
+
+#[cfg(feature = "cst")]
 fn parse_edit_path(raw: &str) -> Result<Vec<OwnedStep>, CliError> {
     let s = raw.trim();
     if s == "." {
@@ -1868,15 +1652,11 @@ fn parse_edit_path(raw: &str) -> Result<Vec<OwnedStep>, CliError> {
             Some(0),
         )
     })?;
-    let mut steps = Vec::new();
-    let bytes = rest.as_bytes();
-    let mut i = 0usize;
+    let (bytes, mut steps, mut i) = (rest.as_bytes(), Vec::new(), 0usize);
     while i < bytes.len() {
         if bytes[i] == b'.' {
             i += 1;
-            continue;
-        }
-        if bytes[i] == b'[' {
+        } else if bytes[i] == b'[' {
             i += 1;
             let start = i;
             while i < bytes.len() && bytes[i] != b']' {
@@ -1894,7 +1674,7 @@ fn parse_edit_path(raw: &str) -> Result<Vec<OwnedStep>, CliError> {
             if let Some(q) = inner.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
                 steps.push(OwnedStep::Key(String::from(q)));
             } else {
-                let idx: usize = inner.parse().map_err(|_| {
+                let idx = inner.parse().map_err(|_| {
                     CliError::compile(
                         format!("stury: invalid index '{inner}' in edit path"),
                         Some(raw),
@@ -1954,6 +1734,7 @@ fn parse_edit_script(script: &str) -> Result<Vec<ParsedEditOp>, CliError> {
     if trimmed.is_empty() || trimmed == "." {
         return Ok(Vec::new());
     }
+    let cerr = |msg: String| CliError::compile(msg, Some(script), Some(0));
     // RFC 6902 JSON Patch array (`[{"op": "replace", "path": "/a", "value": 1}]`).
     if trimmed.starts_with('[')
         && let Ok(tape) = stury::formats::json::build(trimmed.as_bytes())
@@ -1962,55 +1743,34 @@ fn parse_edit_script(script: &str) -> Result<Vec<ParsedEditOp>, CliError> {
         let mut ops = Vec::with_capacity(items.len());
         for item in items {
             let ScalarValue::Struct(fields) = item else {
-                return Err(CliError::compile(
+                return Err(cerr(String::from(
                     "stury: JSON patch entry must be an object",
-                    Some(script),
-                    Some(0),
-                ));
+                )));
             };
             let get = |k: &str| fields.iter().find(|(n, _)| n.as_ref() == k).map(|(_, v)| v);
-            let op_name = match get("op") {
-                Some(ScalarValue::Utf8(s)) => s.as_str(),
-                _ => {
-                    return Err(CliError::compile(
-                        "stury: JSON patch entry missing 'op'",
-                        Some(script),
-                        Some(0),
-                    ));
-                }
+            let get_str = |k: &str| match get(k) {
+                Some(ScalarValue::Utf8(s)) => Ok(s.as_str()),
+                _ => Err(cerr(format!("stury: JSON patch entry missing '{k}'"))),
             };
-            let ptr = match get("path") {
-                Some(ScalarValue::Utf8(s)) => s.as_str(),
-                _ => {
-                    return Err(CliError::compile(
-                        "stury: JSON patch entry missing 'path'",
-                        Some(script),
-                        Some(0),
-                    ));
-                }
-            };
-            let path: Vec<OwnedStep> = ptr
+            let (op_name, ptr) = (get_str("op")?, get_str("path")?);
+            let path = ptr
                 .strip_prefix('/')
                 .unwrap_or(ptr)
                 .split('/')
                 .filter(|s| !s.is_empty())
                 .map(|seg| {
                     let unesc = seg.replace("~1", "/").replace("~0", "~");
-                    if let Ok(idx) = unesc.parse::<usize>() {
-                        OwnedStep::Index(idx)
-                    } else {
-                        OwnedStep::Key(unesc)
-                    }
+                    unesc
+                        .parse::<usize>()
+                        .map_or(OwnedStep::Key(unesc), OwnedStep::Index)
                 })
                 .collect();
             match op_name {
                 "replace" | "add" => {
                     let val = get("value").ok_or_else(|| {
-                        CliError::compile(
+                        cerr(String::from(
                             "stury: JSON patch 'replace'/'add' missing 'value'",
-                            Some(script),
-                            Some(0),
-                        )
+                        ))
                     })?;
                     ops.push(ParsedEditOp::Set {
                         path,
@@ -2018,13 +1778,7 @@ fn parse_edit_script(script: &str) -> Result<Vec<ParsedEditOp>, CliError> {
                     });
                 }
                 "remove" => ops.push(ParsedEditOp::Delete { path }),
-                other => {
-                    return Err(CliError::compile(
-                        format!("stury: unsupported JSON patch op '{other}'"),
-                        Some(script),
-                        Some(0),
-                    ));
-                }
+                other => return Err(cerr(format!("stury: unsupported JSON patch op '{other}'"))),
             }
         }
         return Ok(ops);
@@ -2032,39 +1786,33 @@ fn parse_edit_script(script: &str) -> Result<Vec<ParsedEditOp>, CliError> {
 
     // Simple pipe-separated jq-style mutation statements: `.a = 1 | del(.b) | rename(.c; "d")`
     let mut ops = Vec::new();
-    for raw_stmt in trimmed.split('|') {
-        let stmt = raw_stmt.trim();
-        if stmt.is_empty() || stmt == "." {
-            continue;
-        }
+    for stmt in trimmed
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    {
         if let Some(inner) = stmt.strip_prefix("del(").and_then(|s| s.strip_suffix(')')) {
             ops.push(ParsedEditOp::Delete {
                 path: parse_edit_path(inner)?,
             });
-            continue;
-        }
-        if let Some(inner) = stmt
+        } else if let Some(inner) = stmt
             .strip_prefix("rename(")
             .and_then(|s| s.strip_suffix(')'))
             && let Some((lhs, rhs)) = inner.split_once(';')
         {
+            let rhs = rhs.trim();
             let new_key = rhs
-                .trim()
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(rhs.trim())
+                .unwrap_or(rhs)
                 .to_owned();
             ops.push(ParsedEditOp::Rename {
                 path: parse_edit_path(lhs)?,
                 new_key,
             });
-            continue;
-        }
-        if let Some((lhs, rhs)) = stmt.split_once('=') {
-            let lhs_clean = lhs.trim().trim_end_matches('|').trim();
-            let path = parse_edit_path(lhs_clean)?;
-            let val_str = rhs.trim();
-            let tape = stury::formats::json::build(val_str.as_bytes()).map_err(|e| {
+        } else if let Some((lhs, rhs)) = stmt.split_once('=') {
+            let path = parse_edit_path(lhs.trim().trim_end_matches('|').trim())?;
+            let tape = stury::formats::json::build(rhs.trim().as_bytes()).map_err(|e| {
                 CliError::compile(
                     format!("stury: edit value is not valid JSON: {e}"),
                     Some(script),
@@ -2075,31 +1823,21 @@ fn parse_edit_script(script: &str) -> Result<Vec<ParsedEditOp>, CliError> {
                 path,
                 value: scalar_to_value_spec(&tape.to_scalar(0)),
             });
-            continue;
-        }
-        return Err(CliError::compile(
-            format!(
+        } else {
+            return Err(cerr(format!(
                 "stury: unsupported edit expression '{stmt}' (expected '.path = value', 'del(.path)', or JSON Patch)"
-            ),
-            Some(script),
-            Some(0),
-        ));
+            )));
+        }
     }
     Ok(ops)
 }
 
 #[cfg(all(feature = "cst", feature = "fmt-json"))]
 pub(crate) fn run_edit(opts: &CliOptions) -> Result<RunExit, CliError> {
-    use stury::ops::edit::{EditOptions, EditSession, EditStep, EditTarget};
+    use stury::ops::edit::{EditOptions, EditSession, EditTarget};
 
     let (script, _) = resolve_filter(opts)?;
     let ops = parse_edit_script(&script)?;
-
-    let files: Vec<Option<&str>> = if opts.files.is_empty() {
-        vec![None]
-    } else {
-        opts.files.iter().map(|s| Some(s.as_str())).collect()
-    };
 
     if opts.in_place && (opts.files.is_empty() || opts.files.iter().any(|f| f == "-")) {
         return Err(CliError::usage(
@@ -2115,10 +1853,8 @@ pub(crate) fn run_edit(opts: &CliOptions) -> Result<RunExit, CliError> {
         None => None,
     };
 
-    let mut any_dirty = false;
-    let mut out = OutWriter::new(opts.unbuffered);
-
-    for fpath in files {
+    let (mut any_dirty, mut out) = (false, OutWriter::new(opts.unbuffered));
+    for fpath in input_files(opts) {
         let src = open_input(fpath)?;
         let fname = src.name().to_owned();
         let raw = src.read_all_bounded(opts.max_memory)?;
@@ -2130,48 +1866,25 @@ pub(crate) fn run_edit(opts: &CliOptions) -> Result<RunExit, CliError> {
             )));
         }
 
-        let mut session = EditSession::parse_encoded(&raw, None, fmt)
-            .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
-
+        let edit_err =
+            |e: stury::ops::edit::EditError| CliError::runtime(format!("stury: {fname}: {e}"));
+        let mut session = EditSession::parse_encoded(&raw, None, fmt).map_err(edit_err)?;
         for op in &ops {
             match op {
                 ParsedEditOp::Set { path, value } => {
-                    let steps: Vec<EditStep<'_>> = path
-                        .iter()
-                        .map(|s| match s {
-                            OwnedStep::Key(k) => EditStep::Key(k.as_str()),
-                            OwnedStep::Index(i) => EditStep::Index(*i),
-                        })
-                        .collect();
-                    session
-                        .set(EditTarget::Path(&steps), value.clone())
-                        .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
+                    let steps = to_edit_steps(path);
+                    session.set(EditTarget::Path(&steps), value.clone())
                 }
                 ParsedEditOp::Delete { path } => {
-                    let steps: Vec<EditStep<'_>> = path
-                        .iter()
-                        .map(|s| match s {
-                            OwnedStep::Key(k) => EditStep::Key(k.as_str()),
-                            OwnedStep::Index(i) => EditStep::Index(*i),
-                        })
-                        .collect();
-                    session
-                        .delete(EditTarget::Path(&steps))
-                        .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
+                    let steps = to_edit_steps(path);
+                    session.delete(EditTarget::Path(&steps))
                 }
                 ParsedEditOp::Rename { path, new_key } => {
-                    let steps: Vec<EditStep<'_>> = path
-                        .iter()
-                        .map(|s| match s {
-                            OwnedStep::Key(k) => EditStep::Key(k.as_str()),
-                            OwnedStep::Index(i) => EditStep::Index(*i),
-                        })
-                        .collect();
-                    session
-                        .rename(EditTarget::Path(&steps), new_key)
-                        .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
+                    let steps = to_edit_steps(path);
+                    session.rename(EditTarget::Path(&steps), new_key)
                 }
             }
+            .map_err(edit_err)?;
         }
 
         let commit = session
@@ -2180,36 +1893,26 @@ pub(crate) fn run_edit(opts: &CliOptions) -> Result<RunExit, CliError> {
                 verify: true,
                 ..EditOptions::default()
             })
-            .map_err(|e| CliError::runtime(format!("stury: {fname}: {e}")))?;
+            .map_err(edit_err)?;
 
         let final_bytes = commit.render_original_encoding();
         let dirty = final_bytes != raw;
         if opts.check {
-            if dirty {
-                any_dirty = true;
-            }
+            any_dirty |= dirty;
         } else if opts.in_place {
             if dirty {
                 write_in_place_atomic(fpath.unwrap(), &final_bytes)?;
             }
-        } else {
-            if let Err(e) = out.write_all(&final_bytes) {
-                return map_write_err(WriteError::Io(e));
-            }
-            if let Err(e) = out.flush_final() {
-                return map_write_err(WriteError::Io(e));
-            }
+        } else if let Err(e) = out.write_all(&final_bytes).and_then(|()| out.flush_final()) {
+            return map_write_err(WriteError::Io(e));
         }
     }
 
-    if opts.check {
-        return Ok(RunExit::Code(if any_dirty {
-            EXIT_FALSE_OR_DIRTY
-        } else {
-            EXIT_OK
-        }));
-    }
-    Ok(RunExit::Code(EXIT_OK))
+    Ok(RunExit::Code(if opts.check && any_dirty {
+        EXIT_FALSE_OR_DIRTY
+    } else {
+        EXIT_OK
+    }))
 }
 
 #[cfg(not(all(feature = "cst", feature = "fmt-json")))]

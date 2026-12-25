@@ -38,6 +38,35 @@ pub(crate) enum VariantNum {
     Float(f64),
 }
 
+/// Formats a scaled `i128` decimal into a `String`, canonicalizing `0` with negative scale to `"0"`.
+#[inline]
+#[must_use]
+pub(crate) fn format_decimal128_str(value: i128, scale: i8) -> alloc::string::String {
+    if value == 0 && scale < 0 {
+        return alloc::string::String::from("0");
+    }
+    let mut out = alloc::string::String::new();
+    crate::model::write::format_decimal128(value, scale, &mut out);
+    out
+}
+
+/// Rescales `val * 10^(-src_scale)` to `dst_scale` (truncating toward zero when reducing scale),
+/// returning `None` on signed `i128` overflow.
+#[inline]
+#[must_use]
+pub(crate) fn rescale_decimal128_checked(val: i128, src_scale: i8, dst_scale: i8) -> Option<i128> {
+    let diff = i32::from(dst_scale) - i32::from(src_scale);
+    if diff == 0 || val == 0 {
+        Some(val)
+    } else if diff > 0 {
+        10i128
+            .checked_pow(diff as u32)
+            .and_then(|f| val.checked_mul(f))
+    } else {
+        Some(10i128.checked_pow((-diff) as u32).map_or(0, |f| val / f))
+    }
+}
+
 /// Converts a scaled 128-bit decimal (`unscaled * 10^-scale`) to `f64`.
 #[inline]
 #[must_use]
@@ -83,6 +112,18 @@ pub(crate) fn decimal_to_f64_wide(unscaled: i128, scale: i32) -> f64 {
     val
 }
 
+/// Maps an `f64` to an order-preserving `u64` key under `mode`:
+/// - `CmpMode::Sql3vl`: `-inf < finite < +inf < NaN` (matching DuckDB/PostgreSQL and `MIN`/`MAX`).
+/// - `CmpMode::JqTotalOrder`: `NaN < -inf < finite < +inf` (matching jq total order).
+#[inline(always)]
+#[must_use]
+pub(crate) const fn f64_sort_key(v: f64, mode: CmpMode) -> u64 {
+    match mode {
+        CmpMode::Sql3vl => f64_to_minmax_u64(v),
+        CmpMode::JqTotalOrder => f64_to_sortable_u64(v),
+    }
+}
+
 /// DuckDB `Sql3vl` `MIN` for `f64` (`-inf < finite < +inf < NaN`, `-0.0 == +0.0`).
 #[inline(always)]
 #[must_use]
@@ -114,9 +155,13 @@ fn unwrap_dict<'a>(mut col: &'a ColumnVector<'a>, mut row: usize) -> (&'a Column
     (col, row)
 }
 
+#[inline(always)]
+fn i128_variant_num(x: i128) -> VariantNum {
+    i64::try_from(x).map_or(VariantNum::Float(x as f64), VariantNum::Int)
+}
+
 #[inline]
 pub(crate) fn decode_variant_num(v: VariantRef<'_>) -> Option<VariantNum> {
-    let i128_num = |x: i128| i64::try_from(x).map_or(VariantNum::Float(x as f64), VariantNum::Int);
     match v {
         VariantRef::Int8(x) => Some(VariantNum::Int(i64::from(x))),
         VariantRef::Int16(x) => Some(VariantNum::Int(i64::from(x))),
@@ -127,7 +172,7 @@ pub(crate) fn decode_variant_num(v: VariantRef<'_>) -> Option<VariantNum> {
             Some(VariantNum::Int(x))
         }
         VariantRef::Float64(x) => Some(VariantNum::Float(x)),
-        VariantRef::Decimal16 { value, scale: 0 } => Some(i128_num(value)),
+        VariantRef::Decimal16 { value, scale: 0 } => Some(i128_variant_num(value)),
         VariantRef::Decimal4 { value, scale } => {
             Some(VariantNum::Float(decimal_to_f64(i128::from(value), scale)))
         }
@@ -154,13 +199,11 @@ pub(crate) fn extract_variant_num(col: &ColumnVector<'_>, row: usize) -> Option<
                 .and_then(decode_variant_num),
             ScalarValue::Int32(v) => Some(VariantNum::Int(i64::from(*v))),
             ScalarValue::Int64(v) => Some(VariantNum::Int(*v)),
-            ScalarValue::UInt64(v) => {
-                Some(i64::try_from(*v).map_or(VariantNum::Float(*v as f64), VariantNum::Int))
-            }
+            ScalarValue::UInt64(v) => Some(i128_variant_num(i128::from(*v))),
             ScalarValue::Int128(v)
             | ScalarValue::Decimal128 {
                 value: v, scale: 0, ..
-            } => Some(i64::try_from(*v).map_or(VariantNum::Float(*v as f64), VariantNum::Int)),
+            } => Some(i128_variant_num(*v)),
             ScalarValue::Decimal128 { value, scale, .. } => {
                 Some(VariantNum::Float(decimal_to_f64(*value, *scale)))
             }
@@ -272,13 +315,6 @@ fn cmp_framed_variant_with(a: &[u8], b: &[u8], minmax: bool) -> Ordering {
     }
 }
 
-/// Compares two self-contained framed Parquet VARIANT v1 payloads under canonical jq total order.
-#[inline]
-#[must_use]
-pub(crate) fn cmp_framed_variant(a: &[u8], b: &[u8]) -> Ordering {
-    cmp_framed_variant_with(a, b, false)
-}
-
 /// Compares two self-contained framed Parquet VARIANT v1 payloads for SQL `MIN`/`MAX` aligned
 /// with DuckDB `Sql3vl` float order (`-inf < finite < +inf < NaN`).
 #[inline]
@@ -320,6 +356,30 @@ pub(crate) fn cmp_scalars(
     cmp_scalars_depth(a, b, key, cmp_mode, 0)
 }
 
+#[inline]
+fn cmp_dec_f64(vx: i128, sx: i8, f: f64, cmp_mode: CmpMode) -> Ordering {
+    if f.is_nan() {
+        if cmp_mode == CmpMode::Sql3vl {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    } else {
+        cmp_decimal_vs_f64(vx, sx, f).unwrap_or(Ordering::Equal)
+    }
+}
+
+#[inline]
+fn cmp_seq_by<T>(xs: &[T], ys: &[T], mut f: impl FnMut(&T, &T) -> Ordering) -> Ordering {
+    xs.iter()
+        .zip(ys.iter())
+        .find_map(|(x, y)| {
+            let o = f(x, y);
+            (o != Ordering::Equal).then_some(o)
+        })
+        .unwrap_or_else(|| xs.len().cmp(&ys.len()))
+}
+
 fn cmp_scalars_depth(
     a: &ScalarValue,
     b: &ScalarValue,
@@ -335,24 +395,12 @@ fn cmp_scalars_depth(
 
     let raw = match (scalar_as_decimal(a), scalar_as_decimal(b), a, b) {
         (Some((vx, sx)), Some((vy, sy)), _, _) => cmp_decimal128_exact(vx, sx, vy, sy),
-        (Some((vx, sx)), _, _, ScalarValue::Float64(fy)) => {
-            if fy.is_nan() {
-                Ordering::Greater
-            } else {
-                cmp_decimal_vs_f64(vx, sx, *fy).unwrap_or(Ordering::Equal)
-            }
-        }
+        (Some((vx, sx)), _, _, ScalarValue::Float64(fy)) => cmp_dec_f64(vx, sx, *fy, cmp_mode),
         (_, Some((vy, sy)), ScalarValue::Float64(fx), _) => {
-            if fx.is_nan() {
-                Ordering::Less
-            } else {
-                cmp_decimal_vs_f64(vy, sy, *fx)
-                    .map(Ordering::reverse)
-                    .unwrap_or(Ordering::Equal)
-            }
+            cmp_dec_f64(vy, sy, *fx, cmp_mode).reverse()
         }
         (_, _, ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
-            f64_to_sortable_u64(*x).cmp(&f64_to_sortable_u64(*y))
+            f64_sort_key(*x, cmp_mode).cmp(&f64_sort_key(*y, cmp_mode))
         }
         (_, _, ScalarValue::Bool(x), ScalarValue::Bool(y)) => x.cmp(y),
         (_, _, x, y)
@@ -375,51 +423,41 @@ fn cmp_scalars_depth(
         ) => timestamp_to_nanos(*x, *ux).cmp(&timestamp_to_nanos(*y, *uy)),
         (_, _, ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x.as_bytes().cmp(y.as_bytes()),
         (_, _, ScalarValue::Binary(x), ScalarValue::Binary(y)) => x.as_slice().cmp(y.as_slice()),
-        (_, _, ScalarValue::Variant(x), ScalarValue::Variant(y)) => cmp_framed_variant(x, y),
+        (_, _, ScalarValue::Variant(x), ScalarValue::Variant(y)) => {
+            cmp_framed_variant_with(x, y, cmp_mode == CmpMode::Sql3vl)
+        }
         (_, _, ScalarValue::List(xs), ScalarValue::List(ys)) => {
             if depth >= crate::model::columnar::MAX_VARIANT_DEPTH {
                 Ordering::Equal
             } else {
                 let elem_key = SortKey::asc(0);
-                xs.iter()
-                    .zip(ys.iter())
-                    .find_map(|(x, y)| {
-                        let o = cmp_scalars_depth(x, y, &elem_key, cmp_mode, depth + 1);
-                        (o != Ordering::Equal).then_some(o)
-                    })
-                    .unwrap_or_else(|| xs.len().cmp(&ys.len()))
+                cmp_seq_by(xs, ys, |x, y| {
+                    cmp_scalars_depth(x, y, &elem_key, cmp_mode, depth + 1)
+                })
             }
         }
         (_, _, ScalarValue::Struct(xs), ScalarValue::Struct(ys)) => {
+            let elem_key = SortKey::asc(0);
             if depth >= crate::model::columnar::MAX_VARIANT_DEPTH {
                 Ordering::Equal
+            } else if cmp_mode == CmpMode::Sql3vl {
+                // SQL/DuckDB compares STRUCT fields in declaration order.
+                cmp_seq_by(xs, ys, |(_, va), (_, vb)| {
+                    cmp_scalars_depth(va, vb, &elem_key, cmp_mode, depth + 1)
+                })
             } else {
-                let mut sx: alloc::vec::Vec<&(alloc::boxed::Box<str>, ScalarValue)> =
-                    xs.iter().collect();
-                let mut sy: alloc::vec::Vec<&(alloc::boxed::Box<str>, ScalarValue)> =
-                    ys.iter().collect();
+                let mut sx: alloc::vec::Vec<_> = xs.iter().collect();
+                let mut sy: alloc::vec::Vec<_> = ys.iter().collect();
                 sx.sort_unstable_by(|(ka, _), (kb, _)| ka.as_bytes().cmp(kb.as_bytes()));
                 sy.sort_unstable_by(|(ka, _), (kb, _)| ka.as_bytes().cmp(kb.as_bytes()));
-                let key_ord = sx
-                    .iter()
-                    .zip(sy.iter())
-                    .find_map(|((ka, _), (kb, _))| {
-                        let o = ka.as_bytes().cmp(kb.as_bytes());
-                        (o != Ordering::Equal).then_some(o)
+                cmp_seq_by(&sx, &sy, |(ka, _), (kb, _)| {
+                    ka.as_bytes().cmp(kb.as_bytes())
+                })
+                .then_with(|| {
+                    cmp_seq_by(&sx, &sy, |(_, va), (_, vb)| {
+                        cmp_scalars_depth(va, vb, &elem_key, cmp_mode, depth + 1)
                     })
-                    .unwrap_or_else(|| sx.len().cmp(&sy.len()));
-                if key_ord != Ordering::Equal {
-                    key_ord
-                } else {
-                    let elem_key = SortKey::asc(0);
-                    sx.iter()
-                        .zip(sy.iter())
-                        .find_map(|((_, va), (_, vb))| {
-                            let o = cmp_scalars_depth(va, vb, &elem_key, cmp_mode, depth + 1);
-                            (o != Ordering::Equal).then_some(o)
-                        })
-                        .unwrap_or(Ordering::Equal)
-                }
+                })
             }
         }
         _ => scalar_type_rank(a).cmp(&scalar_type_rank(b)),
@@ -532,6 +570,27 @@ mod tests {
             cmp_scalars(&s2, &s3, &k, CmpMode::JqTotalOrder),
             Ordering::Less
         );
-        assert_eq!(cmp_scalars(&s2, &s4, &k, CmpMode::Sql3vl), Ordering::Less);
+        assert_eq!(
+            cmp_scalars(&s2, &s4, &k, CmpMode::JqTotalOrder),
+            Ordering::Less
+        );
+        // Under Sql3vl, STRUCT fields compare in declaration order (ignoring field name sort).
+        let sz1 = ScalarValue::Struct(vec![
+            (Box::from("z"), ScalarValue::Int64(1)),
+            (Box::from("a"), ScalarValue::Int64(2)),
+        ]);
+        let sz2 = ScalarValue::Struct(vec![
+            (Box::from("z"), ScalarValue::Int64(2)),
+            (Box::from("a"), ScalarValue::Int64(1)),
+        ]);
+        assert_eq!(cmp_scalars(&sz1, &sz2, &k, CmpMode::Sql3vl), Ordering::Less);
+        assert_eq!(
+            cmp_scalars(&sz1, &sz2, &k, CmpMode::JqTotalOrder),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_scalars(&s2, &s4, &k, CmpMode::Sql3vl),
+            Ordering::Greater
+        );
     }
 }

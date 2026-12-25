@@ -153,6 +153,15 @@ fn cmp_scalars_cross_type_numerics_are_exact() {
             &asc,
             CmpMode::Sql3vl
         ),
+        Ordering::Less
+    );
+    assert_eq!(
+        cmp_scalars(
+            &ScalarValue::Int64(0),
+            &ScalarValue::Float64(f64::NAN),
+            &asc,
+            CmpMode::JqTotalOrder
+        ),
         Ordering::Greater
     );
 }

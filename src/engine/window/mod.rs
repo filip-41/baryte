@@ -35,7 +35,7 @@ use super::sort::{
 };
 use super::{EngineError, check_col, unwrap_dict_type};
 
-use agg::{coerce_lag_lead_default, eval_op_on_partition};
+use agg::{PartitionFrame, coerce_lag_lead_default, eval_op_on_partition};
 use frame::{bounded_rows_offsets, compute_frame_bounds, compute_peer_bounds, validate_frame};
 pub(crate) use parallel::ChunkVecPool;
 use parallel::{BOUNDED_BLOCK_ROWS, eval_bounded_block_split, eval_single_partition_parallel};
@@ -61,6 +61,10 @@ pub fn window_output_schema(
     }
 
     let mut out: Vec<LogicalType> = input_schema.iter().map(unwrap_dict_type).collect();
+    let col_ty = |c: usize| -> Result<&LogicalType, EngineError> {
+        check_col(c, n)?;
+        Ok(&input_schema[c])
+    };
     for op in &spec.funcs {
         let ty = match *op {
             WindowOp::RowNumber | WindowOp::Rank | WindowOp::DenseRank | WindowOp::CountStar => {
@@ -71,24 +75,17 @@ pub fn window_output_schema(
                 LogicalType::Int64
             }
             WindowOp::Avg(c) => {
-                check_col(c, n)?;
-                let _ = sum_output_type(&input_schema[c]).map_err(|_| {
+                let _ = sum_output_type(col_ty(c)?).map_err(|_| {
                     EngineError::TypeMismatch("window AVG requires a numeric column")
                 })?;
                 LogicalType::Float64
             }
-            WindowOp::Sum(c) => {
-                check_col(c, n)?;
-                sum_output_type(&input_schema[c])?
-            }
+            WindowOp::Sum(c) => sum_output_type(col_ty(c)?)?,
             WindowOp::Min(c)
             | WindowOp::Max(c)
             | WindowOp::FirstValue { col: c, .. }
             | WindowOp::LastValue { col: c, .. }
-            | WindowOp::NthValue { col: c, .. } => {
-                check_col(c, n)?;
-                unwrap_dict_type(&input_schema[c])
-            }
+            | WindowOp::NthValue { col: c, .. } => unwrap_dict_type(col_ty(c)?),
             WindowOp::Lag {
                 col: c,
                 ref default,
@@ -99,8 +96,7 @@ pub fn window_output_schema(
                 ref default,
                 ..
             } => {
-                check_col(c, n)?;
-                let ty = unwrap_dict_type(&input_schema[c]);
+                let ty = unwrap_dict_type(col_ty(c)?);
                 if let Some(def) = default {
                     let _ = coerce_lag_lead_default(&ty, def)?;
                 }
@@ -143,29 +139,37 @@ pub(super) fn partition_rows_equal(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_partition_batch(
     combined: &OwnedBatch,
-    order: &[u32],
-    peer_start: &[usize],
-    peer_end: &[usize],
-    bounds: &[(usize, usize)],
-    frame_kind: FrameKind,
-    exclude: FrameExclude,
+    pf: PartitionFrame<'_>,
     cmp_mode: CmpMode,
     funcs: &[WindowOp],
 ) -> Result<OwnedBatch, EngineError> {
-    let n = order.len();
-    let mut out_cols = parallel::copy_input_columns_range(combined, Some(order), 0, n);
+    let n = pf.order.len();
+    let mut out_cols = parallel::copy_input_columns_range(combined, Some(pf.order), 0, n);
     out_cols.reserve(funcs.len());
-
     for op in funcs {
-        out_cols.push(eval_op_on_partition(
-            combined, order, peer_start, peer_end, bounds, frame_kind, exclude, cmp_mode, op,
-        )?);
+        out_cols.push(eval_op_on_partition(combined, pf, cmp_mode, op)?);
     }
-
     Ok(VectorBatch::dense(out_cols, n, 0))
+}
+
+pub(super) fn needs_full_partition_ops(funcs: &[WindowOp]) -> bool {
+    funcs.iter().any(|op| {
+        matches!(
+            op,
+            WindowOp::Rank
+                | WindowOp::DenseRank
+                | WindowOp::Lag {
+                    null_treatment: NullTreatment::IgnoreNulls,
+                    ..
+                }
+                | WindowOp::Lead {
+                    null_treatment: NullTreatment::IgnoreNulls,
+                    ..
+                }
+        )
+    })
 }
 
 /// Evaluates a single partition (`order`, or identity `0..combined.len()` when `None`) directly
@@ -185,40 +189,19 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let needs_full_partition_ops = spec.funcs.iter().any(|op| {
-        matches!(
-            op,
-            WindowOp::Rank
-                | WindowOp::DenseRank
-                | WindowOp::Lag {
-                    null_treatment: NullTreatment::IgnoreNulls,
-                    ..
-                }
-                | WindowOp::Lead {
-                    null_treatment: NullTreatment::IgnoreNulls,
-                    ..
-                }
-        )
-    });
-    let mut out_batches = if let Some((prec, foll)) = bounded_rows_offsets(spec.frame)
-        && !needs_full_partition_ops
+    let mut out_batches = if let Some(span) = bounded_rows_offsets(spec.frame)
+        && !needs_full_partition_ops(&spec.funcs)
     {
-        if prec.saturating_add(foll) <= BOUNDED_BLOCK_ROWS {
+        if span.0.saturating_add(span.1) <= BOUNDED_BLOCK_ROWS {
             let mut batches = Vec::with_capacity(n.div_ceil(crate::model::columnar::BATCH_SIZE));
             let mut start = 0usize;
             while start < n {
                 let end = (start + BOUNDED_BLOCK_ROWS).min(n);
-                let halo_start = start.saturating_sub(prec);
-                let halo_end = end.saturating_add(foll).min(n);
                 batches.extend(eval_bounded_block_split(
                     combined,
                     order,
-                    start,
-                    end,
-                    halo_start,
-                    halo_end,
-                    prec,
-                    foll,
+                    (start, end),
+                    span,
                     cmp_mode,
                     &spec.funcs,
                     pool.as_deref_mut(),
@@ -227,19 +210,7 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
             }
             batches
         } else {
-            eval_bounded_block_split(
-                combined,
-                order,
-                0,
-                n,
-                0,
-                n,
-                prec,
-                foll,
-                cmp_mode,
-                &spec.funcs,
-                pool,
-            )?
+            eval_bounded_block_split(combined, order, (0, n), span, cmp_mode, &spec.funcs, pool)?
         }
     } else {
         let owned_order: Vec<u32>;
@@ -263,18 +234,15 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
         };
         let bounds =
             compute_frame_bounds(combined, ord_slice, &spec.order_by, spec.frame, &ps, &pe)?;
-        let out = build_partition_batch(
-            combined,
-            ord_slice,
-            &ps,
-            &pe,
-            &bounds,
-            spec.frame.kind,
-            spec.frame.exclude,
-            cmp_mode,
-            &spec.funcs,
-        )?;
-        split_dense_owned_batch(out)
+        let pf = PartitionFrame {
+            order: ord_slice,
+            peer_start: &ps,
+            peer_end: &pe,
+            bounds: &bounds,
+            kind: spec.frame.kind,
+            exclude: spec.frame.exclude,
+        };
+        split_dense_owned_batch(build_partition_batch(combined, pf, cmp_mode, &spec.funcs)?)
     };
     for (seq, b) in out_batches.iter_mut().enumerate() {
         b.batch_seq = seq as u64;
@@ -282,52 +250,186 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
     Ok(out_batches)
 }
 
+/// Scans `0..len` for monotonic runs; returns `Ok(None)` if sorted, `Ok(Some(runs))` for `2..=64`
+/// sorted runs (e.g. parallel worker scans of sorted timestamps), or `Err(())` for high disorder.
 #[inline]
-fn sort_rows_by_ord_slice<T: Ord + Copy>(vals: &[T], rows: &mut [u32], desc: bool) -> bool {
-    let sorted = if desc {
-        rows.windows(2)
-            .all(|w| vals[w[0] as usize] >= vals[w[1] as usize])
-    } else {
-        rows.windows(2)
-            .all(|w| vals[w[0] as usize] <= vals[w[1] as usize])
-    };
-    if sorted {
-        return true;
+fn detect_runs<T: Ord + Copy>(
+    len: usize,
+    desc: bool,
+    val_at: impl Fn(usize) -> T,
+) -> Result<Option<Vec<(usize, usize)>>, ()> {
+    if len <= 1 {
+        return Ok(None);
     }
-    if desc {
-        rows.sort_unstable_by_key(|&r| core::cmp::Reverse(vals[r as usize]));
-    } else {
-        rows.sort_unstable_by_key(|&r| vals[r as usize]);
+    let ordered = |a: T, b: T| if desc { a >= b } else { a <= b };
+    let (mut runs, mut start, mut prev) = (Vec::new(), 0usize, val_at(0));
+    for i in 1..len {
+        let cur = val_at(i);
+        if !ordered(prev, cur) {
+            if runs.len() >= 64 {
+                return Err(());
+            }
+            runs.push((start, i));
+            start = i;
+        }
+        prev = cur;
+    }
+    if runs.is_empty() {
+        return Ok(None);
+    }
+    runs.push((start, len));
+    Ok(Some(runs))
+}
+
+/// Galloping K-way merge over `2..=64` already-sorted runs, jumping entire non-overlapping
+/// row-group spans in `O(log block)` comparisons and emitting contiguous ranges.
+#[inline]
+fn merge_k_runs<T: Ord + Copy>(
+    runs: Vec<(usize, usize)>,
+    desc: bool,
+    val_at: impl Fn(usize) -> T,
+    mut emit_range: impl FnMut(usize, usize),
+) {
+    let ordered = |a: T, b: T| if desc { a >= b } else { a <= b };
+    let before = |a: T, b: T| if desc { a > b } else { a < b };
+    let mut active: Vec<(usize, usize, T)> =
+        runs.into_iter().map(|(s, e)| (s, e, val_at(s))).collect();
+    while active.len() > 1 {
+        let (mut best_i, mut best_v, mut lim) = (0usize, active[0].2, active[1].2);
+        if before(lim, best_v) {
+            (best_i, best_v, lim) = (1, lim, best_v);
+        }
+        for (idx, &(_, _, v)) in active.iter().enumerate().skip(2) {
+            if before(v, best_v) {
+                (lim, best_i, best_v) = (best_v, idx, v);
+            } else if before(v, lim) {
+                lim = v;
+            }
+        }
+        let (cur, end, _) = active[best_i];
+        let mut lo = cur + 1;
+        if lo < end && ordered(val_at(lo), lim) {
+            let (mut step, mut hi) = (2usize, (lo + 2).min(end));
+            while hi < end && ordered(val_at(hi), lim) {
+                (lo, step) = (hi, step << 1);
+                hi = (hi + step).min(end);
+            }
+            lo += 1;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if ordered(val_at(mid), lim) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        emit_range(cur, lo);
+        if lo == end {
+            active.swap_remove(best_i);
+        } else {
+            (active[best_i].0, active[best_i].2) = (lo, val_at(lo));
+        }
+    }
+    if let Some(&(cur, end, _)) = active.first() {
+        emit_range(cur, end);
+    }
+}
+
+#[inline]
+fn sort_ord_col<T: Ord + Copy>(
+    vals: &[T],
+    n: usize,
+    rows: &mut Vec<u32>,
+    range: Option<(usize, usize)>,
+    desc: bool,
+) -> bool {
+    let row_at = |i: usize| range.map_or(i as u32, |(lo, _)| rows[lo + i]);
+    match detect_runs(n, desc, |i| vals[row_at(i) as usize]) {
+        Ok(None) => return true,
+        Ok(Some(runs)) => match range {
+            Some((lo, hi)) => {
+                let (tmp, mut pos) = (rows[lo..hi].to_vec(), lo);
+                merge_k_runs(
+                    runs,
+                    desc,
+                    |i| vals[tmp[i] as usize],
+                    |a, b| {
+                        rows[pos..pos + (b - a)].copy_from_slice(&tmp[a..b]);
+                        pos += b - a;
+                    },
+                );
+            }
+            None => {
+                rows.clear();
+                rows.reserve(n);
+                merge_k_runs(
+                    runs,
+                    desc,
+                    |i| vals[i],
+                    |a, b| rows.extend(a as u32..b as u32),
+                );
+            }
+        },
+        Err(()) => {
+            let mut pairs: Vec<(T, u32)> = (0..n)
+                .map(|i| {
+                    let r = row_at(i);
+                    (vals[r as usize], r)
+                })
+                .collect();
+            if desc {
+                pairs.sort_unstable_by_key(|&(k, _)| core::cmp::Reverse(k));
+            } else {
+                pairs.sort_unstable_by_key(|&(k, _)| k);
+            }
+            match range {
+                Some((lo, hi)) => {
+                    for (dst, &(_, r)) in rows[lo..hi].iter_mut().zip(&pairs) {
+                        *dst = r;
+                    }
+                }
+                None => {
+                    rows.clear();
+                    rows.extend(pairs.into_iter().map(|(_, r)| r));
+                }
+            }
+        }
     }
     false
 }
 
-/// Sorts `rows` according to `order_by` and `cmp_mode`, returning `true` iff `rows` was already
-/// sorted and left untouched.
-pub(super) fn sort_subset_rows(
+/// Sorts partition rows (`rows[lo..hi]` when `range` is `Some`, or identity `0..batch.len()` into
+/// `rows` when `None`), returning `true` iff the input order was already sorted.
+pub(super) fn sort_partition_rows(
     batch: &OwnedBatch,
-    rows: &mut [u32],
     order_by: &[SortKey],
     cmp_mode: CmpMode,
+    rows: &mut Vec<u32>,
+    range: Option<(usize, usize)>,
 ) -> bool {
-    if rows.len() <= 1 || order_by.is_empty() {
+    let n = range.map_or(batch.len(), |(lo, hi)| hi - lo);
+    if n <= 1 || order_by.is_empty() {
         return true;
     }
-    // O(K) already-sorted fast path for single non-null FlatI64 / FlatI32 order key.
-    if order_by.len() == 1 {
-        let key = &order_by[0];
-        let col = &batch.columns[key.col];
-        if col.is_fast_all_valid() {
-            let desc = key.descending;
-            match &col.data {
-                ColumnData::FlatI64(vals) => return sort_rows_by_ord_slice(vals, rows, desc),
-                ColumnData::FlatU64(vals) => return sort_rows_by_ord_slice(vals, rows, desc),
-                ColumnData::FlatI32(vals) => return sort_rows_by_ord_slice(vals, rows, desc),
-                _ => {}
-            }
+    if order_by.len() == 1 && batch.columns[order_by[0].col].is_fast_all_valid() {
+        let desc = order_by[0].descending;
+        match &batch.columns[order_by[0].col].data {
+            ColumnData::FlatI64(v) => return sort_ord_col(v, n, rows, range, desc),
+            ColumnData::FlatU64(v) => return sort_ord_col(v, n, rows, range, desc),
+            ColumnData::FlatI32(v) => return sort_ord_col(v, n, rows, range, desc),
+            _ => {}
         }
     }
-    rows.sort_unstable_by(|&a, &b| {
+    let slice = match range {
+        Some((lo, hi)) => &mut rows[lo..hi],
+        None => {
+            rows.clear();
+            rows.extend(0..n as u32);
+            rows.as_mut_slice()
+        }
+    };
+    slice.sort_unstable_by(|&a, &b| {
         cmp_multi_keys(batch, a as usize, b as usize, order_by, cmp_mode)
     });
     false

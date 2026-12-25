@@ -431,7 +431,7 @@ impl<'a, F: FnMut(ScalarValue) -> bool> FusedStreamSink<'a, F> {
             } => {
                 let key = pending_key.take().unwrap_or_default();
                 if let Some((_, existing)) = fields.iter_mut().find(|(fk, _)| *fk == key) {
-                    *existing = val;
+                    merge_stream_value(existing, val);
                 } else {
                     if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
                         self.error = Some(String::from("fromstream memory/node limit exceeded"));
@@ -674,4 +674,261 @@ fn insert_path(
         }
     }
     Ok(())
+}
+
+/// Merges a duplicate object-member value into `dst` with exact parity against [`insert_path`] and
+/// `jq --stream 'fromstream(...)'`: non-empty `Struct`/`List` values recursively overlay into the
+/// existing container of the same kind, while empty containers (`{}`/`[]`) and mismatched kinds
+/// replace `dst`.
+fn merge_stream_value(dst: &mut ScalarValue, src: ScalarValue) {
+    match (dst, src) {
+        (ScalarValue::Struct(dst_fields), ScalarValue::Struct(src_fields))
+            if !src_fields.is_empty() =>
+        {
+            for (k, v) in src_fields {
+                if let Some((_, existing)) = dst_fields.iter_mut().find(|(fk, _)| *fk == k) {
+                    merge_stream_value(existing, v);
+                } else {
+                    dst_fields.push((k, v));
+                }
+            }
+        }
+        (ScalarValue::List(dst_elems), ScalarValue::List(src_elems)) if !src_elems.is_empty() => {
+            let overlap = dst_elems.len().min(src_elems.len());
+            let mut it = src_elems.into_iter();
+            for existing in &mut dst_elems[..overlap] {
+                if let Some(v) = it.next() {
+                    merge_stream_value(existing, v);
+                }
+            }
+            dst_elems.extend(it);
+        }
+        (dst_slot, src_val) => *dst_slot = src_val,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    enum Ev {
+        Open(NodeKind),
+        Key(&'static str),
+        Int(i64),
+        Close(NodeKind),
+    }
+
+    fn run_both(evs: &[Ev], depth: usize) -> (Vec<ScalarValue>, Vec<ScalarValue>) {
+        // Pre-populate backing slice once so both sinks read identical offsets.
+        let mut backing = Vec::new();
+        let mut ranges = Vec::with_capacity(evs.len());
+        for ev in evs {
+            match *ev {
+                Ev::Key(k) => {
+                    let lo = backing.len() as u64;
+                    backing.extend_from_slice(k.as_bytes());
+                    ranges.push((lo, k.len() as u32));
+                }
+                Ev::Int(v) => {
+                    let lo = backing.len() as u64;
+                    let s = alloc::format!("{v}");
+                    backing.extend_from_slice(s.as_bytes());
+                    ranges.push((lo, s.len() as u32));
+                }
+                _ => ranges.push((0, 0)),
+            }
+        }
+        let drive = |sink: &mut dyn FnMut(&Ev, u64, u32)| {
+            for (ev, &(lo, len)) in evs.iter().zip(&ranges) {
+                sink(ev, lo, len);
+            }
+        };
+
+        let mut fused_out = Vec::new();
+        {
+            let mut fused = FusedStreamSink::new(&backing, depth, 64, 1024, |v| {
+                fused_out.push(v);
+                true
+            });
+            drive(&mut |ev, lo, len| match *ev {
+                Ev::Open(k) => {
+                    let _ = fused.on_open((), 0, k, NodeRole::Value);
+                }
+                Ev::Key(_) => {
+                    let _ = fused.on_scalar((), lo, len, NodeKind::String, NodeRole::Key, 0);
+                }
+                Ev::Int(_) => {
+                    let _ = fused.on_scalar((), lo, len, NodeKind::Number, NodeRole::Value, 0);
+                }
+                Ev::Close(k) => {
+                    let _ = fused.on_close((), 0, k);
+                }
+            });
+        }
+
+        let mut ref_out = Vec::new();
+        {
+            let mut recon = FusedFromStream::new(depth, 64, 1024);
+            let mut stream = StreamSink::new(&backing, 0, 1024, |se| {
+                if let Some(v) = recon.push_event(&se).unwrap() {
+                    ref_out.push(v);
+                }
+                true
+            });
+            drive(&mut |ev, lo, len| match *ev {
+                Ev::Open(k) => {
+                    let _ = stream.on_open((), 0, k, NodeRole::Value);
+                }
+                Ev::Key(_) => {
+                    let _ = stream.on_scalar((), lo, len, NodeKind::String, NodeRole::Key, 0);
+                }
+                Ev::Int(_) => {
+                    let _ = stream.on_scalar((), lo, len, NodeKind::Number, NodeRole::Value, 0);
+                }
+                Ev::Close(k) => {
+                    let _ = stream.on_close((), 0, k);
+                }
+            });
+        }
+        (fused_out, ref_out)
+    }
+
+    #[test]
+    fn fused_stream_sink_merges_duplicate_key_containers_matching_fromstream() {
+        use NodeKind::{Array as Arr, Object as Obj};
+
+        // 1. `[{"a":{"x":1},"a":{"y":2}}]` -> `{"a":{"x":1,"y":2}}` (depth 1 and 0).
+        let dup_obj = vec![
+            Ev::Open(Arr),
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("x"),
+            Ev::Int(1),
+            Ev::Close(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("y"),
+            Ev::Int(2),
+            Ev::Close(Obj),
+            Ev::Close(Obj),
+            Ev::Close(Arr),
+        ];
+        for depth in [0, 1] {
+            let (got, want) = run_both(&dup_obj, depth);
+            assert_eq!(got, want, "dup_obj depth={depth}");
+        }
+        let (got_d1, _) = run_both(&dup_obj, 1);
+        assert_eq!(
+            got_d1,
+            vec![ScalarValue::Struct(vec![(
+                Box::from("a"),
+                ScalarValue::Struct(vec![
+                    (Box::from("x"), ScalarValue::Int64(1)),
+                    (Box::from("y"), ScalarValue::Int64(2)),
+                ]),
+            )])]
+        );
+
+        // 2. `[{"a":[1,2],"a":[3]}]` -> `{"a":[3,2]}` (prefix overlay preserves tail!).
+        let dup_arr = vec![
+            Ev::Open(Arr),
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Arr),
+            Ev::Int(1),
+            Ev::Int(2),
+            Ev::Close(Arr),
+            Ev::Key("a"),
+            Ev::Open(Arr),
+            Ev::Int(3),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+            Ev::Close(Arr),
+        ];
+        for depth in [0, 1] {
+            let (got, want) = run_both(&dup_arr, depth);
+            assert_eq!(got, want, "dup_arr depth={depth}");
+        }
+        let (got_arr_d1, _) = run_both(&dup_arr, 1);
+        assert_eq!(
+            got_arr_d1,
+            vec![ScalarValue::Struct(vec![(
+                Box::from("a"),
+                ScalarValue::List(vec![ScalarValue::Int64(3), ScalarValue::Int64(2)]),
+            )])]
+        );
+
+        // 3. Empty containers `{}` and `[]` replace `existing` rather than merging.
+        let empty_obj_replace = vec![
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("x"),
+            Ev::Int(1),
+            Ev::Close(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Close(Obj),
+            Ev::Close(Obj),
+        ];
+        let (got_eo, want_eo) = run_both(&empty_obj_replace, 0);
+        assert_eq!(got_eo, want_eo);
+        assert_eq!(
+            got_eo,
+            vec![ScalarValue::Struct(vec![(
+                Box::from("a"),
+                ScalarValue::Struct(Vec::new()),
+            )])]
+        );
+
+        let empty_arr_replace = vec![
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Arr),
+            Ev::Int(1),
+            Ev::Int(2),
+            Ev::Close(Arr),
+            Ev::Key("a"),
+            Ev::Open(Arr),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+        ];
+        let (got_ea, want_ea) = run_both(&empty_arr_replace, 0);
+        assert_eq!(got_ea, want_ea);
+        assert_eq!(
+            got_ea,
+            vec![ScalarValue::Struct(vec![(
+                Box::from("a"),
+                ScalarValue::List(Vec::new()),
+            )])]
+        );
+
+        // 4. Nested list-of-objects merge: `{"a":[{"x":1},{"z":3}],"a":[{"y":2}]}`.
+        let nested = vec![
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Arr),
+            Ev::Open(Obj),
+            Ev::Key("x"),
+            Ev::Int(1),
+            Ev::Close(Obj),
+            Ev::Open(Obj),
+            Ev::Key("z"),
+            Ev::Int(3),
+            Ev::Close(Obj),
+            Ev::Close(Arr),
+            Ev::Key("a"),
+            Ev::Open(Arr),
+            Ev::Open(Obj),
+            Ev::Key("y"),
+            Ev::Int(2),
+            Ev::Close(Obj),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+        ];
+        let (got_n, want_n) = run_both(&nested, 0);
+        assert_eq!(got_n, want_n);
+    }
 }

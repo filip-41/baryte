@@ -969,7 +969,7 @@ fn scaled_decimal_avg_timestamp64_parallel_hash_and_nested_group_keys() {
     };
     let dec_schema = [LogicalType::Int64, d18.clone(), d38.clone()];
     let mut ug = UngroupedState::new(&[AggOp::Avg(1), AggOp::Avg(2)], &dec_schema).unwrap();
-    ug.consume_batch(&b_dec);
+    ug.consume_batch(&b_dec).unwrap();
     let ug_out = ug.finish(&[LogicalType::Float64, LogicalType::Float64]);
     assert_eq!(
         ug_out.columns[0].slice_row_scalar(0),

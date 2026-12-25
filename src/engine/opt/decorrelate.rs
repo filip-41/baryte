@@ -15,6 +15,7 @@ use crate::ir::{
 };
 use crate::model::columnar::{LogicalType, ScalarValue};
 
+use super::aegraph::ScopedAegraph;
 use crate::engine::EngineError;
 
 /// Runs Stage 1 decorrelation over `plan`, returning the number of unnested subqueries/joins.
@@ -149,121 +150,7 @@ fn mark_subquery_join(
 }
 
 fn fold_const_expr(arena: &mut ExprArena, id: ExprId, dialect: EvalDialect) -> ExprId {
-    let Some(node) = arena.node(id) else {
-        return id;
-    };
-    match node {
-        ExprNode::Unary(op, a) => {
-            let na = fold_const_expr(arena, a, dialect);
-            if let Some(ExprNode::Lit(li)) = arena.node(na)
-                && let Some(v) = arena.lit(li).cloned()
-                && let Some(fv) = match (op, v) {
-                    (UnaryOp::Not, ScalarValue::Bool(b)) => Some(ScalarValue::Bool(!b)),
-                    (UnaryOp::Not, ScalarValue::Null | ScalarValue::Absent) => {
-                        Some(if dialect == EvalDialect::Sql3vl {
-                            ScalarValue::Null
-                        } else {
-                            ScalarValue::Bool(true)
-                        })
-                    }
-                    (UnaryOp::IsNull, v) => Some(ScalarValue::Bool(v.is_null_or_absent())),
-                    (UnaryOp::IsNotNull, v) => Some(ScalarValue::Bool(!v.is_null_or_absent())),
-                    _ => None,
-                }
-            {
-                return arena.lit_expr(fv);
-            }
-            if na == a { id } else { arena.unary(op, na) }
-        }
-        ExprNode::Binary(op, l, r) => {
-            let (nl, nr) = (
-                fold_const_expr(arena, l, dialect),
-                fold_const_expr(arena, r, dialect),
-            );
-            if let (Some(ExprNode::Lit(li)), Some(ExprNode::Lit(ri))) =
-                (arena.node(nl), arena.node(nr))
-                && let (Some(lv), Some(rv)) = (arena.lit(li).cloned(), arena.lit(ri).cloned())
-                && let Some(fv) = match (op, &lv, &rv) {
-                    (
-                        BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge,
-                        ScalarValue::Int64(a),
-                        ScalarValue::Int64(b),
-                    ) => Some(ScalarValue::Bool(match op {
-                        BinaryOp::Eq => a == b,
-                        BinaryOp::Ne => a != b,
-                        BinaryOp::Lt => a < b,
-                        BinaryOp::Le => a <= b,
-                        BinaryOp::Gt => a > b,
-                        BinaryOp::Ge => a >= b,
-                        _ => unreachable!(),
-                    })),
-                    (BinaryOp::And, ScalarValue::Bool(false), _)
-                    | (BinaryOp::And, _, ScalarValue::Bool(false)) => {
-                        Some(ScalarValue::Bool(false))
-                    }
-                    (BinaryOp::And, ScalarValue::Bool(true), ScalarValue::Bool(true)) => {
-                        Some(ScalarValue::Bool(true))
-                    }
-                    (BinaryOp::Or, ScalarValue::Bool(true), _)
-                    | (BinaryOp::Or, _, ScalarValue::Bool(true)) => Some(ScalarValue::Bool(true)),
-                    (BinaryOp::Or, ScalarValue::Bool(false), ScalarValue::Bool(false)) => {
-                        Some(ScalarValue::Bool(false))
-                    }
-                    _ => None,
-                }
-            {
-                return arena.lit_expr(fv);
-            }
-            if (nl, nr) == (l, r) {
-                id
-            } else {
-                arena.binary(op, nl, nr)
-            }
-        }
-        ExprNode::Case(s, n, el) => {
-            let raw = arena.args(s, n * 2).to_vec();
-            let (mut pairs, mut changed) = (Vec::with_capacity(n as usize), false);
-            for ch in raw.chunks_exact(2) {
-                let nc = fold_const_expr(arena, ch[0], dialect);
-                changed |= nc != ch[0];
-                if let Some(ExprNode::Lit(li)) = arena.node(nc)
-                    && let Some(val) = arena.lit(li)
-                {
-                    match val {
-                        ScalarValue::Bool(false) | ScalarValue::Null | ScalarValue::Absent => {
-                            changed = true;
-                            continue;
-                        }
-                        ScalarValue::Bool(true) if pairs.is_empty() => {
-                            return fold_const_expr(arena, ch[1], dialect);
-                        }
-                        _ => {}
-                    }
-                }
-                let nv = fold_const_expr(arena, ch[1], dialect);
-                changed |= nv != ch[1];
-                pairs.push((nc, nv));
-            }
-            let nel = el.map(|e| {
-                let ne = fold_const_expr(arena, e, dialect);
-                changed |= ne != e;
-                ne
-            });
-            if pairs.is_empty() {
-                nel.unwrap_or_else(|| arena.lit_expr(ScalarValue::Null))
-            } else if changed {
-                arena.case_expr(&pairs, nel)
-            } else {
-                id
-            }
-        }
-        _ => id,
-    }
+    ScopedAegraph::new(dialect).optimize_expr(arena, id)
 }
 
 fn case_bool_guard(arena: &mut ExprArena, cond: ExprId, when_true: bool) -> ExprId {
@@ -281,44 +168,40 @@ fn combine_guard(arena: &mut ExprArena, prev: Option<ExprId>, next: ExprId) -> E
     }
 }
 
-fn for_each_expr_child(arena: &ExprArena, id: ExprId, f: &mut impl FnMut(ExprId)) {
-    let Some(node) = arena.node(id) else { return };
-    match node {
-        ExprNode::Binary(_, l, r)
-        | ExprNode::TryCatch(l, r)
-        | ExprNode::IsDistinctFrom(l, r, _) => {
-            f(l);
-            f(r);
-        }
-        ExprNode::Unary(_, a) | ExprNode::Cast(a, _) | ExprNode::PathGet(a, _, _) => f(a),
-        ExprNode::Between(a, l, h, _, _) => {
-            f(a);
-            f(l);
-            f(h);
-        }
-        ExprNode::InList(a, s, n) => {
-            f(a);
-            for &x in arena.args(s, n) {
-                f(x);
-            }
-        }
-        ExprNode::Call(_, s, n) => {
-            for &x in arena.args(s, n) {
-                f(x);
-            }
-        }
-        ExprNode::Case(s, n, el) => {
-            for &x in arena.args(s, n * 2) {
-                f(x);
-            }
-            if let Some(e) = el {
-                f(e);
-            }
-        }
-        _ => {}
-    }
+fn advance_case_guard(
+    arena: &mut ExprArena,
+    prev: Option<ExprId>,
+    cond: ExprId,
+) -> (ExprId, ExprId) {
+    let w_true = case_bool_guard(arena, cond, true);
+    let w_false = case_bool_guard(arena, cond, false);
+    (
+        combine_guard(arena, prev, w_true),
+        combine_guard(arena, prev, w_false),
+    )
 }
 
+fn push_delim_for_corr(
+    plan: &mut PlanArena,
+    outer_schema: &[LogicalType],
+    inner: PlanId,
+    corr: &[usize],
+    ctx: &mut DecorrelateCtx,
+) -> Result<(u32, PlanId, Vec<usize>), EngineError> {
+    let delim_id = ctx.next_delim_id;
+    ctx.next_delim_id += 1;
+    let c_tys: Vec<LogicalType> = corr
+        .iter()
+        .map(|&c| outer_schema.get(c).cloned().unwrap_or(LogicalType::Variant))
+        .collect();
+    let ds = DelimSpec {
+        id: delim_id,
+        cols: corr,
+        types: &c_tys,
+    };
+    let (ur, delim_out) = push_delim_get(plan, inner, ds)?;
+    Ok((delim_id, ur, delim_out))
+}
 fn collect_top_subquery_cases(arena: &ExprArena, id: ExprId, out: &mut Vec<ExprId>) {
     let Some(node) = arena.node(id) else { return };
     if matches!(node, ExprNode::Case(..)) {
@@ -327,9 +210,10 @@ fn collect_top_subquery_cases(arena: &ExprArena, id: ExprId, out: &mut Vec<ExprI
         }
         return;
     }
-    for_each_expr_child(arena, id, &mut |x| {
-        collect_top_subquery_cases(arena, x, out)
-    });
+    if matches!(node, ExprNode::Subquery(_)) {
+        return;
+    }
+    arena.for_each_child(id, |x| collect_top_subquery_cases(arena, x, out));
 }
 
 fn expr_join_sides(arena: &ExprArena, id: ExprId, l_len: usize) -> (bool, bool) {
@@ -425,7 +309,7 @@ fn lift_join_side(
         let (next, rep) = lift_subqueries_guarded(plan, *side, target, guard, dialect, ctx)?;
         *side = next;
         let out_rep = if is_right {
-            shift_cols_expr(plan.exprs_mut(), rep, 0, l_len as isize)
+            plan.exprs_mut().remap_cols(rep, |c| c + l_len)
         } else {
             rep
         };
@@ -433,9 +317,15 @@ fn lift_join_side(
         return Ok(());
     }
     match plan.exprs().node(expr) {
-        Some(ExprNode::Subquery(_)) if is_right => Err(EngineError::InvalidPlan(
-            "outer join ON subquery referencing both join sides is unsupported",
-        )),
+        Some(ExprNode::Subquery(_)) => {
+            if is_right {
+                Err(EngineError::InvalidPlan(
+                    "outer join ON subquery referencing both join sides is unsupported",
+                ))
+            } else {
+                Ok(())
+            }
+        }
         Some(ExprNode::Case(s, n, el)) => {
             let raw = plan.exprs().args(s, n * 2).to_vec();
             let mut prev_not_taken = guard;
@@ -464,10 +354,8 @@ fn lift_join_side(
                     } else {
                         nw
                     };
-                    let w_true = case_bool_guard(plan.exprs_mut(), gw, true);
-                    let bg = combine_guard(plan.exprs_mut(), prev_not_taken, w_true);
-                    let w_false = case_bool_guard(plan.exprs_mut(), gw, false);
-                    prev_not_taken = Some(combine_guard(plan.exprs_mut(), prev_not_taken, w_false));
+                    let (bg, next_not) = advance_case_guard(plan.exprs_mut(), prev_not_taken, gw);
+                    prev_not_taken = Some(next_not);
                     Some(bg)
                 } else {
                     prev_not_taken
@@ -501,7 +389,7 @@ fn lift_join_side(
         }
         _ => {
             let mut children = Vec::new();
-            for_each_expr_child(plan.exprs(), expr, &mut |c| children.push(c));
+            plan.exprs().for_each_child(expr, |c| children.push(c));
             for c in children {
                 lift_join_side(plan, side, l_len, is_right, c, guard, dialect, ctx, reps)?;
             }
@@ -547,14 +435,13 @@ fn lift_subqueries_guarded(
                 let (c1, nw) =
                     lift_subqueries_guarded(plan, cur, ch[0], prev_not_taken, dialect, ctx)?;
                 cur = c1;
-                let w_true = case_bool_guard(plan.exprs_mut(), nw, true);
-                let branch_guard = combine_guard(plan.exprs_mut(), prev_not_taken, w_true);
+                let (branch_guard, next_not) =
+                    advance_case_guard(plan.exprs_mut(), prev_not_taken, nw);
                 let (c2, nt) =
                     lift_subqueries_guarded(plan, cur, ch[1], Some(branch_guard), dialect, ctx)?;
                 cur = c2;
                 pairs.push((nw, nt));
-                let w_false = case_bool_guard(plan.exprs_mut(), nw, false);
-                prev_not_taken = Some(combine_guard(plan.exprs_mut(), prev_not_taken, w_false));
+                prev_not_taken = Some(next_not);
             }
             let nel = match el {
                 Some(e) => {
@@ -977,23 +864,8 @@ fn lower_expr_subquery(
                     nm,
                 );
             } else {
-                let delim_id = ctx.next_delim_id;
-                ctx.next_delim_id += 1;
-                let c_tys: Vec<LogicalType> = corr
-                    .iter()
-                    .map(|&c| {
-                        on.output_schema
-                            .get(c)
-                            .cloned()
-                            .unwrap_or(LogicalType::Variant)
-                    })
-                    .collect();
-                let ds = DelimSpec {
-                    id: delim_id,
-                    cols: &corr,
-                    types: &c_tys,
-                };
-                let (ur, mut rk) = push_delim_get(plan, inner_root, ds)?;
+                let (delim_id, ur, mut rk) =
+                    push_delim_for_corr(plan, &on.output_schema, inner_root, &corr, ctx)?;
                 let mut lk = corr.clone();
                 lk.push(lhs_col);
                 rk.push(0);
@@ -1051,6 +923,28 @@ fn lower_expr_subquery(
     }
 }
 
+/// Returns `true` only when `id` is guaranteed to emit a row for every non-empty outer group
+/// without an intervening row-dropping or cardinality-changing wrapper (`Window`, `Distinct`,
+/// `Filter`/`HAVING`, `Limit`, `TopK`, `Unnest`, `SetOp`, or `Join`).
+///
+/// Guards against DuckDB #27734: propagating empty-group aggregate defaults onto the outer
+/// `DelimJoin` when a correlated scalar aggregate is wrapped in `Window` or `Distinct` (or any
+/// wrapper that can yield 0 rows) would spuriously replace `NULL` with `0`.
+fn can_propagate_null_values(plan: &PlanArena, id: PlanId) -> bool {
+    let Some(node) = plan.node(id) else {
+        return false;
+    };
+    match &node.op {
+        PlanOp::Project { input, .. } | PlanOp::Sort { input, .. } => {
+            can_propagate_null_values(plan, *input)
+        }
+        PlanOp::HashAggregate { spec, .. } => {
+            spec.group_by.is_empty() && spec.grouping_sets.is_empty()
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_dependent_join(
     plan: &mut PlanArena,
@@ -1093,25 +987,9 @@ fn lower_dependent_join(
             out_names,
         ));
     }
-    let delim_id = ctx.next_delim_id;
-    ctx.next_delim_id += 1;
-    let c_tys: Vec<LogicalType> = corr_cols
-        .iter()
-        .map(|&c| {
-            l_node
-                .output_schema
-                .get(c)
-                .cloned()
-                .unwrap_or(LogicalType::Variant)
-        })
-        .collect();
     let orig_r_len = plan.node(right).map_or(0, |n| n.output_schema.len());
-    let ds = DelimSpec {
-        id: delim_id,
-        cols: corr_cols,
-        types: &c_tys,
-    };
-    let (ur, delim_out) = push_delim_get(plan, right, ds)?;
+    let (delim_id, ur, delim_out) =
+        push_delim_for_corr(plan, &l_node.output_schema, right, corr_cols, ctx)?;
     let r_node = plan.node(ur).cloned().unwrap();
     let mut spec = JoinSpec::new(kind, corr_cols.to_vec(), delim_out.clone())
         .with_null_eq(vec![true; corr_cols.len()])
@@ -1119,11 +997,23 @@ fn lower_dependent_join(
     if let Some((ra, rid)) = res_arena {
         spec = spec.with_residual_arena(ra, rid);
     }
-    let shifted_defs: Vec<(usize, ScalarValue)> = agg_null_defaults
-        .iter()
-        .map(|(i, v)| (l_len + i, v.clone()))
-        .collect();
-    let (js, jn) = join_out_meta(kind, &l_node, &r_node);
+    let propagate_null_values =
+        !agg_null_defaults.is_empty() && can_propagate_null_values(plan, right);
+    let shifted_defs: Vec<(usize, ScalarValue)> = if propagate_null_values {
+        agg_null_defaults
+            .iter()
+            .map(|(i, v)| (l_len + i, v.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (js, jn) = PlanArena::join_output_meta(
+        kind,
+        &l_node.output_schema,
+        &l_node.output_names,
+        &r_node.output_schema,
+        &r_node.output_names,
+    );
     let dj = plan.add_named_node(
         dialect,
         PlanOp::DelimJoin {
@@ -1301,7 +1191,13 @@ fn add_join_node(
         plan.node(left).cloned().unwrap(),
         plan.node(right).cloned().unwrap(),
     );
-    let (js, jn) = join_out_meta(spec.kind, &ln, &rn);
+    let (js, jn) = PlanArena::join_output_meta(
+        spec.kind,
+        &ln.output_schema,
+        &ln.output_names,
+        &rn.output_schema,
+        &rn.output_names,
+    );
     let op = match inner_delim {
         Some((delim_id, delim_cols, agg_null_defaults)) => PlanOp::DelimJoin {
             left,
@@ -1496,21 +1392,25 @@ fn push_delim_get(
     let (dialect, k) = (node.dialect, ds.cols.len());
     let meta = (node.output_schema, node.output_names);
     match node.op {
-        PlanOp::Filter { input, predicate } => {
+        PlanOp::Filter { input, .. }
+        | PlanOp::Distinct { input, .. }
+        | PlanOp::Sort { input, .. } => {
             let (ni, dc) = push_delim_get(plan, input, ds)?;
-            let np = replace_outer_cols(plan.exprs_mut(), predicate, ds.cols, &dc);
-            Ok((
-                add_like(
-                    plan,
-                    ni,
-                    dialect,
-                    PlanOp::Filter {
-                        input: ni,
-                        predicate: np,
-                    },
-                ),
-                dc,
-            ))
+            let op = match node.op {
+                PlanOp::Filter { predicate, .. } => PlanOp::Filter {
+                    input: ni,
+                    predicate: replace_outer_cols(plan.exprs_mut(), predicate, ds.cols, &dc),
+                },
+                PlanOp::Distinct { mut on_cols, .. } => {
+                    if !on_cols.is_empty() {
+                        on_cols.extend_from_slice(&dc);
+                    }
+                    PlanOp::Distinct { input: ni, on_cols }
+                }
+                PlanOp::Sort { keys, .. } => PlanOp::Sort { input: ni, keys },
+                _ => unreachable!(),
+            };
+            Ok((add_like(plan, ni, dialect, op), dc))
         }
         PlanOp::Project { input, exprs } => {
             let (ni, in_dc) = push_delim_get(plan, input, ds)?;
@@ -1704,23 +1604,6 @@ fn push_delim_get(
             Some((delim_id, delim_cols, agg_null_defaults)),
             ds,
         ),
-        PlanOp::Distinct { input, mut on_cols } => {
-            let (ni, dc) = push_delim_get(plan, input, ds)?;
-            if !on_cols.is_empty() {
-                on_cols.extend_from_slice(&dc);
-            }
-            Ok((
-                add_like(plan, ni, dialect, PlanOp::Distinct { input: ni, on_cols }),
-                dc,
-            ))
-        }
-        PlanOp::Sort { input, keys } => {
-            let (ni, dc) = push_delim_get(plan, input, ds)?;
-            Ok((
-                add_like(plan, ni, dialect, PlanOp::Sort { input: ni, keys }),
-                dc,
-            ))
-        }
         PlanOp::SetOp {
             kind,
             left,
@@ -1808,9 +1691,7 @@ fn materialize_expr_col(
         .cloned()
         .ok_or(EngineError::InvalidPlan("missing input"))?;
     let n = in_n.output_schema.len();
-    let mut proj: Vec<ExprId> = (0..n)
-        .map(|c| plan.exprs_mut().col(ColId(c as u32)))
-        .collect();
+    let mut proj = col_exprs(plan, 0..n);
     proj.push(expr);
     let ty = crate::engine::project_schema_arena(&in_n.output_schema, plan.exprs(), &[expr])
         .ok()
@@ -1845,7 +1726,7 @@ fn collect_subqueries(arena: &ExprArena, id: ExprId) -> Vec<(ExprId, SubqueryExp
             }
             return;
         }
-        for_each_expr_child(arena, id, &mut |c| rec(arena, c, out));
+        arena.for_each_child(id, |c| rec(arena, c, out));
     }
     let mut out = Vec::new();
     rec(arena, id, &mut out);
@@ -1860,26 +1741,6 @@ fn expr_has_outer_col(arena: &ExprArena, e: ExprId) -> bool {
         }
     });
     hit
-}
-
-fn join_out_meta(
-    kind: JoinKind,
-    l: &crate::ir::PlanNode,
-    r: &crate::ir::PlanNode,
-) -> (Vec<LogicalType>, Vec<String>) {
-    let (mut s, mut n) = (l.output_schema.clone(), l.output_names.clone());
-    match kind {
-        JoinKind::Semi | JoinKind::Anti => {}
-        JoinKind::Mark => {
-            s.push(LogicalType::Bool);
-            n.push(String::from("_mark"));
-        }
-        _ => {
-            s.extend(r.output_schema.iter().cloned());
-            n.extend(r.output_names.iter().cloned());
-        }
-    }
-    (s, n)
 }
 
 fn plan_has_outer_col(plan: &PlanArena, id: PlanId) -> bool {
@@ -1903,15 +1764,6 @@ fn plan_has_outer_col(plan: &PlanArena, id: PlanId) -> bool {
     node.op
         .for_each_child(|c| child_hit |= plan_has_outer_col(plan, c));
     child_hit
-}
-
-fn shift_cols_expr(arena: &mut ExprArena, id: ExprId, min_col: usize, delta: isize) -> ExprId {
-    arena.rewrite_expr(id, &mut |a, _, n| match n {
-        ExprNode::Col(ColId(c)) if (c as usize) >= min_col => {
-            Some(a.col(ColId((c as isize + delta) as u32)))
-        }
-        _ => None,
-    })
 }
 
 fn rewrite_plan_exprs(
@@ -1994,4 +1846,184 @@ fn substitute_exprs(arena: &mut ExprArena, id: ExprId, reps: &[(ExprId, ExprId)]
             .find(|&&(from, _)| from == eid)
             .map(|&(_, to)| to)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AggregateSpec, ScanSourceId};
+
+    fn build_correlated_agg_plan(wrap: impl FnOnce(&mut PlanArena, PlanId) -> PlanId) -> PlanArena {
+        let mut plan = PlanArena::new();
+        let outer = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("t")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("a")],
+        );
+        let inner_scan = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("s")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("a")],
+        );
+        let eq = {
+            let e = plan.exprs_mut();
+            let l = e.col(ColId(0));
+            let r = e.outer_col(0, ColId(0));
+            e.binary(BinaryOp::Eq, l, r)
+        };
+        let flt = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Filter {
+                input: inner_scan,
+                predicate: eq,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("a")],
+        );
+        let agg = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::HashAggregate {
+                input: flt,
+                spec: AggregateSpec::new(Vec::new(), vec![AggOp::CountStar]),
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("cnt")],
+        );
+        let wrapped = wrap(&mut plan, agg);
+        let dep = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::DependentJoin {
+                left: outer,
+                right: wrapped,
+                kind: JoinKind::Single,
+                correlated_cols: vec![0],
+                residual: None,
+                agg_null_defaults: vec![(0, ScalarValue::Int64(0))],
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("a"), String::from("sub")],
+        );
+        plan.set_root(dep);
+        plan
+    }
+
+    fn delim_join_null_defaults(plan: &PlanArena) -> Vec<&[(usize, ScalarValue)]> {
+        (0..plan.len())
+            .filter_map(|i| plan.node(PlanId(i as u32)))
+            .filter_map(|n| match &n.op {
+                PlanOp::DelimJoin {
+                    agg_null_defaults, ..
+                } => Some(agg_null_defaults.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn propagate_null_values_disabled_for_window_and_distinct_wrappers() {
+        // 1. Plain correlated scalar aggregate (no wrapper) propagates `agg_null_defaults`.
+        let mut plain = build_correlated_agg_plan(|_, agg| agg);
+        decorrelate_plan(&mut plain).unwrap();
+        assert_eq!(
+            delim_join_null_defaults(&plain),
+            vec![&[(1, ScalarValue::Int64(0))][..]]
+        );
+
+        // 2. Window-wrapped correlated scalar aggregate (DuckDB #27734) must NOT propagate
+        //    `agg_null_defaults` onto the outer `DelimJoin`, so 0-row wrappers stay `NULL`.
+        let mut win_plan = build_correlated_agg_plan(|p, agg| {
+            let having_false = p.exprs_mut().lit_expr(ScalarValue::Bool(false));
+            let h = p.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Filter {
+                    input: agg,
+                    predicate: having_false,
+                },
+                vec![LogicalType::Int64],
+                vec![String::from("cnt")],
+            );
+            let win = p.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Window {
+                    input: h,
+                    spec: WindowSpec::new(
+                        Vec::new(),
+                        Vec::new(),
+                        WindowFrame::default(),
+                        vec![WindowOp::Sum(0)],
+                    ),
+                },
+                vec![LogicalType::Int64, LogicalType::Int64],
+                vec![String::from("cnt"), String::from("w")],
+            );
+            let w_col = p.exprs_mut().col(ColId(1));
+            p.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Project {
+                    input: win,
+                    exprs: vec![w_col],
+                },
+                vec![LogicalType::Int64],
+                vec![String::from("w")],
+            )
+        });
+        decorrelate_plan(&mut win_plan).unwrap();
+        assert_eq!(delim_join_null_defaults(&win_plan), vec![&[][..]]);
+
+        // 3. Direct Window wrapper without Filter also disables outer `propagate_null_values`.
+        let mut direct_win = build_correlated_agg_plan(|p, agg| {
+            let win = p.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Window {
+                    input: agg,
+                    spec: WindowSpec::new(
+                        Vec::new(),
+                        Vec::new(),
+                        WindowFrame::default(),
+                        vec![WindowOp::RowNumber],
+                    ),
+                },
+                vec![LogicalType::Int64, LogicalType::Int64],
+                vec![String::from("cnt"), String::from("rn")],
+            );
+            let rn_col = p.exprs_mut().col(ColId(1));
+            p.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Project {
+                    input: win,
+                    exprs: vec![rn_col],
+                },
+                vec![LogicalType::Int64],
+                vec![String::from("rn")],
+            )
+        });
+        decorrelate_plan(&mut direct_win).unwrap();
+        assert_eq!(delim_join_null_defaults(&direct_win), vec![&[][..]]);
+
+        // 4. DISTINCT-wrapped correlated scalar aggregate (DuckDB #27734) must NOT propagate
+        //    `agg_null_defaults` onto the outer `DelimJoin`.
+        let mut distinct_plan = build_correlated_agg_plan(|p, agg| {
+            p.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Distinct {
+                    input: agg,
+                    on_cols: Vec::new(),
+                },
+                vec![LogicalType::Int64],
+                vec![String::from("cnt")],
+            )
+        });
+        decorrelate_plan(&mut distinct_plan).unwrap();
+        assert_eq!(delim_join_null_defaults(&distinct_plan), vec![&[][..]]);
+    }
 }

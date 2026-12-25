@@ -232,10 +232,10 @@ impl Int64AggTable {
         &mut self,
         batch: &VectorBatch<'_>,
         group_ids: &mut Vec<u32>,
-    ) {
+    ) -> Result<(), EngineError> {
         let n = batch.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         group_ids.clear();
         group_ids.reserve(n);
@@ -254,7 +254,7 @@ impl Int64AggTable {
             group_ids.push(g);
         }
         self.aggs
-            .merge_partial_columns(&batch.columns[2..], sel, group_ids);
+            .merge_partial_columns(&batch.columns[2..], sel, group_ids)
     }
 
     /// `CHUNK = 64` 3-stage software-pipelined MLP probe for flat non-null integer slices:
@@ -367,10 +367,14 @@ impl Int64AggTable {
         }
     }
 
-    pub(super) fn consume_batch(&mut self, batch: &VectorBatch<'_>, group_ids: &mut Vec<u32>) {
+    pub(super) fn consume_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        group_ids: &mut Vec<u32>,
+    ) -> Result<(), EngineError> {
         let n = batch.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         group_ids.clear();
         group_ids.reserve(n);
@@ -384,21 +388,18 @@ impl Int64AggTable {
                 }
                 _ => self.get_or_insert_null(),
             });
-            self.aggs.update_batch(batch, group_ids);
-            return;
+            return self.aggs.update_batch(batch, group_ids);
         }
 
         if sel.is_none() && col.is_fast_all_valid() {
             match &col.data {
                 ColumnData::FlatI64(vals) => {
                     self.consume_flat_i64_slice(&vals[..n], group_ids, |x| x);
-                    self.aggs.update_batch(batch, group_ids);
-                    return;
+                    return self.aggs.update_batch(batch, group_ids);
                 }
                 ColumnData::FlatI32(vals) => {
                     self.consume_flat_i64_slice(&vals[..n], group_ids, i64::from);
-                    self.aggs.update_batch(batch, group_ids);
-                    return;
+                    return self.aggs.update_batch(batch, group_ids);
                 }
                 _ => {}
             }
@@ -413,7 +414,7 @@ impl Int64AggTable {
             };
             group_ids.push(g);
         }
-        self.aggs.update_batch(batch, group_ids);
+        self.aggs.update_batch(batch, group_ids)
     }
 
     fn build_key_col(&mut self) -> ColumnVector<'static> {
@@ -903,10 +904,14 @@ impl GeneralAggTable {
         }
     }
 
-    pub(super) fn consume_batch(&mut self, batch: &VectorBatch<'_>, group_ids: &mut Vec<u32>) {
+    pub(super) fn consume_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        group_ids: &mut Vec<u32>,
+    ) -> Result<(), EngineError> {
         let n = batch.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         group_ids.clear();
         group_ids.reserve(n);
@@ -935,8 +940,7 @@ impl GeneralAggTable {
                     )
                 }
             });
-            self.aggs.update_batch(batch, group_ids);
-            return;
+            return self.aggs.update_batch(batch, group_ids);
         }
 
         for i in 0..n {
@@ -957,17 +961,17 @@ impl GeneralAggTable {
             );
             group_ids.push(g);
         }
-        self.aggs.update_batch(batch, group_ids);
+        self.aggs.update_batch(batch, group_ids)
     }
 
     pub(super) fn merge_partial_batch(
         &mut self,
         batch: &VectorBatch<'_>,
         group_ids: &mut Vec<u32>,
-    ) {
+    ) -> Result<(), EngineError> {
         let n = batch.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         group_ids.clear();
         group_ids.reserve(n);
@@ -994,7 +998,7 @@ impl GeneralAggTable {
             group_ids.push(g);
         }
         self.aggs
-            .merge_partial_columns(&batch.columns[1 + n_keys..], sel, group_ids);
+            .merge_partial_columns(&batch.columns[1 + n_keys..], sel, group_ids)
     }
 
     fn build_key_cols(
@@ -1447,10 +1451,14 @@ impl StringAggTable {
         }
     }
 
-    pub(super) fn consume_batch(&mut self, batch: &VectorBatch<'_>, group_ids: &mut Vec<u32>) {
+    pub(super) fn consume_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        group_ids: &mut Vec<u32>,
+    ) -> Result<(), EngineError> {
         let n = batch.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         group_ids.clear();
         group_ids.reserve(n);
@@ -1499,8 +1507,7 @@ impl StringAggTable {
                     self.dict_touched = touched;
                 }
                 self.dict_cache = code_to_gid;
-                self.aggs.update_batch(batch, group_ids);
-                return;
+                return self.aggs.update_batch(batch, group_ids);
             }
             consume_dict_col(col, keys, values, sel, n, group_ids, |code| match code {
                 Some(c) if !col_row_is_null(values, c) => {
@@ -1513,16 +1520,14 @@ impl StringAggTable {
                 }
                 _ => self.get_or_insert_null(),
             });
-            self.aggs.update_batch(batch, group_ids);
-            return;
+            return self.aggs.update_batch(batch, group_ids);
         }
 
         if sel.is_none()
             && let ColumnData::StringView { views, buffers } = &col.data
         {
             self.probe_string_views_mlp(col, &views[..n], buffers, None, group_ids);
-            self.aggs.update_batch(batch, group_ids);
-            return;
+            return self.aggs.update_batch(batch, group_ids);
         }
 
         for i in 0..n {
@@ -1537,17 +1542,17 @@ impl StringAggTable {
             };
             group_ids.push(g);
         }
-        self.aggs.update_batch(batch, group_ids);
+        self.aggs.update_batch(batch, group_ids)
     }
 
     pub(super) fn merge_partial_batch(
         &mut self,
         batch: &VectorBatch<'_>,
         group_ids: &mut Vec<u32>,
-    ) {
+    ) -> Result<(), EngineError> {
         let n = batch.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         group_ids.clear();
         group_ids.reserve(n);
@@ -1566,9 +1571,9 @@ impl StringAggTable {
                 Some(&hashes[..n]),
                 group_ids,
             );
-            self.aggs
+            return self
+                .aggs
                 .merge_partial_columns(&batch.columns[2..], None, group_ids);
-            return;
         }
         for i in 0..n {
             let phys = sel.map_or(i, |s| s[i] as usize);
@@ -1588,7 +1593,7 @@ impl StringAggTable {
             group_ids.push(g);
         }
         self.aggs
-            .merge_partial_columns(&batch.columns[2..], sel, group_ids);
+            .merge_partial_columns(&batch.columns[2..], sel, group_ids)
     }
 
     fn build_key_col(&mut self) -> ColumnVector<'static> {
@@ -1706,7 +1711,11 @@ impl LocalTable {
         delegate_local!(self, |t| t.estimated_bytes())
     }
 
-    pub(super) fn consume_batch(&mut self, batch: &VectorBatch<'_>, group_ids: &mut Vec<u32>) {
+    pub(super) fn consume_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        group_ids: &mut Vec<u32>,
+    ) -> Result<(), EngineError> {
         delegate_local!(self, |t| t.consume_batch(batch, group_ids))
     }
 
@@ -1714,7 +1723,7 @@ impl LocalTable {
         &mut self,
         batch: &VectorBatch<'_>,
         group_ids: &mut Vec<u32>,
-    ) {
+    ) -> Result<(), EngineError> {
         delegate_local!(self, |t| t.merge_partial_batch(batch, group_ids))
     }
 
@@ -1782,11 +1791,11 @@ mod tests {
             n,
             0,
         );
-        t1.consume_batch(&batch, &mut gids);
+        t1.consume_batch(&batch, &mut gids).unwrap();
         assert_eq!(t1.num_groups(), 3_201);
-        t2.consume_batch(&batch, &mut gids);
+        t2.consume_batch(&batch, &mut gids).unwrap();
         let partial = t1.into_partial_batch().unwrap();
-        t2.merge_partial_batch(&partial, &mut gids);
+        t2.merge_partial_batch(&partial, &mut gids).unwrap();
         assert_eq!(t2.num_groups(), 3_201);
 
         // Exercise reusable dict_cache with 4,096 dictionary entries (> old 2,048 stack limit).
@@ -1827,7 +1836,7 @@ mod tests {
                 2048,
                 0,
             );
-            td.consume_batch(&db, &mut gids);
+            td.consume_batch(&db, &mut gids).unwrap();
         }
         assert_eq!(td.num_groups(), dict_n);
     }

@@ -23,10 +23,10 @@ impl UngroupedState {
         Ok(Self { states })
     }
 
-    pub(crate) fn consume_batch(&mut self, batch: &VectorBatch<'_>) {
+    pub(crate) fn consume_batch(&mut self, batch: &VectorBatch<'_>) -> Result<(), EngineError> {
         let n = batch.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         let sel = batch.sel.as_deref();
         let raw_len = batch.raw_len;
@@ -45,7 +45,7 @@ impl UngroupedState {
                         $(ColumnData::$flat_var(v) => {
                             let (s, cnt) = $fast_fn(&v[..raw_len]);
                             if cnt > 0 {
-                                $sum[0] = ($add)($sum[0], s);
+                                $sum[0] = ($add)($sum[0], s)?;
                                 ($on_cnt)(&mut $mark[0], cnt);
                             }
                             continue;
@@ -101,16 +101,16 @@ impl UngroupedState {
                     }
                 }
                 (AggOp::Sum(c), GroupAggCol::SumI128(s, h)) => {
-                    fast_sum!(&batch.columns[c], s, h, |m: &mut u8, _| *m = 1, i128::wrapping_add, FlatI64 => sum_i64_4way, FlatU64 => sum_u64_4way, FlatI32 => sum_i32_4way);
+                    fast_sum!(&batch.columns[c], s, h, |m: &mut u8, _| *m = 1, |a: i128, b| a.checked_add(b).ok_or(EngineError::Overflow), FlatI64 => sum_i64_4way, FlatU64 => sum_u64_4way, FlatI32 => sum_i32_4way);
                 }
                 (AggOp::Avg(c), GroupAggCol::AvgI128(s, cnt, _)) => {
-                    fast_sum!(&batch.columns[c], s, cnt, |m: &mut u64, n| *m += n, i128::wrapping_add, FlatI64 => sum_i64_4way, FlatU64 => sum_u64_4way, FlatI32 => sum_i32_4way);
+                    fast_sum!(&batch.columns[c], s, cnt, |m: &mut u64, n| *m += n, |a: i128, b| a.checked_add(b).ok_or(EngineError::Overflow), FlatI64 => sum_i64_4way, FlatU64 => sum_u64_4way, FlatI32 => sum_i32_4way);
                 }
                 (AggOp::Sum(c), GroupAggCol::SumF64(s, h)) => {
-                    fast_sum!(&batch.columns[c], s, h, |m: &mut u8, _| *m = 1, |a, b| a + b, FlatF64 => sum_f64_4way);
+                    fast_sum!(&batch.columns[c], s, h, |m: &mut u8, _| *m = 1, |a, b| Ok::<_, EngineError>(a + b), FlatF64 => sum_f64_4way);
                 }
                 (AggOp::Avg(c), GroupAggCol::AvgF64(s, cnt)) => {
-                    fast_sum!(&batch.columns[c], s, cnt, |m: &mut u64, n| *m += n, |a, b| a + b, FlatF64 => sum_f64_4way);
+                    fast_sum!(&batch.columns[c], s, cnt, |m: &mut u64, n| *m += n, |a, b| Ok::<_, EngineError>(a + b), FlatF64 => sum_f64_4way);
                 }
                 (AggOp::Min(c) | AggOp::Max(c), GroupAggCol::MinMaxI64(val, has, is_max)) => {
                     fast_minmax!(
@@ -133,14 +133,16 @@ impl UngroupedState {
                 }
                 _ => {}
             }
-            agg_col.update_op(op, batch, sel, gids);
+            agg_col.update_op(op, batch, sel, gids)?;
         }
+        Ok(())
     }
 
-    pub(crate) fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) -> Result<(), EngineError> {
         for (a, b) in self.states.cols.iter_mut().zip(&other.states.cols) {
-            a.merge_slot0(b);
+            a.merge_slot0(b)?;
         }
+        Ok(())
     }
 
     pub(crate) fn finish(self, out_schema: &[LogicalType]) -> OwnedBatch {

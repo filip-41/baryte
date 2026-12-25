@@ -180,10 +180,15 @@ impl SqlError {
 
 impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            CompileErrorKind::Syntax => "syntax",
+            CompileErrorKind::Semantic => "semantic",
+            CompileErrorKind::Depth => "depth",
+        };
         write!(
             f,
-            "SQL {:?} error at byte {}: {}",
-            self.kind, self.offset, self.message
+            "SQL {kind} error at byte {}: {}",
+            self.offset, self.message
         )
     }
 }
@@ -217,4 +222,26 @@ pub fn compile_sql_with_options(
     let tokens = lex::tokenize(query)?;
     let stmt = parse::parse_statement(&tokens, options.max_depth)?;
     bind::bind_statement(&stmt, catalog, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    #[test]
+    fn sql_error_display_uses_lowercase_kind() {
+        let err = SqlError::new(7, CompileErrorKind::Semantic, "unknown column `x`");
+        assert_eq!(
+            format!("{err}"),
+            "SQL semantic error at byte 7: unknown column `x`"
+        );
+        let syn = SqlError::new(0, CompileErrorKind::Syntax, "expected SELECT");
+        assert_eq!(
+            format!("{syn}"),
+            "SQL syntax error at byte 0: expected SELECT"
+        );
+        let dep = SqlError::new(42, CompileErrorKind::Depth, "too deep");
+        assert_eq!(format!("{dep}"), "SQL depth error at byte 42: too deep");
+    }
 }

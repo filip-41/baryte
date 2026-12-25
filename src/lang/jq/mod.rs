@@ -69,7 +69,7 @@ impl JqError {
         message: impl Into<String>,
     ) -> Self {
         let clamped = offset.min(src.len());
-        let (line, col) = line_col_of(src, clamped);
+        let (line, col) = crate::model::offset_to_line_col(src.as_bytes(), clamped);
         Self {
             offset: clamped,
             line,
@@ -93,18 +93,9 @@ impl fmt::Display for JqError {
 
 impl core::error::Error for JqError {}
 
+#[inline]
 pub(crate) fn line_col_of(src: &str, offset: usize) -> (usize, usize) {
-    let mut line = 1usize;
-    let mut col = 1usize;
-    for &b in &src.as_bytes()[..offset.min(src.len())] {
-        if b == b'\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    (line, col)
+    crate::model::offset_to_line_col(src.as_bytes(), offset)
 }
 
 /// Options controlling jq compilation, module resolution, and pre-bound external variables.

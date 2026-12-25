@@ -7,15 +7,15 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, FrameExclude, FrameKind, NullTreatment, WindowOp};
-use crate::model::columnar::hash::{f64_to_minmax_u64, f64_to_sortable_u64};
+use crate::model::columnar::hash::f64_to_minmax_u64;
 use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap, VariantRef,
 };
 
 use super::super::eval_ops::{extract_col_f64, extract_col_i128};
 use super::super::sort::{
-    cmp_col_non_null, col_row_is_null, copy_non_null_row, flush_col_arena, push_default_slot,
-    push_scalar_into_col_data, record_null_absent,
+    cmp_col_non_null_with_mode, col_row_is_null, copy_non_null_row, flush_col_arena,
+    push_default_slot, push_scalar_into_col_data, record_null_absent,
 };
 use super::super::{EngineError, unwrap_dict_type};
 use super::frame::excluded_subranges;
@@ -23,12 +23,10 @@ use super::segtree::{MinMaxRowMonoid, SegmentTree, SumF64Monoid, WindowMonoid};
 use super::sum_output_type;
 
 fn scale_f64_pow10(mut v: f64, exp: i8) -> f64 {
-    if exp >= 0 {
-        for _ in 0..exp {
+    for _ in 0..exp.unsigned_abs() {
+        if exp >= 0 {
             v *= 10.0;
-        }
-    } else {
-        for _ in 0..(-i32::from(exp)) {
+        } else {
             v /= 10.0;
         }
     }
@@ -94,28 +92,27 @@ pub(super) fn coerce_lag_lead_default(
         ScalarValue::UInt64(x) => Some(i128::from(x)),
         _ => None,
     };
-    match unwrap_dict_type(ty) {
-        LogicalType::Bool => match def {
-            ScalarValue::Bool(b) => Ok(ScalarValue::Bool(*b)),
-            _ => Err(bad()),
-        },
-        LogicalType::Int32 if !matches!(def, ScalarValue::Date32(_)) => {
-            let v = to_i128().ok_or_else(bad)?;
-            i32::try_from(v).map(ScalarValue::Int32).map_err(|_| ovf())
+    macro_rules! coerce_int {
+        ($t:ty, $var:ident) => {
+            <$t>::try_from(to_i128().ok_or_else(bad)?)
+                .map(ScalarValue::$var)
+                .map_err(|_| ovf())
+        };
+    }
+    match (unwrap_dict_type(ty), def) {
+        (LogicalType::Bool, ScalarValue::Bool(_))
+        | (LogicalType::Utf8, ScalarValue::Utf8(_))
+        | (LogicalType::Binary, ScalarValue::Binary(_))
+        | (LogicalType::Variant, _) => Ok(def.clone()),
+        (LogicalType::Int32, d) if !matches!(d, ScalarValue::Date32(_)) => coerce_int!(i32, Int32),
+        (LogicalType::Date32, d) if !matches!(d, ScalarValue::UInt64(_)) => {
+            coerce_int!(i32, Date32)
         }
-        LogicalType::Date32 if !matches!(def, ScalarValue::UInt64(_)) => {
-            let v = to_i128().ok_or_else(bad)?;
-            i32::try_from(v).map(ScalarValue::Date32).map_err(|_| ovf())
+        (LogicalType::Int64, d) if !matches!(d, ScalarValue::Date32(_)) => coerce_int!(i64, Int64),
+        (LogicalType::UInt64, d) if !matches!(d, ScalarValue::Date32(_)) => {
+            coerce_int!(u64, UInt64)
         }
-        LogicalType::Int64 if !matches!(def, ScalarValue::Date32(_)) => {
-            let v = to_i128().ok_or_else(bad)?;
-            i64::try_from(v).map(ScalarValue::Int64).map_err(|_| ovf())
-        }
-        LogicalType::UInt64 if !matches!(def, ScalarValue::Date32(_)) => {
-            let v = to_i128().ok_or_else(bad)?;
-            u64::try_from(v).map(ScalarValue::UInt64).map_err(|_| ovf())
-        }
-        LogicalType::Timestamp64 { unit, tz_id } => {
+        (LogicalType::Timestamp64 { unit, tz_id }, _) => {
             let ticks = match *def {
                 ScalarValue::Timestamp64 {
                     ticks,
@@ -130,11 +127,8 @@ pub(super) fn coerce_lag_lead_default(
             };
             Ok(ScalarValue::Timestamp64 { ticks, tz_id, unit })
         }
-        LogicalType::Decimal { precision, scale } => {
+        (LogicalType::Decimal { precision, scale }, _) => {
             let (raw, src_scale) = match *def {
-                ScalarValue::Int32(x) => (i128::from(x), 0),
-                ScalarValue::Int64(x) => (i128::from(x), 0),
-                ScalarValue::UInt64(x) => (i128::from(x), 0),
                 ScalarValue::Int128(x) => (x, 0),
                 ScalarValue::Decimal128 {
                     value, scale: s, ..
@@ -147,37 +141,21 @@ pub(super) fn coerce_lag_lead_default(
                     }
                     (r as i128, scale)
                 }
+                _ if !matches!(def, ScalarValue::Date32(_)) => (to_i128().ok_or_else(bad)?, 0),
                 _ => return Err(bad()),
             };
-            let value = rescale_decimal_checked(raw, src_scale, precision, scale)?;
             Ok(ScalarValue::Decimal128 {
-                value,
+                value: rescale_decimal_checked(raw, src_scale, precision, scale)?,
                 precision,
                 scale,
             })
         }
-        LogicalType::Float64 => {
-            let v = match *def {
-                ScalarValue::Float64(x) => x,
-                ScalarValue::Int32(x) => f64::from(x),
-                ScalarValue::Int64(x) => x as f64,
-                ScalarValue::UInt64(x) => x as f64,
-                ScalarValue::Decimal128 { value, scale, .. } => {
-                    scale_f64_pow10(value as f64, -scale)
-                }
-                _ => return Err(bad()),
-            };
-            Ok(ScalarValue::Float64(v))
-        }
-        LogicalType::Utf8 => match def {
-            ScalarValue::Utf8(s) => Ok(ScalarValue::Utf8(s.clone())),
-            _ => Err(bad()),
-        },
-        LogicalType::Binary => match def {
-            ScalarValue::Binary(b) => Ok(ScalarValue::Binary(b.clone())),
-            _ => Err(bad()),
-        },
-        LogicalType::Variant => Ok(def.clone()),
+        (LogicalType::Float64, _) => Ok(ScalarValue::Float64(match *def {
+            ScalarValue::Float64(x) => x,
+            ScalarValue::Decimal128 { value, scale, .. } => scale_f64_pow10(value as f64, -scale),
+            _ if !matches!(def, ScalarValue::Date32(_)) => to_i128().ok_or_else(bad)? as f64,
+            _ => return Err(bad()),
+        })),
         _ => Err(bad()),
     }
 }
@@ -256,6 +234,19 @@ pub(super) fn copy_or_null_row(
     }
 }
 
+#[inline]
+pub(super) fn finish_col_vec(
+    dst: &mut ColumnVector<'static>,
+    bm: Option<ValidityBitmap>,
+    ab: Option<Box<ValidityBitmap>>,
+    arena: &mut Vec<u8>,
+) {
+    let _ = flush_col_arena(&mut dst.data, arena, None);
+    dst.set_validity_and_absent(
+        bm.filter(|b| !b.all_are_valid()),
+        ab.filter(|b| b.count_valid() > 0),
+    );
+}
 fn build_non_null_index(col: &ColumnVector<'_>, order: &[u32]) -> (Vec<usize>, Vec<usize>) {
     let mut pos = Vec::new();
     let mut prefix = Vec::with_capacity(order.len() + 1);
@@ -269,32 +260,49 @@ fn build_non_null_index(col: &ColumnVector<'_>, order: &[u32]) -> (Vec<usize>, V
     (pos, prefix)
 }
 
-/// Evaluates one window function across a sorted partition slice `order` (`0..order.len()`).
-#[allow(clippy::too_many_arguments)]
+/// Borrowed per-partition frame geometry shared across window evaluators.
+#[derive(Clone, Copy)]
+pub(super) struct PartitionFrame<'a> {
+    pub(super) order: &'a [u32],
+    pub(super) peer_start: &'a [usize],
+    pub(super) peer_end: &'a [usize],
+    pub(super) bounds: &'a [(usize, usize)],
+    pub(super) kind: FrameKind,
+    pub(super) exclude: FrameExclude,
+}
+
+impl<'a> PartitionFrame<'a> {
+    #[inline]
+    fn subranges(&self, i: usize, lo: usize, hi: usize) -> ([(usize, usize); 3], usize) {
+        excluded_subranges(lo, hi, i, self.peer_start, self.peer_end, self.exclude)
+    }
+
+    #[inline]
+    fn needs_segtree(&self) -> bool {
+        self.kind != FrameKind::Rows || self.exclude != FrameExclude::NoOthers
+    }
+}
+
+/// Evaluates one window function across a sorted partition slice `pf.order` (`0..pf.order.len()`).
 pub(super) fn eval_op_on_partition(
     batch: &OwnedBatch,
-    order: &[u32],
-    peer_start: &[usize],
-    peer_end: &[usize],
-    bounds: &[(usize, usize)],
-    frame_kind: FrameKind,
-    exclude: FrameExclude,
+    pf: PartitionFrame<'_>,
     cmp_mode: CmpMode,
     op: &WindowOp,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let n = order.len();
-    let i64_col = |vals: Vec<i64>| {
+    let n = pf.order.len();
+    let i64_col = |vals| {
         Ok(ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vals),
         ))
     };
-    match op {
+    match *op {
         WindowOp::RowNumber => i64_col((1..=n as i64).collect()),
-        WindowOp::Rank => i64_col(peer_start.iter().map(|&ps| (ps + 1) as i64).collect()),
+        WindowOp::Rank => i64_col(pf.peer_start.iter().map(|&ps| (ps + 1) as i64).collect()),
         WindowOp::DenseRank => {
             let (mut vals, mut rank, mut last_ps) = (Vec::with_capacity(n), 0i64, usize::MAX);
-            for &ps in peer_start {
+            for &ps in pf.peer_start {
                 if ps != last_ps {
                     rank += 1;
                     last_ps = ps;
@@ -306,32 +314,37 @@ pub(super) fn eval_op_on_partition(
         WindowOp::Lag {
             col,
             offset,
-            default,
+            ref default,
             null_treatment,
         }
         | WindowOp::Lead {
             col,
             offset,
-            default,
+            ref default,
             null_treatment,
         } => {
-            if *null_treatment == NullTreatment::IgnoreNulls {
-                eval_lag_lead_ignore_nulls(
-                    &batch.columns[*col],
-                    order,
-                    *offset,
-                    matches!(op, WindowOp::Lag { .. }),
-                    default.as_ref(),
-                )
+            let (col_vec, is_lag) = (&batch.columns[col], matches!(op, WindowOp::Lag { .. }));
+            if null_treatment == NullTreatment::IgnoreNulls {
+                let (nn_pos, nn_prefix) = build_non_null_index(col_vec, pf.order);
+                emit_lag_lead_rows(col_vec, Some(pf.order), n, default.as_ref(), |i| {
+                    if offset == 0 {
+                        Some(i)
+                    } else if is_lag {
+                        nn_prefix[i].checked_sub(offset).map(|k| nn_pos[k])
+                    } else {
+                        nn_pos
+                            .get(nn_prefix[i + 1].saturating_add(offset - 1))
+                            .copied()
+                    }
+                })
             } else {
                 eval_lag_lead_slice(
-                    &batch.columns[*col],
-                    Some(order),
+                    col_vec,
+                    Some(pf.order),
                     n,
-                    0,
-                    n,
-                    *offset,
-                    matches!(op, WindowOp::Lag { .. }),
+                    (0, n),
+                    offset,
+                    is_lag,
                     default.as_ref(),
                 )
             }
@@ -355,38 +368,28 @@ pub(super) fn eval_op_on_partition(
                 WindowOp::NthValue { n: nth, .. } => ValuePos::Nth(nth),
                 _ => unreachable!(),
             };
-            eval_framed_value_op(
-                &batch.columns[*col],
-                order,
-                peer_start,
-                peer_end,
-                bounds,
-                exclude,
-                *null_treatment,
-                pos,
-            )
+            eval_framed_value_op(&batch.columns[col], pf, null_treatment, pos)
         }
         WindowOp::CountStar | WindowOp::Count(_) => {
-            let prefix = if let WindowOp::Count(col_idx) = *op {
-                let col = &batch.columns[col_idx];
-                let mut p = Vec::with_capacity(n + 1);
-                p.push(0i64);
-                let mut acc = 0i64;
-                for &r in order {
-                    acc += i64::from(!col_row_is_null(col, r as usize));
-                    p.push(acc);
+            let prefix = match *op {
+                WindowOp::Count(col_idx) => {
+                    let col = &batch.columns[col_idx];
+                    let (mut p, mut acc) = (Vec::with_capacity(n + 1), 0i64);
+                    p.push(0);
+                    for &r in pf.order {
+                        acc += i64::from(!col_row_is_null(col, r as usize));
+                        p.push(acc);
+                    }
+                    Some(p)
                 }
-                Some(p)
-            } else {
-                None
+                _ => None,
             };
             i64_col(
-                bounds
+                pf.bounds
                     .iter()
                     .enumerate()
                     .map(|(i, &(lo, hi))| {
-                        let (subs, k) =
-                            excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
+                        let (subs, k) = pf.subranges(i, lo, hi);
                         subs[..k].iter().fold(0i64, |cnt, &(a, b)| {
                             cnt + prefix
                                 .as_ref()
@@ -396,24 +399,12 @@ pub(super) fn eval_op_on_partition(
                     .collect(),
             )
         }
-        WindowOp::Sum(col_idx) | WindowOp::Avg(col_idx) => eval_framed_sum_or_avg(
-            &batch.columns[*col_idx],
-            order,
-            peer_start,
-            peer_end,
-            bounds,
-            frame_kind,
-            exclude,
-            matches!(op, WindowOp::Avg(_)),
-        ),
-        WindowOp::Min(col_idx) | WindowOp::Max(col_idx) => eval_framed_minmax(
-            &batch.columns[*col_idx],
-            order,
-            peer_start,
-            peer_end,
-            bounds,
-            frame_kind,
-            exclude,
+        WindowOp::Sum(c) | WindowOp::Avg(c) => {
+            eval_framed_sum_or_avg(&batch.columns[c], pf, matches!(op, WindowOp::Avg(_)))
+        }
+        WindowOp::Min(c) | WindowOp::Max(c) => eval_framed_minmax(
+            &batch.columns[c],
+            pf,
             cmp_mode,
             matches!(op, WindowOp::Max(_)),
         ),
@@ -427,36 +418,29 @@ enum ValuePos {
     Nth(usize),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_framed_value_op(
     col: &ColumnVector<'_>,
-    order: &[u32],
-    peer_start: &[usize],
-    peer_end: &[usize],
-    bounds: &[(usize, usize)],
-    exclude: FrameExclude,
+    pf: PartitionFrame<'_>,
     null_treatment: NullTreatment,
     pos: ValuePos,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let n = order.len();
-    let ty = unwrap_dict_type(&col.logical_type);
-    let mut dst = ColumnVector::new_empty(ty, n);
+    let n = pf.order.len();
+    let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), n);
     let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
-
-    let (nn_pos, nn_prefix) = if null_treatment == NullTreatment::IgnoreNulls {
-        build_non_null_index(col, order)
+    let ignore = null_treatment == NullTreatment::IgnoreNulls;
+    let (nn_pos, nn_prefix) = if ignore {
+        build_non_null_index(col, pf.order)
     } else {
         (Vec::new(), Vec::new())
     };
-    let ignore = null_treatment == NullTreatment::IgnoreNulls;
-    let sub_len = |a: usize, b: usize| {
+    let sub_len = |a, b| {
         if ignore {
             nn_prefix[b + 1] - nn_prefix[a]
         } else {
             b - a + 1
         }
     };
-    let pick_at = |a: usize, off: usize| {
+    let pick_at = |a, off| {
         if ignore {
             nn_pos[nn_prefix[a] + off]
         } else {
@@ -464,39 +448,35 @@ fn eval_framed_value_op(
         }
     };
 
-    for (i, &(lo, hi)) in bounds.iter().enumerate() {
-        let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
-        let picked_ord_idx = if k == 0 {
-            None
-        } else {
-            match pos {
-                ValuePos::First => subs[..k]
-                    .iter()
-                    .find_map(|&(a, b)| (sub_len(a, b) > 0).then(|| pick_at(a, 0))),
-                ValuePos::Last => subs[..k].iter().rev().find_map(|&(a, b)| {
+    for (i, &(lo, hi)) in pf.bounds.iter().enumerate() {
+        let (subs, k) = pf.subranges(i, lo, hi);
+        let picked = match pos {
+            _ if k == 0 => None,
+            ValuePos::First => subs[..k]
+                .iter()
+                .find_map(|&(a, b)| (sub_len(a, b) > 0).then(|| pick_at(a, 0))),
+            ValuePos::Last => subs[..k].iter().rev().find_map(|&(a, b)| {
+                let c = sub_len(a, b);
+                (c > 0).then(|| pick_at(a, c - 1))
+            }),
+            ValuePos::Nth(0) => None,
+            ValuePos::Nth(nth) => {
+                let mut rem = nth - 1;
+                subs[..k].iter().find_map(|&(a, b)| {
                     let c = sub_len(a, b);
-                    (c > 0).then(|| pick_at(a, c - 1))
-                }),
-                ValuePos::Nth(0) => None,
-                ValuePos::Nth(nth) => {
-                    let mut rem = nth - 1;
-                    subs[..k].iter().find_map(|&(a, b)| {
-                        let c = sub_len(a, b);
-                        if rem < c {
-                            Some(pick_at(a, rem))
-                        } else {
-                            rem -= c;
-                            None
-                        }
-                    })
-                }
+                    if rem < c {
+                        Some(pick_at(a, rem))
+                    } else {
+                        rem -= c;
+                        None
+                    }
+                })
             }
         };
-
-        match picked_ord_idx {
+        match picked {
             Some(oi) => copy_or_null_row(
                 col,
-                order[oi] as usize,
+                pf.order[oi] as usize,
                 i,
                 n,
                 &mut dst.data,
@@ -511,12 +491,7 @@ fn eval_framed_value_op(
             }
         }
     }
-
-    let _ = flush_col_arena(&mut dst.data, &mut arena, None);
-    dst.set_validity_and_absent(
-        bm.filter(|b| !b.all_are_valid()),
-        ab.filter(|b| b.count_valid() > 0),
-    );
+    finish_col_vec(&mut dst, bm, ab, &mut arena);
     Ok(dst)
 }
 
@@ -561,52 +536,25 @@ fn emit_lag_lead_rows(
             },
         }
     }
-    let _ = flush_col_arena(&mut dst.data, &mut arena, None);
-    dst.set_validity_and_absent(
-        bm.filter(|b| !b.all_are_valid()),
-        ab.filter(|b| b.count_valid() > 0),
-    );
+    finish_col_vec(&mut dst, bm, ab, &mut arena);
     Ok(dst)
 }
 
-fn eval_lag_lead_ignore_nulls(
-    col: &ColumnVector<'_>,
-    order: &[u32],
-    offset: usize,
-    is_lag: bool,
-    default: Option<&ScalarValue>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    let (nn_pos, nn_prefix) = build_non_null_index(col, order);
-    emit_lag_lead_rows(col, Some(order), order.len(), default, |i| {
-        if offset == 0 {
-            Some(i)
-        } else if is_lag {
-            nn_prefix[i].checked_sub(offset).map(|k| nn_pos[k])
-        } else {
-            nn_pos
-                .get(nn_prefix[i + 1].saturating_add(offset - 1))
-                .copied()
-        }
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_lag_lead_slice(
     col: &ColumnVector<'_>,
     full_order: Option<&[u32]>,
     n_total: usize,
-    start: usize,
-    end: usize,
+    (start, end): (usize, usize),
     offset: usize,
     is_lag: bool,
     default: Option<&ScalarValue>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     emit_lag_lead_rows(col, full_order, end - start, default, |dst_r| {
-        let global_i = start + dst_r;
+        let g = start + dst_r;
         if is_lag {
-            global_i.checked_sub(offset)
+            g.checked_sub(offset)
         } else {
-            let t = global_i.saturating_add(offset);
+            let t = g.saturating_add(offset);
             (t < n_total).then_some(t)
         }
     })
@@ -614,75 +562,57 @@ pub(super) fn eval_lag_lead_slice(
 
 /// Unified exact prefix-sum integer `SUM`/`AVG`, Segment-Tree `RANGE`/`GROUPS`/excluded float
 /// `SUM`/`AVG`, or Two-Stack SWAG `ROWS` floating-point `SUM`/`AVG`.
-#[allow(clippy::too_many_arguments)]
 fn eval_framed_sum_or_avg(
     col: &ColumnVector<'_>,
-    order: &[u32],
-    peer_start: &[usize],
-    peer_end: &[usize],
-    bounds: &[(usize, usize)],
-    frame_kind: FrameKind,
-    exclude: FrameExclude,
+    pf: PartitionFrame<'_>,
     is_avg: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let n = order.len();
+    let n = pf.order.len();
     let out_ty = sum_output_type(&col.logical_type)?;
-    let mut bm = ValidityBitmap::all_valid(n);
-    let mut any_null = false;
+    let (mut bm, mut any_null) = (ValidityBitmap::all_valid(n), false);
 
     if matches!(out_ty, LogicalType::Float64) {
         let mut out = Vec::with_capacity(n);
-        let push_agg =
-            |s: f64, cnt: u64, out: &mut Vec<f64>, bm: &mut ValidityBitmap, any: &mut bool| {
-                if cnt == 0 {
-                    bm.set_null(out.len());
-                    *any = true;
-                    out.push(0.0);
-                } else {
-                    out.push(if is_avg { s / cnt as f64 } else { s });
-                }
-            };
-        if frame_kind != FrameKind::Rows || exclude != FrameExclude::NoOthers {
-            let tree = SegmentTree::build(
-                SumF64Monoid,
-                order.iter().map(|&r| {
-                    let phys = r as usize;
-                    (!col_row_is_null(col, phys))
-                        .then(|| extract_col_f64(col, phys))
-                        .flatten()
-                        .map_or((0.0, 0), |v| (v, 1))
-                }),
-            );
-            for (i, &(lo, hi)) in bounds.iter().enumerate() {
-                let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
-                let mut acc = (0.0f64, 0u64);
-                for &(a, b) in &subs[..k] {
-                    let q = tree.query(a, b);
-                    acc = SumF64Monoid.combine(&acc, &q);
-                }
-                push_agg(acc.0, acc.1, &mut out, &mut bm, &mut any_null);
+        let read_f64 = |phys: usize| {
+            (!col_row_is_null(col, phys))
+                .then(|| extract_col_f64(col, phys))
+                .flatten()
+                .map_or((0.0, 0), |v| (v, 1))
+        };
+        let mut push_agg = |s: f64, cnt: u64| {
+            if cnt == 0 {
+                bm.set_null(out.len());
+                any_null = true;
+                out.push(0.0);
+            } else {
+                out.push(if is_avg { s / cnt as f64 } else { s });
+            }
+        };
+        if pf.needs_segtree() {
+            let tree =
+                SegmentTree::build(SumF64Monoid, pf.order.iter().map(|&r| read_f64(r as usize)));
+            for (i, &(lo, hi)) in pf.bounds.iter().enumerate() {
+                let (subs, k) = pf.subranges(i, lo, hi);
+                let acc = subs[..k].iter().fold((0.0f64, 0u64), |a, &(x, y)| {
+                    SumF64Monoid.combine(&a, &tree.query(x, y))
+                });
+                push_agg(acc.0, acc.1);
             }
         } else {
             let add = |a: (f64, u64), b: (f64, u64)| (a.0 + b.0, a.1 + b.1);
             let mut swag = TwoStackSwag::with_capacity(0, (0.0f64, 0u64));
             let (mut cur_lo, mut cur_hi) = (0usize, 0usize);
-            for &(lo, hi) in bounds {
+            for &(lo, hi) in pf.bounds {
                 if lo > hi {
-                    push_agg(0.0, 0, &mut out, &mut bm, &mut any_null);
+                    push_agg(0.0, 0);
                     continue;
                 }
                 if lo < cur_lo || hi + 1 < cur_hi {
                     swag.clear();
-                    cur_lo = lo;
-                    cur_hi = lo;
+                    (cur_lo, cur_hi) = (lo, lo);
                 }
                 while cur_hi <= hi {
-                    let r = order[cur_hi] as usize;
-                    let item = (!col_row_is_null(col, r))
-                        .then(|| extract_col_f64(col, r))
-                        .flatten()
-                        .map_or((0.0, 0), |v| (v, 1));
-                    swag.push_back(item, add);
+                    swag.push_back(read_f64(pf.order[cur_hi] as usize), add);
                     cur_hi += 1;
                 }
                 while cur_lo < lo {
@@ -690,7 +620,7 @@ fn eval_framed_sum_or_avg(
                     cur_lo += 1;
                 }
                 let (s, cnt) = swag.query(add);
-                push_agg(s, cnt, &mut out, &mut bm, &mut any_null);
+                push_agg(s, cnt);
             }
         }
         return Ok(ColumnVector::with_validity(
@@ -703,14 +633,18 @@ fn eval_framed_sum_or_avg(
     let (mut pref_sum, mut pref_cnt) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
     pref_sum.push(0i128);
     pref_cnt.push(0u64);
-    let (mut s, mut c) = (0i128, 0u64);
-    for &r in order {
+    let (mut s, mut c, mut pref_overflow) = (0i128, 0u64, false);
+    for &r in pf.order {
         let phys = r as usize;
         if !col_row_is_null(col, phys) {
-            s = s.wrapping_add(
-                extract_col_i128(col, phys)
-                    .ok_or(EngineError::TypeMismatch("SUM/AVG requires numeric column"))?,
-            );
+            let v = extract_col_i128(col, phys)
+                .ok_or(EngineError::TypeMismatch("SUM/AVG requires numeric column"))?;
+            if !pref_overflow {
+                match s.checked_add(v) {
+                    Some(next) => s = next,
+                    None => pref_overflow = true,
+                }
+            }
             c += 1;
         }
         pref_sum.push(s);
@@ -720,12 +654,30 @@ fn eval_framed_sum_or_avg(
     macro_rules! emit_prefix {
         ($ty:expr, $var:ident, $zero:expr, |$sum:ident, $cnt:ident| $val:expr) => {{
             let mut out = Vec::with_capacity(n);
-            for (i, &(lo, hi)) in bounds.iter().enumerate() {
-                let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
+            for (i, &(lo, hi)) in pf.bounds.iter().enumerate() {
+                let (subs, k) = pf.subranges(i, lo, hi);
                 let (mut $sum, mut $cnt) = (0i128, 0u64);
-                for &(a, b) in &subs[..k] {
-                    $sum = $sum.wrapping_add(pref_sum[b + 1].wrapping_sub(pref_sum[a]));
-                    $cnt += pref_cnt[b + 1] - pref_cnt[a];
+                if pref_overflow {
+                    for &(a, b) in &subs[..k] {
+                        for &r in &pf.order[a..=b] {
+                            let phys = r as usize;
+                            if !col_row_is_null(col, phys) {
+                                let v = extract_col_i128(col, phys).ok_or(
+                                    EngineError::TypeMismatch("SUM/AVG requires numeric column"),
+                                )?;
+                                $sum = $sum.checked_add(v).ok_or(EngineError::Overflow)?;
+                                $cnt += 1;
+                            }
+                        }
+                    }
+                } else {
+                    for &(a, b) in &subs[..k] {
+                        let part = pref_sum[b + 1]
+                            .checked_sub(pref_sum[a])
+                            .ok_or(EngineError::Overflow)?;
+                        $sum = $sum.checked_add(part).ok_or(EngineError::Overflow)?;
+                        $cnt += pref_cnt[b + 1] - pref_cnt[a];
+                    }
                 }
                 if $cnt == 0 {
                     bm.set_null(i);
@@ -756,22 +708,15 @@ fn eval_framed_sum_or_avg(
 }
 
 /// Segment-Tree `RANGE`/`GROUPS`/excluded `MIN`/`MAX` or monotonic deque `ROWS` `MIN`/`MAX`.
-#[allow(clippy::too_many_arguments)]
 fn eval_framed_minmax(
     col: &ColumnVector<'_>,
-    order: &[u32],
-    peer_start: &[usize],
-    peer_end: &[usize],
-    bounds: &[(usize, usize)],
-    frame_kind: FrameKind,
-    exclude: FrameExclude,
+    pf: PartitionFrame<'_>,
     cmp_mode: CmpMode,
     is_max: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let n = order.len();
+    let n = pf.order.len();
     let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), n);
-    let mut bm = ValidityBitmap::all_valid(n);
-    let (mut any_null, mut str_arena) = (false, Vec::new());
+    let (mut bm, mut any_null, mut str_arena) = (ValidityBitmap::all_valid(n), false, Vec::new());
     let mut emit_best = |i: usize, best: Option<usize>| {
         if let Some(p) = best {
             copy_non_null_row(col, p, &mut dst.data, &mut str_arena);
@@ -782,35 +727,30 @@ fn eval_framed_minmax(
         }
     };
 
-    if frame_kind != FrameKind::Rows || exclude != FrameExclude::NoOthers {
-        let monoid = MinMaxRowMonoid {
+    if pf.needs_segtree() {
+        let mk = || MinMaxRowMonoid {
             col,
             cmp_mode,
             is_max,
         };
+        let monoid = mk();
         let tree = SegmentTree::build(
-            MinMaxRowMonoid {
-                col,
-                cmp_mode,
-                is_max,
-            },
-            order
+            mk(),
+            pf.order
                 .iter()
                 .map(|&r| (!col_row_is_null(col, r as usize)).then_some(r)),
         );
-        for (i, &(lo, hi)) in bounds.iter().enumerate() {
-            let (subs, k) = excluded_subranges(lo, hi, i, peer_start, peer_end, exclude);
-            let mut best = None;
-            for &(a, b) in &subs[..k] {
-                let q = tree.query(a, b);
-                best = monoid.combine(&best, &q);
-            }
+        for (i, &(lo, hi)) in pf.bounds.iter().enumerate() {
+            let (subs, k) = pf.subranges(i, lo, hi);
+            let best = subs[..k]
+                .iter()
+                .fold(None, |acc, &(a, b)| monoid.combine(&acc, &tree.query(a, b)));
             emit_best(i, best.map(|p| p as usize));
         }
     } else {
-        let mut deq: VecDeque<(usize, usize)> = VecDeque::new();
-        let (mut cur_hi, mut last_lo) = (0usize, 0usize);
-        for (i, &(lo, hi)) in bounds.iter().enumerate() {
+        let (mut deq, mut cur_hi, mut last_lo) =
+            (VecDeque::<(usize, usize)>::new(), 0usize, 0usize);
+        for (i, &(lo, hi)) in pf.bounds.iter().enumerate() {
             if lo > hi {
                 emit_best(i, None);
                 continue;
@@ -821,19 +761,17 @@ fn eval_framed_minmax(
             }
             last_lo = lo;
             while cur_hi <= hi {
-                let phys = order[cur_hi] as usize;
+                let phys = pf.order[cur_hi] as usize;
                 if !col_row_is_null(col, phys) {
-                    while let Some(&(_, back_phys)) = deq.back() {
-                        let ord = cmp_window_val(col, phys, back_phys, cmp_mode);
-                        if if is_max {
+                    while deq.back().is_some_and(|&(_, bp)| {
+                        let ord = cmp_window_val(col, phys, bp, cmp_mode);
+                        if is_max {
                             ord != Ordering::Less
                         } else {
                             ord != Ordering::Greater
-                        } {
-                            deq.pop_back();
-                        } else {
-                            break;
                         }
+                    }) {
+                        deq.pop_back();
                     }
                     deq.push_back((cur_hi, phys));
                 }
@@ -846,8 +784,7 @@ fn eval_framed_minmax(
         }
     }
 
-    let _ = flush_col_arena(&mut dst.data, &mut str_arena, None);
-    dst.set_arrow_validity(any_null.then_some(bm));
+    finish_col_vec(&mut dst, any_null.then_some(bm), None, &mut str_arena);
     Ok(dst)
 }
 
@@ -875,107 +812,129 @@ pub(super) fn cmp_window_val(
             _ => {}
         }
     }
-    cmp_col_non_null(col, a, b)
+    cmp_col_non_null_with_mode(col, a, b, cmp_mode)
 }
 
-macro_rules! eval_bounded_f64_loop {
-    ($sub_len:expr, $local_start:expr, $local_end:expr, $prec:expr, $foll:expr, $read:expr, |$k:ident, $val:ident| $init:stmt; $on_push:expr; $on_pop:expr; $on_emit:expr) => {{
-        let mut out = Vec::with_capacity($local_end - $local_start);
-        $init
+#[inline(always)]
+fn run_bounded_f64<S>(
+    vals: &[f64],
+    (local_start, local_end): (usize, usize),
+    (prec, foll): (usize, usize),
+    mut st: S,
+    on_push: impl Fn(&mut S, usize, f64),
+    on_pop: impl Fn(&mut S, usize),
+    on_emit: impl Fn(&S) -> f64,
+) -> ColumnVector<'static> {
+    let mut out = Vec::with_capacity(local_end - local_start);
+    if foll == 0 {
+        let warm_end = prec.saturating_add(1).min(local_end);
+        for (i, &v) in vals[..warm_end].iter().enumerate() {
+            on_push(&mut st, i, v);
+            if i >= local_start {
+                out.push(on_emit(&st));
+            }
+        }
+        for (k, &v) in vals[warm_end..local_end].iter().enumerate() {
+            let i = warm_end + k;
+            on_push(&mut st, i, v);
+            on_pop(&mut st, i - prec);
+            if i >= local_start {
+                out.push(on_emit(&st));
+            }
+        }
+    } else {
         let mut cur_hi = 0usize;
-        for i in 0..$local_end {
-            let lo = i.saturating_sub($prec);
-            let hi = i.saturating_add($foll).min($sub_len - 1);
+        for i in 0..local_end {
+            let hi = i.saturating_add(foll).min(vals.len() - 1);
             while cur_hi <= hi {
-                let ($k, $val) = (cur_hi, ($read)(cur_hi));
-                $on_push;
+                on_push(&mut st, cur_hi, vals[cur_hi]);
                 cur_hi += 1;
             }
-            ($on_pop)(lo);
-            if i >= $local_start {
-                out.push($on_emit);
+            on_pop(&mut st, i.saturating_sub(prec));
+            if i >= local_start {
+                out.push(on_emit(&st));
             }
         }
-        ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(out))
-    }};
+    }
+    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(out))
 }
 
-macro_rules! eval_bounded_f64 {
-    ($vals:expr, $order:expr, $halo_start:expr, $sub_len:expr, $local_start:expr, $local_end:expr, $prec:expr, $foll:expr, |$k:ident, $val:ident| $init:stmt; $on_push:expr; $on_pop:expr; $on_emit:expr) => {{
-        match $order {
-            None => {
-                let s = &$vals[$halo_start..$halo_start + $sub_len];
-                eval_bounded_f64_loop!(
-                    $sub_len, $local_start, $local_end, $prec, $foll, |k: usize| s[k],
-                    |$k, $val| $init; $on_push; $on_pop; $on_emit
-                )
-            }
-            Some(ord) => eval_bounded_f64_loop!(
-                $sub_len, $local_start, $local_end, $prec, $foll, |k: usize| $vals[ord[k] as usize],
-                |$k, $val| $init; $on_push; $on_pop; $on_emit
-            ),
-        }
-    }};
-}
-
-/// Fast direct bounded `ROWS BETWEEN prec PRECEDING AND foll FOLLOWING` `SUM` on non-null
-/// `FlatF64`, avoiding `bounds` allocation and emitting only `local_start..local_end`.
-#[allow(clippy::too_many_arguments)]
+/// Fast direct bounded `ROWS BETWEEN prec PRECEDING AND foll FOLLOWING` `SUM` on a contiguous
+/// non-null `f64` halo slice, emitting only `local_start..local_end`.
 pub(super) fn eval_bounded_f64_sum_direct(
     vals: &[f64],
-    order: Option<&[u32]>,
-    halo_start: usize,
-    sub_len: usize,
-    local_start: usize,
-    local_end: usize,
-    prec: usize,
-    foll: usize,
+    local: (usize, usize),
+    span: (usize, usize),
 ) -> ColumnVector<'static> {
     let add = |a: f64, b: f64| a + b;
-    let cap = prec.saturating_add(foll).min(4096) + 2;
-    eval_bounded_f64!(
-        vals, order, halo_start, sub_len, local_start, local_end, prec, foll,
-        |_k, v|
-        let (mut swag, mut cur_lo) = (TwoStackSwag::with_capacity(cap, 0.0f64), 0usize);
-        swag.push_back(v, add);
-        |lo: usize| while cur_lo < lo { swag.pop_front(add); cur_lo += 1; };
-        swag.query(add)
+    let cap = span.0.saturating_add(span.1).min(4096) + 2;
+    run_bounded_f64(
+        vals,
+        local,
+        span,
+        (TwoStackSwag::with_capacity(cap, 0.0f64), 0usize),
+        |(swag, _), _, v| swag.push_back(v, add),
+        |(swag, cur_lo), lo| {
+            while *cur_lo < lo {
+                swag.pop_front(add);
+                *cur_lo += 1;
+            }
+        },
+        |(swag, _)| swag.query(add),
     )
 }
 
-/// Fast direct bounded `ROWS BETWEEN prec PRECEDING AND foll FOLLOWING` `MIN`/`MAX` on non-null
-/// `FlatF64`, using canonical `f64_to_sortable_u64` / `f64_to_minmax_u64` ordering.
-#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_bounded_f64_minmax_with(
+    vals: &[f64],
+    local: (usize, usize),
+    span: (usize, usize),
+    pop_back: impl Fn(f64, f64) -> bool,
+) -> ColumnVector<'static> {
+    let cap = span.0.saturating_add(span.1).min(4096) + 2;
+    run_bounded_f64(
+        vals,
+        local,
+        span,
+        VecDeque::<(u32, f64)>::with_capacity(cap),
+        |deq, cur_hi, v| {
+            while deq.back().is_some_and(|&(_, b)| pop_back(v, b)) {
+                deq.pop_back();
+            }
+            deq.push_back((cur_hi as u32, v));
+        },
+        |deq, lo| {
+            while deq.front().is_some_and(|&(fp, _)| (fp as usize) < lo) {
+                deq.pop_front();
+            }
+        },
+        |deq| deq.front().expect("non-empty bounded ROWS frame").1,
+    )
+}
+
+/// Fast direct bounded `ROWS BETWEEN prec PRECEDING AND foll FOLLOWING` `MIN`/`MAX` on a
+/// contiguous non-null `f64` halo slice, preserving exact `Sql3vl` / `JqTotalOrder` `NaN` order.
 pub(super) fn eval_bounded_f64_minmax_direct(
     vals: &[f64],
-    order: Option<&[u32]>,
-    halo_start: usize,
-    sub_len: usize,
-    local_start: usize,
-    local_end: usize,
-    prec: usize,
-    foll: usize,
+    local: (usize, usize),
+    span: (usize, usize),
     cmp_mode: CmpMode,
     is_max: bool,
 ) -> ColumnVector<'static> {
-    let cap = prec.saturating_add(foll).min(4096) + 2;
-    eval_bounded_f64!(
-        vals, order, halo_start, sub_len, local_start, local_end, prec, foll,
-        |cur_hi, v|
-        let mut deq: VecDeque<(usize, u64, f64)> = VecDeque::with_capacity(cap);
-        {
-            let k = match cmp_mode {
-                CmpMode::Sql3vl => f64_to_minmax_u64(v),
-                CmpMode::JqTotalOrder => f64_to_sortable_u64(v),
-            };
-            while deq.back().is_some_and(|&(_, bk, _)| if is_max { k >= bk } else { k <= bk }) {
-                deq.pop_back();
-            }
-            deq.push_back((cur_hi, k, v));
-        };
-        |lo: usize| while deq.front().is_some_and(|&(fp, _, _)| fp < lo) { deq.pop_front(); };
-        deq.front().expect("non-empty bounded ROWS frame").2
-    )
+    match (cmp_mode == CmpMode::Sql3vl, is_max) {
+        (true, true) => {
+            eval_bounded_f64_minmax_with(vals, local, span, |v, b| v >= b || v.is_nan())
+        }
+        (true, false) => {
+            eval_bounded_f64_minmax_with(vals, local, span, |v, b| v <= b || b.is_nan())
+        }
+        (false, true) => {
+            eval_bounded_f64_minmax_with(vals, local, span, |v, b| v >= b || b.is_nan())
+        }
+        (false, false) => {
+            eval_bounded_f64_minmax_with(vals, local, span, |v, b| v <= b || v.is_nan())
+        }
+    }
 }
 
 #[cfg(test)]

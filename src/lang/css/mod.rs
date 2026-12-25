@@ -49,6 +49,13 @@ pub fn compile(src: &str) -> Result<NavPlan, CompileError> {
     compile_with_options(src, &CssOptions::default())
 }
 
+fn css_plan(ops: Vec<NavOp>, opts: &CssOptions) -> NavPlan {
+    let mut plan = NavPlan::with_ops(NavDialect::Css, ops);
+    plan.html_mode = opts.html_mode;
+    plan.quirks_mode = opts.quirks_mode;
+    plan
+}
+
 /// Compiles a CSS Selectors Level 4 string with explicit [`CssOptions`] into a [`NavPlan`].
 pub fn compile_with_options(src: &str, opts: &CssOptions) -> Result<NavPlan, CompileError> {
     let (body, suffix) = split_display_suffix(src)?;
@@ -71,18 +78,16 @@ pub fn compile_with_options(src: &str, opts: &CssOptions) -> Result<NavPlan, Com
     let mut plan = if list.len() == 1 {
         compile_complex(&list[0], opts, true)
     } else {
-        NavPlan::with_ops(
-            NavDialect::Css,
+        css_plan(
             vec![NavOp::Union(
                 list.iter()
                     .map(|c| compile_complex(c, opts, true))
                     .collect(),
             )],
+            opts,
         )
     };
     plan.display_suffix = suffix;
-    plan.html_mode = opts.html_mode;
-    plan.quirks_mode = opts.quirks_mode;
     Ok(plan)
 }
 
@@ -188,10 +193,7 @@ fn compile_complex(c: &Complex, opts: &CssOptions, rooted: bool) -> NavPlan {
         });
         push_preds(&mut ops, &comp.preds);
     }
-    let mut plan = NavPlan::with_ops(NavDialect::Css, ops);
-    plan.html_mode = opts.html_mode;
-    plan.quirks_mode = opts.quirks_mode;
-    plan
+    css_plan(ops, opts)
 }
 
 fn compound_to_pred(c: &Compound) -> NavPred {
@@ -239,13 +241,10 @@ fn complex_to_pred(c: &Complex, opts: &CssOptions) -> NavPred {
         }
         push_preds(&mut rev_ops, &cp.preds);
     }
-    let mut rev_plan = NavPlan::with_ops(NavDialect::Css, rev_ops);
-    rev_plan.html_mode = opts.html_mode;
-    rev_plan.quirks_mode = opts.quirks_mode;
     NavPred::And(
         Box::new(subject),
         Box::new(NavPred::Query {
-            plan: rev_plan,
+            plan: css_plan(rev_ops, opts),
             singular: false,
         }),
     )
@@ -359,7 +358,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_compound(&mut self) -> Result<Compound, CompileError> {
-        let mut elem = if matches!(self.peek(), Some(b'*' | b'|' | b'\\' | b'_' | b'-'))
+        let elem = if matches!(self.peek(), Some(b'*' | b'|' | b'\\' | b'_' | b'-'))
             || self
                 .peek()
                 .is_some_and(|b| b.is_ascii_alphabetic() || b >= 0x80)
@@ -395,13 +394,18 @@ impl<'a> Parser<'a> {
         if elem.is_none() && preds.is_empty() {
             return Err(self.syn("expected CSS selector"));
         }
-        let elem = elem
-            .take()
-            .unwrap_or_else(|| match &self.opts.default_namespace {
-                Some(u) => NodeTest::element(Some(u.clone()), false, None, false),
-                None => NodeTest::element(None, true, None, false),
-            });
+        let elem = elem.unwrap_or_else(|| {
+            let (ns, any) = self.default_ns();
+            NodeTest::element(ns, any, None, false)
+        });
         Ok(Compound { elem, preds })
+    }
+
+    fn default_ns(&self) -> (Option<String>, bool) {
+        match &self.opts.default_namespace {
+            Some(u) => (Some(u.clone()), false),
+            None => (None, true),
+        }
     }
 
     fn parse_qname(
@@ -429,10 +433,8 @@ impl<'a> Parser<'a> {
             if !is_elem {
                 return Err(self.syn("'*' invalid as attribute name"));
             }
-            return Ok(match &self.opts.default_namespace {
-                Some(u) => (Some(u.clone()), false, None),
-                None => (None, true, None),
-            });
+            let (ns, any) = self.default_ns();
+            return Ok((ns, any, None));
         }
         let first = self.parse_ident()?;
         if self.peek() == Some(b'|') && self.bytes.get(self.pos + 1) != Some(&b'=') {
@@ -452,14 +454,12 @@ impl<'a> Parser<'a> {
                 })?;
             return Ok((Some(uri), false, local_or_star(self)?));
         }
-        Ok(if is_elem {
-            match &self.opts.default_namespace {
-                Some(u) => (Some(u.clone()), false, Some(first)),
-                None => (None, true, Some(first)),
-            }
+        let (ns, any) = if is_elem {
+            self.default_ns()
         } else {
-            (None, false, Some(first))
-        })
+            (None, false)
+        };
+        Ok((ns, any, Some(first)))
     }
 
     fn parse_attr(&mut self) -> Result<NavPred, CompileError> {

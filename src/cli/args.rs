@@ -80,16 +80,18 @@ FILTER, BINDINGS & EXECUTION:
   -V, --version                Show version and detected SIMD ISA tier
 ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Subcommand {
+    #[default]
     Query,
     Validate,
     Edit,
     Help,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum QueryLang {
+    #[default]
     Sq,
     Jq,
     Sql,
@@ -131,8 +133,9 @@ pub(crate) enum OutputFormat {
     Raw,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ColorMode {
+    #[default]
     Auto,
     Always,
     Never,
@@ -153,7 +156,7 @@ pub(crate) struct WithSpec {
     pub(crate) path: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CliOptions {
     pub(crate) subcommand: Subcommand,
     pub(crate) show_version: bool,
@@ -202,58 +205,6 @@ pub(crate) struct CliOptions {
     pub(crate) max_nodes: Option<usize>,
 }
 
-impl Default for CliOptions {
-    fn default() -> Self {
-        Self {
-            subcommand: Subcommand::Query,
-            show_version: false,
-            lang: QueryLang::Sq,
-            explicit_lang: false,
-            filter: None,
-            filter_file: None,
-            files: Vec::new(),
-            from: None,
-            to: None,
-            compact: false,
-            explicit_indent: None,
-            tab: false,
-            raw_output: false,
-            join_output: false,
-            raw_output0: false,
-            sort_keys: false,
-            ascii_output: false,
-            color: ColorMode::Auto,
-            unbuffered: false,
-            null_input: false,
-            raw_input: false,
-            slurp: false,
-            exit_status: false,
-            seq: false,
-            stream: false,
-            stream_errors: false,
-            lib_paths: Vec::new(),
-            bindings: Vec::new(),
-            positional_args: Vec::new(),
-            positional_jsonargs: Vec::new(),
-            xpath_ns: Vec::new(),
-            with_tables: Vec::new(),
-            null_missing_columns: false,
-            explain: false,
-            explain_analyze: false,
-            in_place: false,
-            check: false,
-            delimiter: None,
-            no_header: false,
-            ragged: false,
-            threads: None,
-            max_depth: None,
-            max_memory: None,
-            max_steps: None,
-            max_nodes: None,
-        }
-    }
-}
-
 fn next_str_val(parser: &mut lexopt::Parser, flag: &str) -> Result<String, CliError> {
     let os = parser
         .value()
@@ -266,18 +217,45 @@ fn os_to_string(os: OsString, ctx: &str) -> Result<String, CliError> {
         .map_err(|_| CliError::usage(format!("stury: {ctx}: invalid UTF-8 argument")))
 }
 
-fn parse_usize_pos(raw: &str, flag: &str) -> Result<usize, CliError> {
-    let v: usize = raw.parse().map_err(|_| {
+fn parse_pos_int<T>(parser: &mut lexopt::Parser, flag: &str) -> Result<T, CliError>
+where
+    T: core::str::FromStr + PartialEq + From<u8>,
+{
+    let raw = next_str_val(parser, flag)?;
+    let v: T = raw.parse().map_err(|_| {
         CliError::usage(format!(
             "stury: {flag}: expected positive integer, got '{raw}'"
         ))
     })?;
-    if v == 0 {
+    if v == T::from(0) {
         return Err(CliError::usage(format!(
             "stury: {flag}: must be >= 1, got 0"
         )));
     }
     Ok(v)
+}
+
+fn drain_positional_args(
+    parser: &mut lexopt::Parser,
+    mode: ArgsMode,
+    opts: &mut CliOptions,
+) -> Result<(), CliError> {
+    let flag = if mode == ArgsMode::Json {
+        "--jsonargs"
+    } else {
+        "--args"
+    };
+    let dst = match mode {
+        ArgsMode::Strings => &mut opts.positional_args,
+        ArgsMode::Json => &mut opts.positional_jsonargs,
+        ArgsMode::None => return Ok(()),
+    };
+    if let Ok(raw) = parser.raw_args() {
+        for item in raw {
+            dst.push(os_to_string(item, flag)?);
+        }
+    }
+    Ok(())
 }
 
 fn parse_with_spec(raw: &str) -> Result<WithSpec, CliError> {
@@ -467,46 +445,25 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
             Short('L') | Long("library-path") => {
                 opts.lib_paths.push(next_str_val(&mut parser, "-L")?);
             }
-            Long("arg") => {
-                let name = next_str_val(&mut parser, "--arg")?;
-                let val = next_str_val(&mut parser, "--arg")?;
-                opts.bindings.push(ArgBinding::Str(name, val));
+            Long(f @ ("arg" | "argjson" | "rawfile" | "slurpfile")) => {
+                let (flag, ctor): (&'static str, fn(String, String) -> ArgBinding) = match f {
+                    "arg" => ("--arg", ArgBinding::Str),
+                    "argjson" => ("--argjson", ArgBinding::Json),
+                    "rawfile" => ("--rawfile", ArgBinding::RawFile),
+                    _ => ("--slurpfile", ArgBinding::SlurpFile),
+                };
+                let k = next_str_val(&mut parser, flag)?;
+                let v = next_str_val(&mut parser, flag)?;
+                opts.bindings.push(ctor(k, v));
             }
-            Long("argjson") => {
-                let name = next_str_val(&mut parser, "--argjson")?;
-                let val = next_str_val(&mut parser, "--argjson")?;
-                opts.bindings.push(ArgBinding::Json(name, val));
-            }
-            Long("rawfile") => {
-                let name = next_str_val(&mut parser, "--rawfile")?;
-                let path = next_str_val(&mut parser, "--rawfile")?;
-                opts.bindings.push(ArgBinding::RawFile(name, path));
-            }
-            Long("slurpfile") => {
-                let name = next_str_val(&mut parser, "--slurpfile")?;
-                let path = next_str_val(&mut parser, "--slurpfile")?;
-                opts.bindings.push(ArgBinding::SlurpFile(name, path));
-            }
-            Long("args") => {
-                args_mode = ArgsMode::Strings;
+            Long(f @ ("args" | "jsonargs")) => {
+                args_mode = if f == "jsonargs" {
+                    ArgsMode::Json
+                } else {
+                    ArgsMode::Strings
+                };
                 if opts.filter.is_some() || opts.filter_file.is_some() {
-                    if let Ok(raw) = parser.raw_args() {
-                        for item in raw {
-                            opts.positional_args.push(os_to_string(item, "--args")?);
-                        }
-                    }
-                    break;
-                }
-            }
-            Long("jsonargs") => {
-                args_mode = ArgsMode::Json;
-                if opts.filter.is_some() || opts.filter_file.is_some() {
-                    if let Ok(raw) = parser.raw_args() {
-                        for item in raw {
-                            opts.positional_jsonargs
-                                .push(os_to_string(item, "--jsonargs")?);
-                        }
-                    }
+                    drain_positional_args(&mut parser, args_mode, &mut opts)?;
                     break;
                 }
             }
@@ -517,16 +474,11 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
                 opts.stream_errors = true;
             }
             Long("from") => {
-                let raw = next_str_val(&mut parser, "--from")?;
-                opts.from = Some(parse_input_format(&raw)?);
+                opts.from = Some(parse_input_format(&next_str_val(&mut parser, "--from")?)?)
             }
-            Long("to") => {
-                let raw = next_str_val(&mut parser, "--to")?;
-                opts.to = Some(parse_output_format(&raw)?);
-            }
+            Long("to") => opts.to = Some(parse_output_format(&next_str_val(&mut parser, "--to")?)?),
             Long("with") => {
-                let raw = next_str_val(&mut parser, "--with")?;
-                let spec = parse_with_spec(&raw)?;
+                let spec = parse_with_spec(&next_str_val(&mut parser, "--with")?)?;
                 if opts
                     .with_tables
                     .iter()
@@ -546,48 +498,25 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
             Long("check") => opts.check = true,
             Long("delimiter") => {
                 let raw = next_str_val(&mut parser, "--delimiter")?;
-                let bytes = raw.as_bytes();
-                let delim = match raw.as_str() {
+                opts.delimiter = Some(match raw.as_str() {
                     "\\t" | "tab" => b'\t',
-                    _ if bytes.len() == 1 => bytes[0],
+                    _ if raw.len() == 1 => raw.as_bytes()[0],
                     _ => {
                         return Err(CliError::usage(format!(
                             "stury: --delimiter: expected single ASCII byte, got '{raw}'"
                         )));
                     }
-                };
-                opts.delimiter = Some(delim);
+                });
             }
             Long("no-header") => opts.no_header = true,
             Long("ragged") => opts.ragged = true,
-            Long("threads") => {
-                let raw = next_str_val(&mut parser, "--threads")?;
-                opts.threads = Some(parse_usize_pos(&raw, "--threads")?);
-            }
-            Long("max-depth") => {
-                let raw = next_str_val(&mut parser, "--max-depth")?;
-                opts.max_depth = Some(parse_usize_pos(&raw, "--max-depth")?);
-            }
+            Long("threads") => opts.threads = Some(parse_pos_int(&mut parser, "--threads")?),
+            Long("max-depth") => opts.max_depth = Some(parse_pos_int(&mut parser, "--max-depth")?),
             Long("max-memory") => {
-                let raw = next_str_val(&mut parser, "--max-memory")?;
-                opts.max_memory = Some(parse_usize_pos(&raw, "--max-memory")?);
+                opts.max_memory = Some(parse_pos_int(&mut parser, "--max-memory")?)
             }
-            Long("max-steps") => {
-                let raw = next_str_val(&mut parser, "--max-steps")?;
-                let v: u64 = raw.parse().map_err(|_| {
-                    CliError::usage(format!(
-                        "stury: --max-steps: expected positive integer, got '{raw}'"
-                    ))
-                })?;
-                if v == 0 {
-                    return Err(CliError::usage("stury: --max-steps: must be >= 1"));
-                }
-                opts.max_steps = Some(v);
-            }
-            Long("max-nodes") => {
-                let raw = next_str_val(&mut parser, "--max-nodes")?;
-                opts.max_nodes = Some(parse_usize_pos(&raw, "--max-nodes")?);
-            }
+            Long("max-steps") => opts.max_steps = Some(parse_pos_int(&mut parser, "--max-steps")?),
+            Long("max-nodes") => opts.max_nodes = Some(parse_pos_int(&mut parser, "--max-nodes")?),
             Long(legacy @ ("argfile" | "run-tests" | "debug-dump-disasm" | "debug-trace")) => {
                 return Err(CliError::usage(format!(
                     "stury: unsupported legacy flag '--{legacy}'"
@@ -626,16 +555,7 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
                         if opts.filter.is_none() && opts.filter_file.is_none() {
                             opts.filter = Some(s);
                             if args_mode != ArgsMode::None {
-                                if let Ok(raw) = parser.raw_args() {
-                                    for item in raw {
-                                        let v = os_to_string(item, "--args")?;
-                                        match args_mode {
-                                            ArgsMode::Strings => opts.positional_args.push(v),
-                                            ArgsMode::Json => opts.positional_jsonargs.push(v),
-                                            ArgsMode::None => {}
-                                        }
-                                    }
-                                }
+                                drain_positional_args(&mut parser, args_mode, &mut opts)?;
                                 break;
                             }
                         } else {

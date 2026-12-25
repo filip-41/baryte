@@ -11,45 +11,7 @@ mod batch;
 mod bitmap;
 #[cfg(feature = "__columnar")]
 mod dynamic_filter;
-#[cfg(feature = "__columnar")]
 pub mod hash;
-
-#[cfg(not(feature = "__columnar"))]
-/// Minimal seeded 64-bit hashing helpers available without `__columnar`.
-pub mod hash {
-    /// Full-avalanche 64-bit bijective bit mixer (SplitMix64 finalizer).
-    #[inline]
-    #[must_use]
-    pub const fn mix64(mut x: u64) -> u64 {
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        x ^ (x >> 31)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn runtime_hash_seed(salt: u64) -> u64 {
-        #[cfg(feature = "std")]
-        {
-            mix64(crate::host::os_seed() ^ salt)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            mix64(0x9e37_79b9_7f4a_7c15 ^ salt)
-        }
-    }
-
-    /// Seeded 64-bit byte-slice hash.
-    #[inline]
-    #[must_use]
-    pub fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
-        let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0xa076_1d64_78bd_642f);
-        for &b in bytes {
-            h = mix64(h ^ u64::from(b));
-        }
-        mix64(h)
-    }
-}
 #[cfg(feature = "__columnar")]
 mod morsel;
 #[cfg(feature = "__columnar")]

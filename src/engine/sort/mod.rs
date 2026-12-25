@@ -15,13 +15,12 @@ mod topk;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, SortKey};
-use crate::model::columnar::hash::f64_to_sortable_u64;
 use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef, VectorBatch,
     cmp_decimal128_exact, decode_variant_framed, timestamp_to_nanos,
 };
 
-pub(crate) use super::eval_ops::{cmp_scalars, effective_nulls_first};
+pub(crate) use super::eval_ops::{cmp_scalars, effective_nulls_first, f64_sort_key};
 use super::{EngineError, check_col};
 
 pub(crate) use gather::{
@@ -80,7 +79,17 @@ pub(crate) fn col_row_is_null(col: &ColumnVector<'_>, row: usize) -> bool {
 
 #[inline]
 pub(crate) fn cmp_col_non_null(col: &ColumnVector<'_>, r_a: usize, r_b: usize) -> Ordering {
-    cmp_col_non_null_across(col, r_a, col, r_b)
+    cmp_col_non_null_across(col, r_a, col, r_b, CmpMode::Sql3vl)
+}
+
+#[inline]
+pub(crate) fn cmp_col_non_null_with_mode(
+    col: &ColumnVector<'_>,
+    r_a: usize,
+    r_b: usize,
+    mode: CmpMode,
+) -> Ordering {
+    cmp_col_non_null_across(col, r_a, col, r_b, mode)
 }
 
 #[inline]
@@ -89,6 +98,7 @@ fn cmp_col_non_null_across(
     r_a: usize,
     col_b: &ColumnVector<'_>,
     r_b: usize,
+    mode: CmpMode,
 ) -> Ordering {
     macro_rules! cmp_flat {
         ($($var:ident => |$x:ident, $y:ident| $ord:expr),+ $(,)?) => {
@@ -102,23 +112,27 @@ fn cmp_col_non_null_across(
                     ColumnData::StringView { views: vb, buffers: bb },
                 ) => va[r_a].cmp_with_buffers(&vb[r_b], ba, bb),
                 (ColumnData::Dictionary { keys: ka, values: va }, _) => {
-                    cmp_col_non_null_across(va, ka.get(r_a), col_b, r_b)
+                    cmp_col_non_null_across(va, ka.get(r_a), col_b, r_b, mode)
                 }
                 (_, ColumnData::Dictionary { keys: kb, values: vb }) => {
-                    cmp_col_non_null_across(col_a, r_a, vb, kb.get(r_b))
+                    cmp_col_non_null_across(col_a, r_a, vb, kb.get(r_b), mode)
                 }
                 (ColumnData::Constant { value: va, .. }, ColumnData::Constant { value: vb, .. }) => {
-                    cmp_scalars(va, vb, &SortKey::asc(0), CmpMode::JqTotalOrder)
+                    cmp_scalars(va, vb, &SortKey::asc(0), mode)
                 }
-                (ColumnData::Variant(va), ColumnData::Variant(vb)) => va
-                    .value_ref(r_a)
-                    .unwrap_or(VariantRef::Null)
-                    .cmp_jq_total(&vb.value_ref(r_b).unwrap_or(VariantRef::Null)),
+                (ColumnData::Variant(va), ColumnData::Variant(vb)) => {
+                    let a = va.value_ref(r_a).unwrap_or(VariantRef::Null);
+                    let b = vb.value_ref(r_b).unwrap_or(VariantRef::Null);
+                    match mode {
+                        CmpMode::Sql3vl => a.cmp_sql_minmax(&b),
+                        CmpMode::JqTotalOrder => a.cmp_jq_total(&b),
+                    }
+                }
                 _ => cmp_scalars(
                     &col_a.slice_row_typed_scalar(r_a),
                     &col_b.slice_row_typed_scalar(r_b),
                     &SortKey::asc(0),
-                    CmpMode::JqTotalOrder,
+                    mode,
                 ),
             }
         };
@@ -128,7 +142,7 @@ fn cmp_col_non_null_across(
         FlatI64 => |x, y| x.cmp(&y),
         FlatU64 => |x, y| x.cmp(&y),
         FlatI128 => |x, y| x.cmp(&y),
-        FlatF64 => |x, y| f64_to_sortable_u64(x).cmp(&f64_to_sortable_u64(y)),
+        FlatF64 => |x, y| f64_sort_key(x, mode).cmp(&f64_sort_key(y, mode)),
         FlatBool => |x, y| (x != 0).cmp(&(y != 0)),
     )
 }
@@ -156,7 +170,7 @@ pub(super) fn cmp_col_row_vs_scalar(
         (LogicalType::Int64, ColumnData::FlatI64(v), ScalarValue::Int64(y)) => v[row].cmp(y),
         (LogicalType::UInt64, ColumnData::FlatU64(v), ScalarValue::UInt64(y)) => v[row].cmp(y),
         (LogicalType::Float64, ColumnData::FlatF64(v), ScalarValue::Float64(y)) => {
-            f64_to_sortable_u64(v[row]).cmp(&f64_to_sortable_u64(*y))
+            f64_sort_key(v[row], mode).cmp(&f64_sort_key(*y, mode))
         }
         (LogicalType::Bool, ColumnData::FlatBool(v), ScalarValue::Bool(y)) => (v[row] != 0).cmp(y),
         (LogicalType::Utf8, ColumnData::StringView { views, buffers }, ScalarValue::Utf8(y)) => {
@@ -201,9 +215,14 @@ pub(super) fn cmp_col_row_vs_scalar(
                 let vb = decode_variant_framed(rhs_framed)
                     .and_then(|(rm, rv)| VariantRef::decode(rm, rv))
                     .unwrap_or(VariantRef::Null);
-                Some(va.cmp_jq_total(&vb))
-            } else {
+                Some(match mode {
+                    CmpMode::Sql3vl => va.cmp_sql_minmax(&vb),
+                    CmpMode::JqTotalOrder => va.cmp_jq_total(&vb),
+                })
+            } else if mode == CmpMode::JqTotalOrder {
                 va.cmp_vs_scalar(rhs)
+            } else {
+                None
             };
             match ord_opt {
                 Some(ord) => ord,
@@ -232,7 +251,7 @@ pub(crate) fn cmp_col_rows_across(
     ) {
         return ord;
     }
-    let base = cmp_col_non_null_across(col_a, r_a, col_b, r_b);
+    let base = cmp_col_non_null_across(col_a, r_a, col_b, r_b, mode);
     if key.descending { base.reverse() } else { base }
 }
 
