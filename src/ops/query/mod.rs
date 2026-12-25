@@ -39,13 +39,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::engine::opt::{OptimizedPlan, OptimizerConfig, format_plan_tree, optimize_plan};
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::{
-    BatchSink, DynMorselSource, EngineConfig, EngineError, MorselSource, PipelineGraph,
-    QueryProfile,
+    BatchSink, BudgetPool, CollectBatchSink, DynMorselSource, EngineConfig, EngineError,
+    MorselSource, PipelineGraph, QueryProfile,
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::PlanArena;
 use crate::lang::sql::{
-    CompiledSql, SqlCatalog, SqlError, SqlOptions, TableSchema, compile_sql_with_options,
+    ColumnDef, CompiledSql, SqlCatalog, SqlError, SqlOptions, TableSchema, compile_sql_with_options,
 };
 use crate::model::columnar::{
     BudgetAccount, ColumnData, ColumnPredicate, ColumnStats, DynamicFilter, DynamicFilterSlot,
@@ -101,26 +101,15 @@ impl core::error::Error for QueryError {
     }
 }
 
-impl From<crate::engine::nav::NavError> for QueryError {
-    #[inline]
-    fn from(e: crate::engine::nav::NavError) -> Self {
-        Self::Nav(e)
-    }
+macro_rules! impl_from_err {
+    ($($ty:ty => $var:ident),+ $(,)?) => {$(
+        impl From<$ty> for QueryError {
+            #[inline]
+            fn from(e: $ty) -> Self { Self::$var(e) }
+        }
+    )+};
 }
-
-impl From<SqlError> for QueryError {
-    #[inline]
-    fn from(e: SqlError) -> Self {
-        Self::Sql(e)
-    }
-}
-
-impl From<EngineError> for QueryError {
-    #[inline]
-    fn from(e: EngineError) -> Self {
-        Self::Engine(e)
-    }
-}
+impl_from_err!(crate::engine::nav::NavError => Nav, SqlError => Sql, EngineError => Engine);
 
 /// Format-agnostic capability trait backing any queryable relation (in-memory batches, CSV,
 /// Parquet, NDJSON, or `TreeTape`) without branching on format identity.
@@ -187,6 +176,61 @@ pub trait TableSource: Send + Sync {
     }
 }
 
+#[inline]
+pub(super) fn col_name(names: &[String], idx: usize) -> String {
+    names
+        .get(idx)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| alloc::format!("col_{idx}"))
+}
+
+#[inline]
+pub(super) fn make_collect_sink(budget: &BudgetPool) -> CollectBatchSink {
+    if budget.spill_io().is_none() {
+        CollectBatchSink::with_reservation(budget.register_reservation(0))
+    } else {
+        CollectBatchSink::new()
+    }
+}
+
+pub(super) fn child_for_embed(
+    parent: Option<&QueryEngine>,
+    registry: &EmbedRegistry,
+    keep_primary: bool,
+    params: Option<BTreeMap<String, ScalarValue>>,
+) -> QueryEngine {
+    QueryEngine {
+        primary: keep_primary
+            .then(|| parent.and_then(|p| p.primary.clone()))
+            .flatten(),
+        tables: parent.map(|p| p.tables.clone()).unwrap_or_default(),
+        params: params
+            .or_else(|| parent.map(|p| p.params.clone()))
+            .unwrap_or_default(),
+        embeds: parent.map_or_else(|| registry.clone(), |p| p.embeds.clone()),
+        options: parent.map(|p| p.options.clone()).unwrap_or_default(),
+    }
+}
+
+pub(super) fn table_schema_from_batches(
+    batches: &[OwnedBatch],
+    names: &[String],
+    fallback: &[LogicalType],
+) -> TableSchema {
+    let tys: Vec<LogicalType> = batches
+        .first()
+        .map(|b| b.columns.iter().map(|c| c.logical_type.clone()).collect())
+        .unwrap_or_else(|| fallback.to_vec());
+    TableSchema {
+        columns: tys
+            .into_iter()
+            .enumerate()
+            .map(|(i, ty)| ColumnDef::new(col_name(names, i), ty))
+            .collect(),
+    }
+}
+
 fn projected_logical_schema(
     table_schema: &TableSchema,
     projection: Option<&[usize]>,
@@ -222,14 +266,30 @@ struct DynFilterWorkerState {
     dyn_gates: Vec<SelectivityGate>,
 }
 
+fn filter_batch_predicates(
+    b: &mut VectorBatch<'_>,
+    predicates: &[ScanPredicate],
+    sel: &mut Vec<u32>,
+) {
+    for pred in predicates {
+        if let Some(col) = b.columns.get(pred.col) {
+            eval_column_predicate(col, &pred.op, b.sel.as_deref(), b.raw_len, sel);
+            b.apply_selection(sel.clone());
+            if b.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
 fn apply_preds_and_slot(
     batch: &mut VectorBatch<'_>,
     predicates: &[ScanPredicate],
     dynamic_filter: Option<&DynamicFilterSlot>,
-    state: &mut DynFilterWorkerState,
+    st: &mut DynFilterWorkerState,
 ) -> bool {
     if !predicates.is_empty() {
-        filter_batch_predicates(batch, predicates, &mut state.sel);
+        filter_batch_predicates(batch, predicates, &mut st.sel);
         if batch.is_empty() {
             return false;
         }
@@ -241,18 +301,17 @@ fn apply_preds_and_slot(
         batch.sel = Some(Vec::new());
         return false;
     }
-    let cur_gen = slot.generation();
-    if cur_gen != 0 {
-        if cur_gen != state.dyn_gen {
-            state.dyn_filters = slot.filters_snapshot();
-            state.dyn_pred = slot.snapshot();
-            state.dyn_gen = cur_gen;
-            state.dyn_gates.clear();
+    let g = slot.generation();
+    if g != 0 {
+        if g != st.dyn_gen {
+            (st.dyn_filters, st.dyn_pred, st.dyn_gen) =
+                (slot.filters_snapshot(), slot.snapshot(), g);
+            st.dyn_gates.clear();
         }
-        if let Some(filters) = &state.dyn_filters {
-            apply_dynamic_filters_to_batch(filters, batch, &mut state.sel, &mut state.dyn_gates);
-        } else if let Some(pred) = &state.dyn_pred {
-            filter_batch_predicates(batch, pred.predicates(), &mut state.sel);
+        if let Some(filters) = &st.dyn_filters {
+            apply_dynamic_filters_to_batch(filters, batch, &mut st.sel, &mut st.dyn_gates);
+        } else if let Some(pred) = &st.dyn_pred {
+            filter_batch_predicates(batch, pred.predicates(), &mut st.sel);
         }
     }
     !batch.is_empty()
@@ -348,16 +407,17 @@ impl MorselSource<'static> for OwnedBatchMorselSource {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut nb = make_batch(cols, src.raw_len);
-                nb.sel = src.sel.clone();
-                nb.outlier_mask = src.outlier_mask.clone();
-                nb.outlier_rows = src.outlier_rows.clone();
+                (nb.sel, nb.outlier_mask, nb.outlier_rows) = (
+                    src.sel.clone(),
+                    src.outlier_mask.clone(),
+                    src.outlier_rows.clone(),
+                );
                 nb
             }
             None => src.clone(),
         };
         if self.has_explicit_seq {
-            out.batch_seq = src.batch_seq;
-            out.batch_sub_seq = src.batch_sub_seq;
+            (out.batch_seq, out.batch_sub_seq) = (src.batch_seq, src.batch_sub_seq);
         } else {
             out.batch_seq = idx as u64;
         }
@@ -417,15 +477,15 @@ struct FilteringMorselSource<S> {
 }
 
 fn wrap_filtered<S: MorselSource<'static> + 'static>(
-    src: S,
+    inner: S,
     predicates: &[ScanPredicate],
     dynamic_filter: Option<Arc<DynamicFilterSlot>>,
 ) -> Box<dyn DynMorselSource<'static>> {
     if predicates.is_empty() && dynamic_filter.is_none() {
-        Box::new(src)
+        Box::new(inner)
     } else {
         Box::new(FilteringMorselSource {
-            inner: src,
+            inner,
             predicates: predicates.to_vec(),
             dynamic_filter,
         })
@@ -485,8 +545,7 @@ impl<S: MorselSource<'static>> MorselSource<'static> for FilteringMorselSource<S
 
 #[cfg(any(feature = "fmt-csv", feature = "fmt-json"))]
 fn estimate_line_row_count(reader: &dyn crate::host::ReadAt, data_start: usize) -> Option<usize> {
-    let total_len = reader.len();
-    let start = data_start as u64;
+    let (total_len, start) = (reader.len(), data_start as u64);
     if total_len <= start {
         return Some(0);
     }
@@ -512,11 +571,11 @@ fn estimate_line_row_count(reader: &dyn crate::host::ReadAt, data_start: usize) 
         lines += u64::from(!sample.is_empty() && !sample.ends_with(b"\n"));
         return Some(usize::try_from(lines).unwrap_or(usize::MAX));
     }
-    let avg_line_len = ((last_nl + 1) as u64)
+    let avg = ((last_nl + 1) as u64)
         .checked_div(lines)
         .unwrap_or(sample.len() as u64)
         .max(1);
-    Some(usize::try_from(data_bytes.div_ceil(avg_line_len).max(1)).unwrap_or(usize::MAX))
+    Some(usize::try_from(data_bytes.div_ceil(avg).max(1)).unwrap_or(usize::MAX))
 }
 
 pub(super) fn make_batch(
@@ -560,30 +619,86 @@ pub(super) fn rows_to_batch(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let mut columns = Vec::with_capacity(schema.len());
-    for (c, ty) in schema.iter().enumerate() {
-        let vals: Vec<ScalarValue> = rows
-            .iter()
-            .map(|r| r.get(c).cloned().unwrap_or(ScalarValue::Null))
-            .collect();
-        columns.push(scalars_to_column(ty.clone(), &vals)?);
-    }
+    let columns = schema
+        .iter()
+        .enumerate()
+        .map(|(c, ty)| {
+            let vals: Vec<_> = rows
+                .iter()
+                .map(|r| r.get(c).cloned().unwrap_or(ScalarValue::Null))
+                .collect();
+            scalars_to_column(ty.clone(), &vals)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(vec![make_batch(columns, rows.len())])
 }
 
-fn filter_batch_predicates(
-    b: &mut VectorBatch<'_>,
-    predicates: &[ScanPredicate],
-    sel: &mut Vec<u32>,
-) {
-    for pred in predicates {
-        if let Some(col) = b.columns.get(pred.col) {
-            eval_column_predicate(col, &pred.op, b.sel.as_deref(), b.raw_len, sel);
-            b.apply_selection(sel.clone());
-            if b.is_empty() {
-                break;
-            }
+fn widen_entry_type(cur: &LogicalType, vty: &LogicalType) -> LogicalType {
+    const DEC20: LogicalType = LogicalType::Decimal {
+        precision: 20,
+        scale: 0,
+    };
+    if *cur == LogicalType::Null {
+        return vty.clone();
+    }
+    if *vty == LogicalType::Null || cur == vty {
+        return cur.clone();
+    }
+    let is_num = |t: &LogicalType| {
+        matches!(
+            t,
+            LogicalType::Int32
+                | LogicalType::Int64
+                | LogicalType::UInt64
+                | LogicalType::Decimal { .. }
+        )
+    };
+    let is_int_or_d20 = |t: &LogicalType| {
+        matches!(
+            t,
+            LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64
+        ) || *t == DEC20
+    };
+    if (*cur == LogicalType::Float64 && is_num(vty))
+        || (*vty == LogicalType::Float64 && is_num(cur))
+    {
+        LogicalType::Float64
+    } else if matches!(
+        (cur, vty),
+        (LogicalType::Int32, LogicalType::Int64) | (LogicalType::Int64, LogicalType::Int32)
+    ) {
+        LogicalType::Int64
+    } else if is_int_or_d20(cur) && is_int_or_d20(vty) {
+        DEC20
+    } else {
+        LogicalType::Variant
+    }
+}
+
+fn coerce_entry_scalar(ty: &LogicalType, val: ScalarValue) -> ScalarValue {
+    let int_val = match val {
+        ScalarValue::Int32(n) => Some(i128::from(n)),
+        ScalarValue::Int64(n) => Some(i128::from(n)),
+        ScalarValue::UInt64(n) => Some(i128::from(n)),
+        _ => None,
+    };
+    match (ty, int_val) {
+        (LogicalType::Int64, Some(_)) if matches!(val, ScalarValue::Int32(_)) => {
+            ScalarValue::Int64(int_val.unwrap() as i64)
         }
+        (LogicalType::Float64, Some(n)) => ScalarValue::Float64(n as f64),
+        (
+            LogicalType::Decimal {
+                precision: 20,
+                scale: 0,
+            },
+            Some(n),
+        ) => ScalarValue::Decimal128 {
+            value: n,
+            precision: 20,
+            scale: 0,
+        },
+        _ => val,
     }
 }
 
@@ -606,7 +721,7 @@ impl BatchTableSource {
 
     /// Builds a [`BatchTableSource`] directly from column definitions and row-major `ScalarValue`s.
     pub fn from_rows(schema: TableSchema, rows: &[Vec<ScalarValue>]) -> Result<Self, EngineError> {
-        let tys: Vec<LogicalType> = schema
+        let tys: Vec<_> = schema
             .columns
             .iter()
             .map(|c| c.logical_type.clone())
@@ -619,62 +734,21 @@ impl BatchTableSource {
 
     /// Builds a [`BatchTableSource`] by inferring a unified column schema across an iterator of
     /// object field lists (`(key, value)` pairs per row).
-    pub(super) fn from_object_entries<I, F>(objects: I) -> Result<Self, EngineError>
+    pub(super) fn from_object_entries<I, F, K>(objects: I) -> Result<Self, EngineError>
     where
         I: IntoIterator<Item = F>,
-        F: IntoIterator<Item = (String, ScalarValue)>,
+        F: IntoIterator<Item = (K, ScalarValue)>,
+        K: Into<String>,
     {
         let (mut col_names, mut col_types): (Vec<String>, Vec<LogicalType>) =
             (Vec::new(), Vec::new());
         let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
         for fields in objects {
             let mut row = vec![ScalarValue::Null; col_names.len()];
-            for (key, val) in fields {
-                let vty = val.logical_type();
+            for (k, val) in fields {
+                let (key, vty) = (k.into(), val.logical_type());
                 let cpos = if let Some(p) = col_names.iter().position(|n| n == &key) {
-                    let cur = &mut col_types[p];
-                    if *cur == LogicalType::Null {
-                        *cur = vty;
-                    } else if vty != LogicalType::Null && *cur != vty {
-                        *cur = match (&*cur, &vty) {
-                            (
-                                LogicalType::Int32
-                                | LogicalType::Int64
-                                | LogicalType::UInt64
-                                | LogicalType::Decimal { .. },
-                                LogicalType::Float64,
-                            )
-                            | (
-                                LogicalType::Float64,
-                                LogicalType::Int32
-                                | LogicalType::Int64
-                                | LogicalType::UInt64
-                                | LogicalType::Decimal { .. },
-                            ) => LogicalType::Float64,
-                            (LogicalType::Int32, LogicalType::Int64)
-                            | (LogicalType::Int64, LogicalType::Int32) => LogicalType::Int64,
-                            (
-                                LogicalType::Int32
-                                | LogicalType::Int64
-                                | LogicalType::UInt64
-                                | LogicalType::Decimal {
-                                    precision: 20,
-                                    scale: 0,
-                                },
-                                LogicalType::Int32
-                                | LogicalType::Int64
-                                | LogicalType::UInt64
-                                | LogicalType::Decimal {
-                                    precision: 20,
-                                    scale: 0,
-                                },
-                            ) => LogicalType::Decimal {
-                                precision: 20,
-                                scale: 0,
-                            },
-                            _ => LogicalType::Variant,
-                        };
-                    }
+                    col_types[p] = widen_entry_type(&col_types[p], &vty);
                     p
                 } else {
                     col_names.push(key);
@@ -689,50 +763,8 @@ impl BatchTableSource {
         }
         for row in &mut rows {
             for (slot, ty) in row.iter_mut().zip(&col_types) {
-                *slot = match (ty, core::mem::replace(slot, ScalarValue::Null)) {
-                    (LogicalType::Int64, ScalarValue::Int32(n)) => ScalarValue::Int64(i64::from(n)),
-                    (LogicalType::Float64, ScalarValue::Int32(n)) => {
-                        ScalarValue::Float64(f64::from(n))
-                    }
-                    (LogicalType::Float64, ScalarValue::Int64(n)) => ScalarValue::Float64(n as f64),
-                    (LogicalType::Float64, ScalarValue::UInt64(n)) => {
-                        ScalarValue::Float64(n as f64)
-                    }
-                    (
-                        LogicalType::Decimal {
-                            precision: 20,
-                            scale: 0,
-                        },
-                        ScalarValue::Int32(n),
-                    ) => ScalarValue::Decimal128 {
-                        value: i128::from(n),
-                        precision: 20,
-                        scale: 0,
-                    },
-                    (
-                        LogicalType::Decimal {
-                            precision: 20,
-                            scale: 0,
-                        },
-                        ScalarValue::Int64(n),
-                    ) => ScalarValue::Decimal128 {
-                        value: i128::from(n),
-                        precision: 20,
-                        scale: 0,
-                    },
-                    (
-                        LogicalType::Decimal {
-                            precision: 20,
-                            scale: 0,
-                        },
-                        ScalarValue::UInt64(n),
-                    ) => ScalarValue::Decimal128 {
-                        value: i128::from(n),
-                        precision: 20,
-                        scale: 0,
-                    },
-                    (_, v) => v,
-                };
+                let v = core::mem::replace(slot, ScalarValue::Null);
+                *slot = coerce_entry_scalar(ty, v);
             }
         }
         Self::from_rows(
@@ -741,13 +773,36 @@ impl BatchTableSource {
         )
     }
 
+    /// Tabularizes a [`ScalarValue`] (array of structs, single struct, or scalar) into a
+    /// [`BatchTableSource`].
+    pub(super) fn from_scalar(sc: ScalarValue) -> Result<Self, EngineError> {
+        match sc {
+            ScalarValue::List(items) if items.is_empty() => Self::from_rows(
+                TableSchema::from_pairs([("value", LogicalType::Variant)]),
+                &[],
+            ),
+            ScalarValue::List(items)
+                if items.iter().all(|v| matches!(v, ScalarValue::Struct(_))) =>
+            {
+                Self::from_object_entries(items.into_iter().map(|it| match it {
+                    ScalarValue::Struct(fs) => fs,
+                    _ => Vec::new(),
+                }))
+            }
+            ScalarValue::Struct(fs) if !fs.is_empty() => Self::from_object_entries([fs]),
+            other => Self::from_rows(
+                TableSchema::from_pairs([("value", other.logical_type())]),
+                &[vec![other]],
+            ),
+        }
+    }
+
     fn extract_tape_object_fields(
         tape: &TreeTape<'_>,
         obj_idx: usize,
         key_buf: &mut Vec<u8>,
     ) -> Vec<(String, ScalarValue)> {
-        let nodes = tape.nodes();
-        let mut fields = Vec::new();
+        let (nodes, mut fields) = (tape.nodes(), Vec::new());
         let end = obj_idx + nodes[obj_idx].n() as usize;
         let mut kidx = obj_idx + 1;
         while kidx < end && kidx < nodes.len() {
@@ -772,8 +827,7 @@ impl BatchTableSource {
         let mut obj_roots = Vec::new();
         match nodes[0].kind() {
             Some(NodeKind::Array) => {
-                let end = nodes[0].n() as usize;
-                let mut idx = 1usize;
+                let (end, mut idx) = (nodes[0].n() as usize, 1usize);
                 while idx < end && idx < nodes.len() {
                     if nodes[idx].kind() == Some(NodeKind::Object) {
                         obj_roots.push(idx);
@@ -782,19 +836,7 @@ impl BatchTableSource {
                 }
             }
             Some(NodeKind::Object) => obj_roots.push(0),
-            _ => match tape.to_scalar(0) {
-                ScalarValue::Struct(fields) if !fields.is_empty() => {
-                    return Self::from_object_entries([fields
-                        .into_iter()
-                        .map(|(k, v)| (String::from(k.as_ref()), v))]);
-                }
-                val => {
-                    return Self::from_rows(
-                        TableSchema::from_pairs([("value", val.logical_type())]),
-                        &[vec![val]],
-                    );
-                }
-            },
+            _ => return Self::from_scalar(tape.to_scalar(0)),
         }
         let mut key_buf = Vec::new();
         let objects: Vec<_> = obj_roots
@@ -817,21 +859,14 @@ macro_rules! impl_table_source_meta {
 }
 
 fn compute_batch_col_stats(batches: &[OwnedBatch], col_idx: usize) -> ColumnStats {
-    let mut null_count = 0u64;
-    let mut min_i64: Option<i64> = None;
-    let mut max_i64: Option<i64> = None;
-    let mut min_u64: Option<u64> = None;
-    let mut max_u64: Option<u64> = None;
-    let mut min_f64: Option<f64> = None;
-    let mut max_f64: Option<f64> = None;
-    let mut col_ty: Option<LogicalType> = None;
+    let (mut null_count, mut col_ty) = (0u64, None);
+    let (mut i_mm, mut u_mm, mut f_mm) =
+        (None::<(i64, i64)>, None::<(u64, u64)>, None::<(f64, f64)>);
     for b in batches {
         let Some(col) = b.columns.get(col_idx) else {
             return ColumnStats::default();
         };
-        if col_ty.is_none() {
-            col_ty = Some(col.logical_type.clone());
-        }
+        col_ty.get_or_insert_with(|| col.logical_type.clone());
         for r in 0..b.len() {
             let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
             if !col.is_valid(p) || col.is_absent(p) {
@@ -841,55 +876,56 @@ fn compute_batch_col_stats(batches: &[OwnedBatch], col_idx: usize) -> ColumnStat
             match &col.data {
                 ColumnData::FlatI64(v) => {
                     let x = v[p];
-                    min_i64 = Some(min_i64.map_or(x, |m| m.min(x)));
-                    max_i64 = Some(max_i64.map_or(x, |m| m.max(x)));
+                    i_mm = Some(i_mm.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
                 }
                 ColumnData::FlatI32(v) => {
                     let x = i64::from(v[p]);
-                    min_i64 = Some(min_i64.map_or(x, |m| m.min(x)));
-                    max_i64 = Some(max_i64.map_or(x, |m| m.max(x)));
+                    i_mm = Some(i_mm.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
                 }
                 ColumnData::FlatU64(v) => {
                     let x = v[p];
-                    min_u64 = Some(min_u64.map_or(x, |m| m.min(x)));
-                    max_u64 = Some(max_u64.map_or(x, |m| m.max(x)));
+                    u_mm = Some(u_mm.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
                 }
-                ColumnData::FlatF64(v) => {
+                ColumnData::FlatF64(v) if !v[p].is_nan() => {
                     let x = v[p];
-                    if !x.is_nan() {
-                        min_f64 = Some(min_f64.map_or(x, |m| m.min(x)));
-                        max_f64 = Some(max_f64.map_or(x, |m| m.max(x)));
-                    }
+                    f_mm = Some(f_mm.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
                 }
                 _ => {}
             }
         }
     }
+    let pair =
+        |o: Option<(ScalarValue, ScalarValue)>| o.map_or((None, None), |(a, b)| (Some(a), Some(b)));
     let (min, max) = match col_ty {
-        Some(LogicalType::Int64) => (
-            min_i64.map(ScalarValue::Int64),
-            max_i64.map(ScalarValue::Int64),
-        ),
-        Some(LogicalType::Int32) => (
-            min_i64.map(|v| ScalarValue::Int32(v as i32)),
-            max_i64.map(|v| ScalarValue::Int32(v as i32)),
-        ),
-        Some(LogicalType::Date32) => (
-            min_i64.map(|v| ScalarValue::Date32(v as i32)),
-            max_i64.map(|v| ScalarValue::Date32(v as i32)),
-        ),
-        Some(LogicalType::Timestamp64 { unit, tz_id }) => (
-            min_i64.map(|ticks| ScalarValue::Timestamp64 { ticks, unit, tz_id }),
-            max_i64.map(|ticks| ScalarValue::Timestamp64 { ticks, unit, tz_id }),
-        ),
-        Some(LogicalType::UInt64) => (
-            min_u64.map(ScalarValue::UInt64),
-            max_u64.map(ScalarValue::UInt64),
-        ),
-        Some(LogicalType::Float64) => (
-            min_f64.map(ScalarValue::Float64),
-            max_f64.map(ScalarValue::Float64),
-        ),
+        Some(LogicalType::Int64) => {
+            pair(i_mm.map(|(a, b)| (ScalarValue::Int64(a), ScalarValue::Int64(b))))
+        }
+        Some(LogicalType::Int32) => {
+            pair(i_mm.map(|(a, b)| (ScalarValue::Int32(a as i32), ScalarValue::Int32(b as i32))))
+        }
+        Some(LogicalType::Date32) => {
+            pair(i_mm.map(|(a, b)| (ScalarValue::Date32(a as i32), ScalarValue::Date32(b as i32))))
+        }
+        Some(LogicalType::Timestamp64 { unit, tz_id }) => pair(i_mm.map(|(a, b)| {
+            (
+                ScalarValue::Timestamp64 {
+                    ticks: a,
+                    unit,
+                    tz_id,
+                },
+                ScalarValue::Timestamp64 {
+                    ticks: b,
+                    unit,
+                    tz_id,
+                },
+            )
+        })),
+        Some(LogicalType::UInt64) => {
+            pair(u_mm.map(|(a, b)| (ScalarValue::UInt64(a), ScalarValue::UInt64(b))))
+        }
+        Some(LogicalType::Float64) => {
+            pair(f_mm.map(|(a, b)| (ScalarValue::Float64(a), ScalarValue::Float64(b))))
+        }
         _ => (None, None),
     };
     ColumnStats {
@@ -905,19 +941,19 @@ impl TableSource for BatchTableSource {
         s.batches.iter().map(VectorBatch::len).sum()
     ));
     fn exact_row_count(&self) -> Option<u64> {
-        let total: usize = self.batches.iter().map(VectorBatch::len).sum();
-        u64::try_from(total).ok()
+        u64::try_from(self.batches.iter().map(VectorBatch::len).sum::<usize>()).ok()
     }
     fn table_stats(&self) -> Option<TableStats> {
-        let total_rows: usize = self.batches.iter().map(VectorBatch::len).sum();
-        let mut columns = Vec::new();
-        if total_rows <= 65_536 && !self.schema.columns.is_empty() {
-            columns = (0..self.schema.columns.len())
+        let total: usize = self.batches.iter().map(VectorBatch::len).sum();
+        let columns = if total <= 65_536 && !self.schema.columns.is_empty() {
+            (0..self.schema.columns.len())
                 .map(|ci| compute_batch_col_stats(&self.batches, ci))
-                .collect();
-        }
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(TableStats {
-            row_count: total_rows as u64,
+            row_count: total as u64,
             columns,
             ..TableStats::default()
         })
@@ -927,8 +963,8 @@ impl TableSource for BatchTableSource {
         projection: Option<&[usize]>,
         predicates: &[ScanPredicate],
         dynamic_filter: Option<Arc<DynamicFilterSlot>>,
-        _budget: Option<Arc<dyn BudgetAccount>>,
-        _exec: &dyn Executor,
+        _: Option<Arc<dyn BudgetAccount>>,
+        _: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
         if cancel.is_cancelled() {
@@ -1145,8 +1181,8 @@ impl NdjsonTableSource {
     /// Infers a [`TableSchema`] by sampling up to 64 non-empty JSON lines in `reader`.
     pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
         let lines = read_sample_lines(reader.as_ref(), 64)?;
-        let (mut objects, mut key_buf) = (Vec::with_capacity(lines.len()), Vec::new());
-        let mut override_schema = None;
+        let (mut objects, mut key_buf, mut override_schema) =
+            (Vec::with_capacity(lines.len()), Vec::new(), None);
         for (idx, line) in lines.iter().enumerate() {
             let tape = match crate::formats::json::build(line) {
                 Ok(t) => t,
@@ -1182,11 +1218,11 @@ fn read_sample_lines(
     reader: &dyn crate::host::ReadAt,
     max_lines: usize,
 ) -> Result<Vec<Vec<u8>>, EngineError> {
-    let collect_from = |bytes: &[u8], include_tail: bool| -> Vec<Vec<u8>> {
-        let slice = if include_tail {
+    let collect = |bytes: &[u8], tail: bool| -> Vec<Vec<u8>> {
+        let slice = if tail {
             bytes
-        } else if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
-            &bytes[..last_nl]
+        } else if let Some(nl) = bytes.iter().rposition(|&b| b == b'\n') {
+            &bytes[..nl]
         } else {
             return Vec::new();
         };
@@ -1198,7 +1234,7 @@ fn read_sample_lines(
             .collect()
     };
     if let Some(bytes) = reader.as_slice() {
-        return Ok(collect_from(bytes, true));
+        return Ok(collect(bytes, true));
     }
     let total = reader.len();
     if total == 0 {
@@ -1209,7 +1245,7 @@ fn read_sample_lines(
     reader.read_exact_at(0, &mut buf)?;
     loop {
         let at_end = (buf.len() as u64) >= total || buf.len() >= 16 * 1024 * 1024;
-        let lines = collect_from(&buf, at_end);
+        let lines = collect(&buf, at_end);
         if !lines.is_empty() || at_end {
             return Ok(lines);
         }
@@ -1238,12 +1274,12 @@ fn derive_ndjson_prefilter_needles(predicates: &[ScanPredicate]) -> Option<Vec<&
     for p in predicates {
         match &p.op {
             PredicateOp::Cmp(CmpOp::Eq, v) => {
-                if let Some(bytes) = safe(v) {
-                    return Some(vec![bytes]);
+                if let Some(b) = safe(v) {
+                    return Some(vec![b]);
                 }
             }
-            PredicateOp::InList(vals) if !vals.is_empty() && vals.len() <= 16 => {
-                if let Some(ns) = vals.iter().map(safe).collect::<Option<Vec<_>>>()
+            PredicateOp::InList(vs) if !vs.is_empty() && vs.len() <= 16 => {
+                if let Some(ns) = vs.iter().map(safe).collect::<Option<Vec<_>>>()
                     && best.as_ref().is_none_or(|b| ns.len() < b.len())
                 {
                     best = Some(ns);
@@ -1264,7 +1300,7 @@ impl TableSource for NdjsonTableSource {
         predicates: &[ScanPredicate],
         dynamic_filter: Option<Arc<DynamicFilterSlot>>,
         budget: Option<Arc<dyn BudgetAccount>>,
-        _exec: &dyn Executor,
+        _: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
         use crate::model::columnar::{ColSpec, Duplicates, NumericDriftMode, ProjectionPlan};
@@ -1280,20 +1316,18 @@ impl TableSource for NdjsonTableSource {
             .iter()
             .map(|&c| [self.table_schema.columns[c].name.as_str()])
             .collect();
-        let pairs: Vec<(&[&str], ColSpec)> = paths
+        let pairs: Vec<_> = paths
             .iter()
             .zip(&cols)
             .map(|(p, &c)| {
-                (
-                    p.as_slice(),
-                    match self.table_schema.columns[c].logical_type {
-                        LogicalType::Bool => ColSpec::Bool,
-                        LogicalType::Int32 | LogicalType::Int64 => ColSpec::AdaptiveNumeric,
-                        LogicalType::Float64 => ColSpec::Float64,
-                        LogicalType::Utf8 => ColSpec::Utf8,
-                        _ => ColSpec::Dynamic,
-                    },
-                )
+                let spec = match self.table_schema.columns[c].logical_type {
+                    LogicalType::Bool => ColSpec::Bool,
+                    LogicalType::Int32 | LogicalType::Int64 => ColSpec::AdaptiveNumeric,
+                    LogicalType::Float64 => ColSpec::Float64,
+                    LogicalType::Utf8 => ColSpec::Utf8,
+                    _ => ColSpec::Dynamic,
+                };
+                (p.as_slice(), spec)
             })
             .collect();
         let plan = ProjectionPlan::compile(&pairs, Duplicates::Last, NumericDriftMode::Sql3vl)
@@ -1381,7 +1415,7 @@ impl TableSource for ArrowTableSource {
         predicates: &[ScanPredicate],
         dynamic_filter: Option<Arc<DynamicFilterSlot>>,
         budget: Option<Arc<dyn BudgetAccount>>,
-        _exec: &dyn Executor,
+        _: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
         if cancel.is_cancelled() {
@@ -1394,9 +1428,12 @@ impl TableSource for ArrowTableSource {
                     budget,
                     ..Default::default()
                 };
-                let src = crate::formats::arrow::ArrowFileSource::new(Arc::clone(r), opts)
+                let mut src = crate::formats::arrow::ArrowFileSource::new(Arc::clone(r), opts)
                     .map_err(SourceError::from)?;
-                Ok(wrap_filtered(src, predicates, dynamic_filter))
+                if !predicates.is_empty() {
+                    src = src.with_predicates(predicates.to_vec());
+                }
+                Ok(wrap_filtered(src, &[], dynamic_filter))
             }
             ArrowBacking::Stream(bs) => {
                 let schema = projected_logical_schema(&self.table_schema, projection)?;
@@ -1614,16 +1651,12 @@ impl EmbedProvider for NavEmbedProvider {
         .map_err(|e| QueryError::Embed(alloc::format!("{e}")))?;
         let (mut results, opts, ro) = (Vec::new(), NavOptions::default(), ReadOptions::default());
         let eval_doc = |bytes: &[u8], out: &mut Vec<ScalarValue>| -> Result<(), QueryError> {
-            let primary = sniff_bytes(bytes).format.unwrap_or(if is_markup {
-                FormatId::Xml
+            let (def, fallback) = if is_markup {
+                (FormatId::Xml, FormatId::Json)
             } else {
-                FormatId::Json
-            });
-            let fallback = if is_markup {
-                FormatId::Json
-            } else {
-                FormatId::Xml
+                (FormatId::Json, FormatId::Xml)
             };
+            let primary = sniff_bytes(bytes).format.unwrap_or(def);
             for fmt in [primary, fallback] {
                 match with_doc_tape::<(), NavDocErr>(bytes, fmt, &ro, |tape, _| {
                     match eval_plan(tape, &plan, &opts)
@@ -1814,7 +1847,7 @@ impl QueryEngine {
 
     pub(super) fn build_catalog_and_opt_cfg(&self) -> (SqlCatalog, OptimizerConfig) {
         let (mut cat, mut opt) = (SqlCatalog::new(), self.options.optimizer.clone());
-        let mut register_hints = |name: &str, src: &dyn TableSource| {
+        let mut register = |name: &str, src: &dyn TableSource| {
             if let Some(rc) = src.row_count_hint() {
                 opt.source_row_estimates
                     .entry(String::from(name))
@@ -1826,11 +1859,11 @@ impl QueryEngine {
         };
         if let Some(p) = &self.primary {
             cat = cat.with_primary(p.table_schema());
-            register_hints("input", p.as_ref());
+            register("input", p.as_ref());
         }
         for (name, src) in &self.tables {
             cat.add_table(name.clone(), src.table_schema());
-            register_hints(name, src.as_ref());
+            register(name, src.as_ref());
         }
         (cat, opt)
     }

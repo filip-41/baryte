@@ -11,15 +11,15 @@ use alloc::{vec, vec::Vec};
 
 use crate::engine::auto::RegexCache;
 use crate::engine::vm::{
-    DEFAULT_MAX_STEPS, JqEmbedHook, JqRunConfig, JqRuntimeHooks, SqHostHook, ValueHandle, ValueTag,
-    VmStore, eval_jq_program, handle_to_scalar, handle_to_scalar_checked,
+    DEFAULT_MAX_STEPS, JqRunConfig, JqRuntimeHooks, SqHostHook, ValueHandle, ValueTag, VmStore,
+    eval_jq_program, handle_to_scalar, handle_to_scalar_checked,
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::{
-    CmpMode, FrameBound, FrameExclude, FrameKind, JqEmbedSpec, NullTreatment, SortKey, WindowFrame,
-    WindowOp, WindowSpec,
+    CmpMode, FrameBound, FrameExclude, FrameKind, NullTreatment, SortKey, WindowFrame, WindowOp,
+    WindowSpec,
 };
-#[cfg(feature = "cst")]
+#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
 use crate::ir::{JqProgram, Op};
 use crate::lang::sq::ast::RelPos;
 use crate::lang::sq::update::{
@@ -34,7 +34,7 @@ use crate::model::columnar::{ColumnVector, LogicalType, OwnedBatch, ScalarValue}
 #[cfg(feature = "cst")]
 use crate::model::{LineIndex, NodeKind};
 use crate::model::{TreeTape, format::FormatId};
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
+#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
 use crate::ops::edit::BatchEditOp;
 #[cfg(all(feature = "cst", feature = "fmt-json"))]
 use crate::ops::edit::fast_json::{
@@ -47,13 +47,11 @@ use crate::ops::edit::{
     InsertSpec, Position, ValueSpec, resolve_tape_path,
 };
 
-use super::jq_wire::{
-    RegistryEmbedHook, default_json_parse_hook, project_embed_handles, scalars_to_variant_batches,
-    validate_embed_tag,
+use super::jq_wire::{RegistryEmbedHook, default_json_parse_hook};
+use super::{
+    EmbedProvider, MAX_EMBED_DEPTH, QueryEngine, QueryError, QueryPlan, TableSource,
+    scalars_to_column, single_col_batch,
 };
-use super::{EmbedProvider, QueryEngine, QueryError, QueryPlan, TableSource, scalars_to_column};
-
-use super::MAX_EMBED_DEPTH;
 
 /// Result of executing a `sq` query on [`QueryEngine`].
 #[derive(Debug, Clone)]
@@ -170,51 +168,38 @@ impl EmbedProvider for SqEmbedProvider {
         body: &str,
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        eval_sq_embed_at_depth(body, input, 1)
-    }
-}
-
-fn eval_sq_embed_at_depth(
-    body: &str,
-    input: &[OwnedBatch],
-    embed_depth: usize,
-) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    if embed_depth > MAX_EMBED_DEPTH {
-        return Err(QueryError::Embed(String::from(
-            "embedded query nesting depth limit exceeded",
-        )));
-    }
-    let eng = QueryEngine::new();
-    let vals = batches_to_scalars(input, None, false, false);
-    let opts = SqRunOptions {
-        extra_inputs: vals.clone(),
-        ..SqRunOptions::default()
-    };
-    let doc = match vals.len() {
-        0 => ScalarValue::Null,
-        1 => {
-            let single = vals.into_iter().next().unwrap();
-            #[cfg(feature = "fmt-json")]
-            if let ScalarValue::Utf8(ref s) = single
-                && matches!(s.trim().as_bytes().first(), Some(b'{' | b'['))
-                && let Ok(tape) = crate::formats::json::build(s.trim().as_bytes())
-                && !tape.nodes().is_empty()
-            {
-                tape.to_scalar(0)
-            } else {
+        let eng = QueryEngine::new();
+        let vals = batches_to_scalars(input, None, false, false);
+        let opts = SqRunOptions {
+            extra_inputs: vals.clone(),
+            ..SqRunOptions::default()
+        };
+        let doc = match vals.len() {
+            0 => ScalarValue::Null,
+            1 => {
+                let single = vals.into_iter().next().unwrap();
+                #[cfg(feature = "fmt-json")]
+                if let ScalarValue::Utf8(ref s) = single
+                    && matches!(s.trim().as_bytes().first(), Some(b'{' | b'['))
+                    && let Ok(tape) = crate::formats::json::build(s.trim().as_bytes())
+                    && !tape.nodes().is_empty()
+                {
+                    tape.to_scalar(0)
+                } else {
+                    single
+                }
+                #[cfg(not(feature = "fmt-json"))]
                 single
             }
-            #[cfg(not(feature = "fmt-json"))]
-            single
-        }
-        _ => ScalarValue::List(vals),
-    };
-    let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
-    let out = eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, embed_depth)?;
-    Ok((
-        vec![String::from("value")],
-        scalars_to_variant_batches(&out.values)?,
-    ))
+            _ => ScalarValue::List(vals),
+        };
+        let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
+        let out = eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, 1)?;
+        Ok((
+            vec![String::from("value")],
+            single_col_batch(LogicalType::Variant, &out.values)?,
+        ))
+    }
 }
 
 /// Executes a `~sq{ ... }` embed per row over SQL batches while preserving input column names.
@@ -240,12 +225,12 @@ pub(super) fn eval_sq_embed_batches_at_depth(
         ..SqRunOptions::default()
     };
     let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
-    let mut out = Vec::new();
     let rows = if batches.is_empty() {
         vec![ScalarValue::Null]
     } else {
         batches_to_scalars(batches, Some(col_names), false, false)
     };
+    let mut out = Vec::new();
     for row_sv in rows {
         out.extend(
             eng.eval_compiled_sq_scalar_at_depth(&compiled, row_sv, &opts, embed_depth)?
@@ -254,7 +239,7 @@ pub(super) fn eval_sq_embed_batches_at_depth(
     }
     Ok((
         vec![String::from("value")],
-        scalars_to_variant_batches(&out)?,
+        single_col_batch(LogicalType::Variant, &out)?,
     ))
 }
 
@@ -304,7 +289,7 @@ fn table_source_to_scalar(
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<ScalarValue, QueryError> {
-    let names: Vec<String> = src
+    let names: Vec<_> = src
         .table_schema()
         .columns
         .iter()
@@ -380,8 +365,9 @@ impl QueryEngine {
         if let Some(plan) = compiled.plan.clone()
             && (self.primary.is_some() || !self.tables.is_empty())
         {
-            let root = plan.root().and_then(|rid| plan.node(rid));
-            let (output_names, output_schema) = root
+            let (output_names, output_schema) = plan
+                .root()
+                .and_then(|rid| plan.node(rid))
                 .map(|n| (n.output_names.clone(), n.output_schema.clone()))
                 .unwrap_or_default();
             let (_, opt_cfg) = self.build_catalog_and_opt_cfg();
@@ -471,13 +457,12 @@ impl QueryEngine {
     fn eval_tape_with_facts(
         &self,
         compiled: &CompiledSq,
-        src: (&[u8], FormatId),
+        (bytes, format): (&[u8], FormatId),
         tape: &TreeTape<'_>,
         facts: Option<&crate::model::facts::TreeFacts>,
         opts: &SqRunOptions<'_>,
         collect_findings: bool,
     ) -> Result<(SqQueryResult, Vec<SqFinding>, Vec<UpdateIntent>), QueryError> {
-        let (bytes, format) = src;
         let mut store = VmStore::new(bytes);
         let tid = store.attach_tape_with_facts(tape, facts);
         let file = (!opts.compile.file_name.is_empty()).then_some(opts.compile.file_name);
@@ -510,13 +495,13 @@ impl QueryEngine {
         opts: &SqRunOptions<'_>,
         collect_findings: bool,
     ) -> Result<(SqQueryResult, Vec<SqFinding>), QueryError> {
-        let parse_err = |e: &dyn core::fmt::Display| {
+        let pe = |e: &dyn core::fmt::Display| {
             QueryError::SqRuntime(alloc::format!("document parse error: {e}"))
         };
         #[cfg(feature = "fmt-json")]
         if format == FormatId::Json {
-            let (src_utf8, _) = decode_json_utf8(bytes).map_err(|e| parse_err(&e))?;
-            let tape = crate::formats::json::build(src_utf8.as_ref()).map_err(|e| parse_err(&e))?;
+            let (src_utf8, _) = decode_json_utf8(bytes).map_err(|e| pe(&e))?;
+            let tape = crate::formats::json::build(src_utf8.as_ref()).map_err(|e| pe(&e))?;
             let (res, findings, _) = self.eval_tape_with_facts(
                 compiled,
                 (src_utf8.as_ref(), format),
@@ -527,7 +512,7 @@ impl QueryEngine {
             )?;
             return Ok((res, findings));
         }
-        let session = EditSession::parse_encoded(bytes, None, format).map_err(|e| parse_err(&e))?;
+        let session = EditSession::parse_encoded(bytes, None, format).map_err(|e| pe(&e))?;
         let (tape, facts, _) = session
             .project_tape()
             .map_err(|e| QueryError::SqRuntime(alloc::format!("tape projection error: {e}")))?;
@@ -660,71 +645,22 @@ impl QueryEngine {
                 "update_doc_sq requires an `update { ... }` program",
             )));
         }
+        let pe = |e: &dyn core::fmt::Display| {
+            QueryError::SqRuntime(alloc::format!("document parse error: {e}"))
+        };
 
-        #[cfg(feature = "fmt-config")]
-        if format == FormatId::Hcl
-            && let Some(sets) = compiled
-                .bytecode
-                .as_ref()
-                .and_then(extract_static_root_sets)
+        #[cfg(any(feature = "fmt-json", feature = "fmt-config"))]
+        if let Some(c) =
+            try_static_root_fast_commit(compiled, bytes, format, edit_opts, opts.cancel)?
         {
-            if opts.cancel.is_some_and(CancelToken::is_cancelled) {
-                return Err(QueryError::SqRuntime(String::from("cancelled")));
-            }
-            let steps: Vec<_> = sets
-                .iter()
-                .map(|(k, _)| [EditStep::Key(k.as_str())])
-                .collect();
-            let ops: Vec<_> = steps
-                .iter()
-                .zip(&sets)
-                .map(|(p, (_, v))| BatchEditOp::Set {
-                    path: p.as_slice(),
-                    value: v.clone(),
-                })
-                .collect();
-            if let Some(c) = EditSession::try_fast_hcl_commit(bytes, &ops, edit_opts)
-                .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?
-            {
-                return Ok(c);
-            }
+            return Ok(c);
         }
 
         #[cfg(feature = "fmt-json")]
         let precomputed = if format == FormatId::Json {
-            if let Some(sets) = compiled
-                .bytecode
-                .as_ref()
-                .and_then(extract_static_root_sets)
-            {
-                if opts.cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(QueryError::SqRuntime(String::from("cancelled")));
-                }
-                let steps: Vec<_> = sets
-                    .iter()
-                    .map(|(k, _)| [EditStep::Key(k.as_str())])
-                    .collect();
-                let ops: Vec<_> = steps
-                    .iter()
-                    .zip(&sets)
-                    .map(|(p, (_, v))| BatchEditOp::Set {
-                        path: p.as_slice(),
-                        value: v.clone(),
-                    })
-                    .collect();
-                if let Some(c) =
-                    EditSession::try_fast_json_commit(bytes, &ops, edit_opts).map_err(|e| {
-                        QueryError::SqRuntime(alloc::format!("document parse error: {e}"))
-                    })?
-                {
-                    return Ok(c);
-                }
-            }
-            let (src_utf8, enc) = decode_json_utf8(bytes)
-                .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
+            let (src_utf8, enc) = decode_json_utf8(bytes).map_err(|e| pe(&e))?;
             let src = src_utf8.as_ref();
-            let tape = crate::formats::json::build(src)
-                .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
+            let tape = crate::formats::json::build(src).map_err(|e| pe(&e))?;
             let ordered =
                 self.eval_and_order_update_intents(compiled, (src, format), &tape, None, opts)?;
             let edits: Option<Vec<_>> = ordered
@@ -759,8 +695,7 @@ impl QueryEngine {
         #[cfg(not(feature = "fmt-json"))]
         let precomputed: Option<Vec<UpdateIntent>> = None;
 
-        let mut session = EditSession::parse_encoded(bytes, None, format)
-            .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
+        let mut session = EditSession::parse_encoded(bytes, None, format).map_err(|e| pe(&e))?;
         session.set_edit_anchors(edit_opts.edit_anchors);
         let (ordered, prov) = {
             let src_utf8 = session.tree().source().as_bytes();
@@ -864,12 +799,10 @@ impl QueryEngine {
             max_call_depth: opts.max_call_depth.max(4),
             ..JqRunConfig::default()
         };
-        let mut embed_hook = SqDepthEmbedHook {
-            engine: self,
-            cfg,
-            opts,
-            embed_depth,
-        };
+        let mut embed_hook = RegistryEmbedHook::from_engine(self)
+            .with_runtime(cfg, opts.clock, opts.cancel)
+            .with_embed_depth(embed_depth)
+            .with_sq_opts(opts);
         let mut hooks = JqRuntimeHooks {
             vars,
             extra_inputs,
@@ -906,60 +839,61 @@ impl QueryEngine {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Depth-tracked embed hook & host bridge
-// ---------------------------------------------------------------------------
-
-struct SqDepthEmbedHook<'a> {
-    engine: &'a QueryEngine,
-    cfg: JqRunConfig,
-    opts: &'a SqRunOptions<'a>,
-    embed_depth: usize,
-}
-
-impl JqEmbedHook for SqDepthEmbedHook<'_> {
-    fn eval_embed(
-        &mut self,
-        spec: &JqEmbedSpec,
-        input: ValueHandle,
-        arg2: Option<ValueHandle>,
-        store: &mut VmStore<'_>,
-    ) -> Result<Vec<ValueHandle>, String> {
-        if self.embed_depth >= MAX_EMBED_DEPTH {
-            return Err(String::from("embedded query nesting depth limit exceeded"));
-        }
-        if self.opts.cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(String::from("cancelled"));
-        }
-        let (lang, _) = validate_embed_tag(&spec.lang).map_err(|e| alloc::format!("{e}"))?;
-        if lang == "sq" && !self.engine.embeds.is_custom("sq") {
-            let compiled = Box::new(
-                self.engine
-                    .compile_sq_with_options(&spec.body, &self.opts.compile)
-                    .map_err(|e| alloc::format!("{e}"))?,
-            );
-            let in_sv = handle_to_scalar_checked(
-                input,
-                store,
-                self.opts.max_mem_bytes.max(1024 * 1024),
-                self.opts.max_steps.min(4_000_000) as usize,
-                self.opts.cancel,
-            )?;
-            let mut sub_opts = self.opts.clone();
-            sub_opts.extra_inputs = vec![in_sv.clone()];
-            let res = self
-                .engine
-                .eval_compiled_sq_scalar_at_depth(&compiled, in_sv, &sub_opts, self.embed_depth + 1)
-                .map_err(|e| alloc::format!("{e}"))?;
-            let outs: Vec<ValueHandle> = res.values.iter().map(|v| store.from_scalar(v)).collect();
-            return project_embed_handles(spec.mode, outs, self.cfg, self.opts.cancel, store);
-        }
-        RegistryEmbedHook::from_engine(self.engine)
-            .with_runtime(self.cfg, self.opts.clock, self.opts.cancel)
-            .with_embed_depth(self.embed_depth)
-            .eval_embed(spec, input, arg2, store)
+#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
+fn try_static_root_fast_commit(
+    compiled: &CompiledSq,
+    bytes: &[u8],
+    format: FormatId,
+    edit_opts: EditOptions,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<Option<CommitResult>, QueryError> {
+    let supported = match format {
+        #[cfg(feature = "fmt-json")]
+        FormatId::Json => true,
+        #[cfg(feature = "fmt-config")]
+        FormatId::Hcl => true,
+        _ => false,
+    };
+    if !supported {
+        return Ok(None);
+    }
+    let Some(sets) = compiled
+        .bytecode
+        .as_ref()
+        .and_then(extract_static_root_sets)
+    else {
+        return Ok(None);
+    };
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(QueryError::SqRuntime(String::from("cancelled")));
+    }
+    let steps: Vec<_> = sets
+        .iter()
+        .map(|(k, _)| [EditStep::Key(k.as_str())])
+        .collect();
+    let ops: Vec<_> = steps
+        .iter()
+        .zip(&sets)
+        .map(|(p, (_, v))| BatchEditOp::Set {
+            path: p.as_slice(),
+            value: v.clone(),
+        })
+        .collect();
+    let pe = |e: crate::ops::edit::EditError| {
+        QueryError::SqRuntime(alloc::format!("document parse error: {e}"))
+    };
+    match format {
+        #[cfg(feature = "fmt-json")]
+        FormatId::Json => EditSession::try_fast_json_commit(bytes, &ops, edit_opts).map_err(pe),
+        #[cfg(feature = "fmt-config")]
+        FormatId::Hcl => EditSession::try_fast_hcl_commit(bytes, &ops, edit_opts).map_err(pe),
+        _ => Ok(None),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Host bridge
+// ---------------------------------------------------------------------------
 
 struct SqHostBridge<'a> {
     #[cfg(feature = "cst")]
@@ -1200,7 +1134,6 @@ impl SqHostHook for SqHostBridge<'_> {
     fn max_steps(&self) -> u64 {
         self.max_steps
     }
-
     fn regex_cache(&mut self) -> Option<&mut RegexCache> {
         Some(&mut self.regex_cache)
     }
@@ -1491,7 +1424,7 @@ fn eval_window_via_engine(
     Ok(result)
 }
 
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
+#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
 fn extract_static_root_sets(prog: &JqProgram) -> Option<Vec<(String, ValueSpec)>> {
     #[rustfmt::skip]
     const PAT: [Op; 23] = [
@@ -1721,9 +1654,10 @@ fn apply_validated_intents(
         )
     };
     macro_rules! on_tgt {
-        ($s:expr, $cid:expr, $path:expr, |$t:ident| $body:expr) => {{
+        ($s:expr, $nidx:expr, $path:expr, |$t:ident| $body:expr) => {{
+            let cid = $nidx.and_then(|n| rcid(n, $s));
             let steps = as_edit_steps($path);
-            let $t = $cid.map_or(EditTarget::Path(&steps), EditTarget::Node);
+            let $t = cid.map_or(EditTarget::Path(&steps), EditTarget::Node);
             $body.map_err(me)?;
         }};
     }
@@ -1764,8 +1698,7 @@ fn apply_validated_intents(
                         .is_none()
                         .then(|| build_fact_selector(facet))
                         .transpose()?;
-                    let cid = node_idx.and_then(|n| rcid(n, s));
-                    on_tgt!(s, cid, path, |t| match edit {
+                    on_tgt!(s, *node_idx, path, |t| match edit {
                         Some(f) => s.set_fact(t, f),
                         None => s.delete_fact(t, sel.unwrap()),
                     });
@@ -1775,23 +1708,18 @@ fn apply_validated_intents(
                     node_idx,
                     facet,
                 } => {
-                    let (sel, cid) = (
-                        build_fact_selector(facet)?,
-                        node_idx.and_then(|n| rcid(n, s)),
-                    );
-                    on_tgt!(s, cid, path, |t| s.delete_fact(t, sel));
+                    let sel = build_fact_selector(facet)?;
+                    on_tgt!(s, *node_idx, path, |t| s.delete_fact(t, sel));
                 }
                 UpdateIntent::Rename {
                     path,
                     node_idx,
                     new_key,
                 } => {
-                    let cid = rcid(*node_idx, s);
-                    on_tgt!(s, cid, path, |t| s.rename(t, new_key));
+                    on_tgt!(s, Some(*node_idx), path, |t| s.rename(t, new_key));
                 }
                 UpdateIntent::Drop { path, node_idx } => {
-                    let cid = rcid(*node_idx, s);
-                    on_tgt!(s, cid, path, |t| s.delete(t));
+                    on_tgt!(s, Some(*node_idx), path, |t| s.delete(t));
                 }
                 UpdateIntent::Move {
                     container_path,
@@ -1802,12 +1730,11 @@ fn apply_validated_intents(
                     pos,
                     ..
                 } => {
-                    let (a, cid, dp) = (
+                    let (a, dp) = (
                         anc(*anchor_node_idx, anchor_path, s)?,
-                        rcid(*target_node_idx, s),
                         as_edit_steps(container_path),
                     );
-                    on_tgt!(s, cid, target_path, |t| s.move_node(
+                    on_tgt!(s, Some(*target_node_idx), target_path, |t| s.move_node(
                         t,
                         EditTarget::Path(&dp),
                         rel(*pos, a)
@@ -1830,8 +1757,7 @@ fn apply_validated_intents(
                     } else {
                         Position::First
                     };
-                    let cid = container_node_idx.and_then(|n| rcid(n, s));
-                    on_tgt!(s, cid, container_path, |t| s.insert(
+                    on_tgt!(s, *container_node_idx, container_path, |t| s.insert(
                         t,
                         pos,
                         InsertSpec::Item(ValueSpec::from_scalar(value))

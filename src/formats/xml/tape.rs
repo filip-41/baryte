@@ -1,21 +1,19 @@
 //! Direct single-pass, zero-CST XML 1.0 + Namespaces parser producing a document-order Markup
-//! [`TreeTape`] and optional [`TreeFacts`].
+//! [`TreeTape`] and optional [`TreeFacts`] via [`XmlParser`] with [`TapePolicy`].
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use core::marker::PhantomData;
 
 use super::cst::ns::{NsScopeStack, finalize_xml_tape, intern_ns_uri};
 use super::cst::parse::{
-    find_cdata_end, scan_attr_value_end, scan_comment_end, scan_name_end, scan_pi_span,
-    scan_text_end, scan_xml_decl,
+    ContEv, DocEv, F_IN_BUF, F_N_ASC, F_N_COL, F_V_ASC, ParseCtx, ParsedAttr, Span, TH_APRES,
+    TH_ASC, TH_COL, TH_EMPTY, TH_EPRES, TH_XMLNS, TagHead, TrailEv, XmlModePolicy, XmlParser,
+    scan_comment_end, scan_text_end, scan_trailing, sealed, skip_ws,
 };
-use super::cst::{
-    MAX_XML_DEPTH, decode_xml_cdata_into, decode_xml_into, decode_xml_text_into, is_xml_ws,
-};
+use super::cst::{MAX_XML_DEPTH, decode_xml_cdata_into, decode_xml_text_into, is_xml_ws};
 use crate::model::cst::CstLimitError;
-use crate::model::cst::helpers::eol_len;
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceEncoding;
 use crate::model::facts::{FactKind, FactSpan, NamespaceId, NamespaceTable, NsBinding, TreeFacts};
@@ -28,8 +26,7 @@ use crate::model::{
 /// and optional [`TreeFacts`] without building a CST, enforcing [`MAX_XML_DEPTH`].
 ///
 /// Produces identical tape nodes, namespace scopes, semantic facts, and error verdicts as
-/// [`super::cst::parse_xml_cst`] followed by
-/// [`super::cst::project_xml_tape`].
+/// [`super::cst::parse_xml_cst`] followed by [`super::cst::project_xml_tape`].
 pub fn parse_xml_to_tape(src: &[u8]) -> Result<(TreeTape<'_>, Option<TreeFacts>), EE> {
     parse_xml_to_tape_with_depth(src, MAX_XML_DEPTH)
 }
@@ -42,766 +39,503 @@ pub fn parse_xml_to_tape_with_depth(
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>), EE> {
     let mut sink = TapeSink::with_capacity(src, src.len() >> 3);
     let regs = sink.init_regs();
-    let mut p = DirectXmlParser {
+    let st = TapeState {
         src,
-        pos: 0,
-        max_depth,
         sink,
         regs,
-        st: ParserState {
-            frames: Vec::with_capacity(16),
-            attrs: Vec::with_capacity(8),
-            ..ParserState::default()
-        },
+        aux: TapeAux::default(),
     };
-    p.parse_document()?;
-    finalize_xml_tape(p.sink, p.regs, p.st.facts, p.st.scopes, src.len() as u64)
+    let done = XmlParser::<TapePolicy<'_>>::new(
+        st,
+        max_depth,
+        SourceEncoding::Utf8 { has_bom: false },
+        16,
+    )
+    .parse_document()?;
+    finalize_xml_tape(
+        done.sink,
+        done.regs,
+        done.aux.facts,
+        done.aux.scopes,
+        src.len() as u64,
+    )
 }
 
-const F_N_ASC: u8 = 1;
-const F_N_COL: u8 = 2;
-const F_V_ASC: u8 = 4;
-const F_IN_BUF: u8 = 8;
-
-type Span = (usize, usize);
+struct TapePolicy<'a>(PhantomData<&'a [u8]>);
+impl sealed::Sealed for TapePolicy<'_> {}
 
 #[derive(Default)]
-struct ParserState {
+struct TapeAux {
     nodes: u32,
     facts: TreeFacts,
-    ns: NsScopeStack,
-    frames: Vec<(Span, u32, u32, bool)>,
     ns_stack: Vec<NsBinding>,
     scopes: Vec<(u32, u32, Vec<NsBinding>)>,
     text_span: Option<(usize, usize, bool, bool)>,
     text_buf_on: bool,
     cdata: Vec<FactSpan>,
     text_buf: Vec<u8>,
-    attr_buf: Vec<u8>,
-    attrs: Vec<(Span, Span, u8)>,
     comments: Vec<Span>,
 }
 
-struct DirectXmlParser<'a> {
+struct TapeState<'a> {
     src: &'a [u8],
-    pos: usize,
-    max_depth: usize,
     sink: TapeSink<'a>,
     regs: <TapeSink<'a> as DemandSink>::Regs,
-    st: ParserState,
+    aux: TapeAux,
 }
 
 #[inline(always)]
-const fn fl_if(cond: bool, bit: u16) -> u16 {
-    if cond { bit } else { 0 }
+const fn fl_if(c: bool, b: u16) -> u16 {
+    if c { b } else { 0 }
 }
 
-impl<'a> DirectXmlParser<'a> {
+impl<'a> TapeState<'a> {
     #[inline(always)]
-    fn skip_ws(&mut self) {
-        while self.pos < self.src.len() && is_xml_ws(self.src[self.pos]) {
-            self.pos += 1;
-        }
-    }
-
-    #[inline(always)]
-    fn chk(
-        &mut self,
-        (regs, act): (<TapeSink<'a> as DemandSink>::Regs, SinkAction),
-    ) -> Result<(), EE> {
-        self.regs = regs;
-        (act == SinkAction::Continue)
+    fn chk(&mut self, (r, a): (<TapeSink<'a> as DemandSink>::Regs, SinkAction)) -> Result<(), EE> {
+        self.regs = r;
+        (a == SinkAction::Continue)
             .then_some(())
             .ok_or(EE::Limit(CstLimitError::NodeLimitExceeded))
     }
-
     #[inline(always)]
     fn next_idx(&mut self) -> Result<u32, EE> {
-        let i = self.st.nodes;
-        self.st.nodes = i
+        let i = self.aux.nodes;
+        self.aux.nodes = i
             .checked_add(1)
             .ok_or(EE::Limit(CstLimitError::NodeLimitExceeded))?;
         Ok(i)
     }
-
     #[inline(always)]
-    fn emit_src(&mut self, o: usize, l: usize, k: NK, role: NR, fl: u16) -> Result<u32, EE> {
+    fn emit(&mut self, lo: u64, l: usize, k: NK, role: NR, fl: u16) -> Result<u32, EE> {
         let i = self.next_idx()?;
-        let r = self
-            .sink
-            .on_scalar(self.regs, o as u64, l as u32, k, role, fl);
+        let r = self.sink.on_scalar(self.regs, lo, l as u32, k, role, fl);
         self.chk(r)?;
         Ok(i)
     }
-
     #[inline(always)]
-    fn emit_attr_pair(
+    fn emit_meta(&mut self, s: Span, k: NK, role: NR, fl: u16, ns: u8, h: u16) -> Result<(), EE> {
+        self.emit(pack_span_meta(s.0 as u64, ns, h), s.1 - s.0, k, role, fl)
+            .map(|_| ())
+    }
+    #[inline(always)]
+    fn emit_attr(
         &mut self,
-        name: Span,
-        val: Span,
-        af: u8,
-        a_ns: u8,
-        a_h16: u16,
+        buf: &[u8],
+        &(nm, vl, af, _): &ParsedAttr<()>,
+        ns: u8,
+        h: u16,
     ) -> Result<(), EE> {
         self.emit_meta(
-            name,
+            nm,
             NK::String,
             NR::Key,
             fl_if((af & F_N_ASC) != 0, TF::PURE_ASCII),
-            a_ns,
-            a_h16,
+            ns,
+            h,
         )?;
-        let fl = fl_if((af & F_V_ASC) != 0, TF::PURE_ASCII)
-            | fl_if(a_ns == node_ns::HTML, TF::IS_HTML_NS);
+        let fl =
+            fl_if((af & F_V_ASC) != 0, TF::PURE_ASCII) | fl_if(ns == node_ns::HTML, TF::IS_HTML_NS);
         if (af & F_IN_BUF) != 0 {
             let vi = self.next_idx()?;
-            let r = self.sink.on_scalar_bytes(
-                self.regs,
-                &self.st.attr_buf[val.0..val.1],
-                NK::Attr,
-                NR::Value,
-                fl,
-            );
+            let r = self
+                .sink
+                .on_scalar_bytes(self.regs, &buf[vl.0..vl.1], NK::Attr, NR::Value, fl);
             self.chk(r)?;
-            self.sink.set_node_meta(self.regs, vi, a_ns, a_h16);
+            self.sink.set_node_meta(self.regs, vi, ns, h);
             Ok(())
         } else {
-            self.emit_meta(val, NK::Attr, NR::Value, fl, a_ns, a_h16)
+            self.emit_meta(vl, NK::Attr, NR::Value, fl, ns, h)
         }
     }
-
-    #[inline(always)]
-    fn emit_meta(&mut self, s: Span, k: NK, role: NR, fl: u16, ns: u8, h: u16) -> Result<(), EE> {
-        let _ = self.next_idx()?;
-        let r = self.sink.on_scalar(
-            self.regs,
-            pack_span_meta(s.0 as u64, ns, h),
-            (s.1 - s.0) as u32,
-            k,
-            role,
-            fl,
-        );
-        self.chk(r)
-    }
-
     #[inline]
     fn emit_comment(&mut self, s: usize, l: usize) -> Result<(), EE> {
-        let fl = fl_if(self.src[s..s + l].is_ascii(), TF::PURE_ASCII);
-        self.emit_src(s, l, NK::Comment, NR::Value, fl).map(|_| ())
+        self.emit(
+            s as u64,
+            l,
+            NK::Comment,
+            NR::Value,
+            fl_if(self.src[s..s + l].is_ascii(), TF::PURE_ASCII),
+        )
+        .map(|_| ())
     }
-
     #[inline(always)]
     fn close_scope(&mut self, elem_idx: u32, ns_lo: u32) {
-        if self.st.ns_stack.len() > ns_lo as usize {
-            let b = self.st.ns_stack.split_off(ns_lo as usize);
-            self.st.scopes.push((elem_idx, self.st.nodes, b));
+        if self.aux.ns_stack.len() > ns_lo as usize {
+            let b = self.aux.ns_stack.split_off(ns_lo as usize);
+            self.aux.scopes.push((elem_idx, self.aux.nodes, b));
         }
     }
-
-    fn parse_document(&mut self) -> Result<(), EE> {
-        let bom = self.src.starts_with(&[0xEF, 0xBB, 0xBF]);
-        self.pos = usize::from(bom) * 3;
-        if self.src[self.pos..].starts_with(b"<?xml")
-            && self.src.get(self.pos + 5).is_some_and(|&b| is_xml_ws(b))
-        {
-            let doc_lo = self.pos as u64;
-            self.pos = scan_xml_decl(
-                self.src,
-                self.pos,
-                SourceEncoding::Utf8 { has_bom: false },
-                bom,
-            )?;
-            let _ = self.next_idx()?;
-            let r = self
-                .sink
-                .on_open(self.regs, doc_lo, NK::Document, NR::Value);
-            self.chk(r)?;
-            self.skip_trailing()?;
-        } else {
-            loop {
-                self.skip_ws();
-                if !self.src[self.pos..].starts_with(b"<!--") {
-                    break;
-                }
-                let end = scan_comment_end(self.src, self.pos)?;
-                self.st.comments.push((self.pos + 4, end - self.pos - 7));
-                self.pos = end;
-            }
-            if self.pos >= self.src.len() || self.src[self.pos..].starts_with(b"<!") {
-                return Err(EE::SyntaxError);
-            }
-            let _ = self.next_idx()?;
-            let r = self
-                .sink
-                .on_open(self.regs, self.pos as u64, NK::Document, NR::Value);
-            self.chk(r)?;
-            for i in 0..self.st.comments.len() {
-                let (s, l) = self.st.comments[i];
-                self.emit_comment(s, l)?;
-            }
-            self.st.comments.clear();
-        }
-        self.parse_misc_run()?;
-        let rem = &self.src[self.pos..];
-        if !rem.starts_with(b"<")
-            || rem.starts_with(b"</")
-            || rem.starts_with(b"<!")
-            || rem.starts_with(b"<?")
-        {
-            return Err(EE::SyntaxError);
-        }
-        self.parse_start_tag()?;
-        while !self.st.frames.is_empty() {
-            self.parse_content_step()?;
-        }
-        self.parse_misc_run()?;
-        if self.pos < self.src.len() {
-            return Err(EE::SyntaxError);
-        }
-        let r = self
-            .sink
-            .on_close(self.regs, self.src.len() as u64, NK::Document);
-        self.chk(r)
-    }
-
-    fn parse_misc_run(&mut self) -> Result<(), EE> {
-        loop {
-            self.skip_ws();
-            let rem = &self.src[self.pos..];
-            if rem.starts_with(b"<!--") {
-                let end = scan_comment_end(self.src, self.pos)?;
-                self.emit_comment(self.pos + 4, end - self.pos - 7)?;
-                self.pos = end;
-            } else if rem.starts_with(b"<?") {
-                self.parse_pi(false)?;
-            } else if rem.starts_with(b"<!") {
-                return Err(EE::SyntaxError);
-            } else {
-                return Ok(());
-            }
-        }
-    }
-
-    fn parse_pi(&mut self, preserve: bool) -> Result<(), EE> {
-        let ts = self.pos + 2;
-        let (te, end, ds, t_asc) = scan_pi_span(self.src, self.pos)?;
-        let dl = (end - 2) - ds;
-        self.emit_src(
-            ts,
-            te - ts,
-            NK::String,
-            NR::Key,
-            fl_if(t_asc, TF::PURE_ASCII),
-        )?;
-        let df = fl_if(self.src[ds..ds + dl].is_ascii(), TF::PURE_ASCII);
-        self.emit_src(ds, dl, NK::Pi, NR::Value, df)?;
-        self.pos = end;
-        if !preserve {
-            self.skip_trailing()?;
-        }
-        Ok(())
-    }
-
     #[inline(always)]
-    fn skip_trailing(&mut self) -> Result<(), EE> {
-        match self.src.get(self.pos) {
-            Some(&b'\n') => {
-                self.pos += 1;
-                Ok(())
+    fn push_text(
+        &mut self,
+        lo: usize,
+        hi: usize,
+        asc: bool,
+        amp_cr: bool,
+        ws: bool,
+    ) -> Result<(), EE> {
+        if !(self.aux.text_span.is_some() || self.aux.text_buf_on || amp_cr) {
+            if self.src.get(hi + 1) != Some(&b'!') {
+                let fl = fl_if(asc, TF::PURE_ASCII) | fl_if(ws, TF::IS_WS_ONLY);
+                return self
+                    .emit(lo as u64, hi - lo, NK::Text, NR::Value, fl)
+                    .map(|_| ());
             }
-            Some(&b' ' | &b'\t' | &b'\r') => self.skip_trailing_slow(),
-            Some(&b'<') if self.src.get(self.pos + 1) == Some(&b'!') => self.skip_trailing_slow(),
-            _ => Ok(()),
+            self.aux.text_span = Some((lo, hi - lo, asc, ws));
+        } else {
+            self.promote_text();
+            decode_xml_text_into(&self.src[lo..hi], &mut self.aux.text_buf)?;
         }
-    }
-
-    #[cold]
-    fn skip_trailing_slow(&mut self) -> Result<(), EE> {
-        let (save, mark, mut saw_c) = (self.pos, self.st.comments.len(), false);
-        loop {
-            let hws = self.pos;
-            while matches!(self.src.get(self.pos), Some(b' ' | b'\t')) {
-                self.pos += 1;
-            }
-            if matches!(self.src.get(self.pos), Some(b'\n' | b'\r')) {
-                self.pos += eol_len(self.src, self.pos);
-                break;
-            }
-            if self.src[self.pos..].starts_with(b"<!--") {
-                let end = scan_comment_end(self.src, self.pos)?;
-                if self.src[self.pos..end]
-                    .iter()
-                    .any(|&b| matches!(b, b'\n' | b'\r'))
-                {
-                    if !saw_c {
-                        (self.pos, _) = (save, self.st.comments.truncate(mark));
-                    }
-                    break;
-                }
-                self.st.comments.push((self.pos + 4, end - self.pos - 7));
-                (self.pos, saw_c) = (end, true);
-                continue;
-            }
-            if (self.src.get(self.pos) == Some(&b'<') || self.pos >= self.src.len()) && saw_c {
-                self.pos = hws;
-                break;
-            }
-            self.pos = save;
-            self.st.comments.truncate(mark);
-            return Ok(());
-        }
-        for i in mark..self.st.comments.len() {
-            let (s, l) = self.st.comments[i];
-            self.emit_comment(s, l)?;
-        }
-        self.st.comments.truncate(mark);
         Ok(())
     }
-
     #[inline(always)]
     fn flush_text(&mut self) -> Result<(), EE> {
-        if let Some((o, l, asc, ws)) = self.st.text_span.take() {
-            let fl = fl_if(asc, TF::PURE_ASCII) | fl_if(ws, TF::IS_WS_ONLY);
-            return self.emit_src(o, l, NK::Text, NR::Value, fl).map(|_| ());
+        if let Some((o, l, asc, ws)) = self.aux.text_span.take() {
+            return self
+                .emit(
+                    o as u64,
+                    l,
+                    NK::Text,
+                    NR::Value,
+                    fl_if(asc, TF::PURE_ASCII) | fl_if(ws, TF::IS_WS_ONLY),
+                )
+                .map(|_| ());
         }
-        if self.st.text_buf_on {
+        if self.aux.text_buf_on {
             return self.flush_buffered_text();
         }
         Ok(())
     }
-
     #[cold]
     fn flush_buffered_text(&mut self) -> Result<(), EE> {
-        self.st.text_buf_on = false;
+        self.aux.text_buf_on = false;
         let idx = self.next_idx()?;
-        for span in self.st.cdata.drain(..) {
-            self.st.facts.push(idx, FactKind::XmlCdata(span));
+        for span in self.aux.cdata.drain(..) {
+            self.aux.facts.push(idx, FactKind::XmlCdata(span));
         }
-        let fl = fl_if(self.st.text_buf.is_ascii(), TF::PURE_ASCII)
+        let fl = fl_if(self.aux.text_buf.is_ascii(), TF::PURE_ASCII)
             | fl_if(
-                self.st.text_buf.iter().all(|&b| is_xml_ws(b)),
+                self.aux.text_buf.iter().all(|&b| is_xml_ws(b)),
                 TF::IS_WS_ONLY,
             );
         let r = self
             .sink
-            .on_scalar_bytes(self.regs, &self.st.text_buf, NK::Text, NR::Value, fl);
-        self.st.text_buf.clear();
+            .on_scalar_bytes(self.regs, &self.aux.text_buf, NK::Text, NR::Value, fl);
+        self.aux.text_buf.clear();
         self.chk(r)
     }
-
     #[cold]
     fn promote_text(&mut self) {
-        if !self.st.text_buf_on {
-            self.st.text_buf.clear();
-            if let Some((o, l, _, _)) = self.st.text_span.take() {
-                self.st.text_buf.extend_from_slice(&self.src[o..o + l]);
+        if !self.aux.text_buf_on {
+            self.aux.text_buf.clear();
+            if let Some((o, l, _, _)) = self.aux.text_span.take() {
+                self.aux.text_buf.extend_from_slice(&self.src[o..o + l]);
             }
-            self.st.text_buf_on = true;
+            self.aux.text_buf_on = true;
         }
     }
-
-    fn parse_start_tag(&mut self) -> Result<(), EE> {
-        if self.st.frames.len() >= self.max_depth {
-            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
-        }
-        let ns_s = self.pos + 1;
-        let (ns_e, tag_col, tag_asc) = scan_name_end(self.src, ns_s)?;
-        if ns_e == ns_s {
-            return Err(EE::SyntaxError);
-        }
-        self.pos = ns_e;
-
-        // Ultra-fast path: unprefixed zero-attribute start tag (`<title>`, `<owner>`, ...).
-        if !tag_col && self.src.get(self.pos) == Some(&b'>') && self.st.ns.is_empty() {
-            self.pos += 1;
-            let tag_bytes = &self.src[ns_s..ns_e];
-            let h16 = hash_name16(tag_bytes);
-            let elem_idx = self.next_idx()?;
-            let r = self.sink.on_open(
-                self.regs,
-                pack_element_lo(0, 0, node_ns::NONE, h16),
-                NK::Element,
-                NR::Value,
-            );
-            self.chk(r)?;
-            self.emit_meta(
-                (ns_s, ns_e),
-                NK::String,
-                NR::Key,
-                fl_if(tag_asc, TF::PURE_ASCII),
-                node_ns::NONE,
-                h16,
-            )?;
-            let preserve = self.st.frames.last().is_some_and(|f| f.3);
-            // Leaf-element fast path: `<title>plain text</title>` (skip frame/ns push+pop).
-            if let Some(&b0) = self.src.get(self.pos)
-                && !matches!(b0, b'<' | b' ' | b'\t' | b'\r' | b'\n')
+    #[cold]
+    fn collect_ns(
+        &mut self,
+        ns: &NsScopeStack,
+        name: Span,
+        attrs: &[ParsedAttr<()>],
+        buf: &[u8],
+    ) -> (usize, u8, u16) {
+        let mut cnt = 0usize;
+        for &(nm, vl, af, _) in attrs {
+            let an = &self.src[nm.0..nm.1];
+            if an.starts_with(b"xmlns")
+                && let Some(dp) = NamespaceTable::xmlns_prefix(an)
             {
-                let t_start = self.pos;
-                let (t_end, t_asc, amp_or_cr, _) = scan_text_end(self.src, t_start)?;
-                let close_name_s = t_end + 2;
-                let close_gt = close_name_s + tag_bytes.len();
-                if !amp_or_cr
-                    && self.src.get(t_end..close_name_s) == Some(b"</")
-                    && self.src.get(close_name_s..close_gt) == Some(tag_bytes)
-                    && self.src.get(close_gt) == Some(&b'>')
-                {
-                    let fl = fl_if(t_asc, TF::PURE_ASCII);
-                    self.emit_src(t_start, t_end - t_start, NK::Text, NR::Value, fl)?;
-                    self.pos = close_gt + 1;
-                    let r = self.sink.on_close(self.regs, self.pos as u64, NK::Element);
-                    self.chk(r)?;
-                    return if preserve {
-                        Ok(())
-                    } else {
-                        self.skip_trailing()
-                    };
-                }
-                self.pos = t_end;
-                self.st.ns.enter_plain();
-                self.st.frames.push((
-                    (ns_s, ns_e),
-                    elem_idx,
-                    self.st.ns_stack.len() as u32,
-                    preserve,
-                ));
-                if !amp_or_cr {
-                    if self.src.get(t_end + 1) != Some(&b'!') {
-                        let fl = fl_if(t_asc, TF::PURE_ASCII);
-                        return self
-                            .emit_src(t_start, t_end - t_start, NK::Text, NR::Value, fl)
-                            .map(|_| ());
-                    }
-                    self.st.text_span = Some((t_start, t_end - t_start, t_asc, false));
+                let av = if (af & F_IN_BUF) != 0 {
+                    &buf[vl.0..vl.1]
                 } else {
-                    self.promote_text();
-                    decode_xml_text_into(&self.src[t_start..t_end], &mut self.st.text_buf)?;
-                }
-                return Ok(());
-            }
-            self.st.ns.enter_plain();
-            self.st.frames.push((
-                (ns_s, ns_e),
-                elem_idx,
-                self.st.ns_stack.len() as u32,
-                preserve,
-            ));
-            return if preserve {
-                Ok(())
-            } else {
-                self.skip_trailing()
-            };
-        }
-
-        self.st.attrs.clear();
-        self.st.attr_buf.clear();
-        let (mut any_xmlns, mut any_col, mut xml_space) = (false, tag_col, None);
-        loop {
-            let ws = self.pos;
-            self.skip_ws();
-            match self.src.get(self.pos) {
-                Some(&b'>') => break,
-                Some(&b'/') if self.src.get(self.pos + 1) == Some(&b'>') => break,
-                _ => {}
-            }
-            let alo = self.pos;
-            let (ahi, acol, aasc) = scan_name_end(self.src, alo)?;
-            if alo == ws || ahi == alo {
-                return Err(EE::SyntaxError);
-            }
-            self.pos = ahi;
-            self.skip_ws();
-            if self.src.get(self.pos) != Some(&b'=') {
-                return Err(EE::SyntaxError);
-            }
-            self.pos += 1;
-            self.skip_ws();
-            let Some(&q @ (b'"' | b'\'')) = self.src.get(self.pos) else {
-                return Err(EE::SyntaxError);
-            };
-            let vq = self.pos;
-            let (vend, vasc, dec) = scan_attr_value_end(self.src, vq, q)?;
-            self.pos = vend;
-            let an = &self.src[alo..ahi];
-            if !any_xmlns && an.first() == Some(&b'x') && an.starts_with(b"xmlns") {
-                any_xmlns = true;
-            }
-            any_col |= acol;
-            let (val, in_buf, f_asc) = if dec {
-                let lo = self.st.attr_buf.len();
-                decode_xml_into(&self.src[vq + 1..vend - 1], true, &mut self.st.attr_buf)?;
-                let hi = self.st.attr_buf.len();
-                ((lo, hi), true, self.st.attr_buf[lo..hi].is_ascii())
-            } else {
-                ((vq + 1, vend - 1), false, vasc)
-            };
-            if acol && an == b"xml:space" {
-                let v = if in_buf {
-                    &self.st.attr_buf[val.0..val.1]
-                } else {
-                    &self.src[val.0..val.1]
+                    &self.src[vl.0..vl.1]
                 };
-                xml_space = match v {
-                    b"preserve" => Some(true),
-                    b"default" => Some(false),
-                    _ => xml_space,
-                };
+                let t = self.aux.facts.namespaces_mut();
+                let (prefix, uri) = (t.intern_prefix(dp), t.intern_uri(av));
+                self.aux.ns_stack.push(NsBinding { prefix, uri });
+            } else {
+                cnt += 1;
             }
-            let fl = (u8::from(aasc) * F_N_ASC)
-                | (u8::from(acol) * F_N_COL)
-                | (u8::from(f_asc) * F_V_ASC)
-                | (u8::from(in_buf) * F_IN_BUF);
-            self.st.attrs.push(((alo, ahi), val, fl));
         }
-
-        let is_empty = self.src.get(self.pos) == Some(&b'/');
-        self.pos += 1 + usize::from(is_empty);
-        let (close_off, tag_name, ns_lo) = (
-            self.pos,
-            &self.src[ns_s..ns_e],
-            self.st.ns_stack.len() as u32,
-        );
-        let (attr_cnt, elem_ns, elem_h16) = if !any_xmlns && !any_col {
-            if self.st.attrs.len() <= 16 {
-                for i in 1..self.st.attrs.len() {
-                    let cur = &self.src[self.st.attrs[i].0.0..self.st.attrs[i].0.1];
-                    if self.st.attrs[..i]
-                        .iter()
-                        .any(|p| &self.src[p.0.0..p.0.1] == cur)
-                    {
-                        return Err(EE::SyntaxError);
-                    }
-                }
-            } else {
-                let mut seen = BTreeSet::new();
-                for a in &self.st.attrs {
-                    if !seen.insert(&self.src[a.0.0..a.0.1]) {
-                        return Err(EE::SyntaxError);
-                    }
-                }
-            }
-            if !is_empty {
-                self.st.ns.enter_plain();
-            }
-            let ns_id = if self.st.ns.is_empty() {
-                node_ns::NONE
-            } else {
-                intern_ns_uri(&mut self.st.facts, self.st.ns.resolve_default())
-            };
-            (self.st.attrs.len(), ns_id, hash_name16(tag_name))
+        let (pfx, local) = NamespaceTable::split_qname(&self.src[name.0..name.1]);
+        let uri = if pfx.is_empty() {
+            ns.resolve_default()
         } else {
-            self.validate_tag_with_ns(tag_name)?
+            ns.resolve_prefix(pfx)
         };
+        (
+            cnt,
+            intern_ns_uri(&mut self.aux.facts, uri),
+            hash_name16(local),
+        )
+    }
+}
 
-        let lo = pack_element_lo(
-            attr_cnt.min(u16::MAX as usize) as u16,
-            (self.st.ns_stack.len() - ns_lo as usize).min(u16::MAX as usize) as u16,
-            elem_ns,
-            elem_h16,
+impl<'a> XmlModePolicy for TapePolicy<'a> {
+    const FAST_PATH: bool = true;
+    type Sink = TapeState<'a>;
+    type AttrExtra = ();
+    type FrameExtra = (u32, u32);
+
+    #[inline(always)]
+    fn bytes(s: &Self::Sink) -> &[u8] {
+        s.src
+    }
+    #[inline(always)]
+    fn doc(s: &mut Self::Sink, pos: &mut usize, ev: DocEv) -> Result<(), EE> {
+        match ev {
+            DocEv::Start(_) => Ok(()),
+            DocEv::Decl(lo, _) => {
+                let _ = s.next_idx()?;
+                let r = s.sink.on_open(s.regs, lo as u64, NK::Document, NR::Value);
+                s.chk(r)?;
+                scan_trailing::<Self>(s, pos)
+            }
+            DocEv::NoDecl => {
+                loop {
+                    skip_ws(s.src, pos);
+                    if !s.src[*pos..].starts_with(b"<!--") {
+                        break;
+                    }
+                    let end = scan_comment_end(s.src, *pos)?;
+                    s.aux.comments.push((*pos + 4, end - *pos - 7));
+                    *pos = end;
+                }
+                if *pos >= s.src.len() || s.src[*pos..].starts_with(b"<!") {
+                    return Err(EE::SyntaxError);
+                }
+                let _ = s.next_idx()?;
+                let r = s.sink.on_open(s.regs, *pos as u64, NK::Document, NR::Value);
+                s.chk(r)?;
+                for i in 0..s.aux.comments.len() {
+                    let (cs, cl) = s.aux.comments[i];
+                    s.emit_comment(cs, cl)?;
+                }
+                s.aux.comments.clear();
+                Ok(())
+            }
+            DocEv::End(_) => {
+                let r = s.sink.on_close(s.regs, s.src.len() as u64, NK::Document);
+                s.chk(r)
+            }
+            DocEv::Ws => {
+                skip_ws(s.src, pos);
+                Ok(())
+            }
+            DocEv::Comment(lo, hi) => s.emit_comment(lo + 4, hi - lo - 7),
+            DocEv::Pi(lo, te, hi, ds, asc, pres) => {
+                let (ts, dl) = (lo + 2, (hi - 2) - ds);
+                s.emit(
+                    ts as u64,
+                    te - ts,
+                    NK::String,
+                    NR::Key,
+                    fl_if(asc, TF::PURE_ASCII),
+                )?;
+                s.emit(
+                    ds as u64,
+                    dl,
+                    NK::Pi,
+                    NR::Value,
+                    fl_if(s.src[ds..ds + dl].is_ascii(), TF::PURE_ASCII),
+                )?;
+                if !pres {
+                    scan_trailing::<Self>(s, pos)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    #[inline(always)]
+    fn trail(s: &mut Self::Sink, pos: &mut usize, ev: TrailEv) -> Result<usize, EE> {
+        match ev {
+            TrailEv::Lf(_) | TrailEv::Nl(_, _) => {}
+            TrailEv::Mark => return Ok(s.aux.comments.len()),
+            TrailEv::Trunc(m) => s.aux.comments.truncate(m),
+            TrailEv::Hws => {
+                while matches!(s.src.get(*pos), Some(b' ' | b'\t')) {
+                    *pos += 1;
+                }
+                return Ok(s.aux.comments.len());
+            }
+            TrailEv::Comment(lo, hi) => s.aux.comments.push((lo + 4, hi - lo - 7)),
+            TrailEv::Finish(m) => {
+                for i in m..s.aux.comments.len() {
+                    let (cs, cl) = s.aux.comments[i];
+                    s.emit_comment(cs, cl)?;
+                }
+                s.aux.comments.truncate(m);
+            }
+        }
+        Ok(0)
+    }
+    #[inline(always)]
+    fn mk_attr(_: Span, _: Span, _: usize, _: Span, _: Span, _: bool) {}
+    #[inline(always)]
+    fn fast_start(
+        s: &mut Self::Sink,
+        cx: &mut ParseCtx<Self>,
+        name: Span,
+        asc: bool,
+    ) -> Result<bool, EE> {
+        cx.pos += 1;
+        let tb = &s.src[name.0..name.1];
+        let (h16, elem_idx) = (hash_name16(tb), s.next_idx()?);
+        let r = s.sink.on_open(
+            s.regs,
+            pack_element_lo(0, 0, node_ns::NONE, h16),
+            NK::Element,
+            NR::Value,
         );
-        let elem_idx = self.next_idx()?;
-        let r = self.sink.on_open(self.regs, lo, NK::Element, NR::Value);
-        self.chk(r)?;
-        self.emit_meta(
-            (ns_s, ns_e),
+        s.chk(r)?;
+        s.emit_meta(
+            name,
             NK::String,
             NR::Key,
-            fl_if(tag_asc, TF::PURE_ASCII),
-            elem_ns,
-            elem_h16,
+            fl_if(asc, TF::PURE_ASCII),
+            node_ns::NONE,
+            h16,
         )?;
-        if !any_xmlns && !any_col {
-            for i in 0..self.st.attrs.len() {
-                let (name, val, af) = self.st.attrs[i];
-                let a_h16 = hash_name16(&self.src[name.0..name.1]);
-                self.emit_attr_pair(name, val, af, node_ns::NONE, a_h16)?;
-            }
-        } else {
-            for i in 0..self.st.attrs.len() {
-                let (name, val, af) = self.st.attrs[i];
-                let an = &self.src[name.0..name.1];
-                if any_xmlns
-                    && an.starts_with(b"xmlns")
-                    && NamespaceTable::xmlns_prefix(an).is_some()
-                {
-                    continue;
+        let pres = cx.frames.last().is_some_and(|f| f.1);
+        if let Some(&b0) = s.src.get(cx.pos)
+            && !matches!(b0, b'<' | b' ' | b'\t' | b'\r' | b'\n')
+        {
+            let ts = cx.pos;
+            let (te, t_asc, amp_cr, _) = scan_text_end(s.src, ts)?;
+            let (cs, cgt) = (te + 2, te + 2 + tb.len());
+            if !amp_cr
+                && s.src.get(te..cs) == Some(b"</")
+                && s.src.get(cs..cgt) == Some(tb)
+                && s.src.get(cgt) == Some(&b'>')
+            {
+                s.emit(
+                    ts as u64,
+                    te - ts,
+                    NK::Text,
+                    NR::Value,
+                    fl_if(t_asc, TF::PURE_ASCII),
+                )?;
+                cx.pos = cgt + 1;
+                let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
+                s.chk(r)?;
+                if !pres {
+                    scan_trailing::<Self>(s, &mut cx.pos)?;
                 }
-                let (a_ns, a_h16) = if (af & F_N_COL) == 0 {
-                    (NamespaceId::EMPTY.compact_u8(), hash_name16(an))
-                } else {
-                    let (pfx, local) = NamespaceTable::split_qname(an);
-                    (
-                        intern_ns_uri(&mut self.st.facts, self.st.ns.resolve_prefix(pfx)),
-                        hash_name16(local),
-                    )
-                };
-                self.emit_attr_pair(name, val, af, a_ns, a_h16)?;
+                return Ok(true);
             }
+            cx.pos = te;
+            cx.ns.enter_plain();
+            cx.frames
+                .push((name, pres, (elem_idx, s.aux.ns_stack.len() as u32)));
+            s.push_text(ts, te, t_asc, amp_cr, false)?;
+            return Ok(true);
         }
-
-        let parent_preserve = self.st.frames.last().is_some_and(|f| f.3);
-        let elem_preserve = xml_space.unwrap_or(parent_preserve);
-        if is_empty {
-            let r = self.sink.on_close(self.regs, close_off as u64, NK::Element);
-            self.chk(r)?;
-            if any_xmlns || any_col {
-                self.st.ns.pop();
+        cx.ns.enter_plain();
+        cx.frames
+            .push((name, pres, (elem_idx, s.aux.ns_stack.len() as u32)));
+        if !pres {
+            scan_trailing::<Self>(s, &mut cx.pos)?;
+        }
+        Ok(true)
+    }
+    fn start_tag(s: &mut Self::Sink, cx: &mut ParseCtx<Self>, h: TagHead) -> Result<(), EE> {
+        let ns_lo = s.aux.ns_stack.len() as u32;
+        let (has_ns, has_col) = (h.bit(TH_XMLNS), h.bit(TH_COL));
+        let (cnt, ens, eh16) = if !has_ns && !has_col {
+            let id = if cx.ns.is_empty() {
+                node_ns::NONE
+            } else {
+                intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_default())
+            };
+            (cx.attrs.len(), id, hash_name16(&s.src[h.name.0..h.name.1]))
+        } else {
+            s.collect_ns(&cx.ns, h.name, &cx.attrs, &cx.attr_buf)
+        };
+        let lo = pack_element_lo(
+            cnt.min(u16::MAX as usize) as u16,
+            (s.aux.ns_stack.len() - ns_lo as usize).min(u16::MAX as usize) as u16,
+            ens,
+            eh16,
+        );
+        let elem_idx = s.next_idx()?;
+        let r = s.sink.on_open(s.regs, lo, NK::Element, NR::Value);
+        s.chk(r)?;
+        s.emit_meta(
+            h.name,
+            NK::String,
+            NR::Key,
+            fl_if(h.bit(TH_ASC), TF::PURE_ASCII),
+            ens,
+            eh16,
+        )?;
+        for a in &cx.attrs {
+            let an = &s.src[a.0.0..a.0.1];
+            if has_ns && an.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(an).is_some() {
+                continue;
             }
-            self.close_scope(elem_idx, ns_lo);
-        } else {
-            self.st
-                .frames
-                .push(((ns_s, ns_e), elem_idx, ns_lo, elem_preserve));
+            let (ans, ah) = if !has_col || (a.2 & F_N_COL) == 0 {
+                (NamespaceId::EMPTY.compact_u8(), hash_name16(an))
+            } else {
+                let (pfx, local) = NamespaceTable::split_qname(an);
+                (
+                    intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_prefix(pfx)),
+                    hash_name16(local),
+                )
+            };
+            s.emit_attr(&cx.attr_buf, a, ans, ah)?;
         }
-        if !if is_empty {
-            parent_preserve
+        if h.bit(TH_EMPTY) {
+            let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
+            s.chk(r)?;
+            if has_ns || has_col {
+                cx.ns.pop();
+            }
+            s.close_scope(elem_idx, ns_lo);
         } else {
-            elem_preserve
-        } {
-            self.skip_trailing()?;
+            cx.frames.push((h.name, h.bit(TH_EPRES), (elem_idx, ns_lo)));
+        }
+        if !h.bit(TH_APRES) {
+            scan_trailing::<Self>(s, &mut cx.pos)?;
         }
         Ok(())
     }
-
-    #[cold]
-    fn validate_tag_with_ns(&mut self, tag_name: &[u8]) -> Result<(usize, u8, u16), EE> {
-        let (n, mut attr_cnt) = (self.st.attrs.len(), 0usize);
-        if n == 0 {
-            self.st.ns.push_and_validate_tag_parsed(tag_name, &[])?;
-        } else {
-            let (mut stack, mut heap) = ([(b"".as_slice(), b"".as_slice()); 8], Vec::new());
-            let dst: &mut [(&[u8], &[u8])] = if n <= 8 {
-                &mut stack[..n]
-            } else {
-                heap.resize(n, (b"".as_slice(), b"".as_slice()));
-                &mut heap
-            };
-            for (slot, &(name, val, af)) in dst.iter_mut().zip(&self.st.attrs) {
-                let av = if (af & F_IN_BUF) != 0 {
-                    &self.st.attr_buf[val.0..val.1]
-                } else {
-                    &self.src[val.0..val.1]
-                };
-                *slot = (&self.src[name.0..name.1], av);
-            }
-            self.st.ns.push_and_validate_tag_parsed(tag_name, dst)?;
-            for &(an, av) in dst.iter() {
-                if an.starts_with(b"xmlns")
-                    && let Some(dp) = NamespaceTable::xmlns_prefix(an)
-                {
-                    let ns_t = self.st.facts.namespaces_mut();
-                    let (prefix, uri) = (ns_t.intern_prefix(dp), ns_t.intern_uri(av));
-                    self.st.ns_stack.push(NsBinding { prefix, uri });
-                } else {
-                    attr_cnt += 1;
-                }
-            }
-        }
-        let (pfx, local) = NamespaceTable::split_qname(tag_name);
-        let uri = if pfx.is_empty() {
-            self.st.ns.resolve_default()
-        } else {
-            self.st.ns.resolve_prefix(pfx)
-        };
-        Ok((
-            attr_cnt,
-            intern_ns_uri(&mut self.st.facts, uri),
-            hash_name16(local),
-        ))
-    }
-
     #[inline(always)]
-    fn parse_content_step(&mut self) -> Result<(), EE> {
-        let preserve = self.st.frames.last().is_some_and(|f| f.3);
-        if *self.src.get(self.pos).ok_or(EE::SyntaxError)? != b'<' {
-            let start = self.pos;
-            let (end, asc, amp_or_cr, ws) = scan_text_end(self.src, start)?;
-            self.pos = end;
-            let in_char_data = self.st.text_span.is_some() || self.st.text_buf_on;
-            if !preserve
-                && ws
-                && !in_char_data
-                && (self.src.get(end + 1) != Some(&b'!')
-                    || !self.src[end..].starts_with(b"<![CDATA["))
-            {
-                return Ok(());
-            }
-            if !in_char_data && !amp_or_cr {
-                if self.src.get(end + 1) != Some(&b'!') {
-                    let fl = fl_if(asc, TF::PURE_ASCII) | fl_if(ws, TF::IS_WS_ONLY);
-                    return self
-                        .emit_src(start, end - start, NK::Text, NR::Value, fl)
-                        .map(|_| ());
-                }
-                self.st.text_span = Some((start, end - start, asc, ws));
-            } else {
-                self.promote_text();
-                decode_xml_text_into(&self.src[start..end], &mut self.st.text_buf)?;
-            }
-            return Ok(());
-        }
-        match self.src.get(self.pos + 1).copied() {
-            Some(b'/') => self.parse_close_tag(),
-            Some(b'!') => self.parse_bang_content(),
-            Some(b'?') => {
-                self.flush_text()?;
-                self.parse_pi(preserve)
-            }
-            _ => {
-                self.flush_text()?;
-                self.parse_start_tag()
-            }
-        }
+    fn in_cd(s: &Self::Sink, _: &ParseCtx<Self>) -> bool {
+        s.aux.text_span.is_some() || s.aux.text_buf_on
     }
-
-    #[cold]
-    fn parse_bang_content(&mut self) -> Result<(), EE> {
-        if self.src[self.pos..].starts_with(b"<!--") {
-            self.flush_text()?;
-            let end = scan_comment_end(self.src, self.pos)?;
-            self.emit_comment(self.pos + 4, end - self.pos - 7)?;
-            self.pos = end;
-            return Ok(());
-        }
-        if self.src[self.pos..].starts_with(b"<![CDATA[") {
-            let (inner, end) = (self.pos + 9, find_cdata_end(self.src, self.pos + 9)?);
-            self.st
-                .cdata
-                .push(FactSpan::source(inner as u64, (end - 3 - inner) as u32));
-            self.promote_text();
-            decode_xml_cdata_into(&self.src[inner..end - 3], &mut self.st.text_buf);
-            self.pos = end;
-            return Ok(());
-        }
-        Err(EE::SyntaxError)
-    }
-
     #[inline(always)]
-    fn parse_close_tag(&mut self) -> Result<(), EE> {
-        self.flush_text()?;
-        let (name, elem_idx, ns_lo, _) = self.st.frames.pop().ok_or(EE::SyntaxError)?;
-        let (ns, open_name) = (self.pos + 2, &self.src[name.0..name.1]);
-        let fast_end = ns + open_name.len();
-        if self.src.get(ns..fast_end) == Some(open_name) && self.src.get(fast_end) == Some(&b'>') {
-            self.pos = fast_end + 1;
-        } else {
-            let (ne, _, _) = scan_name_end(self.src, ns)?;
-            if ne == ns || &self.src[ns..ne] != open_name {
-                return Err(EE::SyntaxError);
+    fn content(s: &mut Self::Sink, _: &mut ParseCtx<Self>, ev: ContEv) -> Result<(), EE> {
+        match ev {
+            ContEv::Ws(_) => Ok(()),
+            ContEv::Text(lo, hi, asc, amp_cr, ws) => s.push_text(lo, hi, asc, amp_cr, ws),
+            ContEv::Break => s.flush_text(),
+            ContEv::Cdata(lo, hi) => {
+                let inner = lo + 9;
+                s.aux
+                    .cdata
+                    .push(FactSpan::source(inner as u64, (hi - 3 - inner) as u32));
+                s.promote_text();
+                decode_xml_cdata_into(&s.src[inner..hi - 3], &mut s.aux.text_buf);
+                Ok(())
             }
-            self.pos = ne;
-            self.skip_ws();
-            if self.src.get(self.pos) != Some(&b'>') {
-                return Err(EE::SyntaxError);
-            }
-            self.pos += 1;
         }
-        let r = self.sink.on_close(self.regs, self.pos as u64, NK::Element);
-        self.chk(r)?;
-        self.st.ns.pop();
-        self.close_scope(elem_idx, ns_lo);
-        if !self.st.frames.last().is_some_and(|f| f.3) {
-            self.skip_trailing()?;
+    }
+    #[inline(always)]
+    fn close_tag(
+        s: &mut Self::Sink,
+        cx: &mut ParseCtx<Self>,
+        _: (usize, Span, usize),
+        (idx, ns_lo): (u32, u32),
+        _: bool,
+    ) -> Result<(), EE> {
+        let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
+        s.chk(r)?;
+        s.close_scope(idx, ns_lo);
+        if !cx.frames.last().is_some_and(|f| f.1) {
+            scan_trailing::<Self>(s, &mut cx.pos)?;
         }
         Ok(())
     }

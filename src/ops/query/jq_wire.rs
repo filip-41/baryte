@@ -13,11 +13,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::vm::{
-    JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, JqSession,
-    JsonParseHook, ValueHandle as VH, ValueTag as VT, VmStore, eval_jq_program,
-    handle_to_scalar_checked, write_handle_json_checked,
+    JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRunOutcome, JqRuntimeHooks,
+    JqSession, JsonParseHook, ValueHandle as VH, ValueTag as VT, VmStore, YieldStop,
+    eval_jq_program, handle_to_scalar_checked, is_truthy, write_handle_json_bytes_checked,
+    write_handle_json_checked,
 };
-use crate::engine::vm::{JqRunOutcome, YieldStop, is_truthy, write_handle_json_bytes_checked};
 use crate::engine::{
     BatchSink, DynMorselCursor, DynMorselSource, EngineConfig, EngineError, MemoryReservation,
     PipelineGraph, PipelineSink, PipelineStage, Sink, SinkContext, StageArtifact, WorkerSink,
@@ -26,24 +26,25 @@ use crate::host::{
     ByteWrite, CancelToken, Clock, Executor, InlineExecutor, IoError, NeverCancel, NoopClock,
     SyncLock,
 };
-use crate::ir::{EmbedMode, JqEmbedSpec, JqProgram};
-use crate::ir::{EvalDialect, PlanArena, PlanOp};
+use crate::ir::{EmbedMode, EvalDialect, JqEmbedSpec, JqProgram, PlanArena, PlanOp};
 use crate::lang::is_format_tag;
+use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
 use crate::model::columnar::{
-    BatchSeq, BudgetAccount, BufferBacking, ColumnData, ColumnVector, StringView, VectorBatch,
+    BatchSeq, BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch,
+    ScalarValue, StringView, VectorBatch,
 };
-use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
 use crate::model::write::{
     JsonSink, WriteError, write_col_row_json, write_f64_json_bytes as write_f64_jq,
     write_i64_bytes as write_i64_fast, write_json_escaped_str, write_u64_bytes as write_u64_fast,
 };
 use crate::model::{SourceError, SourceErrorKind};
 
-use super::{BatchTableSource, EmbedProvider, EmbedRegistry, QueryEngine, QueryError, make_batch};
+use super::{
+    BatchTableSource, EmbedProvider, EmbedRegistry, MAX_EMBED_DEPTH, QueryEngine, QueryError,
+    SqRunOptions, child_for_embed, col_name, make_batch, single_col_batch,
+    table_schema_from_batches,
+};
 
-use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
-
-use super::MAX_EMBED_DEPTH;
 const MAX_WIRE_STR_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WIRE_WORK: usize = 4_000_000;
 #[cfg(feature = "fmt-json")]
@@ -95,7 +96,6 @@ impl JsonParseHook for StrictJsonParseHook {
     fn parse_json(&self, src: &[u8], store: &mut VmStore<'_>) -> Result<VH, String> {
         parse_json_persistent_to_handle(src, store)
     }
-
     fn parse_json_stream(&self, src: &[u8], store: &mut VmStore<'_>) -> Result<Vec<VH>, String> {
         let b = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
         let (mut vals, mut pos) = (Vec::new(), 0usize);
@@ -264,31 +264,10 @@ pub fn validate_embed_tag(raw_lang: &str) -> Result<(String, Option<EmbedMode>),
     Ok((base, mode))
 }
 
-fn col_name(names: &[String], ci: usize) -> String {
-    names
-        .get(ci)
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| alloc::format!("col_{ci}"))
-}
-
 fn intern_col_keys(names: &[String], count: usize, store: &mut VmStore<'_>) -> Vec<VH> {
     (0..count)
         .map(|ci| store.alloc_owned_str(col_name(names, ci).as_bytes()))
         .collect()
-}
-
-pub(super) fn scalars_to_variant_batches(
-    results: &[ScalarValue],
-) -> Result<Vec<OwnedBatch>, QueryError> {
-    Ok(if results.is_empty() {
-        Vec::new()
-    } else {
-        vec![make_batch(
-            vec![scalars_to_column(LogicalType::Variant, results)?],
-            results.len(),
-        )]
-    })
 }
 
 fn params_to_vars(engine: Option<&QueryEngine>, store: &mut VmStore<'_>) -> BTreeMap<String, VH> {
@@ -336,19 +315,23 @@ fn batch_row_handle(
     store.alloc_object(entries)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct JqBatchCtx<'a> {
+    engine: Option<&'a QueryEngine>,
+    registry: &'a EmbedRegistry,
+    cfg: JqRunConfig,
+    clock: Option<&'a dyn Clock>,
+    cancel: Option<&'a dyn CancelToken>,
+    embed_depth: usize,
+    as_obj: Option<bool>,
+    emit_on_empty: bool,
+}
+
 fn drive_batch_session<T>(
     program: &JqProgram,
     batches: &[OwnedBatch],
     col_names: &[String],
-    as_obj: Option<bool>,
-    engine: Option<&QueryEngine>,
-    registry: &EmbedRegistry,
-    cfg: JqRunConfig,
-    clock: Option<&dyn Clock>,
-    cancel: Option<&dyn CancelToken>,
-    embed_depth: usize,
-    emit_on_empty: bool,
+    ctx: JqBatchCtx<'_>,
     mut on_row: impl FnMut(
         &mut JqSession<'_>,
         VH,
@@ -357,34 +340,36 @@ fn drive_batch_session<T>(
     ) -> Option<T>,
 ) -> Result<Option<T>, QueryError> {
     let mut store = VmStore::new(b"");
-    let vars = params_to_vars(engine, &mut store);
-    let mut embed_hook = engine
+    let vars = params_to_vars(ctx.engine, &mut store);
+    let mut embed_hook = ctx
+        .engine
         .map_or_else(
-            || RegistryEmbedHook::new(registry),
+            || RegistryEmbedHook::new(ctx.registry),
             RegistryEmbedHook::from_engine,
         )
-        .with_runtime(cfg, clock, cancel)
-        .with_embed_depth(embed_depth);
+        .with_runtime(ctx.cfg, ctx.clock, ctx.cancel)
+        .with_embed_depth(ctx.embed_depth);
     let mut session = JqSession::new(program);
     let mut hooks = JqRuntimeHooks {
         vars,
-        clock,
-        cancel,
+        clock: ctx.clock,
+        cancel: ctx.cancel,
         embed_hook: Some(&mut embed_hook),
         json_parse: default_json_parse_hook(),
         ..JqRuntimeHooks::default()
     };
     if batches.is_empty() {
-        return Ok(emit_on_empty
+        return Ok(ctx
+            .emit_on_empty
             .then(|| on_row(&mut session, VH::NULL, &mut store, &mut hooks))
             .flatten());
     }
     let (mut col_keys, mut last_compactions) = (Vec::<VH>::new(), store.compactions_run);
     for batch in batches {
-        let row_as_obj = as_obj.unwrap_or(batch.columns.len() > 1);
+        let row_as_obj = ctx.as_obj.unwrap_or(batch.columns.len() > 1);
         for r in 0..batch.len() {
-            if cancel.is_some_and(CancelToken::is_cancelled) {
-                return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
+            if ctx.cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(QueryError::Engine(EngineError::Cancelled));
             }
             if row_as_obj
                 && (col_keys.len() != batch.columns.len()
@@ -417,41 +402,26 @@ fn drive_batch_session<T>(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_session_over_batches(
     program: &JqProgram,
     batches: &[OwnedBatch],
     col_names: &[String],
-    as_obj: Option<bool>,
-    engine: Option<&QueryEngine>,
-    registry: &EmbedRegistry,
-    cfg: JqRunConfig,
-    clock: Option<&dyn Clock>,
-    cancel: Option<&dyn CancelToken>,
-    embed_depth: usize,
-    emit_on_empty: bool,
+    ctx: JqBatchCtx<'_>,
     out_values: &mut Vec<ScalarValue>,
 ) -> Result<(i32, Option<JqEvalError>), QueryError> {
-    let (byte_lim, _, work_lim) = wire_limits(cfg);
+    let (byte_lim, _, work_lim) = wire_limits(ctx.cfg);
     if let Some(done) = drive_batch_session(
         program,
         batches,
         col_names,
-        as_obj,
-        engine,
-        registry,
-        cfg,
-        clock,
-        cancel,
-        embed_depth,
-        emit_on_empty,
+        ctx,
         |session, row_h, store, hooks| {
-            let out = session.eval_row(row_h, store, cfg, hooks);
+            let out = session.eval_row(row_h, store, ctx.cfg, hooks);
             for h in out.outputs {
-                match handle_to_scalar_checked(h, store, byte_lim, work_lim, cancel) {
+                match handle_to_scalar_checked(h, store, byte_lim, work_lim, ctx.cancel) {
                     Ok(v) => out_values.push(v),
                     Err(msg) => {
-                        let err = wire_limit_err(msg, cancel);
+                        let err = wire_limit_err(msg, ctx.cancel);
                         return Some((err.exit_code, Some(err)));
                     }
                 }
@@ -464,35 +434,11 @@ fn run_session_over_batches(
     )? {
         return Ok(done);
     }
-    Ok((compute_exit_code(out_values, cfg.exit_status), None))
+    Ok((compute_exit_code(out_values, ctx.cfg.exit_status), None))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn eval_jq_program_on_batches(
-    program: &JqProgram,
-    in_names: &[String],
-    input: &[OwnedBatch],
-    engine: Option<&QueryEngine>,
-    registry: &EmbedRegistry,
-    clock: Option<&dyn Clock>,
-    cancel: Option<&dyn CancelToken>,
-    emit_on_empty: bool,
-) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    eval_jq_program_on_batches_at_depth(
-        program,
-        in_names,
-        input,
-        engine,
-        registry,
-        clock,
-        cancel,
-        0,
-        emit_on_empty,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_jq_program_on_batches_at_depth(
+pub(super) fn eval_jq_program_on_batches_at_depth(
     program: &JqProgram,
     in_names: &[String],
     input: &[OwnedBatch],
@@ -504,26 +450,23 @@ fn eval_jq_program_on_batches_at_depth(
     emit_on_empty: bool,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
     let mut results = Vec::new();
-    let (_, err) = run_session_over_batches(
-        program,
-        input,
-        in_names,
-        None,
+    let ctx = JqBatchCtx {
         engine,
         registry,
-        JqRunConfig::default(),
+        cfg: JqRunConfig::default(),
         clock,
         cancel,
         embed_depth,
+        as_obj: None,
         emit_on_empty,
-        &mut results,
-    )?;
+    };
+    let (_, err) = run_session_over_batches(program, input, in_names, ctx, &mut results)?;
     if let Some(e) = err {
         return Err(QueryError::Embed(e.message));
     }
     Ok((
         vec![String::from("value")],
-        scalars_to_variant_batches(&results)?,
+        single_col_batch(LogicalType::Variant, &results)?,
     ))
 }
 
@@ -586,20 +529,8 @@ impl EmbedProvider for SqlEmbedProvider {
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
         let mut eng = QueryEngine::new();
-        if let Some(first) = input.first() {
-            let schema = crate::lang::sql::TableSchema {
-                columns: first
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        crate::lang::sql::ColumnDef::new(
-                            alloc::format!("col_{i}"),
-                            c.logical_type.clone(),
-                        )
-                    })
-                    .collect(),
-            };
+        if !input.is_empty() {
+            let schema = table_schema_from_batches(input, &[], &[]);
             eng = eng.with_primary(Arc::new(BatchTableSource::new(schema, input.to_vec())));
         }
         let res = eng.query_sql_serial(body)?;
@@ -647,7 +578,7 @@ impl EmbedProvider for PegEmbedProvider {
         }
         Ok((
             vec![String::from("match")],
-            scalars_to_variant_batches(&results)?,
+            single_col_batch(LogicalType::Variant, &results)?,
         ))
     }
 }
@@ -660,6 +591,7 @@ pub struct RegistryEmbedHook<'a> {
     cfg: JqRunConfig,
     clock: Option<&'a dyn Clock>,
     cancel: Option<&'a dyn CancelToken>,
+    sq_opts: Option<&'a SqRunOptions<'a>>,
 }
 
 const DEFAULT_WIRE_CFG: JqRunConfig = JqRunConfig {
@@ -680,6 +612,7 @@ impl<'a> RegistryEmbedHook<'a> {
             cfg: DEFAULT_WIRE_CFG,
             clock: None,
             cancel: None,
+            sq_opts: None,
         }
     }
     /// Creates a new [`RegistryEmbedHook`] backed by `registry`.
@@ -701,6 +634,10 @@ impl<'a> RegistryEmbedHook<'a> {
     }
     pub(super) const fn with_embed_depth(mut self, embed_depth: usize) -> Self {
         self.embed_depth = embed_depth;
+        self
+    }
+    pub(super) const fn with_sq_opts(mut self, opts: &'a SqRunOptions<'a>) -> Self {
+        self.sq_opts = Some(opts);
         self
     }
 }
@@ -725,7 +662,7 @@ fn handle_as_embed_text(
     }
 }
 
-pub(super) fn project_embed_handles(
+fn project_embed_handles(
     mode: EmbedMode,
     outs: Vec<VH>,
     cfg: JqRunConfig,
@@ -780,18 +717,22 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
             }
         }
         if lang == "sql" && !self.registry.is_custom("sql") {
-            let res = eval_sql_on_jq_input(
-                &spec.body,
-                input,
-                &params,
-                self.engine,
-                self.registry,
-                self.cfg,
-                self.clock,
-                self.cancel,
+            let sc = handle_to_scalar_checked(input, store, byte_lim, work_lim, self.cancel)?;
+            let src = BatchTableSource::from_scalar(sc).map_err(|e| alloc::format!("{e}"))?;
+            let eng = child_for_embed(self.engine, self.registry, false, Some(params))
+                .with_primary(Arc::new(src));
+            let plan = eng
+                .compile_sql(&spec.body)
+                .map_err(|e| alloc::format!("{e}"))?;
+            let res = super::exec::execute_plan_at_depth(
+                &eng,
+                &plan,
+                &InlineExecutor,
+                self.cancel.unwrap_or(&NeverCancel),
+                self.clock.unwrap_or(&NoopClock),
                 self.embed_depth + 1,
-                store,
-            )?;
+            )
+            .map_err(|e| alloc::format!("{e}"))?;
             return project_embed_mode(
                 spec.mode,
                 &res.column_names,
@@ -803,26 +744,20 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
         }
         if lang == "sq" && !self.registry.is_custom("sq") {
             let in_sv = handle_to_scalar_checked(input, store, byte_lim, work_lim, self.cancel)?;
-            let sub_eng = QueryEngine {
-                primary: None,
-                tables: self.engine.map(|e| e.tables.clone()).unwrap_or_default(),
-                params,
-                embeds: self
-                    .engine
-                    .map_or_else(|| self.registry.clone(), |e| e.embeds.clone()),
-                options: self.engine.map(|e| e.options.clone()).unwrap_or_default(),
-            };
-            let sq_opts = super::SqRunOptions {
+            let sub_eng = child_for_embed(self.engine, self.registry, false, Some(params));
+            let mut sq_opts = self.sq_opts.cloned().unwrap_or_else(|| SqRunOptions {
                 max_steps: self.cfg.max_steps,
                 max_mem_bytes: self.cfg.max_mem_bytes,
-                extra_inputs: vec![in_sv.clone()],
                 clock: self.clock,
                 cancel: self.cancel,
-                ..super::SqRunOptions::default()
-            };
-            let compiled = sub_eng
-                .compile_sq_with_options(&spec.body, &sq_opts.compile)
-                .map_err(|e| alloc::format!("{e}"))?;
+                ..SqRunOptions::default()
+            });
+            sq_opts.extra_inputs = vec![in_sv.clone()];
+            let compiled = Box::new(
+                sub_eng
+                    .compile_sq_with_options(&spec.body, &sq_opts.compile)
+                    .map_err(|e| alloc::format!("{e}"))?,
+            );
             let res = sub_eng
                 .eval_compiled_sq_scalar_at_depth(&compiled, in_sv, &sq_opts, self.embed_depth + 1)
                 .map_err(|e| alloc::format!("{e}"))?;
@@ -879,66 +814,6 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
             store,
         )
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_sql_on_jq_input(
-    sql: &str,
-    input: VH,
-    params: &BTreeMap<String, ScalarValue>,
-    parent: Option<&QueryEngine>,
-    registry: &EmbedRegistry,
-    cfg: JqRunConfig,
-    clock: Option<&dyn Clock>,
-    cancel: Option<&dyn CancelToken>,
-    embed_depth: usize,
-    store: &VmStore<'_>,
-) -> Result<super::QueryResult, String> {
-    let (byte_lim, _, work_lim) = wire_limits(cfg);
-    let sc = handle_to_scalar_checked(input, store, byte_lim, work_lim, cancel)?;
-    let eng = QueryEngine {
-        primary: None,
-        tables: parent.map(|p| p.tables.clone()).unwrap_or_default(),
-        params: params.clone(),
-        embeds: parent.map_or_else(|| registry.clone(), |p| p.embeds.clone()),
-        options: parent.map(|p| p.options.clone()).unwrap_or_default(),
-    };
-    let to_obj = |fs: Vec<(alloc::boxed::Box<str>, ScalarValue)>| {
-        fs.into_iter()
-            .map(|(k, v)| (String::from(k.as_ref()), v))
-            .collect()
-    };
-    let src = match sc {
-        ScalarValue::List(items) if items.is_empty() => BatchTableSource::from_rows(
-            crate::lang::sql::TableSchema::from_pairs([("value", LogicalType::Variant)]),
-            &[],
-        ),
-        ScalarValue::List(items) if items.iter().all(|v| matches!(v, ScalarValue::Struct(_))) => {
-            BatchTableSource::from_object_entries(items.into_iter().map(|it| match it {
-                ScalarValue::Struct(fs) => to_obj(fs),
-                _ => Vec::new(),
-            }))
-        }
-        ScalarValue::Struct(fs) if !fs.is_empty() => {
-            BatchTableSource::from_object_entries([to_obj(fs)])
-        }
-        other => BatchTableSource::from_rows(
-            crate::lang::sql::TableSchema::from_pairs([("value", other.logical_type())]),
-            &[vec![other]],
-        ),
-    }
-    .map_err(|e| alloc::format!("{e}"))?;
-    let eng = eng.with_primary(Arc::new(src));
-    let plan = eng.compile_sql(sql).map_err(|e| alloc::format!("{e}"))?;
-    super::exec::execute_plan_at_depth(
-        &eng,
-        &plan,
-        &InlineExecutor,
-        cancel.unwrap_or(&NeverCancel),
-        clock.unwrap_or(&NoopClock),
-        embed_depth,
-    )
-    .map_err(|e| alloc::format!("{e}"))
 }
 
 fn scalar_to_jq_handle(v: &ScalarValue, store: &mut VmStore<'_>) -> VH {
@@ -1333,24 +1208,30 @@ impl QueryEngine {
         clock: &dyn Clock,
     ) -> Result<Option<(Vec<OwnedBatch>, Vec<String>, bool, Option<&'a JqProgram>)>, QueryError>
     {
-        let Some(hybrid) = compiled.hybrid.as_ref() else {
+        let Some(hybrid) = compiled
+            .hybrid
+            .as_ref()
+            .filter(|h| !require_tail || h.residual_tail.is_some())
+        else {
             return Ok(None);
         };
-        if require_tail && hybrid.residual_tail.is_none() {
-            return Ok(None);
-        }
         let Some((plan, out_names, _, is_obj_out)) = hybrid.prefix.build_plan_arena(src_cols)
         else {
             return Ok(None);
         };
         Ok(self
-            .run_hybrid_collect(
+            .run_hybrid_stage(
                 src,
                 &plan,
                 &hybrid.prefix.non_null_guarded_cols,
+                Arc::new(Sink::Collect),
                 exec,
                 cancel,
-                clock,
+                |graph, guard| {
+                    graph
+                        .execute_dag(&[guard], exec, cancel, clock)
+                        .map(|(b, _, _)| b)
+                },
             )?
             .map(|cur| (cur, out_names, is_obj_out, hybrid.residual_tail.as_ref())))
     }
@@ -1368,6 +1249,16 @@ impl QueryEngine {
         let (src, src_cols) =
             self.primary_source_cols("query_jq_table requires a registered primary TableSource")?;
         let mut all_values = Vec::new();
+        let ctx = |as_obj| JqBatchCtx {
+            engine: Some(self),
+            registry: &self.embeds,
+            cfg,
+            clock: Some(clock),
+            cancel: Some(cancel),
+            embed_depth: 0,
+            as_obj: Some(as_obj),
+            emit_on_empty: false,
+        };
         if let Some((cur, out_names, is_obj_out, tail)) =
             self.run_hybrid_tail_or_collect(compiled, src, &src_cols, false, exec, cancel, clock)?
         {
@@ -1376,14 +1267,7 @@ impl QueryEngine {
                     tail,
                     &cur,
                     &out_names,
-                    Some(is_obj_out),
-                    Some(self),
-                    &self.embeds,
-                    cfg,
-                    Some(clock),
-                    Some(cancel),
-                    0,
-                    false,
+                    ctx(is_obj_out),
                     &mut all_values,
                 )?;
                 return Ok(JqQueryResult {
@@ -1425,7 +1309,6 @@ impl QueryEngine {
                 error: None,
             });
         }
-
         let (batches, col_names) = scan_sorted_batches(src, src_cols, exec, cancel)?;
         if compiled
             .hybrid
@@ -1446,14 +1329,7 @@ impl QueryEngine {
             &compiled.program,
             &batches,
             &col_names,
-            Some(true),
-            Some(self),
-            &self.embeds,
-            cfg,
-            Some(clock),
-            Some(cancel),
-            0,
-            false,
+            ctx(true),
             &mut all_values,
         )?;
         Ok(JqQueryResult {
@@ -1487,18 +1363,59 @@ impl QueryEngine {
         else {
             return Ok(None);
         };
-        Ok(self
-            .run_hybrid_json(
-                src,
-                &plan,
-                &hybrid.prefix.non_null_guarded_cols,
-                &out_names,
-                is_obj_out,
-                exec,
-                cancel,
-                clock,
-            )?
-            .map(|p| write_hybrid_payload(p, cfg.exit_status, out)))
+        let prefixes: Arc<[Vec<u8>]> = if is_obj_out {
+            Arc::from(
+                out_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let mut p = Vec::with_capacity(name.len() + 4);
+                        p.push(if i == 0 { b'{' } else { b',' });
+                        write_json_escaped_str(name.as_bytes(), false, &mut p);
+                        p.push(b':');
+                        p
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            Arc::from(Vec::new())
+        };
+        let sink = Arc::new(JsonEmitPipelineSink {
+            prefixes,
+            is_obj_out,
+            payload: SyncLock::new(None),
+        });
+        let payload = self.run_hybrid_stage(
+            src,
+            &plan,
+            &hybrid.prefix.non_null_guarded_cols,
+            Arc::clone(&sink) as Arc<dyn PipelineSink>,
+            exec,
+            cancel,
+            |graph, guard| {
+                struct Discard;
+                impl BatchSink for Discard {
+                    fn push_batch(&mut self, _: OwnedBatch) -> Result<(), EngineError> {
+                        Ok(())
+                    }
+                }
+                graph.execute_dag_into_sink(&[guard], exec, cancel, clock, &mut Discard)?;
+                Ok(sink.payload.with(Option::take).unwrap_or_default())
+            },
+        )?;
+        Ok(payload.map(|p| {
+            for (wi, start, end) in p.spans {
+                if let Err(err) = out.write_all(&p.bufs[wi][start..end]) {
+                    return JqStreamOutcome::from_write_err(
+                        WriteError::Io(err),
+                        p.emitted,
+                        p.last_truthy,
+                        true,
+                    );
+                }
+            }
+            JqStreamOutcome::ok(p.emitted, p.last_truthy, cfg.exit_status, true)
+        }))
     }
 
     /// Executes a compiled jq query over this engine's primary [`super::TableSource`] and streams
@@ -1659,8 +1576,7 @@ impl QueryEngine {
             ..self.options.engine.clone()
         });
         let sid = graph.add_source_stage(0, Vec::new(), stage);
-        let graph = graph.with_output_stage(sid);
-        match run(graph, &guard_src) {
+        match run(graph.with_output_stage(sid), &guard_src) {
             Ok(v) => Ok(Some(v)),
             Err(
                 EngineError::Overflow
@@ -1676,84 +1592,6 @@ impl QueryEngine {
         }
     }
 
-    fn run_hybrid_collect(
-        &self,
-        src: &dyn super::TableSource,
-        plan: &PlanArena,
-        non_null_guarded_cols: &[String],
-        exec: &dyn Executor,
-        cancel: &dyn CancelToken,
-        clock: &dyn Clock,
-    ) -> Result<Option<Vec<OwnedBatch>>, QueryError> {
-        self.run_hybrid_stage(
-            src,
-            plan,
-            non_null_guarded_cols,
-            Arc::new(Sink::Collect),
-            exec,
-            cancel,
-            |graph, guard| {
-                graph
-                    .execute_dag(&[guard], exec, cancel, clock)
-                    .map(|(b, _, _)| b)
-            },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_hybrid_json(
-        &self,
-        src: &dyn super::TableSource,
-        plan: &PlanArena,
-        non_null_guarded_cols: &[String],
-        out_names: &[String],
-        is_obj_out: bool,
-        exec: &dyn Executor,
-        cancel: &dyn CancelToken,
-        clock: &dyn Clock,
-    ) -> Result<Option<FormattedJsonPayload>, QueryError> {
-        let prefixes: Arc<[Vec<u8>]> = if is_obj_out {
-            Arc::from(
-                out_names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| {
-                        let mut p = Vec::with_capacity(name.len() + 4);
-                        p.push(if i == 0 { b'{' } else { b',' });
-                        write_json_escaped_str(name.as_bytes(), false, &mut p);
-                        p.push(b':');
-                        p
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            Arc::from(Vec::new())
-        };
-        let sink = Arc::new(JsonEmitPipelineSink {
-            prefixes,
-            is_obj_out,
-            payload: SyncLock::new(None),
-        });
-        self.run_hybrid_stage(
-            src,
-            plan,
-            non_null_guarded_cols,
-            Arc::clone(&sink) as Arc<dyn PipelineSink>,
-            exec,
-            cancel,
-            |graph, guard| {
-                struct Discard;
-                impl BatchSink for Discard {
-                    fn push_batch(&mut self, _: OwnedBatch) -> Result<(), EngineError> {
-                        Ok(())
-                    }
-                }
-                graph.execute_dag_into_sink(&[guard], exec, cancel, clock, &mut Discard)?;
-                Ok(sink.payload.with(Option::take).unwrap_or_default())
-            },
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn stream_program_over_batches_json(
         &self,
@@ -1767,18 +1605,21 @@ impl QueryEngine {
         out: &mut dyn ByteWrite,
     ) -> Result<JqStreamOutcome, QueryError> {
         let (mut line_buf, mut emitted, mut last_truthy) = (Vec::with_capacity(256), 0u64, None);
+        let ctx = JqBatchCtx {
+            engine: Some(self),
+            registry: &self.embeds,
+            cfg,
+            clock: Some(clock),
+            cancel: Some(cancel),
+            embed_depth: 0,
+            as_obj: Some(as_obj),
+            emit_on_empty: false,
+        };
         if let Some(stop) = drive_batch_session(
             program,
             batches,
             col_names,
-            Some(as_obj),
-            Some(self),
-            &self.embeds,
-            cfg,
-            Some(clock),
-            Some(cancel),
-            0,
-            false,
+            ctx,
             |session, row_h, store, hooks| {
                 let step = self.eval_handle_json(
                     session,
@@ -1836,24 +1677,6 @@ fn batches_to_root_array(batches: &[OwnedBatch], col_names: &[String]) -> (VmSto
         .collect();
     let root = store.alloc_array(rows);
     (store, root)
-}
-
-fn write_hybrid_payload(
-    payload: FormattedJsonPayload,
-    exit_status: bool,
-    out: &mut dyn ByteWrite,
-) -> JqStreamOutcome {
-    for (wi, start, end) in payload.spans {
-        if let Err(err) = out.write_all(&payload.bufs[wi][start..end]) {
-            return JqStreamOutcome::from_write_err(
-                WriteError::Io(err),
-                payload.emitted,
-                payload.last_truthy,
-                true,
-            );
-        }
-    }
-    JqStreamOutcome::ok(payload.emitted, payload.last_truthy, exit_status, true)
 }
 
 struct JqDriftGuardSource {
