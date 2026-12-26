@@ -865,7 +865,9 @@ impl<'a> Binder<'a> {
                         &work,
                     );
                     need_limit = false;
-                } else if let Some(topk_lim) = lim.checked_add(offset) {
+                } else if let Some(topk_lim) = lim.checked_add(offset)
+                    && topk_lim <= 65_536
+                {
                     cur = self.add(
                         PlanOp::TopK {
                             input: cur,

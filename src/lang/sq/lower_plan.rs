@@ -823,7 +823,9 @@ impl PlanLowerer<'_> {
                         scope,
                     ));
                 }
-                if let Some(topk_lim) = limit.checked_add(off_n) {
+                if let Some(topk_lim) = limit.checked_add(off_n)
+                    && topk_lim <= 65_536
+                {
                     cur = self.add(
                         PlanOp::TopK {
                             input: cur,

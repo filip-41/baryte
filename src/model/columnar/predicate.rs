@@ -145,7 +145,7 @@ impl PruningStats {
     pub fn compression_ratio(&self) -> Option<f64> {
         let raw = self.raw_bytes?;
         let comp = self.compressed_bytes?;
-        (comp > 0).then(|| (raw as f64) / (comp as f64))
+        (comp > 0).then_some((raw as f64) / (comp as f64))
     }
 
     /// Sound 3VL zone-map pruning test using [`Self::column`] (`min`/`max`/`null_count`),

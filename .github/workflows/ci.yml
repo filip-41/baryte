@@ -136,7 +136,7 @@ jobs:
           key: miri-${{ matrix.mode.name }}-${{ matrix.shard.name }}
       - env:
           MIRIFLAGS: ${{ matrix.mode.flags }}
-        run: cargo +nightly miri test --lib --no-default-features --features std,${{ env.NO_STD_ALL }} -- ${{ matrix.shard.filter }}
+        run: cargo +nightly miri test --lib --no-default-features --features std,${{ env.NO_STD_ALL }},libm/force-soft-floats -- ${{ matrix.shard.filter }}
       - if: matrix.shard.name == 'model'
         env:
           MIRIFLAGS: ${{ matrix.mode.flags }}

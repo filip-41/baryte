@@ -53,7 +53,7 @@ use super::wire::{
     verify_masked_crc, wire_len_to_usize, xxh64_seed0,
 };
 
-const DEFAULT_STRIPE_ROWS: usize = 65_536;
+const DEFAULT_STRIPE_ROWS: usize = 262_144;
 const DEFAULT_STRIPE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_PAGE_TARGET_BYTES: usize = 128 * 1024;
 const TAIL_PREFETCH_BYTES: usize = 64 * 1024;
@@ -73,7 +73,7 @@ fn is_hashable_type(ty: &LogicalType) -> bool {
 /// Configuration controlling `.sty` (`STYF v1.0`) container writing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyWriteOptions {
-    /// Target maximum rows per stripe (default `65,536`).
+    /// Target maximum rows per stripe (default `262,144`).
     pub stripe_row_limit: usize,
     /// Target maximum buffered raw bytes per stripe (default `32 MiB`).
     pub stripe_byte_limit: usize,
@@ -487,10 +487,13 @@ fn encode_stripe_from_batch(
         pad_to_align(&mut buf, align)?;
         let (chunk_start, phys_id) = (buf.len() as u64, top_col_ids[ci]);
         let hashable = (opts.enable_sbbf || opts.enable_sketches) && is_hashable_type(ty);
+        let sbbf_worthy = hashable
+            && opts.enable_sbbf
+            && !col.is_empty()
+            && !matches!(ty.unwrap_dict(), LogicalType::Bool | LogicalType::Float64);
         let mut ull =
             (hashable && opts.enable_sketches).then(|| UltraLogLog::with_precision(ULL_P));
-        let mut sbbf = (hashable && opts.enable_sbbf && !col.is_empty())
-            .then(|| build_sbbf_parquet(col.len().min(65_536)));
+        let mut sbbf = sbbf_worthy.then(|| build_sbbf_parquet(col.len().min(65_536)));
         let hashed = if hashable {
             hash_column_into(col, ull.as_mut(), sbbf.as_mut())
         } else {
