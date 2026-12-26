@@ -703,13 +703,15 @@ mod tests {
             verify_f64(f);
         }
 
-        for e in -1074i32..=1023 {
+        let e_step: usize = if cfg!(miri) { 64 } else { 1 };
+        for e in (-1074i32..=1023).step_by(e_step) {
             let base = if e >= -1022 {
                 ((e + 1023) as u64) << 52
             } else {
                 1u64 << (e + 1074)
             };
-            for d in -2i64..=2 {
+            let deltas: &[i64] = if cfg!(miri) { &[0] } else { &[-2, -1, 0, 1, 2] };
+            for &d in deltas {
                 let b = base.wrapping_add(d as u64);
                 if b > 0 && b < (0x7FFu64 << 52) {
                     verify_f64(f64::from_bits(b));
@@ -718,11 +720,13 @@ mod tests {
             }
         }
 
-        for p in -324i32..=308 {
+        let p_step: usize = if cfg!(miri) { 32 } else { 1 };
+        for p in (-324i32..=308).step_by(p_step) {
             let f: f64 = format!("1e{p}").parse().unwrap();
             if f > 0.0 && f.is_finite() {
                 let base = f.to_bits();
-                for d in -2i64..=2 {
+                let deltas: &[i64] = if cfg!(miri) { &[0] } else { &[-2, -1, 0, 1, 2] };
+                for &d in deltas {
                     let b = base.wrapping_add(d as u64);
                     if b > 0 && b < (0x7FFu64 << 52) {
                         verify_f64(f64::from_bits(b));
@@ -736,15 +740,20 @@ mod tests {
     fn random_120k_f64_and_50k_f32_roundtrip_and_display_parity() {
         let mut rng = SplitMix64(0xDEAD_BEEF_CAFE_BABE);
         let mut s = String::new();
+        let (n_f64, n_sub, n_uni, n_f32, n_f32_sub) = if cfg!(miri) {
+            (32, 8, 8, 16, 4)
+        } else {
+            (100_000, 10_000, 10_000, 45_000, 5_000)
+        };
 
-        for _ in 0..100_000 {
+        for _ in 0..n_f64 {
             verify_f64(f64::from_bits(rng.next()));
         }
-        for _ in 0..10_000 {
+        for _ in 0..n_sub {
             let bits = (rng.next() & ((1u64 << 63) | ((1u64 << 52) - 1))) | 1;
             verify_f64(f64::from_bits(bits));
         }
-        for _ in 0..10_000 {
+        for _ in 0..n_uni {
             let u = (rng.next() >> 11) as f64 / ((1u64 << 53) as f64);
             let f = (u - 0.5) * 2000.0;
             verify_f64(f);
@@ -770,10 +779,10 @@ mod tests {
         ] {
             verify_f32(f);
         }
-        for _ in 0..45_000 {
+        for _ in 0..n_f32 {
             verify_f32(f32::from_bits(rng.next() as u32));
         }
-        for _ in 0..5_000 {
+        for _ in 0..n_f32_sub {
             let bits = ((rng.next() as u32) & ((1u32 << 31) | ((1u32 << 23) - 1))) | 1;
             verify_f32(f32::from_bits(bits));
         }

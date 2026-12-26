@@ -2010,7 +2010,12 @@ mod tests {
 
     #[test]
     fn roundtrip_empty_and_single_doc_and_all_block_boundaries() {
-        for n in [0usize, 1, 127, 128, 129, 512] {
+        let sizes: &[usize] = if cfg!(miri) {
+            &[0, 1, 129]
+        } else {
+            &[0, 1, 127, 128, 129, 512]
+        };
+        for &n in sizes {
             let docs: Vec<Vec<String>> = (0..n)
                 .map(|i| {
                     let mut s = format!("commonword doc{i:04}");
@@ -2078,6 +2083,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Safe-Rust 2,000-doc dense bitset scale test; runs natively & under ASan.
     fn dense_bitset_blocks_and_high_freq_elision_over_2000_docs() {
         let n = 2000usize;
         let is_dense = |i: usize| (i % 104) < 64;

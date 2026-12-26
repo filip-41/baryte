@@ -862,6 +862,49 @@ impl<'a> Engine<'a> {
         }) {
             return V::Yes;
         }
+        // Pure length-interval fast path (no regexes, literals, or unchecked formats):
+        // decides `[ls.min_len, ls.max_len] ⊆ ⋃ [rm.min_len, rm.max_len]` in O(R log R) without
+        // compiling huge Unicode `^.{m,n}$` DFAs.
+        if ls.patterns.is_empty()
+            && ls.extra.is_empty()
+            && ls.formats.is_empty()
+            && rms
+                .iter()
+                .all(|rm| rm.patterns.is_empty() && rm.extra.is_empty() && rm.formats.is_empty())
+        {
+            let mut ivs: Vec<(u64, u64)> = rms
+                .iter()
+                .filter(|rm| rm.max_len.is_none_or(|mx| rm.min_len <= mx))
+                .map(|rm| {
+                    (
+                        u64::from(rm.min_len),
+                        rm.max_len.map_or(u64::MAX, u64::from),
+                    )
+                })
+                .collect();
+            ivs.sort_unstable();
+            let hi = ls.max_len.map_or(u64::MAX, u64::from);
+            let mut cur = u64::from(ls.min_len);
+            for (lo, rhi) in ivs {
+                if lo > cur {
+                    break;
+                }
+                if rhi >= cur {
+                    if rhi >= hi {
+                        return V::Yes;
+                    }
+                    cur = rhi + 1;
+                }
+            }
+            if cur <= hi {
+                return if cur <= 65_536 {
+                    ce(fmt_str(&"a".repeat(cur as usize)), "", "length")
+                } else {
+                    unsup()
+                };
+            }
+            return V::Yes;
+        }
         if rms.iter().all(|rm| !rm.formats.is_empty())
             && ls.formats.is_empty()
             && let Ok(Some(w)) = ls.synth(self.opts.max_dfa_product_states)
