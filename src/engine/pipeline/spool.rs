@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::host::CancelToken;
+use crate::host::{CancelToken, SyncLock};
 use crate::model::columnar::{
     BudgetAccount, ColumnData, ColumnVector, LogicalType, MorselSource, OwnedBatch, ScalarValue,
     ValidityBitmap, VectorBatch,
@@ -100,6 +100,47 @@ impl BatchSink for CountingSink<'_> {
     #[inline]
     fn finish(&mut self) -> Result<(), EngineError> {
         self.inner.finish()
+    }
+}
+
+/// Thread-safe batch-sequence assigner around a [`BatchSink`] used by parallel sink finalizers
+/// (`hash_agg`, `window`) to stream strictly monotonic `batch_seq` batches.
+pub(crate) struct LockedSeqSink<'a> {
+    pub(crate) sink: &'a mut dyn BatchSink,
+    pub(crate) seq: u64,
+}
+
+impl<'a> LockedSeqSink<'a> {
+    #[inline]
+    pub(crate) const fn new(sink: &'a mut dyn BatchSink) -> Self {
+        Self { sink, seq: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn push_batch(&mut self, mut batch: OwnedBatch) -> Result<(), EngineError> {
+        batch.batch_seq = self.seq;
+        self.seq += 1;
+        self.sink.push_batch(batch)
+    }
+
+    #[inline]
+    pub(crate) fn push_batches(&mut self, batches: Vec<OwnedBatch>) -> Result<(), EngineError> {
+        for b in batches {
+            self.push_batch(b)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`BatchSink`] adapter locking a shared [`LockedSeqSink`] per batch.
+pub(crate) struct SharedSeqSink<'a, 'b> {
+    pub(crate) locked: &'a SyncLock<LockedSeqSink<'b>>,
+}
+
+impl BatchSink for SharedSeqSink<'_, '_> {
+    #[inline]
+    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        self.locked.with(|inner| inner.push_batch(batch))
     }
 }
 

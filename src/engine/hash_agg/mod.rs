@@ -35,7 +35,7 @@ use crate::model::columnar::{
 };
 
 use super::budget::{BudgetPool, MemoryReservation};
-use super::pipeline::{BatchSink, CollectBatchSink};
+use super::pipeline::{BatchSink, CollectBatchSink, LockedSeqSink, SharedSeqSink};
 use super::radix_partition::{RadixBucket, RadixPartitionStore};
 use super::row_store::MultiplexedSpillAppender;
 use super::sort::spill_chunk_rows_for_budget;
@@ -289,26 +289,6 @@ impl WorkerGroupedState {
             .as_mut()
             .expect("raw_partitions initialized")
             .push_batch_by_keys(batch, &spec.group_by, seed, Some(spilled_counter))
-    }
-}
-
-struct LockedSeqSink<'a> {
-    sink: &'a mut dyn BatchSink,
-    seq: u64,
-}
-
-struct SharedSeqSink<'a, 'b> {
-    locked: &'a SyncLock<LockedSeqSink<'b>>,
-}
-
-impl BatchSink for SharedSeqSink<'_, '_> {
-    #[inline]
-    fn push_batch(&mut self, mut batch: OwnedBatch) -> Result<(), EngineError> {
-        self.locked.with(|inner| {
-            batch.batch_seq = inner.seq;
-            inner.seq += 1;
-            inner.sink.push_batch(batch)
-        })
     }
 }
 
@@ -668,7 +648,7 @@ pub(crate) fn merge_grouped_workers_into_sink(
         finish_table_or_runs(table, part_res, runs, appender, true, seq, out_sink)
     };
 
-    let locked_sink = SyncLock::new(LockedSeqSink { sink, seq: 0 });
+    let locked_sink = SyncLock::new(LockedSeqSink::new(sink));
     let run_wave = |parts: &[usize],
                     part_spilled: bool,
                     wave_workers: usize|

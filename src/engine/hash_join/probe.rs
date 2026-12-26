@@ -610,108 +610,97 @@ fn hash_and_prefetch_i64_chunk(
     }
 }
 
-/// Hot non-generic `Inner` MLP probe for self-contained `InlinePack8` `(i64, u64)` tables.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn probe_unchained_i64_inner_pack8(
-    probe_batch: &VectorBatch<'_>,
-    keys: IntKeySlice<'_>,
-    active_rows: Option<&[u32]>,
-    active_len: usize,
-    seed: u64,
-    shift: u32,
-    dir: &[u64],
-    entries: &[(i64, u64)],
-    layout: &InlinePayloadLayout,
-    scratch: &mut ProbeScratch,
-    out_batches: &mut VecDeque<OwnedBatch>,
-) {
-    scratch.out_l.clear();
-    scratch.out_pack8.clear();
-    scratch.out_nulls = None;
-    let (mut chunk_row, mut chunk_key, mut chunk_slot, mut chunk_tag) = (
-        [0u32; PROBE_CHUNK],
-        [0i64; PROBE_CHUNK],
-        [0usize; PROBE_CHUNK],
-        [0u16; PROBE_CHUNK],
-    );
-    let (mut cand_row, mut cand_key, mut cand_slot, mut cand_start, mut cand_entry) = (
-        [0u32; PROBE_CHUNK + 1],
-        [0i64; PROBE_CHUNK + 1],
-        [0usize; PROBE_CHUNK + 1],
-        [0usize; PROBE_CHUNK + 1],
-        [0u64; PROBE_CHUNK + 1],
-    );
-    let mut pos = 0usize;
-    while pos < active_len {
-        let clen = (active_len - pos).min(PROBE_CHUNK);
-        hash_and_prefetch_i64_chunk(
-            keys,
-            active_rows,
-            pos,
-            clen,
-            seed,
-            shift,
-            dir,
-            &mut chunk_row,
-            &mut chunk_key,
-            &mut chunk_slot,
-            &mut chunk_tag,
-        );
-        let mut n_cand = 0usize;
-        for j in 0..clen {
-            let slot = chunk_slot[j];
-            let entry = dir[slot + 1];
-            cand_row[n_cand] = chunk_row[j];
-            cand_key[n_cand] = chunk_key[j];
-            cand_slot[n_cand] = slot;
-            cand_entry[n_cand] = entry;
-            n_cand += usize::from((!entry & u64::from(chunk_tag[j])) == 0);
-        }
-        for c in 0..n_cand {
-            let s = (dir[cand_slot[c]] >> 16) as usize;
-            cand_start[c] = s;
-            if let Some(p) = entries.get(s) {
-                prefetch_read(p);
-            }
-        }
-        for c in 0..n_cand {
-            let (pk, s, e, prow) = (
-                cand_key[c],
-                cand_start[c],
-                (cand_entry[c] >> 16) as usize,
-                cand_row[c],
-            );
-            for &(k, p) in &entries[s..e] {
-                if k == pk {
+/// Generates an outlined non-generic `Inner` MLP probe function for `InlinePack8` / `InlinePack24`.
+macro_rules! define_probe_unchained_i64_pack {
+    ($(#[$meta:meta])* fn $name:ident($pty:ty, $field:ident, $flush:ident)) => {
+        #[allow(clippy::too_many_arguments)]
+        $(#[$meta])*
+        #[inline(never)]
+        fn $name(
+            probe_batch: &VectorBatch<'_>,
+            keys: IntKeySlice<'_>,
+            active_rows: Option<&[u32]>,
+            active_len: usize,
+            seed: u64,
+            shift: u32,
+            dir: &[u64],
+            entries: &[(i64, $pty)],
+            layout: &InlinePayloadLayout,
+            scratch: &mut ProbeScratch,
+            out_batches: &mut VecDeque<OwnedBatch>,
+        ) {
+            scratch.out_l.clear();
+            scratch.$field.clear();
+            scratch.out_nulls = None;
+            mlp_i64_inner_loop!(
+                keys, active_rows, active_len, seed, shift, dir, entries,
+                |k, p, prow| {
                     scratch.out_l.push(prow);
-                    scratch.out_pack8.push((k, p));
+                    scratch.$field.push((k, p));
                     if scratch.out_l.len() >= BATCH_SIZE {
-                        flush_pack8_chunk(
-                            probe_batch,
-                            false,
-                            layout,
-                            &mut scratch.out_l,
-                            &mut scratch.out_pack8,
-                            &mut scratch.out_nulls,
-                            out_batches,
-                        );
+                        $flush(probe_batch, false, layout, &mut scratch.out_l, &mut scratch.$field, &mut scratch.out_nulls, out_batches);
                     }
                 }
-            }
+            );
+            $flush(probe_batch, false, layout, &mut scratch.out_l, &mut scratch.$field, &mut scratch.out_nulls, out_batches);
         }
-        pos += clen;
-    }
-    flush_pack8_chunk(
-        probe_batch,
-        false,
-        layout,
-        &mut scratch.out_l,
-        &mut scratch.out_pack8,
-        &mut scratch.out_nulls,
-        out_batches,
-    );
+    };
 }
+
+macro_rules! mlp_i64_inner_loop {
+    ($keys:expr, $active_rows:expr, $active_len:expr, $seed:expr, $shift:expr, $dir:expr, $entries:expr, |$k:ident, $p:ident, $prow:ident| $on_match:block) => {
+        let (mut chunk_row, mut chunk_key, mut chunk_slot, mut chunk_tag) = (
+            [0u32; PROBE_CHUNK], [0i64; PROBE_CHUNK], [0usize; PROBE_CHUNK], [0u16; PROBE_CHUNK],
+        );
+        let (mut cand_row, mut cand_key, mut cand_slot, mut cand_start, mut cand_entry) = (
+            [0u32; PROBE_CHUNK + 1], [0i64; PROBE_CHUNK + 1], [0usize; PROBE_CHUNK + 1],
+            [0usize; PROBE_CHUNK + 1], [0u64; PROBE_CHUNK + 1],
+        );
+        let mut pos = 0usize;
+        while pos < $active_len {
+            let clen = ($active_len - pos).min(PROBE_CHUNK);
+            hash_and_prefetch_i64_chunk(
+                $keys, $active_rows, pos, clen, $seed, $shift, $dir,
+                &mut chunk_row, &mut chunk_key, &mut chunk_slot, &mut chunk_tag,
+            );
+            let mut n_cand = 0usize;
+            for j in 0..clen {
+                let slot = chunk_slot[j];
+                let entry = $dir[slot + 1];
+                cand_row[n_cand] = chunk_row[j];
+                cand_key[n_cand] = chunk_key[j];
+                cand_slot[n_cand] = slot;
+                cand_entry[n_cand] = entry;
+                n_cand += usize::from((!entry & u64::from(chunk_tag[j])) == 0);
+            }
+            for c in 0..n_cand {
+                let s = ($dir[cand_slot[c]] >> 16) as usize;
+                cand_start[c] = s;
+                if let Some(p) = $entries.get(s) {
+                    prefetch_read(p);
+                }
+            }
+            for c in 0..n_cand {
+                let (pk, s, e, $prow) = (cand_key[c], cand_start[c], (cand_entry[c] >> 16) as usize, cand_row[c]);
+                for &($k, $p) in &$entries[s..e] {
+                    if $k == pk $on_match
+                }
+            }
+            pos += clen;
+        }
+    };
+}
+
+define_probe_unchained_i64_pack!(
+    /// Hot non-generic `Inner` MLP probe for self-contained `InlinePack8` `(i64, u64)` tables.
+    fn probe_unchained_i64_inner_pack8(u64, out_pack8, flush_pack8_chunk)
+);
+
+define_probe_unchained_i64_pack!(
+    /// Outlined cold `Inner` MLP probe for 9..24 byte `InlinePack24` tables.
+    #[cold]
+    fn probe_unchained_i64_inner_pack24([u8; 24], out_pack24, flush_pack24_chunk)
+);
 
 /// Hot non-generic `Inner`/`Right` MLP probe for `InlineI64` `(i64, RowId)` tables.
 #[allow(clippy::too_many_arguments)]
@@ -733,82 +722,33 @@ fn probe_unchained_i64_inner_rids(
     let (store, table) = (&artifact.store, &artifact.table);
     scratch.out_l.clear();
     scratch.out_r.clear();
-    let (mut chunk_row, mut chunk_key, mut chunk_slot, mut chunk_tag) = (
-        [0u32; PROBE_CHUNK],
-        [0i64; PROBE_CHUNK],
-        [0usize; PROBE_CHUNK],
-        [0u16; PROBE_CHUNK],
-    );
-    let (mut cand_row, mut cand_key, mut cand_slot, mut cand_start, mut cand_entry) = (
-        [0u32; PROBE_CHUNK + 1],
-        [0i64; PROBE_CHUNK + 1],
-        [0usize; PROBE_CHUNK + 1],
-        [0usize; PROBE_CHUNK + 1],
-        [0u64; PROBE_CHUNK + 1],
-    );
-    let mut pos = 0usize;
-    while pos < active_len {
-        let clen = (active_len - pos).min(PROBE_CHUNK);
-        hash_and_prefetch_i64_chunk(
-            keys,
-            active_rows,
-            pos,
-            clen,
-            table.seed,
-            shift,
-            dir,
-            &mut chunk_row,
-            &mut chunk_key,
-            &mut chunk_slot,
-            &mut chunk_tag,
-        );
-        let mut n_cand = 0usize;
-        for j in 0..clen {
-            let slot = chunk_slot[j];
-            let entry = dir[slot + 1];
-            cand_row[n_cand] = chunk_row[j];
-            cand_key[n_cand] = chunk_key[j];
-            cand_slot[n_cand] = slot;
-            cand_entry[n_cand] = entry;
-            n_cand += usize::from((!entry & u64::from(chunk_tag[j])) == 0);
-        }
-        for c in 0..n_cand {
-            let s = (dir[cand_slot[c]] >> 16) as usize;
-            cand_start[c] = s;
-            if let Some(p) = pairs.get(s) {
-                prefetch_read(p);
+    mlp_i64_inner_loop!(
+        keys,
+        active_rows,
+        active_len,
+        table.seed,
+        shift,
+        dir,
+        pairs,
+        |_k, rid, prow| {
+            if mark_build {
+                table.mark_matched(rid);
+            }
+            scratch.out_l.push(prow);
+            scratch.out_r.push(rid);
+            if scratch.out_l.len() >= BATCH_SIZE {
+                flush_non_null_chunks(
+                    probe_batch,
+                    false,
+                    store,
+                    budget,
+                    &mut scratch.out_l,
+                    &mut scratch.out_r,
+                    out_batches,
+                )?;
             }
         }
-        for c in 0..n_cand {
-            let (pk, s, e, prow) = (
-                cand_key[c],
-                cand_start[c],
-                (cand_entry[c] >> 16) as usize,
-                cand_row[c],
-            );
-            for &(k, rid) in &pairs[s..e] {
-                if k == pk {
-                    if mark_build {
-                        table.mark_matched(rid);
-                    }
-                    scratch.out_l.push(prow);
-                    scratch.out_r.push(rid);
-                    if scratch.out_l.len() >= BATCH_SIZE {
-                        flush_non_null_chunks(
-                            probe_batch,
-                            false,
-                            store,
-                            budget,
-                            &mut scratch.out_l,
-                            &mut scratch.out_r,
-                            out_batches,
-                        )?;
-                    }
-                }
-            }
-        }
-        pos += clen;
-    }
+    );
     flush_non_null_chunks(
         probe_batch,
         false,
@@ -818,110 +758,6 @@ fn probe_unchained_i64_inner_rids(
         &mut scratch.out_r,
         out_batches,
     )
-}
-
-/// Outlined cold `Inner` MLP probe for 9..24 byte `InlinePack24` tables.
-#[allow(clippy::too_many_arguments)]
-#[cold]
-#[inline(never)]
-fn probe_unchained_i64_inner_pack24(
-    probe_batch: &VectorBatch<'_>,
-    keys: IntKeySlice<'_>,
-    active_rows: Option<&[u32]>,
-    active_len: usize,
-    seed: u64,
-    shift: u32,
-    dir: &[u64],
-    entries: &[(i64, [u8; 24])],
-    layout: &InlinePayloadLayout,
-    scratch: &mut ProbeScratch,
-    out_batches: &mut VecDeque<OwnedBatch>,
-) {
-    scratch.out_l.clear();
-    scratch.out_pack24.clear();
-    scratch.out_nulls = None;
-    let (mut chunk_row, mut chunk_key, mut chunk_slot, mut chunk_tag) = (
-        [0u32; PROBE_CHUNK],
-        [0i64; PROBE_CHUNK],
-        [0usize; PROBE_CHUNK],
-        [0u16; PROBE_CHUNK],
-    );
-    let (mut cand_row, mut cand_key, mut cand_slot, mut cand_start, mut cand_entry) = (
-        [0u32; PROBE_CHUNK + 1],
-        [0i64; PROBE_CHUNK + 1],
-        [0usize; PROBE_CHUNK + 1],
-        [0usize; PROBE_CHUNK + 1],
-        [0u64; PROBE_CHUNK + 1],
-    );
-    let mut pos = 0usize;
-    while pos < active_len {
-        let clen = (active_len - pos).min(PROBE_CHUNK);
-        hash_and_prefetch_i64_chunk(
-            keys,
-            active_rows,
-            pos,
-            clen,
-            seed,
-            shift,
-            dir,
-            &mut chunk_row,
-            &mut chunk_key,
-            &mut chunk_slot,
-            &mut chunk_tag,
-        );
-        let mut n_cand = 0usize;
-        for j in 0..clen {
-            let slot = chunk_slot[j];
-            let entry = dir[slot + 1];
-            cand_row[n_cand] = chunk_row[j];
-            cand_key[n_cand] = chunk_key[j];
-            cand_slot[n_cand] = slot;
-            cand_entry[n_cand] = entry;
-            n_cand += usize::from((!entry & u64::from(chunk_tag[j])) == 0);
-        }
-        for c in 0..n_cand {
-            let s = (dir[cand_slot[c]] >> 16) as usize;
-            cand_start[c] = s;
-            if let Some(p) = entries.get(s) {
-                prefetch_read(p);
-            }
-        }
-        for c in 0..n_cand {
-            let (pk, s, e, prow) = (
-                cand_key[c],
-                cand_start[c],
-                (cand_entry[c] >> 16) as usize,
-                cand_row[c],
-            );
-            for &(k, p) in &entries[s..e] {
-                if k == pk {
-                    scratch.out_l.push(prow);
-                    scratch.out_pack24.push((k, p));
-                    if scratch.out_l.len() >= BATCH_SIZE {
-                        flush_pack24_chunk(
-                            probe_batch,
-                            false,
-                            layout,
-                            &mut scratch.out_l,
-                            &mut scratch.out_pack24,
-                            &mut scratch.out_nulls,
-                            out_batches,
-                        );
-                    }
-                }
-            }
-        }
-        pos += clen;
-    }
-    flush_pack24_chunk(
-        probe_batch,
-        false,
-        layout,
-        &mut scratch.out_l,
-        &mut scratch.out_pack24,
-        &mut scratch.out_nulls,
-        out_batches,
-    );
 }
 
 /// Outlined non-generic `Semi`/`Anti` MLP probe shared across all 3 `i64` unchained payloads.
@@ -1152,6 +988,22 @@ fn probe_unchained_i64_left_full(
                     }
                 };
             }
+            macro_rules! scan_pack {
+                ($ps:expr, $s:expr, $e:expr, $pk:expr, $field:ident) => {
+                    for &(k, p) in &$ps[$s..$e] {
+                        if k == $pk {
+                            matched += 1;
+                            all_1to1 &= matched == 1;
+                            scratch.out_l.push(prow);
+                            scratch.$field.push((k, p));
+                            if let Some(bm) = scratch.out_nulls.as_mut() {
+                                bm.push(true);
+                            }
+                            maybe_flush!();
+                        }
+                    }
+                };
+            }
             if ((bloom_mask >> j) & 1) != 0 {
                 let (s, e, pk) = (cand_start[j], (chunk_entry[j] >> 16) as usize, chunk_key[j]);
                 match payload {
@@ -1169,34 +1021,8 @@ fn probe_unchained_i64_left_full(
                             }
                         }
                     }
-                    InlineI64Entries::Pack8(ps, _) => {
-                        for &(k, p) in &ps[s..e] {
-                            if k == pk {
-                                matched += 1;
-                                all_1to1 &= matched == 1;
-                                scratch.out_l.push(prow);
-                                scratch.out_pack8.push((k, p));
-                                if let Some(bm) = scratch.out_nulls.as_mut() {
-                                    bm.push(true);
-                                }
-                                maybe_flush!();
-                            }
-                        }
-                    }
-                    InlineI64Entries::Pack24(ps, _) => {
-                        for &(k, p) in &ps[s..e] {
-                            if k == pk {
-                                matched += 1;
-                                all_1to1 &= matched == 1;
-                                scratch.out_l.push(prow);
-                                scratch.out_pack24.push((k, p));
-                                if let Some(bm) = scratch.out_nulls.as_mut() {
-                                    bm.push(true);
-                                }
-                                maybe_flush!();
-                            }
-                        }
-                    }
+                    InlineI64Entries::Pack8(ps, _) => scan_pack!(ps, s, e, pk, out_pack8),
+                    InlineI64Entries::Pack24(ps, _) => scan_pack!(ps, s, e, pk, out_pack24),
                 }
             }
             if matched == 0 {
@@ -1622,6 +1448,151 @@ fn probe_batch_i64_fast(
     }
 }
 
+/// Shared `Inner|Right`, `Semi|Anti`, `Left|Full` chunk emission and trailing flush skeletons
+/// used by both `probe_batch_str_mlp` and `probe_batch_multikey_mlp` (zero-overhead static macro).
+macro_rules! mlp_emit_chunk_by_kind {
+    ($kind:expr, $clen:expr, $pos:expr, $active_len:expr, $cand_idx:expr, $n_cand:expr, $bloom_mask:expr, $chunk_row:expr, $mark_build:expr, $all_1to1:expr, $probe_batch:expr, $store:expr, $table:expr, $budget:expr, $scratch:expr, $out_batches:expr, $for_matches:ident) => {
+        match $kind {
+            JoinKind::Inner | JoinKind::Right => {
+                for &j_u8 in &$cand_idx[..$n_cand] {
+                    let j = j_u8 as usize;
+                    let prow = $chunk_row[j];
+                    $for_matches!(j, |rid| {
+                        if $mark_build {
+                            $table.mark_matched(rid);
+                        }
+                        $scratch.out_l.push(prow);
+                        $scratch.out_r.push(rid);
+                        if $scratch.out_l.len() >= BATCH_SIZE {
+                            flush_non_null_chunks(
+                                $probe_batch,
+                                false,
+                                $store,
+                                $budget,
+                                &mut $scratch.out_l,
+                                &mut $scratch.out_r,
+                                $out_batches,
+                            )?;
+                        }
+                    });
+                }
+            }
+            JoinKind::Semi | JoinKind::Anti => {
+                let mut hit_mask = 0u64;
+                for &j_u8 in &$cand_idx[..$n_cand] {
+                    let j = j_u8 as usize;
+                    let mut found = false;
+                    $for_matches!(j, |_rid| {
+                        found = true;
+                        break;
+                    });
+                    if found {
+                        hit_mask |= 1u64 << j;
+                    }
+                }
+                let full_mask = if $clen == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << $clen) - 1
+                };
+                let mut emit_mask = if $kind == JoinKind::Semi {
+                    hit_mask
+                } else {
+                    !hit_mask
+                } & full_mask;
+                while emit_mask != 0 {
+                    let j = emit_mask.trailing_zeros() as usize;
+                    $scratch.out_l.push($chunk_row[j]);
+                    emit_mask &= emit_mask - 1;
+                }
+            }
+            JoinKind::Left | JoinKind::Full => {
+                for j in 0..$clen {
+                    let (prow, mut matched) = ($chunk_row[j], 0usize);
+                    if (($bloom_mask >> j) & 1) != 0 {
+                        $for_matches!(j, |rid| {
+                            matched += 1;
+                            $all_1to1 &= matched == 1;
+                            if $mark_build {
+                                $table.mark_matched(rid);
+                            }
+                            $scratch.out_l.push(prow);
+                            $scratch.out_r_opt.push(Some(rid));
+                            if $scratch.out_l.len() >= BATCH_SIZE {
+                                let ident = $all_1to1
+                                    && $pos + j + 1 == $active_len
+                                    && $scratch.out_l.len() == $probe_batch.raw_len;
+                                flush_opt_chunks(
+                                    $probe_batch,
+                                    ident,
+                                    $store,
+                                    $budget,
+                                    &mut $scratch.out_l,
+                                    &mut $scratch.out_r_opt,
+                                    $out_batches,
+                                )?;
+                                $all_1to1 = false;
+                            }
+                        });
+                    }
+                    if matched == 0 {
+                        $scratch.out_l.push(prow);
+                        $scratch.out_r_opt.push(None);
+                        if $scratch.out_l.len() >= BATCH_SIZE {
+                            flush_opt_chunks(
+                                $probe_batch,
+                                false,
+                                $store,
+                                $budget,
+                                &mut $scratch.out_l,
+                                &mut $scratch.out_r_opt,
+                                $out_batches,
+                            )?;
+                            $all_1to1 = false;
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    };
+}
+
+macro_rules! mlp_flush_tail_by_kind {
+    ($kind:expr, $probe_batch:expr, $active_rows:expr, $all_1to1:expr, $store:expr, $budget:expr, $scratch:expr, $out_batches:expr) => {
+        match $kind {
+            JoinKind::Inner | JoinKind::Right => flush_non_null_chunks(
+                $probe_batch,
+                false,
+                $store,
+                $budget,
+                &mut $scratch.out_l,
+                &mut $scratch.out_r,
+                $out_batches,
+            ),
+            JoinKind::Semi | JoinKind::Anti => {
+                flush_semi_anti_rows(
+                    $probe_batch,
+                    $active_rows,
+                    &mut $scratch.out_l,
+                    $out_batches,
+                );
+                Ok(())
+            }
+            JoinKind::Left | JoinKind::Full => flush_opt_chunks(
+                $probe_batch,
+                $all_1to1 && $scratch.out_l.len() == $probe_batch.raw_len,
+                $store,
+                $budget,
+                &mut $scratch.out_l,
+                &mut $scratch.out_r_opt,
+                $out_batches,
+            ),
+            _ => unreachable!(),
+        }
+    };
+}
+
 /// Vectorized 2-stage MLP `CHUNK = 64` probe for single-key `StringView` (`Utf8`/`Binary`)
 /// against [`UnchainedPayload::InlineStr`], verifying inline strings (`<= 12 B`) directly in
 /// registers without touching [`RowBlockStore`] and pre-filtering outline strings on 128-bit
@@ -1738,158 +1709,55 @@ fn probe_batch_str_mlp(
             }
         }
 
-        match kind {
-            JoinKind::Inner | JoinKind::Right => {
-                for &j_u8 in &cand_idx[..n_cand] {
-                    let j = j_u8 as usize;
-                    let (prow, lo, hi, s, e) = (
-                        chunk_row[j],
-                        chunk_lo[j],
-                        chunk_hi[j],
-                        cand_start[j],
-                        (chunk_entry[j] >> 16) as usize,
-                    );
-                    for ent in &entries[s..e] {
-                        if str_entry_matches(ent, lo, hi, store, probe_batch, prow, spec) {
-                            if mark_build {
-                                table.mark_matched(ent.rid);
-                            }
-                            scratch.out_l.push(prow);
-                            scratch.out_r.push(ent.rid);
-                            if scratch.out_l.len() >= BATCH_SIZE {
-                                flush_non_null_chunks(
-                                    probe_batch,
-                                    false,
-                                    store,
-                                    budget,
-                                    &mut scratch.out_l,
-                                    &mut scratch.out_r,
-                                    out_batches,
-                                )?;
-                            }
-                        }
+        macro_rules! for_str_matches {
+            ($j:expr, |$rid:ident| $body:block) => {
+                let (prow, lo, hi, s, e) = (
+                    chunk_row[$j],
+                    chunk_lo[$j],
+                    chunk_hi[$j],
+                    cand_start[$j],
+                    (chunk_entry[$j] >> 16) as usize,
+                );
+                for ent in &entries[s..e] {
+                    if str_entry_matches(ent, lo, hi, store, probe_batch, prow, spec) {
+                        let $rid = ent.rid;
+                        $body
                     }
                 }
-            }
-            JoinKind::Semi | JoinKind::Anti => {
-                let mut hit_mask = 0u64;
-                for &j_u8 in &cand_idx[..n_cand] {
-                    let j = j_u8 as usize;
-                    let (prow, lo, hi, s, e) = (
-                        chunk_row[j],
-                        chunk_lo[j],
-                        chunk_hi[j],
-                        cand_start[j],
-                        (chunk_entry[j] >> 16) as usize,
-                    );
-                    if entries[s..e]
-                        .iter()
-                        .any(|ent| str_entry_matches(ent, lo, hi, store, probe_batch, prow, spec))
-                    {
-                        hit_mask |= 1u64 << j;
-                    }
-                }
-                let full_mask = if clen == 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << clen) - 1
-                };
-                let mut emit_mask = if kind == JoinKind::Semi {
-                    hit_mask
-                } else {
-                    !hit_mask
-                } & full_mask;
-                while emit_mask != 0 {
-                    let j = emit_mask.trailing_zeros() as usize;
-                    scratch.out_l.push(chunk_row[j]);
-                    emit_mask &= emit_mask - 1;
-                }
-            }
-            JoinKind::Left | JoinKind::Full => {
-                for j in 0..clen {
-                    let (prow, mut matched) = (chunk_row[j], 0usize);
-                    if ((bloom_mask >> j) & 1) != 0 {
-                        let (lo, hi, s, e) = (
-                            chunk_lo[j],
-                            chunk_hi[j],
-                            cand_start[j],
-                            (chunk_entry[j] >> 16) as usize,
-                        );
-                        for ent in &entries[s..e] {
-                            if str_entry_matches(ent, lo, hi, store, probe_batch, prow, spec) {
-                                matched += 1;
-                                all_1to1 &= matched == 1;
-                                if mark_build {
-                                    table.mark_matched(ent.rid);
-                                }
-                                scratch.out_l.push(prow);
-                                scratch.out_r_opt.push(Some(ent.rid));
-                                if scratch.out_l.len() >= BATCH_SIZE {
-                                    let ident = all_1to1
-                                        && pos + j + 1 == active_len
-                                        && scratch.out_l.len() == probe_batch.raw_len;
-                                    flush_opt_chunks(
-                                        probe_batch,
-                                        ident,
-                                        store,
-                                        budget,
-                                        &mut scratch.out_l,
-                                        &mut scratch.out_r_opt,
-                                        out_batches,
-                                    )?;
-                                    all_1to1 = false;
-                                }
-                            }
-                        }
-                    }
-                    if matched == 0 {
-                        scratch.out_l.push(prow);
-                        scratch.out_r_opt.push(None);
-                        if scratch.out_l.len() >= BATCH_SIZE {
-                            flush_opt_chunks(
-                                probe_batch,
-                                false,
-                                store,
-                                budget,
-                                &mut scratch.out_l,
-                                &mut scratch.out_r_opt,
-                                out_batches,
-                            )?;
-                            all_1to1 = false;
-                        }
-                    }
-                }
-            }
-            _ => unreachable!(),
+            };
         }
+        mlp_emit_chunk_by_kind!(
+            kind,
+            clen,
+            pos,
+            active_len,
+            cand_idx,
+            n_cand,
+            bloom_mask,
+            chunk_row,
+            mark_build,
+            all_1to1,
+            probe_batch,
+            store,
+            table,
+            budget,
+            scratch,
+            out_batches,
+            for_str_matches
+        );
         pos += clen;
     }
 
-    match kind {
-        JoinKind::Inner | JoinKind::Right => flush_non_null_chunks(
-            probe_batch,
-            false,
-            store,
-            budget,
-            &mut scratch.out_l,
-            &mut scratch.out_r,
-            out_batches,
-        ),
-        JoinKind::Semi | JoinKind::Anti => {
-            flush_semi_anti_rows(probe_batch, active_rows, &mut scratch.out_l, out_batches);
-            Ok(())
-        }
-        JoinKind::Left | JoinKind::Full => flush_opt_chunks(
-            probe_batch,
-            all_1to1 && scratch.out_l.len() == probe_batch.raw_len,
-            store,
-            budget,
-            &mut scratch.out_l,
-            &mut scratch.out_r_opt,
-            out_batches,
-        ),
-        _ => unreachable!(),
-    }
+    mlp_flush_tail_by_kind!(
+        kind,
+        probe_batch,
+        active_rows,
+        all_1to1,
+        store,
+        budget,
+        scratch,
+        out_batches
+    )
 }
 
 /// Fast chunk hasher for multi-key / general probes, hoisting 2-key all-valid flat numeric and
@@ -2038,11 +1906,12 @@ fn probe_batch_multikey_mlp(
     let (spec, store, table) = (&artifact.spec, &artifact.store, &artifact.table);
     let (kind, seed, shift, dir) = (spec.kind, table.seed, ut.slot_shift, ut.dir.as_slice());
     let mark_build = matches!(kind, JoinKind::Right | JoinKind::Full);
+    // Require every key column to be fast-all-valid unconditionally so `IS NOT DISTINCT FROM`
+    // (`null_eq`) probe NULLs fall through to canonical `hash_batch_key_cols` / `hash_null_key`.
     let all_keys_fast_valid = spec
         .left_keys
         .iter()
-        .enumerate()
-        .all(|(ki, &lc)| spec.key_null_eq(ki) || probe_batch.columns[lc].is_fast_all_valid());
+        .all(|&lc| probe_batch.columns[lc].is_fast_all_valid());
 
     scratch.out_l.clear();
     scratch.out_r.clear();
@@ -2169,153 +2038,49 @@ fn probe_batch_multikey_mlp(
             }
         }
 
-        match kind {
-            JoinKind::Inner | JoinKind::Right => {
-                for &j_u8 in &cand_idx[..n_cand] {
-                    let j = j_u8 as usize;
-                    let (prow, h32, s, e) = (
-                        chunk_row[j],
-                        chunk_hash[j] as u32,
-                        cand_start[j],
-                        (chunk_entry[j] >> 16) as usize,
-                    );
-                    for_bucket_matches!(prow, h32, s, e, |rid| {
-                        if mark_build {
-                            table.mark_matched(rid);
-                        }
-                        scratch.out_l.push(prow);
-                        scratch.out_r.push(rid);
-                        if scratch.out_l.len() >= BATCH_SIZE {
-                            flush_non_null_chunks(
-                                probe_batch,
-                                false,
-                                store,
-                                budget,
-                                &mut scratch.out_l,
-                                &mut scratch.out_r,
-                                out_batches,
-                            )?;
-                        }
-                    });
-                }
-            }
-            JoinKind::Semi | JoinKind::Anti => {
-                let mut hit_mask = 0u64;
-                for &j_u8 in &cand_idx[..n_cand] {
-                    let j = j_u8 as usize;
-                    let (prow, h32, s, e) = (
-                        chunk_row[j],
-                        chunk_hash[j] as u32,
-                        cand_start[j],
-                        (chunk_entry[j] >> 16) as usize,
-                    );
-                    let mut found = false;
-                    for_bucket_matches!(prow, h32, s, e, |_rid| {
-                        found = true;
-                        break;
-                    });
-                    if found {
-                        hit_mask |= 1u64 << j;
-                    }
-                }
-                let full_mask = if clen == 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << clen) - 1
-                };
-                let mut emit_mask = if kind == JoinKind::Semi {
-                    hit_mask
-                } else {
-                    !hit_mask
-                } & full_mask;
-                while emit_mask != 0 {
-                    let j = emit_mask.trailing_zeros() as usize;
-                    scratch.out_l.push(chunk_row[j]);
-                    emit_mask &= emit_mask - 1;
-                }
-            }
-            JoinKind::Left | JoinKind::Full => {
-                for j in 0..clen {
-                    let (prow, mut matched) = (chunk_row[j], 0usize);
-                    if ((bloom_mask >> j) & 1) != 0 {
-                        let (h32, s, e) = (
-                            chunk_hash[j] as u32,
-                            cand_start[j],
-                            (chunk_entry[j] >> 16) as usize,
-                        );
-                        for_bucket_matches!(prow, h32, s, e, |rid| {
-                            matched += 1;
-                            all_1to1 &= matched == 1;
-                            if mark_build {
-                                table.mark_matched(rid);
-                            }
-                            scratch.out_l.push(prow);
-                            scratch.out_r_opt.push(Some(rid));
-                            if scratch.out_l.len() >= BATCH_SIZE {
-                                let ident = all_1to1
-                                    && pos + j + 1 == active_len
-                                    && scratch.out_l.len() == probe_batch.raw_len;
-                                flush_opt_chunks(
-                                    probe_batch,
-                                    ident,
-                                    store,
-                                    budget,
-                                    &mut scratch.out_l,
-                                    &mut scratch.out_r_opt,
-                                    out_batches,
-                                )?;
-                                all_1to1 = false;
-                            }
-                        });
-                    }
-                    if matched == 0 {
-                        scratch.out_l.push(prow);
-                        scratch.out_r_opt.push(None);
-                        if scratch.out_l.len() >= BATCH_SIZE {
-                            flush_opt_chunks(
-                                probe_batch,
-                                false,
-                                store,
-                                budget,
-                                &mut scratch.out_l,
-                                &mut scratch.out_r_opt,
-                                out_batches,
-                            )?;
-                            all_1to1 = false;
-                        }
-                    }
-                }
-            }
-            _ => unreachable!(),
+        macro_rules! for_mk_matches {
+            ($j:expr, |$rid:ident| $body:block) => {
+                let (prow, h32, s, e) = (
+                    chunk_row[$j],
+                    chunk_hash[$j] as u32,
+                    cand_start[$j],
+                    (chunk_entry[$j] >> 16) as usize,
+                );
+                for_bucket_matches!(prow, h32, s, e, |$rid| $body);
+            };
         }
+        mlp_emit_chunk_by_kind!(
+            kind,
+            clen,
+            pos,
+            active_len,
+            cand_idx,
+            n_cand,
+            bloom_mask,
+            chunk_row,
+            mark_build,
+            all_1to1,
+            probe_batch,
+            store,
+            table,
+            budget,
+            scratch,
+            out_batches,
+            for_mk_matches
+        );
         pos += clen;
     }
 
-    match kind {
-        JoinKind::Inner | JoinKind::Right => flush_non_null_chunks(
-            probe_batch,
-            false,
-            store,
-            budget,
-            &mut scratch.out_l,
-            &mut scratch.out_r,
-            out_batches,
-        ),
-        JoinKind::Semi | JoinKind::Anti => {
-            flush_semi_anti_rows(probe_batch, active_rows, &mut scratch.out_l, out_batches);
-            Ok(())
-        }
-        JoinKind::Left | JoinKind::Full => flush_opt_chunks(
-            probe_batch,
-            all_1to1 && scratch.out_l.len() == probe_batch.raw_len,
-            store,
-            budget,
-            &mut scratch.out_l,
-            &mut scratch.out_r_opt,
-            out_batches,
-        ),
-        _ => unreachable!(),
-    }
+    mlp_flush_tail_by_kind!(
+        kind,
+        probe_batch,
+        active_rows,
+        all_1to1,
+        store,
+        budget,
+        scratch,
+        out_batches
+    )
 }
 
 /// Evaluates `spec.residual` on combined `[left_cols..., right_cols...]`, returning 3VL results.
@@ -3738,5 +3503,80 @@ mod tests {
             &AlwaysCancel,
         );
         assert!(matches!(cancelled, Err(EngineError::Cancelled)));
+    }
+
+    #[test]
+    fn multikey_is_not_distinct_from_matches_null_keys() {
+        // Regression: 2-key `IS NOT DISTINCT FROM` (`null_eq`) with NULL probe values must fall
+        // through to canonical `hash_batch_key_cols` / `hash_null_key` and never drop NULL matches.
+        let schema = vec![LogicalType::Int64, LogicalType::Int64];
+        let mut l_bm0 = ValidityBitmap::all_valid(4);
+        l_bm0.set_null(1);
+        l_bm0.set_null(3);
+        let mut l_bm1 = ValidityBitmap::all_valid(4);
+        l_bm1.set_null(2);
+        l_bm1.set_null(3);
+        // Put non-zero garbage in the NULL slots to ensure raw slot data is never hashed!
+        let left = VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![10, 999_111, 20, 888_222]),
+                    Some(l_bm0),
+                ),
+                ColumnVector::with_validity(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![1, 2, 777_333, 666_444]),
+                    Some(l_bm1),
+                ),
+            ],
+            4,
+            0,
+        );
+
+        let mut r_bm0 = ValidityBitmap::all_valid(4);
+        r_bm0.set_null(1);
+        r_bm0.set_null(3);
+        let mut r_bm1 = ValidityBitmap::all_valid(4);
+        r_bm1.set_null(2);
+        r_bm1.set_null(3);
+        // Different garbage in build NULL slots so hashing raw slots would fail to match.
+        let right = VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![10, 123_456, 20, 234_567]),
+                    Some(r_bm0),
+                ),
+                ColumnVector::with_validity(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![1, 2, 345_678, 456_789]),
+                    Some(r_bm1),
+                ),
+            ],
+            4,
+            0,
+        );
+
+        let mut spec = JoinSpec::new(JoinKind::Inner, vec![0, 1], vec![0, 1]);
+        spec.null_eq = vec![true, true];
+        let budget = BudgetPool::new(usize::MAX, None);
+        let (out, _) = hash_join_batches(
+            core::slice::from_ref(&left),
+            &schema,
+            core::slice::from_ref(&right),
+            &schema,
+            &spec,
+            &budget,
+            777,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let total_rows: usize = out.iter().map(VectorBatch::len).sum();
+        assert_eq!(
+            total_rows, 4,
+            "all 4 rows including (NULL,2), (20,NULL), (NULL,NULL) must match"
+        );
     }
 }

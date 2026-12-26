@@ -14,7 +14,9 @@ pub(crate) use ops::FilterOp;
 pub use ops::{OpFactory, OpStatus, ProjectOp, PushOperator, VmPushOp};
 pub use sinks::{LimitSink, PipelineSink, Sink, SinkContext, WorkerSink, WriterBatchSink};
 pub use spool::{ArtifactStore, BatchSink, StageArtifact};
-pub(crate) use spool::{BatchSpool, CollectBatchSink, take_to_owned_batch};
+pub(crate) use spool::{
+    BatchSpool, CollectBatchSink, LockedSeqSink, SharedSeqSink, take_to_owned_batch,
+};
 
 /// Unique handle identifying a stage node inside a [`PipelineGraph`] DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

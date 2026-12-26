@@ -15,18 +15,16 @@ use crate::engine::stdlib::{scalar_to_string, scalars_to_column};
 use crate::engine::{
     ArtifactStore, BatchSink, BudgetPool, DynMorselCursor, DynMorselSource, EngineConfig,
     EngineError, FilterOp, HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource,
-    JoinBuildArtifact, LimitSink, OpFactory, OpStatus, OperatorProfile, OrdScalar, PipelineGraph,
-    PipelineSink, PipelineStage, ProjectOp, PushOperator, QueryProfile, Sink, SinkContext,
-    SpillBatchReader, SpillBatchWriter, SpillSegment, StageArtifact, StageId, VmPushOp, WorkerSink,
-    aggregate_batches, eval_expr_arena, hash_join_batches, hash_join_batches_into_sink,
+    JoinBuildArtifact, LimitSink, MemoryReservation, OpFactory, OpStatus, OperatorProfile,
+    OrdScalar, PipelineGraph, PipelineSink, PipelineStage, ProjectOp, PushOperator, QueryProfile,
+    Sink, SinkContext, SpillBatchReader, SpillBatchWriter, SpillSegment, StageArtifact, StageId,
+    VmPushOp, WorkerSink, aggregate_batches, estimate_batch_untracked_bytes, eval_expr_arena,
+    hash_batch_key_cols, hash_join_batches, hash_join_batches_into_sink,
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, SyncLock};
 use crate::ir::{
     AggOp, AggregateSpec, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind, JoinSpec,
     JqProgram, Op, PlanArena, PlanId, PlanOp, SetOpKind, UnaryOp,
-};
-use crate::model::columnar::hash::{
-    hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash_numeric_u64,
 };
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType,
@@ -704,10 +702,14 @@ impl UnnestOp {
                     .validity()
                     .cloned()
                     .unwrap_or_else(|| ValidityBitmap::all_valid(emitted));
+                let mut abs = gathered.absent().cloned();
                 for &r in &elem_nulls {
                     bm.set_null(r);
+                    if let Some(ab) = &mut abs {
+                        ab.set_null(r);
+                    }
                 }
-                gathered.set_arrow_validity(Some(bm));
+                gathered.set_validity_and_absent(Some(bm), abs.map(Box::new));
             }
             gathered
         };
@@ -888,69 +890,9 @@ impl PushOperator for NullDefaultsOp {
 // Streaming Grace `HashJoin` over spillable `BatchSpool`s inside `PipelineGraph`
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-fn hash_bytes_64(bytes: &[u8], seed: u64) -> u64 {
-    let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    for chunk in bytes.chunks(8) {
-        let mut arr = [0u8; 8];
-        arr[..chunk.len()].copy_from_slice(chunk);
-        h = mix64(h ^ u64::from_le_bytes(arr));
-    }
-    h
-}
-
-fn hash_scalar_key(v: &ScalarValue, seed: u64) -> Option<u64> {
-    Some(match v {
-        ScalarValue::Null | ScalarValue::Absent => return None,
-        ScalarValue::Bool(b) => mix64(seed ^ u64::from(*b)),
-        ScalarValue::Int32(n) => hash_numeric_i64(i64::from(*n), seed),
-        ScalarValue::Int64(n) => hash_numeric_i64(*n, seed),
-        ScalarValue::UInt64(n) => hash_numeric_u64(*n, seed),
-        ScalarValue::Float64(f) => hash_numeric_f64(*f, seed),
-        ScalarValue::Decimal128 { value, scale, .. } => {
-            hash_numeric_decimal128(*value, *scale, seed)
-        }
-        ScalarValue::Date32(d) => mix64(seed ^ (*d as i64 as u64)),
-        ScalarValue::Timestamp64 { ticks, .. } => mix64(seed ^ (*ticks as u64)),
-        ScalarValue::Utf8(s) => hash_bytes_64(s.as_bytes(), seed),
-        ScalarValue::Binary(b) | ScalarValue::Variant(b) => hash_bytes_64(b, seed),
-        other => hash_bytes_64(scalar_to_string(other).as_bytes(), seed),
-    })
-}
-
-fn hash_col_key_row(col: &ColumnVector<'_>, phys: usize, seed: u64) -> Option<u64> {
-    if !col.is_valid(phys) || col.is_absent(phys) {
-        return None;
-    }
-    match (&col.logical_type, &col.data) {
-        (LogicalType::Int64, ColumnData::FlatI64(v)) => Some(hash_numeric_i64(v[phys], seed)),
-        (LogicalType::Int32, ColumnData::FlatI32(v)) => {
-            Some(hash_numeric_i64(i64::from(v[phys]), seed))
-        }
-        (LogicalType::UInt64, ColumnData::FlatU64(v)) => Some(hash_numeric_u64(v[phys], seed)),
-        (LogicalType::Float64, ColumnData::FlatF64(v)) => Some(hash_numeric_f64(v[phys], seed)),
-        (LogicalType::Bool, ColumnData::FlatBool(v)) => Some(mix64(seed ^ u64::from(v[phys] != 0))),
-        (LogicalType::Utf8, ColumnData::StringView { views, buffers }) => Some(hash_bytes_64(
-            views[phys].as_bytes(buffers.as_slice()),
-            seed,
-        )),
-        (LogicalType::Date32, ColumnData::FlatI32(v)) => {
-            Some(mix64(seed ^ (v[phys] as i64 as u64)))
-        }
-        (LogicalType::Timestamp64 { .. }, ColumnData::FlatI64(v)) => {
-            Some(mix64(seed ^ (v[phys] as u64)))
-        }
-        _ => hash_scalar_key(&col.slice_row_typed_scalar(phys), seed),
-    }
-}
+/// Per-worker per-partition staging threshold before acquiring `shared_file` to write a
+/// multi-batch [`SpillSegment`].
+const GRACE_SPILL_BUF_BYTES: usize = 256 * 1024;
 
 struct GracePartitionSpill {
     segs: Vec<SpillSegment>,
@@ -1002,13 +944,16 @@ impl GracePartitionSpill {
 struct GracePartitionArtifact {
     parts: SyncLock<Vec<Option<GracePartitionSpill>>>,
     first_null_row: Option<OwnedBatch>,
+    first_any_row: Option<OwnedBatch>,
+    in_mem_reservations: SyncLock<Vec<MemoryReservation>>,
 }
 
 struct GracePartitionSink {
     key_cols: Vec<usize>,
     null_eq: Vec<bool>,
     seed: u64,
-    record_null_row: bool,
+    record_mark_rows: bool,
+    single_partition: bool,
     shared_file: SyncLock<Option<(Arc<dyn crate::host::SpillFile>, u64)>>,
 }
 
@@ -1016,29 +961,44 @@ struct GracePartitionWorker {
     key_cols: Vec<usize>,
     null_eq: Vec<bool>,
     seed: u64,
-    record_null_row: bool,
+    record_mark_rows: bool,
+    single_partition: bool,
     parts: Vec<GracePartitionSpill>,
+    pending: Vec<Vec<OwnedBatch>>,
+    pending_bytes: Vec<usize>,
     part_rows: Vec<Vec<u32>>,
     first_null_row: Option<OwnedBatch>,
+    first_any_row: Option<OwnedBatch>,
+    reservation: MemoryReservation,
     sink: Arc<GracePartitionSink>,
 }
 
 impl GracePartitionSink {
-    fn new(key_cols: Vec<usize>, null_eq: Vec<bool>, seed: u64, record_null_row: bool) -> Self {
+    fn new(
+        key_cols: Vec<usize>,
+        null_eq: Vec<bool>,
+        seed: u64,
+        record_mark_rows: bool,
+        single_partition: bool,
+    ) -> Self {
         Self {
             key_cols,
             null_eq,
             seed,
-            record_null_row,
+            record_mark_rows,
+            single_partition,
             shared_file: SyncLock::new(None),
         }
     }
 
-    fn write_segment(
+    fn write_batches_segment(
         &self,
-        batch: &OwnedBatch,
+        batches: &[OwnedBatch],
         ctx: &SinkContext<'_>,
     ) -> Result<Option<SpillSegment>, EngineError> {
+        if batches.is_empty() {
+            return Ok(None);
+        }
         let Some(sio) = ctx.budget.spill_io() else {
             return Ok(None);
         };
@@ -1048,12 +1008,47 @@ impl GracePartitionSink {
                 None => (Arc::from(sio.create_file()?), 0u64),
             };
             let mut w = SpillBatchWriter::from_shared(Arc::clone(&file), offset);
-            w.write_batch(batch)?;
+            for batch in batches {
+                w.write_batch(batch)?;
+            }
             let (file, end) = w.finish_shared(Some(ctx.spilled_bytes))?;
             let len = end.saturating_sub(offset);
             *slot = Some((Arc::clone(&file), end));
             Ok((len > 0).then_some(SpillSegment { file, offset, len }))
         })
+    }
+}
+
+impl GracePartitionWorker {
+    fn flush_partition(&mut self, p: usize, ctx: &SinkContext<'_>) -> Result<(), EngineError> {
+        if self.pending[p].is_empty() {
+            return Ok(());
+        }
+        let batches = core::mem::take(&mut self.pending[p]);
+        let bytes = core::mem::replace(&mut self.pending_bytes[p], 0);
+        if let Some(seg) = self.sink.write_batches_segment(&batches, ctx)? {
+            self.parts[p].segs.push(seg);
+            self.reservation.release(bytes);
+        } else {
+            self.parts[p].in_mem.extend(batches);
+        }
+        Ok(())
+    }
+
+    fn spill_largest_pending(&mut self, ctx: &SinkContext<'_>) -> Result<bool, EngineError> {
+        let Some((p, &max_b)) = self
+            .pending_bytes
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, b)| **b)
+        else {
+            return Ok(false);
+        };
+        if max_b == 0 {
+            return Ok(false);
+        }
+        self.flush_partition(p, ctx)?;
+        Ok(true)
     }
 }
 
@@ -1071,41 +1066,64 @@ impl WorkerSink for GracePartitionWorker {
         }
         let owned = batch.clone().into_owned();
         let sel = owned.sel.as_deref();
-        for r in 0..owned.len() {
-            let phys = sel.map_or(r, |s| s[r] as usize);
-            let mut h = self.seed;
-            let mut any_null = false;
-            for (ki, &kc) in self.key_cols.iter().enumerate() {
-                let col = &owned.columns[kc];
-                match hash_col_key_row(col, phys, self.seed.wrapping_add(ki as u64)) {
-                    Some(kh) => h = mix64(h ^ kh),
-                    None => {
-                        if !self.null_eq.get(ki).copied().unwrap_or(false) {
-                            any_null = true;
-                        }
-                        h = mix64(h ^ 0x517c_c1b7_2722_0a95);
-                    }
-                }
+        if self.single_partition {
+            if self.record_mark_rows && self.first_any_row.is_none() {
+                let phys0 = sel.map_or(0, |s| s[0] as usize);
+                self.first_any_row = Some(gather_batch_by_sel(&owned, &[phys0 as u32]));
             }
-            if any_null {
-                if self.record_null_row && self.first_null_row.is_none() {
-                    self.first_null_row = Some(gather_batch_by_sel(&owned, &[phys as u32]));
-                }
+            for r in 0..owned.len() {
+                let phys = sel.map_or(r, |s| s[r] as usize);
                 self.part_rows[0].push(phys as u32);
-            } else {
-                let p = ((h >> 60) as usize) & (GRACE_PARTITIONS - 1);
-                self.part_rows[p].push(phys as u32);
+            }
+        } else {
+            for r in 0..owned.len() {
+                let phys = sel.map_or(r, |s| s[r] as usize);
+                if self.record_mark_rows && self.first_any_row.is_none() {
+                    self.first_any_row = Some(gather_batch_by_sel(&owned, &[phys as u32]));
+                }
+                let any_null = self.key_cols.iter().enumerate().any(|(ki, &kc)| {
+                    !self.null_eq.get(ki).copied().unwrap_or(false) && {
+                        let col = &owned.columns[kc];
+                        !col.is_valid(phys) || col.is_absent(phys)
+                    }
+                });
+                if any_null {
+                    if self.record_mark_rows && self.first_null_row.is_none() {
+                        self.first_null_row = Some(gather_batch_by_sel(&owned, &[phys as u32]));
+                    }
+                    self.part_rows[0].push(phys as u32);
+                } else {
+                    let h = hash_batch_key_cols(&owned, phys, &self.key_cols, self.seed);
+                    let p = ((h >> 60) as usize) & (GRACE_PARTITIONS - 1);
+                    self.part_rows[p].push(phys as u32);
+                }
             }
         }
-        for (p, rows) in self.part_rows.iter().enumerate() {
-            if rows.is_empty() {
+        let has_spill = ctx.budget.spill_io().is_some();
+        for p in 0..GRACE_PARTITIONS {
+            if self.part_rows[p].is_empty() {
                 continue;
             }
-            let sub = gather_batch_by_sel(&owned, rows);
-            if let Some(seg) = self.sink.write_segment(&sub, ctx)? {
-                self.parts[p].segs.push(seg);
-            } else {
-                self.parts[p].in_mem.push(sub);
+            let sub = gather_batch_by_sel(&owned, &self.part_rows[p]);
+            let sub_bytes = estimate_batch_untracked_bytes(&sub).max(64);
+            if self.reservation.track_add(sub_bytes).is_err() {
+                if has_spill {
+                    while self.spill_largest_pending(ctx)? {
+                        if self.reservation.track_add(sub_bytes).is_ok() {
+                            break;
+                        }
+                    }
+                } else {
+                    return Err(EngineError::OutOfMemory);
+                }
+            }
+            self.pending[p].push(sub);
+            self.pending_bytes[p] = self.pending_bytes[p].saturating_add(sub_bytes);
+            if has_spill
+                && (self.pending_bytes[p] >= GRACE_SPILL_BUF_BYTES
+                    || self.reservation.should_spill())
+            {
+                self.flush_partition(p, ctx)?;
             }
         }
         Ok(false)
@@ -1125,18 +1143,23 @@ impl PipelineSink for GracePartitionSinkWrap {
     fn new_worker(
         &self,
         _: &[LogicalType],
-        _: &SinkContext<'_>,
+        ctx: &SinkContext<'_>,
     ) -> Result<Box<dyn WorkerSink>, EngineError> {
         Ok(Box::new(GracePartitionWorker {
             key_cols: self.0.key_cols.clone(),
             null_eq: self.0.null_eq.clone(),
             seed: self.0.seed,
-            record_null_row: self.0.record_null_row,
+            record_mark_rows: self.0.record_mark_rows,
+            single_partition: self.0.single_partition,
             parts: (0..GRACE_PARTITIONS)
                 .map(|_| GracePartitionSpill::new())
                 .collect(),
+            pending: (0..GRACE_PARTITIONS).map(|_| Vec::new()).collect(),
+            pending_bytes: vec![0usize; GRACE_PARTITIONS],
             part_rows: (0..GRACE_PARTITIONS).map(|_| Vec::new()).collect(),
             first_null_row: None,
+            first_any_row: None,
+            reservation: ctx.budget.register_default_reservation(),
             sink: Arc::clone(&self.0),
         }))
     }
@@ -1144,7 +1167,7 @@ impl PipelineSink for GracePartitionSinkWrap {
         &self,
         workers: Vec<Box<dyn WorkerSink>>,
         _: &[LogicalType],
-        _: &SinkContext<'_>,
+        ctx: &SinkContext<'_>,
         _: &dyn Executor,
         _: &dyn CancelToken,
         _: &mut dyn BatchSink,
@@ -1153,14 +1176,25 @@ impl PipelineSink for GracePartitionSinkWrap {
             .map(|_| GracePartitionSpill::new())
             .collect();
         let mut first_null = None;
+        let mut first_any = None;
+        let mut in_mem_reservations = Vec::new();
         for w in workers {
-            if let Ok(gw) = w.into_any().downcast::<GracePartitionWorker>() {
+            if let Ok(mut gw) = w.into_any().downcast::<GracePartitionWorker>() {
+                for p in 0..GRACE_PARTITIONS {
+                    gw.flush_partition(p, ctx)?;
+                }
                 if first_null.is_none() {
                     first_null = gw.first_null_row;
+                }
+                if first_any.is_none() {
+                    first_any = gw.first_any_row;
                 }
                 for (dst, src) in merged.iter_mut().zip(gw.parts) {
                     dst.segs.extend(src.segs);
                     dst.in_mem.extend(src.in_mem);
+                }
+                if gw.reservation.used() > 0 {
+                    in_mem_reservations.push(gw.reservation);
                 }
             }
         }
@@ -1168,6 +1202,8 @@ impl PipelineSink for GracePartitionSinkWrap {
             GracePartitionArtifact {
                 parts: SyncLock::new(merged.into_iter().map(Some).collect()),
                 first_null_row: first_null,
+                first_any_row: first_any,
+                in_mem_reservations: SyncLock::new(in_mem_reservations),
             },
         ))))
     }
@@ -1186,6 +1222,7 @@ impl BatchSink for VecBatchSink<'_> {
 struct GraceJoinState {
     left_parts: Vec<Option<GracePartitionSpill>>,
     right_parts: Vec<Option<GracePartitionSpill>>,
+    _in_mem_reservations: Vec<MemoryReservation>,
     next_part: usize,
     ready: VecDeque<OwnedBatch>,
     next_seq: u64,
@@ -1225,67 +1262,72 @@ impl GraceHashJoinSource {
         }
         let rp_batches = rp.materialize()?;
         drop(rp);
-        if spec_no_df.kind != JoinKind::Mark
-            && let Ok(art) = JoinBuildArtifact::build_from_batches(
+        if spec_no_df.kind != JoinKind::Mark {
+            match JoinBuildArtifact::build_from_batches(
                 &rp_batches,
                 &self.right_schema,
                 &spec_no_df,
                 self.seed,
                 &self.budget,
                 None,
-            )
-        {
-            drop(rp_batches);
-            let art = Arc::new(art);
-            let mut probe =
-                HashJoinProbeOp::new(Arc::clone(&art)).with_budget(Arc::clone(&self.budget_acct));
-            lp.for_each_batch(|lb| {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
-                let mut cur_in = Some(lb);
-                loop {
-                    let mut produced = None;
-                    let st = probe.execute_with_cancel(cur_in.take(), &mut produced, cancel)?;
-                    if let Some(b) = produced
-                        && !b.is_empty()
-                    {
-                        out.push_back(b);
+            ) {
+                Ok(art) => {
+                    drop(rp_batches);
+                    let art = Arc::new(art);
+                    let mut probe = HashJoinProbeOp::new(Arc::clone(&art))
+                        .with_budget(Arc::clone(&self.budget_acct));
+                    lp.for_each_batch(|lb| {
+                        if cancel.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        let mut cur_in = Some(lb);
+                        loop {
+                            let mut produced = None;
+                            let st =
+                                probe.execute_with_cancel(cur_in.take(), &mut produced, cancel)?;
+                            if let Some(b) = produced
+                                && !b.is_empty()
+                            {
+                                out.push_back(b);
+                            }
+                            if st != OpStatus::HaveMoreOutput {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    drop(lp);
+                    loop {
+                        let mut produced = None;
+                        let st = probe.finish(&mut produced)?;
+                        if let Some(b) = produced
+                            && !b.is_empty()
+                        {
+                            out.push_back(b);
+                        }
+                        if st != OpStatus::HaveMoreOutput {
+                            break;
+                        }
                     }
-                    if st != OpStatus::HaveMoreOutput {
-                        break;
+                    if matches!(spec_no_df.kind, JoinKind::Right | JoinKind::Full) {
+                        let emit_src = HashJoinRightEmitSource::new(art, self.left_schema.clone())
+                            .with_budget(Arc::clone(&self.budget_acct));
+                        let mut cur = emit_src.new_cursor();
+                        let mut b = VectorBatch::new_with_schema(&self.out_schema, 0);
+                        while cur.next_batch(&mut b, cancel).map_err(EngineError::from)? {
+                            if !b.is_empty() {
+                                out.push_back(core::mem::replace(
+                                    &mut b,
+                                    VectorBatch::new_with_schema(&self.out_schema, 0),
+                                ));
+                            }
+                        }
                     }
+                    return Ok(());
                 }
-                Ok(())
-            })?;
-            drop(lp);
-            loop {
-                let mut produced = None;
-                let st = probe.finish(&mut produced)?;
-                if let Some(b) = produced
-                    && !b.is_empty()
-                {
-                    out.push_back(b);
-                }
-                if st != OpStatus::HaveMoreOutput {
-                    break;
-                }
+                Err(EngineError::OutOfMemory) => {}
+                Err(e) => return Err(e),
             }
-            if matches!(spec_no_df.kind, JoinKind::Right | JoinKind::Full) {
-                let emit_src = HashJoinRightEmitSource::new(art, self.left_schema.clone())
-                    .with_budget(Arc::clone(&self.budget_acct));
-                let mut cur = emit_src.new_cursor();
-                let mut b = VectorBatch::new_with_schema(&self.out_schema, 0);
-                while cur.next_batch(&mut b, cancel).map_err(EngineError::from)? {
-                    if !b.is_empty() {
-                        out.push_back(core::mem::replace(
-                            &mut b,
-                            VectorBatch::new_with_schema(&self.out_schema, 0),
-                        ));
-                    }
-                }
-            }
-            return Ok(());
         }
         // Skewed or Mark partition: fall back to engine's horizontal chunk-sliced Grace join.
         let lp_batches = lp.materialize()?;
@@ -1600,15 +1642,35 @@ impl ExecState<'_> {
         id: PlanId,
         sink: &mut dyn BatchSink,
     ) -> Result<(Vec<String>, Vec<LogicalType>), QueryError> {
+        struct EmitTrackSink<'a> {
+            inner: &'a mut dyn BatchSink,
+            emitted_any: bool,
+        }
+        impl BatchSink for EmitTrackSink<'_> {
+            fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+                if !batch.is_empty() {
+                    self.emitted_any = true;
+                }
+                self.inner.push_batch(batch)
+            }
+            fn finish(&mut self) -> Result<(), EngineError> {
+                self.inner.finish()
+            }
+        }
         check_cancel(self.cancel)?;
         let prev = self.force_grace_join;
         let mut use_dag = can_lower_to_dag(plan, id, self.force_grace_join);
+        let mut tracked = EmitTrackSink {
+            inner: sink,
+            emitted_any: false,
+        };
         let res = loop {
             if use_dag {
-                match self.exec_dag_into_sink(plan, id, sink) {
+                match self.exec_dag_into_sink(plan, id, &mut tracked) {
                     Ok(meta) => break Ok(meta),
                     Err(QueryError::Engine(EngineError::OutOfMemory))
-                        if !self.force_grace_join
+                        if !tracked.emitted_any
+                            && !self.force_grace_join
                             && self.budget.spill_io().is_some()
                             && subtree_has_hash_join(plan, id) =>
                     {
@@ -1621,9 +1683,9 @@ impl ExecState<'_> {
             }
             let (names, schema, batches) = self.eval_node_recursive(plan, id)?;
             for b in batches {
-                sink.push_batch(b)?;
+                tracked.push_batch(b)?;
             }
-            sink.finish()?;
+            tracked.finish()?;
             break Ok((names, schema));
         };
         self.force_grace_join = prev;
@@ -1699,17 +1761,24 @@ impl ExecState<'_> {
         let left_schema = left_open.schema.clone();
         let right_schema = right_open.schema.clone();
         let seed = self.seed();
+        // Multi-key or residual `Mark` joins need cross-partition 3VL evaluation over full build
+        // state (e.g. `(1, NULL) IN ((1, 2))` -> NULL); spill all rows to partition 0 instead of
+        // hash-splitting partial NULLs across partitions.
+        let single_partition =
+            spec.kind == JoinKind::Mark && (spec.left_keys.len() > 1 || spec.has_residual());
         let l_sink = Arc::new(GracePartitionSinkWrap(Arc::new(GracePartitionSink::new(
             spec.left_keys.clone(),
             spec.null_eq.clone(),
             seed,
             false,
+            single_partition,
         ))));
         let r_sink = Arc::new(GracePartitionSinkWrap(Arc::new(GracePartitionSink::new(
             spec.right_keys.clone(),
             spec.null_eq.clone(),
             seed,
             spec.kind == JoinKind::Mark,
+            single_partition,
         ))));
         let left_sid = dag.commit_open(left_open, Sink::Custom(l_sink));
         let right_sid = dag.commit_open(right_open, Sink::Custom(r_sink));
@@ -1725,11 +1794,20 @@ impl ExecState<'_> {
             )?;
             let left_parts = la.parts.with(core::mem::take);
             let mut right_parts = ra.parts.with(core::mem::take);
-            if spec_c.kind == JoinKind::Mark
-                && let Some(ref null_b) = ra.first_null_row
-            {
-                for rp in right_parts.iter_mut().skip(1).flatten() {
-                    rp.in_mem.push(null_b.clone());
+            let mut in_mem_reservations = la.in_mem_reservations.with(core::mem::take);
+            in_mem_reservations.extend(ra.in_mem_reservations.with(core::mem::take));
+            if spec_c.kind == JoinKind::Mark && !single_partition {
+                if let Some(ref null_b) = ra.first_null_row {
+                    for rp in right_parts.iter_mut().skip(1).flatten() {
+                        rp.in_mem.push(null_b.clone());
+                    }
+                } else if let Some(ref any_b) = ra.first_any_row
+                    && let Some(rp0) = right_parts.first_mut().and_then(Option::as_mut)
+                    && rp0.is_empty()
+                {
+                    // Propagate `global_build_non_empty` into partition 0 so `NULL IN (non-empty)`
+                    // evaluates to `NULL` even when all build keys hashed to partitions `1..15`.
+                    rp0.in_mem.push(any_b.clone());
                 }
             }
             Ok(Box::new(GraceHashJoinSource {
@@ -1743,6 +1821,7 @@ impl ExecState<'_> {
                 state: SyncLock::new(GraceJoinState {
                     left_parts,
                     right_parts,
+                    _in_mem_reservations: in_mem_reservations,
                     next_part: 0,
                     ready: VecDeque::new(),
                     next_seq: 0,
@@ -3408,5 +3487,326 @@ mod tests {
             )
             .unwrap();
         assert_eq!(corr_res.rows(), vec![vec![ScalarValue::Int64(300)]]);
+    }
+
+    #[test]
+    fn grace_join_mark_3vl_and_variant_cross_type_and_no_oom_duplicate() {
+        use crate::host::{MemSpillIo, NeverCancel, NoopClock};
+        use crate::ops::query::QueryOptions;
+
+        let spill = Arc::new(MemSpillIo::new(16 << 20));
+        let make_eng = |mem_limit: usize| {
+            let mut opts = QueryOptions::default();
+            opts.engine.memory_limit = mem_limit;
+            opts.engine.spill_io = Some(Arc::clone(&spill) as _);
+            QueryEngine::new().with_options(opts)
+        };
+
+        // 1. Grace `Mark` 3VL: single-key `NULL IN (non-empty)` -> NULL (even when build rows
+        //    land in non-zero partitions), `NULL IN (empty)` -> false, and multi-key partial NULL
+        //    `(1, NULL) IN ((1, 2))` -> NULL while `(1, NULL) IN ((9, 2))` -> false.
+        let s1 = TableSchema::from_pairs([("k", LogicalType::Int64)]);
+        let s2 = TableSchema::from_pairs([("a", LogicalType::Int64), ("b", LogicalType::Int64)]);
+        let l1 = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                s1.clone(),
+                &[vec![ScalarValue::Null], vec![ScalarValue::Int64(1)]],
+            )
+            .unwrap(),
+        );
+        // Pick keys that land in non-zero partitions with high probability (test multiple values).
+        let r_nonempty = Arc::new(
+            super::super::BatchTableSource::from_rows(s1.clone(), &[vec![ScalarValue::Int64(42)]])
+                .unwrap(),
+        );
+        let r_empty = Arc::new(super::super::BatchTableSource::from_rows(s1, &[]).unwrap());
+
+        // Force Grace join directly via `ExecState { force_grace_join: true }`.
+        let run_forced_grace = |eng: &QueryEngine, sql: &str| -> Vec<Vec<ScalarValue>> {
+            let qp = eng.compile_sql(sql).unwrap();
+            let mut drv = ExecState {
+                engine: eng,
+                plan_ref: &qp,
+                exec: &InlineExecutor,
+                cancel: &NeverCancel,
+                clock: &NoopClock,
+                budget: resolve_budget(eng),
+                delim_tables: BTreeMap::new(),
+                cte_tables: BTreeMap::new(),
+                profile_ops: Vec::new(),
+                embed_depth: 0,
+                force_grace_join: true,
+            };
+            let root = qp.optimized.plan.root().unwrap();
+            let (_, _, batches) = drv.eval_node(&qp.optimized.plan, root).unwrap();
+            batches_to_rows(&batches)
+        };
+
+        let eng_m1 = make_eng(64 << 20)
+            .with_table("l", l1)
+            .with_table("r", r_nonempty)
+            .with_table("e", r_empty);
+        let m1 = run_forced_grace(
+            &eng_m1,
+            "SELECT k, k IN (SELECT k FROM r) FROM l ORDER BY k NULLS FIRST",
+        );
+        assert_eq!(
+            m1,
+            vec![
+                vec![ScalarValue::Null, ScalarValue::Null],
+                vec![ScalarValue::Int64(1), ScalarValue::Bool(false)],
+            ]
+        );
+        let m_empty = run_forced_grace(
+            &eng_m1,
+            "SELECT k, k IN (SELECT k FROM e) FROM l ORDER BY k NULLS FIRST",
+        );
+        assert_eq!(
+            m_empty,
+            vec![
+                vec![ScalarValue::Null, ScalarValue::Bool(false)],
+                vec![ScalarValue::Int64(1), ScalarValue::Bool(false)],
+            ]
+        );
+
+        // Multi-key Mark 3VL: `(1, NULL) IN ((1, 2))` -> NULL, `(1, NULL) IN ((9, 2))` -> false.
+        let lm = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                s2.clone(),
+                &[vec![ScalarValue::Int64(1), ScalarValue::Null]],
+            )
+            .unwrap(),
+        );
+        let rm_match = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                s2.clone(),
+                &[vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]],
+            )
+            .unwrap(),
+        );
+        let rm_nomatch = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                s2,
+                &[vec![ScalarValue::Int64(9), ScalarValue::Int64(2)]],
+            )
+            .unwrap(),
+        );
+        let eng_mk = make_eng(64 << 20)
+            .with_table("lm", lm)
+            .with_table("rm1", rm_match)
+            .with_table("rm2", rm_nomatch);
+        // Multi-key Mark 3VL: `(1, NULL) IN ((1, 2))` -> NULL, `(1, NULL) IN ((9, 2))` -> false.
+        let run_multikey_grace_mark = |eng: &QueryEngine, r_name: &str| -> Vec<Vec<ScalarValue>> {
+            let mut plan = PlanArena::new();
+            let s2_types = vec![LogicalType::Int64, LogicalType::Int64];
+            let s2_names = vec![String::from("a"), String::from("b")];
+            let l_id = plan.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Scan {
+                    source: crate::ir::ScanSourceId::Named(String::from("lm")),
+                    projection: None,
+                    pushed_predicates: Vec::new(),
+                    limit: None,
+                },
+                s2_types.clone(),
+                s2_names.clone(),
+            );
+            let r_id = plan.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Scan {
+                    source: crate::ir::ScanSourceId::Named(String::from(r_name)),
+                    projection: None,
+                    pushed_predicates: Vec::new(),
+                    limit: None,
+                },
+                s2_types,
+                s2_names,
+            );
+            let join_id = plan.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::HashJoin {
+                    left: l_id,
+                    right: r_id,
+                    spec: JoinSpec::new(JoinKind::Mark, vec![0, 1], vec![0, 1]),
+                },
+                vec![LogicalType::Int64, LogicalType::Int64, LogicalType::Bool],
+                vec![String::from("a"), String::from("b"), String::from("mark")],
+            );
+            plan.set_root(join_id);
+            let qp = QueryPlan {
+                logical_plan: plan.clone(),
+                optimized: crate::engine::opt::OptimizedPlan {
+                    plan,
+                    stats: Default::default(),
+                },
+                output_names: vec![String::from("a"), String::from("b"), String::from("mark")],
+                output_schema: vec![LogicalType::Int64, LogicalType::Int64, LogicalType::Bool],
+                param_names: Vec::new(),
+            };
+            let mut drv = ExecState {
+                engine: eng,
+                plan_ref: &qp,
+                exec: &InlineExecutor,
+                cancel: &NeverCancel,
+                clock: &NoopClock,
+                budget: resolve_budget(eng),
+                delim_tables: BTreeMap::new(),
+                cte_tables: BTreeMap::new(),
+                profile_ops: Vec::new(),
+                embed_depth: 0,
+                force_grace_join: true,
+            };
+            let (_, _, batches) = drv.eval_node(&qp.optimized.plan, join_id).unwrap();
+            batches_to_rows(&batches)
+        };
+        let mk_null = run_multikey_grace_mark(&eng_mk, "rm1");
+        assert_eq!(
+            mk_null,
+            vec![vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Null,
+                ScalarValue::Null,
+            ]]
+        );
+        let mk_false = run_multikey_grace_mark(&eng_mk, "rm2");
+        assert_eq!(
+            mk_false,
+            vec![vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Null,
+                ScalarValue::Bool(false),
+            ]]
+        );
+
+        // 2. Grace cross-type `Variant` join: `Int64` joined against `Variant(Int64)` must land
+        //    in identical Grace partitions via canonical `hash_batch_key_cols`.
+        let ls = TableSchema::from_pairs([("k", LogicalType::Int64)]);
+        let rs = TableSchema::from_pairs([("k", LogicalType::Variant)]);
+        let l_var = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                ls,
+                &(1..=16i64)
+                    .map(|i| vec![ScalarValue::Int64(i)])
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let r_var = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                rs,
+                &(1..=16i64)
+                    .map(|i| vec![ScalarValue::Int64(i)])
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let eng_v = make_eng(64 << 20)
+            .with_table("lv", l_var)
+            .with_table("rv", r_var);
+        let v_rows = run_forced_grace(&eng_v, "SELECT COUNT(*) FROM lv JOIN rv ON lv.k = rv.k");
+        assert_eq!(v_rows, vec![vec![ScalarValue::Int64(16)]]);
+
+        // 3. `exec_node_into_sink` OOM retry must NOT re-execute when sink already received rows!
+        struct OomOnSecondBatchSink {
+            batches_seen: usize,
+        }
+        impl BatchSink for OomOnSecondBatchSink {
+            fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                self.batches_seen += 1;
+                if self.batches_seen >= 2 {
+                    return Err(EngineError::OutOfMemory);
+                }
+                Ok(())
+            }
+        }
+        let two_batch_l = Arc::new(super::super::BatchTableSource::new(
+            TableSchema::from_pairs([("id", LogicalType::Int64)]),
+            vec![
+                VectorBatch::dense(
+                    vec![ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(vec![1]),
+                    )],
+                    1,
+                    0,
+                ),
+                VectorBatch::dense(
+                    vec![ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(vec![2]),
+                    )],
+                    1,
+                    1,
+                ),
+            ],
+        ));
+        let two_batch_r = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                TableSchema::from_pairs([("id", LogicalType::Int64)]),
+                &[vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]],
+            )
+            .unwrap(),
+        );
+        let eng_oom = make_eng(64 << 20)
+            .with_table("tl", two_batch_l)
+            .with_table("tr", two_batch_r);
+        let qp_oom = eng_oom
+            .compile_sql("SELECT tl.id FROM tl JOIN tr ON tl.id = tr.id")
+            .unwrap();
+        let mut oom_sink = OomOnSecondBatchSink { batches_seen: 0 };
+        let err = eng_oom
+            .execute_into_sink(
+                &qp_oom,
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+                &mut oom_sink,
+            )
+            .unwrap_err();
+        assert!(matches!(err, QueryError::Engine(EngineError::OutOfMemory)));
+        assert_eq!(
+            oom_sink.batches_seen, 2,
+            "sink must NOT be re-invoked after emitting batch 1"
+        );
+
+        // 4. `UnnestOp::execute_list_fast` outer-NULL must NOT leak `ABSENT` from `values[0]`.
+        let mut vals_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 42]));
+        vals_col.set_absent(0);
+        let list_col = ColumnVector::new(
+            LogicalType::List(Box::new(LogicalType::Int64)),
+            ColumnData::List {
+                offsets: vec![0, 0, 2],
+                values: Box::new(vals_col),
+            },
+        );
+        let in_b = VectorBatch::dense(vec![list_col], 2, 0);
+        let mut unnest = UnnestOp {
+            col: 0,
+            outer: true,
+            with_ordinality: false,
+            standalone: true,
+            out_schema: vec![LogicalType::Int64],
+            cur_batch: None,
+            cur_row: 0,
+            cur_item: 0,
+            next_sub_seq: 0,
+        };
+        let mut out_b = None;
+        let _ = unnest.execute(Some(in_b), &mut out_b).unwrap();
+        let out_b = out_b.expect("unnest output");
+        assert_eq!(out_b.len(), 3);
+        assert!(!out_b.columns[0].is_valid(0));
+        assert!(
+            !out_b.columns[0].is_absent(0),
+            "outer-NULL row must be NULL, not ABSENT"
+        );
+        assert!(out_b.columns[0].is_absent(1), "real element 0 keeps ABSENT");
+        assert_eq!(
+            out_b.columns[0].slice_row_typed_scalar(2),
+            ScalarValue::Int64(42)
+        );
     }
 }

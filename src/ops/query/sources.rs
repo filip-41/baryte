@@ -435,6 +435,7 @@ impl MorselSource<'static> for OwnedBatchMorselSource {
 
 #[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
 struct RowCountMorselSource {
+    format: &'static str,
     row_count: u64,
     next_chunk: core::sync::atomic::AtomicU64,
 }
@@ -468,7 +469,7 @@ impl MorselSource<'static> for RowCountMorselSource {
         out: &mut VectorBatch<'static>,
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError> {
-        check_src_cancel(cancel, "parquet")?;
+        check_src_cancel(cancel, self.format)?;
         let Some((rows, seq)) = morsel.take() else {
             return Ok(false);
         };
@@ -662,8 +663,24 @@ fn coerce_column_to_type(
     target: &LogicalType,
     raw_len: usize,
 ) -> Result<ColumnVector<'static>, SourceError> {
-    if col.logical_type == *target {
+    if col.logical_type == *target || col.logical_type.unwrap_dict() == target {
         return Ok(col);
+    }
+    if let ColumnData::Dictionary { keys, values } = &col.data {
+        let coerced_vals = coerce_column_to_type((**values).clone(), target, values.len())?;
+        let lt = LogicalType::Dict {
+            key_bits: keys.key_bits(),
+            value_type: Box::new(coerced_vals.logical_type.clone()),
+        };
+        return Ok(ColumnVector::with_validity_and_absent(
+            lt,
+            ColumnData::Dictionary {
+                keys: keys.clone(),
+                values: Arc::new(coerced_vals),
+            },
+            col.validity().cloned(),
+            col.absent().cloned().map(Box::new),
+        ));
     }
     if col.logical_type == LogicalType::Null {
         let abs = col.absent().cloned().map(Box::new);
@@ -1191,6 +1208,8 @@ struct UnionMorselCursor<'a> {
     parent: &'a UnionMorselSource,
     cur_idx: Option<usize>,
     cur_cursor: Option<Box<dyn DynMorselCursor<'static> + 'a>>,
+    share_children: bool,
+    next_local_idx: usize,
     df_state: DynFilterWorkerState,
 }
 
@@ -1211,7 +1230,13 @@ impl DynMorselCursor<'static> for UnionMorselCursor<'_> {
         }
         loop {
             if self.cur_cursor.is_none() {
-                let idx = self.parent.next_child.fetch_add(1, Ordering::Relaxed);
+                let idx = if self.share_children {
+                    let i = self.next_local_idx;
+                    self.next_local_idx += 1;
+                    i
+                } else {
+                    self.parent.next_child.fetch_add(1, Ordering::Relaxed)
+                };
                 if idx >= self.parent.children.len() {
                     return Ok(false);
                 }
@@ -1297,16 +1322,28 @@ impl DynMorselSource<'static> for UnionMorselSource {
     }
     #[inline]
     fn suggested_parallelism(&self) -> usize {
-        self.children.len().max(1)
+        self.children
+            .iter()
+            .map(|c| c.source.suggested_parallelism())
+            .max()
+            .unwrap_or(1)
+            .max(self.children.len())
     }
     fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'static> + 'a>
     where
         'static: 'a,
     {
+        let share_children = self.children.len() <= 1
+            || self
+                .children
+                .iter()
+                .any(|c| c.source.suggested_parallelism() > 1);
         Box::new(UnionMorselCursor {
             parent: self,
             cur_idx: None,
             cur_cursor: None,
+            share_children,
+            next_local_idx: 0,
             df_state: DynFilterWorkerState::default(),
         })
     }
@@ -1576,6 +1613,7 @@ impl TableSource for ParquetTableSource {
         }
         if projection == Some(&[]) && predicates.is_empty() && dynamic_filter.is_none() {
             return Ok(Box::new(RowCountMorselSource {
+                format: "parquet",
                 row_count: self.row_count,
                 next_chunk: core::sync::atomic::AtomicU64::new(0),
             }));
@@ -2020,6 +2058,7 @@ impl TableSource for StyTableSource {
         }
         if projection == Some(&[]) && predicates.is_empty() && dynamic_filter.is_none() {
             return Ok(Box::new(RowCountMorselSource {
+                format: "sty",
                 row_count: self.meta.row_count(),
                 next_chunk: core::sync::atomic::AtomicU64::new(0),
             }));
@@ -2261,5 +2300,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ms.schema().len(), 4);
+
+        // Regression: `UnionTableSource` preserves `Dictionary` columns without ScalarValue boxing
+        // and reflects single-child parallelism.
+        let dict_vals = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: vec![
+                    crate::model::columnar::StringView::new_inline(b"alpha"),
+                    crate::model::columnar::StringView::new_inline(b"beta"),
+                ],
+                buffers: crate::model::columnar::BufferBackingList::Empty,
+            },
+        );
+        let dict_col = ColumnVector::wrap_dictionary(vec![0, 1, 0], &dict_vals);
+        let dict_batch = VectorBatch::dense(vec![dict_col], 3, 0);
+        let dict_src: Arc<dyn TableSource> = Arc::new(BatchTableSource::new(
+            TableSchema::from_pairs([("tag", LogicalType::Utf8)]),
+            vec![dict_batch.clone(), dict_batch],
+        ));
+        let u_single =
+            UnionTableSource::new(vec![(String::from("only.parquet"), dict_src)], false, false)
+                .unwrap();
+        let u_ms = u_single
+            .open_source(None, &[], None, None, &InlineExecutor, &NeverCancel)
+            .unwrap();
+        assert!(
+            u_ms.suggested_parallelism() >= 2,
+            "single-file union must inherit child suggested_parallelism (got {})",
+            u_ms.suggested_parallelism()
+        );
+        let mut cur = u_ms.new_cursor();
+        let mut out_b = VectorBatch::new_with_schema(u_ms.schema(), 0);
+        assert!(cur.next_batch(&mut out_b, &NeverCancel).unwrap());
+        assert!(
+            matches!(out_b.columns[0].data, ColumnData::Dictionary { .. }),
+            "dictionary encoding must be preserved through UnionTableSource"
+        );
     }
 }

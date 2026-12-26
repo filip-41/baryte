@@ -8,7 +8,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::vm::{
@@ -21,9 +21,9 @@ use crate::ir::nav::{DisplaySuffix, NavPlan};
 use crate::ir::{EmbedMode, JqEmbedSpec};
 use crate::lang::is_format_tag;
 use crate::lang::jq::CompiledJq;
-use crate::lang::sq::CompiledSq;
+use crate::lang::sq::{CompiledSq, ShadowingPolicy, SqWrapMode};
+use crate::model::SourceError;
 use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
-use crate::model::{Node, NodeKind, NodeRole, SourceError, TreeTape, node_flags};
 
 use super::jq_wire::{
     compile_jq_vars, default_json_parse_hook, eval_jq_program_on_batches_at_depth,
@@ -343,125 +343,13 @@ fn compile_nav_plan(
     .map_err(|e| QueryError::Embed(alloc::format!("{e}")))
 }
 
-fn nlossy(t: &TreeTape<'_>, n: Node) -> String {
-    t.raw_bytes(n)
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default()
-}
-
-type ElemAttrs = (String, Vec<(String, String)>, usize, usize);
-
-fn elem_attrs(t: &TreeTape<'_>, idx: usize, sc: &mut Vec<u8>) -> Option<ElemAttrs> {
-    let ns = t.nodes();
-    let n = *ns.get(idx)?;
-    if n.kind() != Some(NodeKind::Element) {
-        return None;
-    }
-    let end = idx.saturating_add(n.n() as usize).min(ns.len());
-    let tag = ns
-        .get(idx + 1)
-        .map_or_else(String::new, |&tn| nlossy(t, tn));
-    let (mut attrs, mut c) = (Vec::new(), idx + 2);
-    while c + 1 < end
-        && ns[c].role() == Some(NodeRole::Key)
-        && ns[c + 1].kind() == Some(NodeKind::Attr)
-    {
-        attrs.push((t.decode_string_lossy(ns[c], sc), nlossy(t, ns[c + 1])));
-        c += 2;
-    }
-    Some((tag, attrs, c, end))
-}
-
-fn elem_text(t: &TreeTape<'_>, idx: usize) -> String {
-    let ns = t.nodes();
-    let Some(&n) = ns.get(idx) else {
-        return String::new();
-    };
-    match n.kind() {
-        Some(NodeKind::Text | NodeKind::Attr) => nlossy(t, n),
-        Some(NodeKind::String) => t.decode_string_lossy(n, &mut Vec::new()),
-        _ if n.is_container() => {
-            let end = idx.saturating_add(n.n() as usize).min(ns.len());
-            ns[idx + 1..end]
-                .iter()
-                .filter(|c| c.kind() == Some(NodeKind::Text))
-                .map(|&c| nlossy(t, c))
-                .collect()
-        }
-        _ => String::new(),
-    }
-}
-
-fn elem_pup(t: &TreeTape<'_>, idx: usize, sc: &mut Vec<u8>) -> ScalarValue {
-    let Some((tag, attrs, mut c, end)) = elem_attrs(t, idx, sc) else {
-        return if idx < t.nodes().len() {
-            t.to_scalar(idx)
-        } else {
-            ScalarValue::Null
-        };
-    };
-    let mut fs = Vec::with_capacity(attrs.len() + 3);
-    fs.push((Box::from("tag"), ScalarValue::Utf8(tag)));
-    fs.extend(
-        attrs
-            .into_iter()
-            .map(|(k, v)| (k.into_boxed_str(), ScalarValue::Utf8(v))),
-    );
-    let (ns, mut txt, mut kids) = (t.nodes(), String::new(), Vec::new());
-    while c < end {
-        let cn = ns[c];
-        if cn.kind() == Some(NodeKind::Element) {
-            kids.push(elem_pup(t, c, sc));
-            c = t.next_sibling(c);
-        } else if cn.kind() == Some(NodeKind::Text) && (cn.flags() & node_flags::IS_WS_ONLY) == 0 {
-            txt.push_str(&nlossy(t, cn));
-            c += 1;
-        } else {
-            c = t.next_sibling(c);
-        }
-    }
-    if !txt.is_empty() {
-        fs.push((Box::from("text"), ScalarValue::Utf8(txt)));
-    }
-    if !kids.is_empty() {
-        fs.push((Box::from("children"), ScalarValue::List(kids)));
-    }
-    ScalarValue::Struct(fs)
-}
-
-fn elem_xml(t: &TreeTape<'_>, idx: usize, sc: &mut Vec<u8>) -> String {
-    let Some((tag, attrs, mut c, end)) = elem_attrs(t, idx, sc) else {
-        return elem_text(t, idx);
-    };
-    let mut out = alloc::format!("<{tag}");
-    for (k, v) in attrs {
-        let _ = write!(out, " {k}=\"{v}\"");
-    }
-    out.push('>');
-    let ns = t.nodes();
-    while c < end {
-        let cn = ns[c];
-        if cn.kind() == Some(NodeKind::Element) {
-            out.push_str(&elem_xml(t, c, sc));
-            c = t.next_sibling(c);
-        } else if cn.kind() == Some(NodeKind::Text) {
-            out.push_str(&nlossy(t, cn));
-            c += 1;
-        } else {
-            c = t.next_sibling(c);
-        }
-    }
-    let _ = write!(out, "</{tag}>");
-    out
-}
-
 fn eval_nav_doc_bytes(
     lang_lc: &str,
     plan: &NavPlan,
     bytes: &[u8],
     out: &mut Vec<ScalarValue>,
 ) -> Result<(), QueryError> {
-    use crate::engine::nav::{NavOptions, NavValue, eval_plan};
+    use crate::engine::nav::{NavOptions, NavValue, eval_plan, extract_display_node};
     use crate::formats::{
         detect::sniff_bytes,
         dispatch::{ReadOptions, with_doc_tape},
@@ -490,39 +378,18 @@ fn eval_nav_doc_bytes(
             let res = eval_plan(tape, plan, &opts).map_err(|e| NavDocErr::Q(e.into()))?;
             match res.value {
                 NavValue::NodeSet(ns) => {
-                    let mut sc = Vec::new();
                     for h in ns {
-                        let idx = h as usize;
-                        if idx >= tape.nodes().len() {
+                        let Some(val) = extract_display_node(tape, h as usize, &res.display_suffix)
+                        else {
                             continue;
-                        }
-                        let val = match &res.display_suffix {
-                            DisplaySuffix::Text => ScalarValue::Utf8(elem_text(tape, idx)),
-                            DisplaySuffix::Attr(name) => {
-                                let Some(v) = elem_attrs(tape, idx, &mut sc).and_then(|e| {
-                                    e.1.into_iter().find(|(k, _)| k == name).map(|(_, v)| v)
-                                }) else {
-                                    continue;
-                                };
-                                ScalarValue::Utf8(v)
-                            }
-                            DisplaySuffix::Html => ScalarValue::Utf8(elem_xml(tape, idx, &mut sc)),
-                            DisplaySuffix::Json => elem_pup(tape, idx, &mut sc),
-                            DisplaySuffix::Table => {
-                                if let Some(ScalarValue::List(rows)) =
-                                    crate::engine::nav::extract_display_node(
-                                        tape,
-                                        idx,
-                                        &DisplaySuffix::Table,
-                                    )
-                                {
-                                    out.extend(rows);
-                                }
-                                continue;
-                            }
-                            DisplaySuffix::Default => tape.to_scalar(idx),
                         };
-                        out.push(val);
+                        if res.display_suffix == DisplaySuffix::Table {
+                            if let ScalarValue::List(rows) = val {
+                                out.extend(rows);
+                            }
+                        } else {
+                            out.push(val);
+                        }
                     }
                 }
                 NavValue::Boolean(b) => out.push(ScalarValue::Bool(b)),
@@ -785,7 +652,72 @@ fn apply_sql_embed_mode(
 // Per-session compiled-embed cache & `RegistryEmbedHook`
 // ---------------------------------------------------------------------------
 
-type EmbedCacheKey = (String, String, Vec<String>);
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SqCompileCacheKey {
+    file_name: String,
+    search_paths: Vec<String>,
+    max_depth: usize,
+    wrap_mode: u8,
+    shadowing_policy: u8,
+    has_loader: bool,
+    schemas: Vec<(String, Vec<(String, String)>)>,
+}
+
+impl SqCompileCacheKey {
+    fn from_opts(opts: &crate::lang::sq::SqCompileOptions<'_>, sub_eng: &QueryEngine) -> Self {
+        let wrap_mode = match opts.wrap_mode {
+            SqWrapMode::Query => 0,
+            SqWrapMode::Edit => 1,
+            SqWrapMode::Check => 2,
+        };
+        let shadowing_policy = match opts.shadowing_policy {
+            ShadowingPolicy::Disabled => 0,
+            ShadowingPolicy::Warn => 1,
+            ShadowingPolicy::Enforce => 2,
+            ShadowingPolicy::StrictEnforce => 3,
+        };
+        let mut schemas: Vec<(String, Vec<(String, String)>)> = opts
+            .table_schemas
+            .iter()
+            .map(|(k, s)| {
+                (
+                    k.clone(),
+                    s.columns
+                        .iter()
+                        .map(|(n, ty)| (n.clone(), alloc::format!("{ty:?}")))
+                        .collect(),
+                )
+            })
+            .collect();
+        if let Some(p) = sub_eng.primary_source() {
+            schemas.push((
+                String::from("input"),
+                p.table_schema()
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), alloc::format!("{:?}", c.logical_type)))
+                    .collect(),
+            ));
+        }
+        Self {
+            file_name: String::from(opts.file_name),
+            search_paths: opts.search_paths.iter().map(|&s| String::from(s)).collect(),
+            max_depth: opts.max_depth,
+            wrap_mode,
+            shadowing_policy,
+            has_loader: opts.loader.is_some(),
+            schemas,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EmbedCacheKey {
+    lang: String,
+    body: String,
+    param_names: Vec<String>,
+    sq_ctx: Option<SqCompileCacheKey>,
+}
 
 enum CachedEmbed {
     Jq(Arc<CompiledJq>),
@@ -873,11 +805,16 @@ impl<'a> RegistryEmbedHook<'a> {
         body: &str,
         param_names: Vec<String>,
     ) -> Result<Arc<CompiledJq>, String> {
-        let key = (String::from("jq"), String::from(body), param_names);
+        let key = EmbedCacheKey {
+            lang: String::from("jq"),
+            body: String::from(body),
+            param_names,
+            sq_ctx: None,
+        };
         if let Some(CachedEmbed::Jq(c)) = self.cache.get(&key) {
             return Ok(Arc::clone(c));
         }
-        let vrefs: Vec<&str> = key.2.iter().map(String::as_str).collect();
+        let vrefs: Vec<&str> = key.param_names.iter().map(String::as_str).collect();
         let compiled = Arc::new(compile_jq_vars(body, &vrefs)?);
         self.insert_cache(key, CachedEmbed::Jq(Arc::clone(&compiled)));
         Ok(compiled)
@@ -890,7 +827,12 @@ impl<'a> RegistryEmbedHook<'a> {
         sq_opts: &SqRunOptions<'_>,
         param_names: Vec<String>,
     ) -> Result<Arc<CompiledSq>, String> {
-        let key = (String::from("sq"), String::from(body), param_names);
+        let key = EmbedCacheKey {
+            lang: String::from("sq"),
+            body: String::from(body),
+            param_names,
+            sq_ctx: Some(SqCompileCacheKey::from_opts(&sq_opts.compile, sub_eng)),
+        };
         if let Some(CachedEmbed::Sq(c)) = self.cache.get(&key) {
             return Ok(Arc::clone(c));
         }
@@ -908,7 +850,12 @@ impl<'a> RegistryEmbedHook<'a> {
             .engine
             .map(|e| e.options_ref().xpath_ns.as_slice())
             .unwrap_or(&[]);
-        let key = (String::from(lang), String::from(body), Vec::new());
+        let key = EmbedCacheKey {
+            lang: String::from(lang),
+            body: String::from(body),
+            param_names: Vec::new(),
+            sq_ctx: None,
+        };
         if let Some(CachedEmbed::Nav(p)) = self.cache.get(&key) {
             return Ok(Arc::clone(p));
         }
@@ -921,7 +868,12 @@ impl<'a> RegistryEmbedHook<'a> {
         &mut self,
         body: &str,
     ) -> Result<Arc<crate::engine::auto::PegEngine>, String> {
-        let key = (String::from("peg"), String::from(body), Vec::new());
+        let key = EmbedCacheKey {
+            lang: String::from("peg"),
+            body: String::from(body),
+            param_names: Vec::new(),
+            sq_ctx: None,
+        };
         if let Some(CachedEmbed::Peg(p)) = self.cache.get(&key) {
             return Ok(Arc::clone(p));
         }
@@ -1305,5 +1257,22 @@ mod tests {
         assert_eq!(res.values.len(), 20);
         assert_eq!(res.values[0], ScalarValue::Int64(2));
         assert_eq!(res.values[19], ScalarValue::Int64(40));
+
+        // Regression: `RegistryEmbedHook` cache key includes `SqCompileOptions` (`wrap_mode` etc.)
+        let mut hook = RegistryEmbedHook::from_engine(&eng);
+        let mut opts_q = SqRunOptions::default();
+        opts_q.compile.wrap_mode = SqWrapMode::Query;
+        let mut opts_c = SqRunOptions::default();
+        opts_c.compile.wrap_mode = SqWrapMode::Check;
+        let cq = hook
+            .get_or_compile_sq(&eng, "input > 0", &opts_q, Vec::new())
+            .unwrap();
+        let cc = hook
+            .get_or_compile_sq(&eng, "input > 0", &opts_c, Vec::new())
+            .unwrap();
+        assert_ne!(
+            cq.mode, cc.mode,
+            "distinct SqCompileOptions wrap_mode must not collide in embed cache"
+        );
     }
 }

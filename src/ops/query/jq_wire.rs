@@ -21,7 +21,7 @@ use crate::engine::{
 };
 use crate::host::{ByteWrite, CancelToken, Clock, Executor, IoError, SyncLock};
 use crate::ir::{
-    BinaryOp, EvalDialect, ExprArena, ExprId, JqProgram, PlanArena, PlanOp,
+    BinaryOp, EvalDialect, ExprArena, ExprId, ExprNode, JqProgram, PlanArena, PlanOp, UnaryOp,
     try_lower_arena_conjunct_with,
 };
 use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
@@ -253,7 +253,7 @@ pub(super) fn batch_row_handle(
     r: usize,
     as_obj: bool,
     col_keys: &[VH],
-    store: &mut VmStore<'static>,
+    store: &mut VmStore<'_>,
 ) -> VH {
     let phys = batch.sel.as_ref().map_or(r, |s| s[r] as usize);
     if let Some(raw) = u32::try_from(phys)
@@ -1441,15 +1441,10 @@ impl QueryEngine {
             return Ok(None);
         };
         let budget = super::exec::resolve_budget(self);
-        let drift_risk = src.may_drift_schema()
-            || plan.nodes().iter().any(|n| {
-                matches!(n.op, PlanOp::Scan { .. })
-                    && n.output_schema
-                        .iter()
-                        .any(|t| matches!(t, LogicalType::Variant))
-            });
+        let drift_risk =
+            hybrid_plan_has_drift_risk(src, &plan, &hybrid.prefix.non_null_guarded_cols);
         let mut sink = JqJsonBatchSink::new(out, &out_names, is_obj_out, drift_risk, &budget);
-        let ran = self.run_hybrid_stage(
+        let ran = match self.run_hybrid_stage(
             src,
             &plan,
             &hybrid.prefix.non_null_guarded_cols,
@@ -1466,7 +1461,11 @@ impl QueryEngine {
                 Err(EngineError::Io(IoError::BrokenPipe)) if sink.broken_pipe => Ok(true),
                 Err(e) => Err(e),
             },
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(QueryError::Engine(EngineError::OutOfMemory)) if drift_risk => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let Some(hit_broken_pipe) = ran else {
             if !drift_risk && sink.emitted > 0 {
                 return Err(QueryError::Engine(EngineError::Overflow));
@@ -1531,7 +1530,9 @@ impl QueryEngine {
                 hybrid.prefix.build_plan_arena(&src_cols)
         {
             let tail = hybrid.residual_tail.as_ref().unwrap();
-            if !src.may_drift_schema() {
+            let drift_risk =
+                hybrid_plan_has_drift_risk(src, &plan, &hybrid.prefix.non_null_guarded_cols);
+            if !drift_risk {
                 let mut vm_sink = JqVmBatchSink::new(
                     self, tail, &out_names, is_obj_out, cfg, exec, clock, cancel, out, true,
                 );
@@ -1563,14 +1564,20 @@ impl QueryEngine {
                 if vm_sink.emitted > 0 {
                     return Err(QueryError::Engine(EngineError::Overflow));
                 }
-            } else if let Some((cur, names, is_obj, Some(tail))) = self
-                .run_hybrid_tail_or_collect(compiled, src, &src_cols, true, exec, cancel, clock)?
-            {
-                let mut outcome = self.stream_program_over_batches_json(
-                    tail, &cur, &names, is_obj, cfg, clock, cancel, out,
-                )?;
-                outcome.used_hybrid_prefix = true;
-                return Ok(outcome);
+            } else {
+                match self
+                    .run_hybrid_tail_or_collect(compiled, src, &src_cols, true, exec, cancel, clock)
+                {
+                    Ok(Some((cur, names, is_obj, Some(tail)))) => {
+                        let mut outcome = self.stream_program_over_batches_json(
+                            tail, &cur, &names, is_obj, cfg, clock, cancel, out,
+                        )?;
+                        outcome.used_hybrid_prefix = true;
+                        return Ok(outcome);
+                    }
+                    Ok(_) | Err(QueryError::Engine(EngineError::OutOfMemory)) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         if iterates_root {
@@ -1821,6 +1828,37 @@ impl QueryEngine {
     }
 }
 
+fn hybrid_plan_has_drift_risk(
+    src: &dyn TableSource,
+    plan: &PlanArena,
+    non_null_guarded_cols: &[String],
+) -> bool {
+    if src.may_drift_schema() || !non_null_guarded_cols.is_empty() {
+        return true;
+    }
+    let has_risky_col = plan.nodes().iter().any(|n| {
+        matches!(n.op, PlanOp::Scan { .. })
+            && n.output_schema
+                .iter()
+                .any(|t| matches!(t.unwrap_dict(), LogicalType::Variant | LogicalType::Float64))
+    });
+    if has_risky_col {
+        return true;
+    }
+    plan.exprs().nodes().iter().any(|n| {
+        matches!(
+            n,
+            ExprNode::Binary(
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod,
+                _,
+                _
+            ) | ExprNode::Unary(UnaryOp::Neg, _)
+                | ExprNode::Cast(_, _)
+                | ExprNode::Call(_, _, _)
+        )
+    })
+}
+
 fn scan_sorted_batches(
     src: &dyn TableSource,
     src_cols: Vec<(String, LogicalType)>,
@@ -1891,11 +1929,9 @@ impl DynMorselCursor<'static> for JqDriftGuardCursor<'_> {
             return Ok(false);
         }
         let type_drifted = out.columns.len() != self.expected_types.len()
-            || out
-                .columns
-                .iter()
-                .zip(self.expected_types)
-                .any(|(c, ty)| &c.logical_type != ty || col_has_imprecise_f64_int(c));
+            || out.columns.iter().zip(self.expected_types).any(|(c, ty)| {
+                c.logical_type.unwrap_dict() != ty.unwrap_dict() || col_has_imprecise_f64_int(c)
+            });
         let null_viol = self.non_null_cols.iter().any(|&ci| {
             out.columns.get(ci).is_some_and(|col| {
                 col.validity().is_some_and(|bm| bm.count_nulls() > 0)
@@ -2206,5 +2242,150 @@ mod tests {
             "expected early exit on BrokenPipe, scanned {} batches",
             emitted.load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn hybrid_jq_late_f64_imprecise_overflow_and_drift_buf_oom_never_corrupt_output() {
+        use crate::host::{InlineExecutor, NeverCancel, NoopClock};
+        use crate::lang::sql::TableSchema;
+        use crate::ops::query::{BatchTableSource, QueryOptions};
+
+        // 1. Fixed-schema multi-batch Float64 source where batch 0 is normal and batch 1 has
+        //    an imprecise integer float (`1e18`): must NOT emit partial output or return Overflow.
+        let f_schema = TableSchema::from_pairs([("x", LogicalType::Float64)]);
+        let f_batches = vec![
+            VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(vec![1.5, 2.5]),
+                )],
+                2,
+                0,
+            ),
+            VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(vec![1e18]),
+                )],
+                1,
+                1,
+            ),
+        ];
+        let f_eng =
+            QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(f_schema, f_batches)));
+        let c_f = f_eng.compile_jq(".x").unwrap();
+        let mut f_out = Vec::new();
+        let f_oc = f_eng
+            .query_jq_table_into_json(
+                &c_f,
+                JqRunConfig::default(),
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+                &mut f_out,
+            )
+            .unwrap();
+        assert_eq!(f_oc.emitted, 3);
+        let f_lines: Vec<&str> = core::str::from_utf8(&f_out).unwrap().lines().collect();
+        assert_eq!(
+            f_lines.len(),
+            3,
+            "must emit exactly 3 lines without partial duplicates: {f_lines:?}"
+        );
+        assert_eq!(f_lines[0], "1.5");
+        assert_eq!(f_lines[1], "2.5");
+
+        // 2. Fixed-schema multi-batch Int64 source where batch 1 triggers arithmetic Overflow
+        //    (`i64::MAX + 1`): must fall back cleanly with zero partial bytes written to `out`.
+        let i_schema = TableSchema::from_pairs([("a", LogicalType::Int64)]);
+        let i_batches = vec![
+            VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![10, 20]),
+                )],
+                2,
+                0,
+            ),
+            VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![i64::MAX]),
+                )],
+                1,
+                1,
+            ),
+        ];
+        let i_eng =
+            QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(i_schema, i_batches)));
+        let c_add = i_eng.compile_jq(".a + 1").unwrap();
+        let mut i_out = Vec::new();
+        let i_oc = i_eng
+            .query_jq_table_into_json(
+                &c_add,
+                JqRunConfig::default(),
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+                &mut i_out,
+            )
+            .unwrap();
+        assert_eq!(i_oc.emitted, 3);
+        let i_lines: Vec<&str> = core::str::from_utf8(&i_out).unwrap().lines().collect();
+        assert_eq!(i_lines.len(), 3, "got {i_lines:?}");
+        assert_eq!(i_lines[0], "11");
+        assert_eq!(i_lines[1], "21");
+
+        // 3. Tiny `BudgetPool` causing `drift_buf` OOM must fall back cleanly to streaming VM.
+        struct DriftingSrc(BatchTableSource);
+        impl TableSource for DriftingSrc {
+            fn table_schema(&self) -> TableSchema {
+                self.0.table_schema()
+            }
+            fn may_drift_schema(&self) -> bool {
+                true
+            }
+            fn open_source(
+                &self,
+                projection: Option<&[usize]>,
+                predicates: &[ScanPredicate],
+                dynamic_filter: Option<Arc<crate::model::columnar::DynamicFilterSlot>>,
+                budget: Option<Arc<dyn BudgetAccount>>,
+                exec: &dyn Executor,
+                cancel: &dyn CancelToken,
+            ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+                self.0
+                    .open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
+            }
+        }
+        let d_schema = TableSchema::from_pairs([("s", LogicalType::Utf8)]);
+        let rows: Vec<Vec<ScalarValue>> = (0..32)
+            .map(|i| {
+                vec![ScalarValue::Utf8(alloc::format!(
+                    "payload_value_{i:04}_padding"
+                ))]
+            })
+            .collect();
+        let mut opts = QueryOptions::default();
+        opts.engine.memory_limit = 64; // smaller than serialized drift_buf!
+        let d_eng = QueryEngine::new()
+            .with_options(opts)
+            .with_primary(Arc::new(DriftingSrc(
+                BatchTableSource::from_rows(d_schema, &rows).unwrap(),
+            )));
+        let c_s = d_eng.compile_jq(".s").unwrap();
+        let mut d_out = Vec::new();
+        let d_oc = d_eng
+            .query_jq_table_into_json(
+                &c_s,
+                JqRunConfig::default(),
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+                &mut d_out,
+            )
+            .unwrap();
+        assert_eq!(d_oc.emitted, 32);
+        assert_eq!(core::str::from_utf8(&d_out).unwrap().lines().count(), 32);
     }
 }

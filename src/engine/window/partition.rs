@@ -12,7 +12,7 @@ use crate::model::columnar::{BudgetAccount, ColumnData, LogicalType, OwnedBatch,
 
 use super::super::EngineError;
 use super::super::budget::{BudgetPool, MemoryReservation, logical_type_row_width};
-use super::super::pipeline::BatchSink;
+use super::super::pipeline::{BatchSink, LockedSeqSink};
 use super::super::radix_partition::{RadixBucket, RadixPartitionStore, materialize_buckets_owned};
 use super::parallel::{ChunkVecPool, copy_input_columns_range};
 use super::{
@@ -254,23 +254,6 @@ fn eval_materialized_bucket(
     Ok(out)
 }
 
-struct LockedSeqSink<'a> {
-    sink: &'a mut dyn BatchSink,
-    seq: u64,
-}
-
-impl LockedSeqSink<'_> {
-    #[inline]
-    fn push_batches(&mut self, batches: Vec<OwnedBatch>) -> Result<(), EngineError> {
-        for mut b in batches {
-            b.batch_seq = self.seq;
-            self.seq += 1;
-            self.sink.push_batch(b)?;
-        }
-        Ok(())
-    }
-}
-
 /// Evaluates a skewed heavy-hitter radix bucket (`> N/2` rows) directly through the parallel
 /// single-partition fast path [`eval_single_partition_dispatch`], streaming completed batches into
 /// `locked_sink`. Hash-colliding sibling partitions in the same bucket are split out so any large
@@ -278,6 +261,7 @@ impl LockedSeqSink<'_> {
 #[allow(clippy::too_many_arguments)]
 fn eval_heavy_hitter_bucket_into_sink(
     bucket_batch: OwnedBatch,
+    reload_res: Option<MemoryReservation>,
     spec: &WindowSpec,
     cmp_mode: CmpMode,
     seed: u64,
@@ -295,6 +279,7 @@ fn eval_heavy_hitter_bucket_into_sink(
     if group_bucket_rows(&bucket_batch, spec, seed, &mut sc) {
         let batches = eval_single_partition_dispatch(&bucket_batch, spec, cmp_mode, exec, cancel)?;
         drop(bucket_batch);
+        drop(reload_res);
         drop(out_guard);
         return locked_sink.with(|s| s.push_batches(batches));
     }
@@ -410,7 +395,7 @@ pub(crate) fn eval_window_partitioned_into_sink(
 
     let per_bucket: Vec<SyncLock<Vec<(usize, RadixBucket)>>> =
         per_bucket_raw.into_iter().map(SyncLock::new).collect();
-    let locked_sink = SyncLock::new(LockedSeqSink { sink, seq: 0 });
+    let locked_sink = SyncLock::new(LockedSeqSink::new(sink));
 
     let eval_one_bucket = |b_id: usize,
                            pool: &mut ChunkVecPool,
@@ -548,7 +533,7 @@ pub(crate) fn eval_window_partitioned_into_sink(
             .iter()
             .map(logical_type_row_width)
             .fold(0usize, usize::saturating_add);
-        let (bucket_batch, _reload_res) =
+        let (bucket_batch, reload_res) =
             materialize_buckets_owned(staged, &schema, budget, budget_acct, None)?;
         for (w_idx, bytes) in freed {
             input_reservations[w_idx].release(bytes);
@@ -557,12 +542,18 @@ pub(crate) fn eval_window_partitioned_into_sink(
         let out_guard = if let Some(b) = budget
             && !any_spilled
         {
-            Some(b.reserve(bucket_totals[hb].saturating_mul(out_row_w))?)
+            let est = bucket_totals[hb].saturating_mul(out_row_w);
+            if b.spill_io().is_some() {
+                b.reserve(est).ok()
+            } else {
+                Some(b.reserve(est)?)
+            }
         } else {
             None
         };
         eval_heavy_hitter_bucket_into_sink(
             bucket_batch,
+            reload_res,
             spec,
             cmp_mode,
             seed,

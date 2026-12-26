@@ -104,7 +104,15 @@ fn elem_html_depth(tape: &TreeTape<'_>, idx: usize, scratch: &mut Vec<u8>, depth
     };
     let mut out = format!("<{tag}");
     for (k, v) in attrs {
-        let _ = write!(out, " {k}=\"{v}\"");
+        let _ = write!(out, " {k}=\"");
+        for ch in v.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '"' => out.push_str("&quot;"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
     }
     out.push('>');
     let nodes = tape.nodes();
@@ -383,6 +391,22 @@ mod tests {
             Some("https://ex")
         );
         assert_eq!(extract_display_text(&tape, 999, &DisplaySuffix::Text), None);
+    }
+
+    #[test]
+    fn node_html_escapes_attr_quotes_and_ampersands() {
+        static SRC: &[u8] = b"atitlea & \"b\"";
+        let nodes = alloc::vec![
+            Node::new_raw(0, 4, NodeKind::Element, NodeRole::Value, 0),
+            Node::new_raw(0, 1, NodeKind::String, NodeRole::Value, 0),
+            Node::new_raw(1, 5, NodeKind::String, NodeRole::Key, 0),
+            Node::new_raw(6, 7, NodeKind::Attr, NodeRole::Value, 0),
+        ];
+        let tape = TreeTape::from_parallel_parts(SRC, nodes, Vec::new(), Vec::new(), 0);
+        assert_eq!(
+            node_html(&tape, 0),
+            "<a title=\"a &amp; &quot;b&quot;\"></a>"
+        );
     }
 
     #[cfg(feature = "__columnar")]

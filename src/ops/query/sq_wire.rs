@@ -8,6 +8,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
 use crate::engine::auto::RegexCache;
@@ -154,8 +155,9 @@ pub(super) fn batches_to_scalars(
 /// Streams batches from `src` directly into `store` as an array of row objects without
 /// materializing intermediate `Vec<OwnedBatch>` + `Vec<ScalarValue>` copies.
 fn stream_table_source_to_handle(
+    engine: &QueryEngine,
     src: &dyn TableSource,
-    store: &mut VmStore<'static>,
+    store: &mut VmStore<'_>,
     max_mem_bytes: usize,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
@@ -167,18 +169,33 @@ fn stream_table_source_to_handle(
         .map(|c| c.name.clone())
         .collect();
     let col_keys = intern_col_keys(&names, names.len(), store);
-    let ms = src.open_source(None, &[], None, None, exec, cancel)?;
+    let budget = super::exec::resolve_budget(engine);
+    let ms = src.open_source(
+        None,
+        &[],
+        None,
+        Some(Arc::clone(&budget) as Arc<dyn crate::model::columnar::BudgetAccount>),
+        exec,
+        cancel,
+    )?;
 
-    struct StoreRowSink<'a> {
-        store: &'a mut VmStore<'static>,
+    struct StoreRowSink<'a, 'src> {
+        store: &'a mut VmStore<'src>,
         col_keys: &'a [ValueHandle],
         rows: Vec<ValueHandle>,
         max_mem_bytes: usize,
+        cancel: &'a dyn CancelToken,
     }
-    impl BatchSink for StoreRowSink<'_> {
+    impl BatchSink for StoreRowSink<'_, '_> {
         fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+            if self.cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
             self.rows.reserve(batch.len());
             for r in 0..batch.len() {
+                if (r & 0xFF) == 0 && self.cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
                 let h = batch_row_handle(&batch, r, true, self.col_keys, self.store);
                 self.rows.push(h);
             }
@@ -194,8 +211,18 @@ fn stream_table_source_to_handle(
         col_keys: &col_keys,
         rows: Vec::with_capacity(src.row_count_hint().unwrap_or(0).min(65_536)),
         max_mem_bytes,
+        cancel,
     };
-    PipelineGraph::new().execute_dag_into_sink(
+    let mut graph = PipelineGraph::empty(crate::engine::EngineConfig {
+        budget_pool: Some(budget),
+        ..engine.options_ref().engine.clone()
+    });
+    let sid = graph.add_source_stage(
+        0,
+        Vec::new(),
+        crate::engine::PipelineStage::new().with_sink(crate::engine::Sink::Collect),
+    );
+    graph.with_output_stage(sid).execute_dag_into_sink(
         &[ms.as_ref()],
         exec,
         cancel,
@@ -302,6 +329,7 @@ impl QueryEngine {
         let mut store = Box::new(VmStore::new(b""));
         let input_h = match &self.primary {
             Some(p) => stream_table_source_to_handle(
+                self,
                 p.as_ref(),
                 &mut store,
                 opts.max_mem_bytes,
@@ -349,6 +377,7 @@ impl QueryEngine {
         let mut store = Box::new(VmStore::new(b""));
         let mut input_h = match &self.primary {
             Some(p) => stream_table_source_to_handle(
+                self,
                 p.as_ref(),
                 &mut store,
                 opts.max_mem_bytes,
@@ -878,7 +907,7 @@ impl QueryEngine {
     fn build_sq_vm_vars(
         &self,
         prog: &crate::ir::JqProgram,
-        store: &mut VmStore<'static>,
+        store: &mut VmStore<'_>,
         opts: &SqRunOptions<'_>,
     ) -> Result<BTreeMap<String, ValueHandle>, QueryError> {
         let mut vars = BTreeMap::new();
@@ -892,6 +921,7 @@ impl QueryEngine {
             for (n, s) in &self.tables {
                 let kh = store.alloc_owned_str(n.as_bytes());
                 let vh = stream_table_source_to_handle(
+                    self,
                     s.as_ref(),
                     store,
                     opts.max_mem_bytes,
@@ -921,31 +951,7 @@ impl QueryEngine {
                 "sq program did not lower to bytecode",
             )));
         };
-        let mut vars = BTreeMap::new();
-        self.insert_sq_args_var(prog, store, &mut vars);
-        if prog.globals.iter().any(|g| g == "sources") {
-            let (cancel, exec) = (
-                opts.cancel.unwrap_or(&NeverCancel),
-                opts.executor.unwrap_or(&InlineExecutor),
-            );
-            let mut entries = Vec::with_capacity(self.tables.len());
-            for (n, s) in &self.tables {
-                let mut tmp = VmStore::new(b"");
-                let h = stream_table_source_to_handle(
-                    s.as_ref(),
-                    &mut tmp,
-                    opts.max_mem_bytes,
-                    exec,
-                    cancel,
-                )?;
-                let sv = handle_to_scalar(h, &tmp);
-                entries.push((n.clone().into_boxed_str(), sv));
-            }
-            vars.insert(
-                String::from("sources"),
-                store.from_scalar(&ScalarValue::Struct(entries)),
-            );
-        }
+        let vars = self.build_sq_vm_vars(prog, store, opts)?;
         let extra_inputs = if opts.extra_inputs.is_empty() {
             vec![input_h]
         } else {

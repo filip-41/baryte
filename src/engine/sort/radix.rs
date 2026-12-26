@@ -315,26 +315,11 @@ pub(crate) fn sort_dense_indices(
 
         radix_sort_pairs(&mut non_null);
         let rest_keys = &keys[1..];
-        if !rest_keys.is_empty() {
-            let mut i = 0;
-            while i < non_null.len() {
-                let k0 = non_null[i].0;
-                let mut j = i + 1;
-                while j < non_null.len() && non_null[j].0 == k0 {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    non_null[i..j].sort_unstable_by(|a, b| {
-                        cmp_multi_keys(batch, a.1 as usize, b.1 as usize, rest_keys, cmp_mode)
-                    });
-                }
-                i = j;
-            }
-            if nulls.len() > 1 {
-                nulls.sort_unstable_by(|&a, &b| {
-                    cmp_multi_keys(batch, a as usize, b as usize, rest_keys, cmp_mode)
-                });
-            }
+        tie_break_fixed_slice(&mut non_null, batch, rest_keys, cmp_mode);
+        if !rest_keys.is_empty() && nulls.len() > 1 {
+            nulls.sort_unstable_by(|&a, &b| {
+                cmp_multi_keys(batch, a as usize, b as usize, rest_keys, cmp_mode)
+            });
         }
 
         let mut out = Vec::with_capacity(n);
@@ -370,50 +355,8 @@ pub(crate) fn sort_dense_indices(
         }
 
         radix_sort_pairs(&mut non_null);
+        tie_break_string_slice(&mut non_null, batch, primary_col, keys, desc, cmp_mode);
         let rest_keys = &keys[1..];
-        let mut i = 0usize;
-        while i < non_null.len() {
-            let k0 = non_null[i].0;
-            let mut j = i + 1;
-            while j < non_null.len() && non_null[j].0 == k0 {
-                j += 1;
-            }
-            if j - i > 1 {
-                if rest_keys.is_empty()
-                    && let ColumnData::StringView { views, buffers } = &primary_col.data
-                {
-                    let first = views[non_null[i].1 as usize];
-                    let all_same_inline = first.is_inline()
-                        && non_null[i + 1..j]
-                            .iter()
-                            .all(|&(_, idx)| views[idx as usize].words_u64() == first.words_u64());
-                    if !all_same_inline {
-                        if desc {
-                            non_null[i..j].sort_unstable_by(|a, b| {
-                                views[b.1 as usize].cmp_with_buffers(
-                                    &views[a.1 as usize],
-                                    buffers,
-                                    buffers,
-                                )
-                            });
-                        } else {
-                            non_null[i..j].sort_unstable_by(|a, b| {
-                                views[a.1 as usize].cmp_with_buffers(
-                                    &views[b.1 as usize],
-                                    buffers,
-                                    buffers,
-                                )
-                            });
-                        }
-                    }
-                } else {
-                    non_null[i..j].sort_unstable_by(|a, b| {
-                        cmp_multi_keys(batch, a.1 as usize, b.1 as usize, keys, cmp_mode)
-                    });
-                }
-            }
-            i = j;
-        }
         if !rest_keys.is_empty() && nulls.len() > 1 {
             nulls.sort_unstable_by(|&a, &b| {
                 cmp_multi_keys(batch, a as usize, b as usize, rest_keys, cmp_mode)

@@ -65,13 +65,16 @@ pub use crate::model::columnar::{
 };
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]
-pub(crate) use budget::{BUDGET_CHUNK_BYTES, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation};
+pub(crate) use budget::{
+    BUDGET_CHUNK_BYTES, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation,
+    estimate_batch_untracked_bytes,
+};
 #[cfg(feature = "query-core")]
 pub use budget::{BudgetPool, StageCancel};
 #[cfg(feature = "query-core")]
 pub use coalesce::CoalesceBatches;
 #[cfg(feature = "query-core")]
-pub(crate) use eval_ops::OrdScalar;
+pub(crate) use eval_ops::{OrdScalar, hash_batch_key_cols};
 #[cfg(feature = "query-core")]
 pub use filter::{
     ErrorMask, ErrorPolicy, EvalErrorCode, apply_filter_arena, eval_expr_arena,

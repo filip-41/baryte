@@ -2098,6 +2098,7 @@ fn gather_case_num<'src, T: Copy + Default>(
     out_ty: LogicalType,
     arms: &[CaseNumArm<'_, 'src, T>],
     branch_idx: &[u8],
+    allow_two_arm_fast: bool,
     wrap: fn(Vec<T>) -> ColumnData<'src>,
     from_i32: impl Fn(i32) -> T,
     from_i64: impl Fn(i64) -> T,
@@ -2106,7 +2107,7 @@ fn gather_case_num<'src, T: Copy + Default>(
 ) -> ColumnVector<'src> {
     let len = branch_idx.len();
     // Ultra-fast branchless 2-arm PIVOT / CASE WHEN c THEN a ELSE b END path.
-    if arms.len() == 2 {
+    if allow_two_arm_fast && arms.len() == 2 {
         match (&arms[0], &arms[1]) {
             (
                 CaseNumArm::Flat {
@@ -2218,325 +2219,129 @@ fn try_gather_case_typed<'src>(
     out_ty: &LogicalType,
     arms: &[&ColumnVector<'src>],
     branch_idx: &[u8],
+    allow_two_arm_fast: bool,
 ) -> Option<ColumnVector<'src>> {
     let len = branch_idx.len();
+    macro_rules! gather_simple_num {
+        ($exact:expr, $flat:ident, $const_pat:pat => $const_val:expr) => {{
+            let mut parsed = Vec::with_capacity(arms.len());
+            for &col in arms {
+                if $exact
+                    && !matches!(col.logical_type.unwrap_dict(), LogicalType::Null)
+                    && col.logical_type.unwrap_dict() != out_ty
+                {
+                    return None;
+                }
+                parsed.push(match &col.data {
+                    ColumnData::$flat(vals) => CaseNumArm::Flat {
+                        vals,
+                        col,
+                        all_valid: col.is_fast_all_valid(),
+                    },
+                    ColumnData::Constant { value, .. } => match value {
+                        $const_pat => CaseNumArm::ConstValid($const_val),
+                        ScalarValue::Null => CaseNumArm::ConstNull,
+                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
+                        _ => return None,
+                    },
+                    ColumnData::Dictionary { keys, values }
+                        if matches!(values.data, ColumnData::$flat(_)) =>
+                    {
+                        CaseNumArm::Dict { keys, values, col }
+                    }
+                    _ => return None,
+                });
+            }
+            Some(gather_case_num(
+                out_ty.clone(),
+                &parsed,
+                branch_idx,
+                allow_two_arm_fast,
+                ColumnData::$flat,
+                |_| Default::default(),
+                |_| Default::default(),
+                |_| Default::default(),
+                |v, r| match &v.data {
+                    ColumnData::$flat(s) => Some(s[r]),
+                    _ => None,
+                },
+            ))
+        }};
+    }
+    macro_rules! gather_widen_num {
+        (
+            $flat:ident, $fi32:expr, $fi64:expr, $fu64:expr,
+            extra: { $( $ep:pat => $ev:ident ($ev_vals:ident) ),+ },
+            consts: { $( $cp:pat => $ce:expr ),+ },
+            dict: $dp:pat,
+            leaf: $leaf:expr
+        ) => {{
+            let mut parsed = Vec::with_capacity(arms.len());
+            for &col in arms {
+                parsed.push(match &col.data {
+                    ColumnData::$flat(vals) => CaseNumArm::Flat { vals, col, all_valid: col.is_fast_all_valid() },
+                    $( $ep => CaseNumArm::$ev { vals: $ev_vals, col, all_valid: col.is_fast_all_valid() }, )+
+                    ColumnData::Constant { value, .. } => match value {
+                        $( $cp => CaseNumArm::ConstValid($ce), )+
+                        ScalarValue::Null => CaseNumArm::ConstNull,
+                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
+                        _ => return None,
+                    },
+                    ColumnData::Dictionary { keys, values } if matches!(values.data, $dp) => {
+                        CaseNumArm::Dict { keys, values, col }
+                    }
+                    _ => return None,
+                });
+            }
+            Some(gather_case_num(out_ty.clone(), &parsed, branch_idx, allow_two_arm_fast, ColumnData::$flat, $fi32, $fi64, $fu64, $leaf))
+        }};
+    }
     match out_ty {
-        LogicalType::Int64 => {
-            let mut parsed = Vec::with_capacity(arms.len());
-            for &col in arms {
-                let arm = match &col.data {
-                    ColumnData::FlatI64(vals) => CaseNumArm::Flat {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::FlatI32(vals) => CaseNumArm::FlatI32 {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::Constant { value, .. } => match value {
-                        ScalarValue::Int64(v) => CaseNumArm::ConstValid(*v),
-                        ScalarValue::Int32(v) => CaseNumArm::ConstValid(i64::from(*v)),
-                        ScalarValue::Null => CaseNumArm::ConstNull,
-                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
-                        _ => return None,
-                    },
-                    ColumnData::Dictionary { keys, values }
-                        if matches!(
-                            values.data,
-                            ColumnData::FlatI64(_) | ColumnData::FlatI32(_)
-                        ) =>
-                    {
-                        CaseNumArm::Dict { keys, values, col }
-                    }
-                    _ => return None,
-                };
-                parsed.push(arm);
+        LogicalType::Int64 => gather_widen_num!(
+            FlatI64, i64::from, |x| x, |_| 0,
+            extra: { ColumnData::FlatI32(v) => FlatI32(v) },
+            consts: { ScalarValue::Int64(v) => *v, ScalarValue::Int32(v) => i64::from(*v) },
+            dict: ColumnData::FlatI64(_) | ColumnData::FlatI32(_),
+            leaf: |v, r| match &v.data {
+                ColumnData::FlatI64(s) => Some(s[r]),
+                ColumnData::FlatI32(s) => Some(i64::from(s[r])),
+                _ => None,
             }
-            Some(gather_case_num(
-                out_ty.clone(),
-                &parsed,
-                branch_idx,
-                ColumnData::FlatI64,
-                i64::from,
-                |x| x,
-                |_| 0,
-                |v, r| match &v.data {
-                    ColumnData::FlatI64(s) => Some(s[r]),
-                    ColumnData::FlatI32(s) => Some(i64::from(s[r])),
-                    _ => None,
-                },
-            ))
-        }
-        LogicalType::UInt64 => {
-            let mut parsed = Vec::with_capacity(arms.len());
-            for &col in arms {
-                let arm = match &col.data {
-                    ColumnData::FlatU64(vals) => CaseNumArm::Flat {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::Constant { value, .. } => match value {
-                        ScalarValue::UInt64(v) => CaseNumArm::ConstValid(*v),
-                        ScalarValue::Null => CaseNumArm::ConstNull,
-                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
-                        _ => return None,
-                    },
-                    ColumnData::Dictionary { keys, values }
-                        if matches!(values.data, ColumnData::FlatU64(_)) =>
-                    {
-                        CaseNumArm::Dict { keys, values, col }
-                    }
-                    _ => return None,
-                };
-                parsed.push(arm);
-            }
-            Some(gather_case_num(
-                out_ty.clone(),
-                &parsed,
-                branch_idx,
-                ColumnData::FlatU64,
-                |_| 0,
-                |_| 0,
-                |x| x,
-                |v, r| match &v.data {
-                    ColumnData::FlatU64(s) => Some(s[r]),
-                    _ => None,
-                },
-            ))
-        }
+        ),
+        LogicalType::UInt64 => gather_simple_num!(false, FlatU64, ScalarValue::UInt64(v) => *v),
         LogicalType::Int32 | LogicalType::Date32 => {
-            let mut parsed = Vec::with_capacity(arms.len());
-            for &col in arms {
-                let arm = match &col.data {
-                    ColumnData::FlatI32(vals) => CaseNumArm::Flat {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::Constant { value, .. } => match value {
-                        ScalarValue::Int32(v) | ScalarValue::Date32(v) => {
-                            CaseNumArm::ConstValid(*v)
-                        }
-                        ScalarValue::Null => CaseNumArm::ConstNull,
-                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
-                        _ => return None,
-                    },
-                    ColumnData::Dictionary { keys, values }
-                        if matches!(values.data, ColumnData::FlatI32(_)) =>
-                    {
-                        CaseNumArm::Dict { keys, values, col }
-                    }
-                    _ => return None,
-                };
-                parsed.push(arm);
-            }
-            Some(gather_case_num(
-                out_ty.clone(),
-                &parsed,
-                branch_idx,
-                ColumnData::FlatI32,
-                |x| x,
-                |_| 0,
-                |_| 0,
-                |v, r| match &v.data {
-                    ColumnData::FlatI32(s) => Some(s[r]),
-                    _ => None,
-                },
-            ))
+            gather_simple_num!(false, FlatI32, ScalarValue::Int32(v) | ScalarValue::Date32(v) => *v)
         }
-        LogicalType::Float64 => {
-            let mut parsed = Vec::with_capacity(arms.len());
-            for &col in arms {
-                let arm = match &col.data {
-                    ColumnData::FlatF64(vals) => CaseNumArm::Flat {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::FlatI64(vals) => CaseNumArm::FlatI64 {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::FlatI32(vals) => CaseNumArm::FlatI32 {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::FlatU64(vals) => CaseNumArm::FlatU64 {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::Constant { value, .. } => match value {
-                        ScalarValue::Float64(v) => CaseNumArm::ConstValid(*v),
-                        ScalarValue::Int64(v) => CaseNumArm::ConstValid(*v as f64),
-                        ScalarValue::Int32(v) => CaseNumArm::ConstValid(f64::from(*v)),
-                        ScalarValue::UInt64(v) => CaseNumArm::ConstValid(*v as f64),
-                        ScalarValue::Null => CaseNumArm::ConstNull,
-                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
-                        _ => return None,
-                    },
-                    ColumnData::Dictionary { keys, values }
-                        if matches!(
-                            values.data,
-                            ColumnData::FlatF64(_)
-                                | ColumnData::FlatI64(_)
-                                | ColumnData::FlatI32(_)
-                                | ColumnData::FlatU64(_)
-                        ) =>
-                    {
-                        CaseNumArm::Dict { keys, values, col }
-                    }
-                    _ => return None,
-                };
-                parsed.push(arm);
+        LogicalType::Float64 => gather_widen_num!(
+            FlatF64, f64::from, |x| x as f64, |x| x as f64,
+            extra: {
+                ColumnData::FlatI64(v) => FlatI64(v),
+                ColumnData::FlatI32(v) => FlatI32(v),
+                ColumnData::FlatU64(v) => FlatU64(v)
+            },
+            consts: {
+                ScalarValue::Float64(v) => *v,
+                ScalarValue::Int64(v) => *v as f64,
+                ScalarValue::Int32(v) => f64::from(*v),
+                ScalarValue::UInt64(v) => *v as f64
+            },
+            dict: ColumnData::FlatF64(_) | ColumnData::FlatI64(_) | ColumnData::FlatI32(_) | ColumnData::FlatU64(_),
+            leaf: |v, r| match &v.data {
+                ColumnData::FlatF64(s) => Some(s[r]),
+                ColumnData::FlatI64(s) => Some(s[r] as f64),
+                ColumnData::FlatI32(s) => Some(f64::from(s[r])),
+                ColumnData::FlatU64(s) => Some(s[r] as f64),
+                _ => None,
             }
-            Some(gather_case_num(
-                out_ty.clone(),
-                &parsed,
-                branch_idx,
-                ColumnData::FlatF64,
-                f64::from,
-                |x| x as f64,
-                |x| x as f64,
-                |v, r| match &v.data {
-                    ColumnData::FlatF64(s) => Some(s[r]),
-                    ColumnData::FlatI64(s) => Some(s[r] as f64),
-                    ColumnData::FlatI32(s) => Some(f64::from(s[r])),
-                    ColumnData::FlatU64(s) => Some(s[r] as f64),
-                    _ => None,
-                },
-            ))
-        }
+        ),
         LogicalType::Bool => {
-            let mut parsed = Vec::with_capacity(arms.len());
-            for &col in arms {
-                let arm = match &col.data {
-                    ColumnData::FlatBool(vals) => CaseNumArm::Flat {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::Constant { value, .. } => match value {
-                        ScalarValue::Bool(v) => CaseNumArm::ConstValid(u8::from(*v)),
-                        ScalarValue::Null => CaseNumArm::ConstNull,
-                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
-                        _ => return None,
-                    },
-                    ColumnData::Dictionary { keys, values }
-                        if matches!(values.data, ColumnData::FlatBool(_)) =>
-                    {
-                        CaseNumArm::Dict { keys, values, col }
-                    }
-                    _ => return None,
-                };
-                parsed.push(arm);
-            }
-            Some(gather_case_num(
-                out_ty.clone(),
-                &parsed,
-                branch_idx,
-                ColumnData::FlatBool,
-                |_| 0,
-                |_| 0,
-                |_| 0,
-                |v, r| match &v.data {
-                    ColumnData::FlatBool(s) => Some(s[r]),
-                    _ => None,
-                },
-            ))
+            gather_simple_num!(false, FlatBool, ScalarValue::Bool(v) => u8::from(*v))
         }
         LogicalType::Timestamp64 { .. } => {
-            let mut parsed = Vec::with_capacity(arms.len());
-            for &col in arms {
-                if !matches!(col.logical_type.unwrap_dict(), LogicalType::Null)
-                    && col.logical_type.unwrap_dict() != out_ty
-                {
-                    return None;
-                }
-                let arm = match &col.data {
-                    ColumnData::FlatI64(vals) => CaseNumArm::Flat {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::Constant { value, .. } => match value {
-                        ScalarValue::Timestamp64 { ticks, .. } => CaseNumArm::ConstValid(*ticks),
-                        ScalarValue::Null => CaseNumArm::ConstNull,
-                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
-                        _ => return None,
-                    },
-                    ColumnData::Dictionary { keys, values }
-                        if matches!(values.data, ColumnData::FlatI64(_)) =>
-                    {
-                        CaseNumArm::Dict { keys, values, col }
-                    }
-                    _ => return None,
-                };
-                parsed.push(arm);
-            }
-            Some(gather_case_num(
-                out_ty.clone(),
-                &parsed,
-                branch_idx,
-                ColumnData::FlatI64,
-                |_| 0,
-                |x| x,
-                |_| 0,
-                |v, r| match &v.data {
-                    ColumnData::FlatI64(s) => Some(s[r]),
-                    _ => None,
-                },
-            ))
+            gather_simple_num!(true, FlatI64, ScalarValue::Timestamp64 { ticks, .. } => *ticks)
         }
         LogicalType::Decimal { precision, .. } if *precision > 18 => {
-            let mut parsed = Vec::with_capacity(arms.len());
-            for &col in arms {
-                if !matches!(col.logical_type.unwrap_dict(), LogicalType::Null)
-                    && col.logical_type.unwrap_dict() != out_ty
-                {
-                    return None;
-                }
-                let arm = match &col.data {
-                    ColumnData::FlatI128(vals) => CaseNumArm::Flat {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::Constant { value, .. } => match value {
-                        ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => {
-                            CaseNumArm::ConstValid(*v)
-                        }
-                        ScalarValue::Null => CaseNumArm::ConstNull,
-                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
-                        _ => return None,
-                    },
-                    ColumnData::Dictionary { keys, values }
-                        if matches!(values.data, ColumnData::FlatI128(_)) =>
-                    {
-                        CaseNumArm::Dict { keys, values, col }
-                    }
-                    _ => return None,
-                };
-                parsed.push(arm);
-            }
-            Some(gather_case_num(
-                out_ty.clone(),
-                &parsed,
-                branch_idx,
-                ColumnData::FlatI128,
-                |_| 0,
-                |_| 0,
-                |_| 0,
-                |v, r| match &v.data {
-                    ColumnData::FlatI128(s) => Some(s[r]),
-                    _ => None,
-                },
-            ))
+            gather_simple_num!(true, FlatI128, ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => *v)
         }
         LogicalType::Utf8 | LogicalType::Binary => {
             let mut buffers: BufferBackingList<'src> = BufferBackingList::Empty;
@@ -2811,7 +2616,8 @@ fn eval_case_expr<'src>(
             arm_errs.push(err);
         }
 
-        if arm_errs.iter().any(|e| e.any_error()) {
+        let any_arm_err = arm_errs.iter().any(|e| e.any_error());
+        if any_arm_err {
             for (row, dst) in branch_idx.iter_mut().enumerate() {
                 let b = *dst as usize;
                 if b < arm_errs.len()
@@ -2823,7 +2629,9 @@ fn eval_case_expr<'src>(
             }
         }
 
-        if let Some(col) = try_gather_case_typed(&out_ty, &arm_cols, branch_idx) {
+        let allow_two_arm_fast = else_eval.is_some() && !any_cond_err && !any_arm_err;
+        if let Some(col) = try_gather_case_typed(&out_ty, &arm_cols, branch_idx, allow_two_arm_fast)
+        {
             return Ok(col);
         }
 
@@ -4254,5 +4062,40 @@ mod tests {
         let safe_case = arena.case_expr(&[(always_true, c0)], Some(div_zero));
         let out_safe = eval_expr_arena(&batch, &arena, safe_case, EvalDialect::Sql3vl).unwrap();
         assert_eq!(out_safe.slice_row_typed_scalar(0), ScalarValue::Int64(0));
+
+        // 5. Regression: 2-WHEN CASE without ELSE (both const and flat same-type arms) must emit
+        //    NULL on unmatched rows rather than arm 1.
+        let ten = arena.lit_expr(ScalarValue::Int64(10));
+        let twenty = arena.lit_expr(ScalarValue::Int64(20));
+        let two_when_const = arena.case_expr(&[(cond1, ten), (cond2, twenty)], None);
+        let out_2c = eval_expr_arena(&batch, &arena, two_when_const, EvalDialect::Sql3vl).unwrap();
+        let two_when_flat = arena.case_expr(&[(cond1, c1), (cond2, c1)], None);
+        let out_2f = eval_expr_arena(&batch, &arena, two_when_flat, EvalDialect::Sql3vl).unwrap();
+        for (r, &v) in vals_f64.iter().enumerate() {
+            let want_c = match r % 4 {
+                1 => ScalarValue::Int64(10),
+                2 => ScalarValue::Int64(20),
+                _ => ScalarValue::Null,
+            };
+            let want_f = match r % 4 {
+                1 | 2 => ScalarValue::Float64(v),
+                _ => ScalarValue::Null,
+            };
+            assert_eq!(out_2c.slice_row_typed_scalar(r), want_c);
+            assert_eq!(out_2f.slice_row_typed_scalar(r), want_f);
+        }
+
+        // 6. Regression: 1-WHEN + ELSE CASE under ErrorPolicy::Capture where condition/arm errors
+        //    must emit NULL (not arm 1) on the errored row.
+        let div_ten_c0 = arena.binary(BinaryOp::Div, ten, c0);
+        let err_cond = arena.binary(BinaryOp::Eq, div_ten_c0, one);
+        let cap_case = arena.case_expr(&[(err_cond, ten)], Some(twenty));
+        let (out_cap, cap_mask) =
+            eval_expr_arena_capturing(&batch, &arena, cap_case, EvalDialect::Sql3vl).unwrap();
+        // Row 0 has c0 == 0 -> division by zero captured -> must be NULL, not 20!
+        assert_eq!(out_cap.slice_row_typed_scalar(0), ScalarValue::Null);
+        assert!(cap_mask.code_at(0).is_some());
+        // Row 1 has c0 == 1 -> 10/1 == 10 != 1 -> ELSE 20.
+        assert_eq!(out_cap.slice_row_typed_scalar(1), ScalarValue::Int64(20));
     }
 }

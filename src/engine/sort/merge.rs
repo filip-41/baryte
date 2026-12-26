@@ -83,6 +83,7 @@ fn sort_and_chunk_run(
 fn gather_into_sink_parallel(
     combined: &OwnedBatch,
     order: &[u32],
+    budget: Option<&BudgetPool>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
     sink: &mut dyn BatchSink,
@@ -99,7 +100,20 @@ fn gather_into_sink_parallel(
 
     let num_chunks = order.len().div_ceil(BATCH_SIZE);
     let workers = exec.parallelism().min(num_chunks).max(1);
-    let wave_chunks = (workers * 4).clamp(16, 128);
+    let est_chunk_bytes = combined
+        .columns
+        .iter()
+        .map(|c| logical_type_row_width(&c.logical_type))
+        .fold(0usize, usize::saturating_add)
+        .max(8)
+        .saturating_mul(BATCH_SIZE);
+    let mut wave_chunks = (workers * 4).clamp(16, 128);
+    if let Some(pool) = budget {
+        let avail = pool.limit().saturating_sub(pool.used());
+        let fit = (avail / est_chunk_bytes.max(1)).max(1);
+        wave_chunks = wave_chunks.min(fit);
+    }
+    let mut wave_res = budget.map(|p| p.register_reservation(0));
     let mut wave_start = 0usize;
     while wave_start < num_chunks {
         if cancel.is_cancelled() {
@@ -124,19 +138,35 @@ fn gather_into_sink_parallel(
                 unsafe { view.slice_mut(i, 1)[0] = Some(b) };
             });
         }
+        if let Some(res) = wave_res.as_mut() {
+            let wave_bytes: usize = wave_out
+                .iter()
+                .flatten()
+                .map(estimate_batch_untracked_bytes)
+                .fold(0usize, usize::saturating_add);
+            let _ = res.set_usage(wave_bytes);
+        }
         for b in wave_out.into_iter().flatten() {
+            if let Some(res) = wave_res.as_mut() {
+                res.release(estimate_batch_untracked_bytes(&b));
+            }
             sink.push_batch(b)?;
+        }
+        if let Some(res) = wave_res.as_mut() {
+            let _ = res.set_usage(0);
         }
         wave_start += wave_len;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sort_and_emit_in_memory(
     batches: &[VectorBatch<'_>],
     schema: &[LogicalType],
     keys: &[SortKey],
     cmp_mode: CmpMode,
+    budget: Option<&BudgetPool>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
     sink: &mut dyn BatchSink,
@@ -149,7 +179,7 @@ fn sort_and_emit_in_memory(
         return Err(EngineError::Cancelled);
     }
     let order = sort_dense_indices_parallel(&combined, keys, cmp_mode, exec)?;
-    gather_into_sink_parallel(&combined, &order, exec, cancel, sink)
+    gather_into_sink_parallel(&combined, &order, budget, exec, cancel, sink)
 }
 
 /// Stateful external-memory sort collector with embedded [`MemoryReservation`], 1-FD
@@ -351,8 +381,16 @@ impl SortCollector {
                 None
             };
             all_batches.sort_by_key(VectorBatch::seq);
-            let res =
-                sort_and_emit_in_memory(&all_batches, &schema, &keys, cmp_mode, exec, cancel, sink);
+            let res = sort_and_emit_in_memory(
+                &all_batches,
+                &schema,
+                &keys,
+                cmp_mode,
+                Some(&pool),
+                exec,
+                cancel,
+                sink,
+            );
             drop((all_batches, held_res, sort_guard));
             return res;
         }
@@ -795,7 +833,7 @@ pub(crate) fn sort_batches_into_sink(
     } else {
         None
     };
-    sort_and_emit_in_memory(batches, &schema, keys, cmp_mode, exec, cancel, sink)
+    sort_and_emit_in_memory(batches, &schema, keys, cmp_mode, budget, exec, cancel, sink)
 }
 
 /// Sorts all rows across `batches` according to `keys` and `cmp_mode`, enforcing an optional
