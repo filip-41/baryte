@@ -12,7 +12,7 @@ use crate::ir::{CmpMode, SortKey};
 use crate::model::columnar::hash::sortable_u64_to_f64;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector,
-    DictKeys, LogicalType, OwnedBatch, ScalarValue, StringView, ValidityBitmap, VectorBatch,
+    DictKeys, LogicalType, OwnedBatch, ScalarValue, StringView, VectorBatch,
 };
 
 use super::super::EngineError;
@@ -20,26 +20,34 @@ use super::super::budget::{
     BudgetPool, MemoryReservation, estimate_batch_untracked_bytes, logical_type_row_width,
 };
 use super::super::pipeline::{BatchSink, CollectBatchSink, take_to_owned_batch};
-use super::super::row_store::{
-    MultiplexedSpillAppender, RowBlockStore, RowLayout, append_arena_view,
-};
+use super::super::row_store::{MultiplexedSpillAppender, RowBlockStore, RowLayout};
 use super::super::spill::{
     SpillBatchReader, SpillBatchWriter, SpillSegment, reserve_merge_block_size,
 };
 use super::super::unwrap_dict_type;
 use super::gather::{
     concat_to_owned_batch, concat_to_owned_batch_parallel, copy_non_null_row_checked,
-    flush_col_arena, gather_to_owned_batches_chunked, push_default_slot, record_null_absent,
-    spill_chunk_rows_for_budget, split_dense_owned_batch,
+    flush_col_arena, gather_string_views_2pass, gather_to_owned_batches_chunked, push_default_slot,
+    record_null_absent, spill_chunk_rows_for_budget, split_dense_owned_batch,
 };
 use super::radix::{
     PrimaryFlatKind, RowAddrCodec, SortedRows, sort_batches_rows, sort_dense_indices,
-    sort_dense_indices_parallel,
 };
 use super::{check_sort_keys, cmp_batch_rows, col_row_is_null};
 
 /// Maximum number of sorted runs merged concurrently in one k-way merge pass.
 const MAX_MERGE_FANIN: usize = 32;
+
+/// Empty dictionary placeholder for zero-row batches in dictionary gather plans.
+static EMPTY_DICT: DictKeys = DictKeys::U16(Vec::new());
+
+#[inline]
+fn try_vec_with_capacity<T>(cap: usize) -> Result<Vec<T>, EngineError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap)
+        .map_err(|_| EngineError::OutOfMemory)?;
+    Ok(v)
+}
 
 #[inline]
 fn finish_segments(
@@ -58,16 +66,14 @@ fn finish_segments(
         .collect())
 }
 
-fn estimate_sort_bytes(batches: &[VectorBatch<'_>], schema: &[LogicalType]) -> usize {
+fn estimate_input_bytes(batches: &[VectorBatch<'_>], schema: &[LogicalType]) -> usize {
     let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
     let row_width: usize = schema.iter().map(logical_type_row_width).sum();
     let buf_bytes: usize = batches
         .iter()
         .map(|b| estimate_batch_untracked_bytes(b).saturating_add(b.tracked_buffer_bytes()))
         .fold(0usize, usize::saturating_add);
-    total_rows
-        .saturating_mul(row_width.saturating_add(4))
-        .max(buf_bytes)
+    total_rows.saturating_mul(row_width).max(buf_bytes)
 }
 
 fn sort_and_chunk_run(
@@ -86,6 +92,24 @@ fn sort_and_chunk_run(
     Ok(gather_to_owned_batches_chunked(
         &combined, &order, chunk_rows,
     ))
+}
+
+/// Bit-exact scalar equality distinguishing `-0.0` from `+0.0` (and matching NaN payloads).
+fn scalar_bit_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
+    match (a, b) {
+        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.to_bits() == y.to_bits(),
+        (ScalarValue::List(xs), ScalarValue::List(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| scalar_bit_eq(x, y))
+        }
+        (ScalarValue::Struct(xs), ScalarValue::Struct(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((nx, vx), (ny, vy))| nx == ny && scalar_bit_eq(vx, vy))
+        }
+        _ => a == b,
+    }
 }
 
 /// Compact 8-byte pointer into a verified column slice of length `>= batch.raw_len`.
@@ -122,16 +146,147 @@ enum ColGatherPlan<'a> {
     AllFlatBool(Vec<ColPtr<'a, u8>>),
     AllInlineStringView(Vec<ColPtr<'a, StringView>>),
     AllStringView(Vec<(&'a [StringView], &'a [BufferBacking<'a>])>),
+    /// Contiguous 2 B/row `u16` key table indexed directly by packed `id = (bi << row_bits) | phys`
+    /// plus L1/L2-hot merged inline `StringView` dictionary (eliminates 4,800+ page TLB misses).
+    AllDictU16Flat {
+        keys: Vec<u16>,
+        dict: Vec<StringView>,
+        _res: Option<MemoryReservation>,
+    },
+    AllDictU16InlineSv(Vec<(ColPtr<'a, u16>, ColPtr<'a, StringView>)>),
     AllDictInlineStringView(Vec<(&'a DictKeys, &'a [StringView])>),
     AllDictStringView(Vec<(&'a DictKeys, &'a [StringView], &'a [BufferBacking<'a>])>),
     Generic,
 }
 
+macro_rules! with_flat_gather_plans {
+    ($cb:ident) => {
+        $cb!(
+            (FlatI32, AllFlatI32),
+            (FlatI64, AllFlatI64),
+            (FlatU64, AllFlatU64),
+            (FlatI128, AllFlatI128),
+            (FlatF64, AllFlatF64),
+            (FlatBool, AllFlatBool),
+        )
+    };
+}
+
+type DictSvParts<'a> = (
+    &'a DictKeys,
+    &'a Arc<ColumnVector<'a>>,
+    &'a [StringView],
+    &'a [BufferBacking<'a>],
+);
+
+#[inline]
+fn dict_sv_parts<'a>(c: &'a ColumnVector<'a>) -> Option<DictSvParts<'a>> {
+    let ColumnData::Dictionary { keys, values } = &c.data else {
+        return None;
+    };
+    let ColumnData::StringView { views, buffers } = &values.data else {
+        return None;
+    };
+    (values.is_fast_all_valid() && values.absent().is_none()).then_some((
+        keys,
+        values,
+        views.as_slice(),
+        buffers.as_slice(),
+    ))
+}
+
+fn try_pack_dict_u16_flat<'a>(
+    batches: &'a [VectorBatch<'a>],
+    c_idx: usize,
+    codec: RowAddrCodec,
+    total_rows: usize,
+    budget: Option<&BudgetPool>,
+    exec: &dyn Executor,
+) -> Option<ColGatherPlan<'a>> {
+    if codec.row_bits == 0 || batches.len() <= 16 {
+        return None;
+    }
+    let slots = batches.len().checked_shl(codec.row_bits)?;
+    if slots > total_rows.saturating_mul(2).max(4096) {
+        return None;
+    }
+    let (mut unique, mut dict, mut bases) =
+        (Vec::new(), Vec::new(), Vec::with_capacity(batches.len()));
+    for b in batches {
+        if b.is_empty() {
+            bases.push(0u16);
+            continue;
+        }
+        let (_, arc, views, _) = dict_sv_parts(&b.columns[c_idx])?;
+        let ptr = Arc::as_ptr(arc);
+        if let Some(&(_, base)) = unique.iter().find(|&&(p, _)| p == ptr) {
+            bases.push(base);
+        } else {
+            let base = u16::try_from(dict.len()).ok()?;
+            if dict.len().checked_add(views.len())? > u16::MAX as usize + 1 {
+                return None;
+            }
+            dict.extend_from_slice(views);
+            unique.push((ptr, base));
+            bases.push(base);
+        }
+    }
+    let bytes = slots
+        .saturating_mul(2)
+        .saturating_add(dict.len().saturating_mul(16));
+    let _res = match budget {
+        Some(pool) => Some(pool.reserve(bytes).ok()?),
+        None => None,
+    };
+    let mut keys = try_vec_with_capacity::<u16>(slots).ok()?;
+    keys.resize(slots, 0);
+    let stride = 1usize << codec.row_bits;
+    let fill = |bi: usize, dst: &mut [u16]| {
+        let b = &batches[bi];
+        if !b.is_empty()
+            && let Some((DictKeys::U16(ks), _, _, _)) = dict_sv_parts(&b.columns[c_idx])
+        {
+            let (base, src) = (bases[bi], &ks[..b.raw_len]);
+            if base == 0 {
+                dst[..b.raw_len].copy_from_slice(src);
+            } else {
+                for (d, &k) in dst[..b.raw_len].iter_mut().zip(src) {
+                    *d = k + base;
+                }
+            }
+        }
+    };
+    if exec.parallelism() > 1 && total_rows >= 65_536 {
+        let (view, next) = (DisjointBuf::from_slice(&mut keys), AtomicUsize::new(0));
+        let workers = exec.parallelism().min(batches.len().div_ceil(64)).max(1);
+        exec.run_parallel(workers, &|_wid, _active| loop {
+            let lo = next.fetch_add(64, AtomicOrdering::Relaxed);
+            if lo >= batches.len() {
+                break;
+            }
+            for bi in lo..(lo + 64).min(batches.len()) {
+                // SAFETY: `[bi * stride .. (bi + 1) * stride]` are strictly disjoint across `bi`.
+                fill(bi, unsafe { view.slice_mut(bi * stride, stride) });
+            }
+        });
+    } else {
+        for bi in 0..batches.len() {
+            fill(bi, &mut keys[bi * stride..(bi + 1) * stride]);
+        }
+    }
+    Some(ColGatherPlan::AllDictU16Flat { keys, dict, _res })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_col_gather_plans<'a>(
     batches: &'a [VectorBatch<'a>],
+    codec: RowAddrCodec,
+    total_rows: usize,
     num_cols: usize,
     primary_col: Option<usize>,
     primary_reconstruct: Option<PrimaryFlatKind>,
+    budget: Option<&BudgetPool>,
+    exec: &dyn Executor,
 ) -> Vec<ColGatherPlan<'a>> {
     let first_ne = batches.iter().find(|b| !b.is_empty());
     let mut plans = Vec::with_capacity(num_cols);
@@ -147,264 +302,276 @@ fn build_col_gather_plans<'a>(
             continue;
         };
         let fcol = &first.columns[c_idx];
+        let all_ne = |pred: &dyn Fn(&VectorBatch<'a>) -> bool| {
+            batches.iter().filter(|b| !b.is_empty()).all(pred)
+        };
         if let ColumnData::Constant { value: fval, .. } = &fcol.data
             && fcol.validity().is_none()
             && fcol.absent().is_none()
-            && batches.iter().filter(|b| !b.is_empty()).all(|b| {
+            && all_ne(&|b| {
                 let c = &b.columns[c_idx];
                 c.validity().is_none()
                     && c.absent().is_none()
-                    && matches!(&c.data, ColumnData::Constant { value, .. } if value == fval)
+                    && matches!(&c.data, ColumnData::Constant { value, .. } if scalar_bit_eq(value, fval))
             })
         {
             plans.push(ColGatherPlan::AllConstant(fval.clone()));
             continue;
         }
-
-        let all_valid_non_absent = batches.iter().filter(|b| !b.is_empty()).all(|b| {
+        if !all_ne(&|b| {
             let c = &b.columns[c_idx];
             c.logical_type == fcol.logical_type && c.is_fast_all_valid() && c.absent().is_none()
-        });
-        if !all_valid_non_absent {
+        }) {
             plans.push(ColGatherPlan::Generic);
             continue;
         }
-
-        macro_rules! try_flat_plan {
-            ($var:ident, $plan:ident) => {
-                if matches!(fcol.data, ColumnData::$var(_))
-                    && batches.iter().filter(|b| !b.is_empty()).all(|b| {
-                        matches!(&b.columns[c_idx].data, ColumnData::$var(s) if s.len() >= b.raw_len)
-                    })
+        macro_rules! match_flat_plans {
+            ($(($var:ident, $plan:ident),)+) => {{
+                let mut matched = None;
+                $(if matched.is_none()
+                    && matches!(fcol.data, ColumnData::$var(_))
+                    && all_ne(&|b| matches!(&b.columns[c_idx].data, ColumnData::$var(s) if s.len() >= b.raw_len))
                 {
-                    let ptrs = batches
+                    let ptrs = batches.iter().map(|b| match &b.columns[c_idx].data {
+                        ColumnData::$var(s) => ColPtr::from_slice(s.as_slice()),
+                        _ => ColPtr::from_slice(&[]),
+                    }).collect();
+                    matched = Some(ColGatherPlan::$plan(ptrs));
+                })+
+                matched
+            }};
+        }
+        if let Some(plan) = with_flat_gather_plans!(match_flat_plans) {
+            plans.push(plan);
+            continue;
+        }
+        if matches!(fcol.data, ColumnData::StringView { .. })
+            && all_ne(
+                &|b| matches!(&b.columns[c_idx].data, ColumnData::StringView { views, .. } if views.len() >= b.raw_len),
+            )
+        {
+            let plan = if all_ne(
+                &|b| matches!(&b.columns[c_idx].data, ColumnData::StringView { buffers, .. } if buffers.is_empty()),
+            ) {
+                ColGatherPlan::AllInlineStringView(
+                    batches
                         .iter()
                         .map(|b| match &b.columns[c_idx].data {
-                            ColumnData::$var(s) => ColPtr::from_slice(s.as_slice()),
+                            ColumnData::StringView { views, .. } => {
+                                ColPtr::from_slice(views.as_slice())
+                            }
                             _ => ColPtr::from_slice(&[]),
                         })
-                        .collect();
-                    plans.push(ColGatherPlan::$plan(ptrs));
-                    continue;
-                }
-            };
-        }
-        try_flat_plan!(FlatI32, AllFlatI32);
-        try_flat_plan!(FlatI64, AllFlatI64);
-        try_flat_plan!(FlatU64, AllFlatU64);
-        try_flat_plan!(FlatI128, AllFlatI128);
-        try_flat_plan!(FlatF64, AllFlatF64);
-        try_flat_plan!(FlatBool, AllFlatBool);
-
-        if matches!(fcol.data, ColumnData::StringView { .. })
-            && batches.iter().filter(|b| !b.is_empty()).all(|b| {
-                matches!(&b.columns[c_idx].data, ColumnData::StringView { views, .. } if views.len() >= b.raw_len)
-            })
-        {
-            let all_inline = batches.iter().filter(|b| !b.is_empty()).all(|b| {
-                matches!(
-                    &b.columns[c_idx].data,
-                    ColumnData::StringView { buffers, .. } if buffers.is_empty()
+                        .collect(),
                 )
-            });
-            if all_inline {
-                let ptrs = batches
-                    .iter()
-                    .map(|b| match &b.columns[c_idx].data {
-                        ColumnData::StringView { views, .. } => ColPtr::from_slice(views.as_slice()),
-                        _ => ColPtr::from_slice(&[]),
-                    })
-                    .collect();
-                plans.push(ColGatherPlan::AllInlineStringView(ptrs));
             } else {
-                let slices = batches
-                    .iter()
-                    .map(|b| match &b.columns[c_idx].data {
-                        ColumnData::StringView { views, buffers } => {
-                            (views.as_slice(), buffers.as_slice())
-                        }
-                        _ => (&[][..], &[][..]),
-                    })
-                    .collect();
-                plans.push(ColGatherPlan::AllStringView(slices));
-            }
-            continue;
-        }
-
-        if let ColumnData::Dictionary { values: fv, .. } = &fcol.data
-            && matches!(fv.data, ColumnData::StringView { .. })
-            && batches.iter().filter(|b| !b.is_empty()).all(|b| {
-                matches!(
-                    &b.columns[c_idx].data,
-                    ColumnData::Dictionary { keys, values }
-                        if keys.len() >= b.raw_len
-                            && values.is_fast_all_valid()
-                            && values.absent().is_none()
-                            && matches!(values.data, ColumnData::StringView { .. })
-                )
-            })
-        {
-            let all_inline = batches.iter().filter(|b| !b.is_empty()).all(|b| {
-                matches!(
-                    &b.columns[c_idx].data,
-                    ColumnData::Dictionary { values, .. }
-                        if matches!(&values.data, ColumnData::StringView { buffers, .. } if buffers.is_empty())
-                )
-            });
-            if all_inline {
-                static EMPTY_DICT: DictKeys = DictKeys::U16(Vec::new());
-                let entries = batches
-                    .iter()
-                    .map(|b| match &b.columns[c_idx].data {
-                        ColumnData::Dictionary { keys, values } => match &values.data {
-                            ColumnData::StringView { views, .. } => (keys, views.as_slice()),
-                            _ => (&EMPTY_DICT, &[][..]),
-                        },
-                        _ => (&EMPTY_DICT, &[][..]),
-                    })
-                    .collect();
-                plans.push(ColGatherPlan::AllDictInlineStringView(entries));
-            } else {
-                static EMPTY_DICT: DictKeys = DictKeys::U16(Vec::new());
-                let entries = batches
-                    .iter()
-                    .map(|b| match &b.columns[c_idx].data {
-                        ColumnData::Dictionary { keys, values } => match &values.data {
+                ColGatherPlan::AllStringView(
+                    batches
+                        .iter()
+                        .map(|b| match &b.columns[c_idx].data {
                             ColumnData::StringView { views, buffers } => {
-                                (keys, views.as_slice(), buffers.as_slice())
+                                (views.as_slice(), buffers.as_slice())
                             }
-                            _ => (&EMPTY_DICT, &[][..], &[][..]),
-                        },
-                        _ => (&EMPTY_DICT, &[][..], &[][..]),
-                    })
-                    .collect();
-                plans.push(ColGatherPlan::AllDictStringView(entries));
-            }
+                            _ => (&[][..], &[][..]),
+                        })
+                        .collect(),
+                )
+            };
+            plans.push(plan);
             continue;
         }
-
+        if dict_sv_parts(fcol).is_some()
+            && all_ne(&|b| {
+                dict_sv_parts(&b.columns[c_idx]).is_some_and(|(k, _, _, _)| k.len() >= b.raw_len)
+            })
+        {
+            let mut seen_inline: Vec<*const ColumnVector<'a>> = Vec::new();
+            let all_inline = batches.iter().filter(|b| !b.is_empty()).all(|b| {
+                dict_sv_parts(&b.columns[c_idx]).is_some_and(|(_, arc, views, bufs)| {
+                    if bufs.is_empty() {
+                        return true;
+                    }
+                    let ptr = Arc::as_ptr(arc);
+                    if seen_inline.contains(&ptr) {
+                        return true;
+                    }
+                    let ok = views.iter().all(|sv| sv.is_inline());
+                    if ok {
+                        seen_inline.push(ptr);
+                    }
+                    ok
+                })
+            });
+            let plan = if !all_inline {
+                ColGatherPlan::AllDictStringView(
+                    batches
+                        .iter()
+                        .map(|b| {
+                            dict_sv_parts(&b.columns[c_idx])
+                                .map_or((&EMPTY_DICT, &[][..], &[][..]), |(k, _, v, bufs)| {
+                                    (k, v, bufs)
+                                })
+                        })
+                        .collect(),
+                )
+            } else if all_ne(&|b| {
+                dict_sv_parts(&b.columns[c_idx]).is_some_and(|(k, _, v, _)| {
+                    matches!(k, DictKeys::U16(ks) if !v.is_empty()
+                        && (v.len() > u16::MAX as usize
+                            || usize::from(ks[..b.raw_len].iter().copied().max().unwrap_or(0)) < v.len()))
+                })
+            }) {
+                try_pack_dict_u16_flat(batches, c_idx, codec, total_rows, budget, exec)
+                    .unwrap_or_else(|| {
+                        ColGatherPlan::AllDictU16InlineSv(
+                            batches
+                                .iter()
+                                .map(|b| match dict_sv_parts(&b.columns[c_idx]) {
+                                    Some((DictKeys::U16(ks), _, v, _)) => {
+                                        (ColPtr::from_slice(ks), ColPtr::from_slice(v))
+                                    }
+                                    _ => (ColPtr::from_slice(&[]), ColPtr::from_slice(&[])),
+                                })
+                                .collect(),
+                        )
+                    })
+            } else {
+                ColGatherPlan::AllDictInlineStringView(
+                    batches
+                        .iter()
+                        .map(|b| {
+                            dict_sv_parts(&b.columns[c_idx])
+                                .map_or((&EMPTY_DICT, &[][..]), |(k, _, v, _)| (k, v))
+                        })
+                        .collect(),
+                )
+            };
+            plans.push(plan);
+            continue;
+        }
         plans.push(ColGatherPlan::Generic);
     }
     plans
 }
 
-#[inline]
-fn gather_flat_ptrs<T: Copy>(ptrs: &[ColPtr<'_, T>], codec: RowAddrCodec, ids: &[u32]) -> Vec<T> {
+/// 4× unrolled gather kernel shared by flat fixed-width columns and inline `StringView` dicts.
+#[inline(always)]
+fn gather_ids_4x<T: Copy>(
+    ids: &[u32],
+    codec: RowAddrCodec,
+    mut dense: impl FnMut(usize) -> T,
+    mut multi: impl FnMut(usize, usize) -> T,
+) -> Result<Vec<T>, EngineError> {
     let n = ids.len();
-    let mut out = Vec::with_capacity(n);
+    let mut out = try_vec_with_capacity(n)?;
     let dst = &mut out.spare_capacity_mut()[..n];
+    let (chunks, rem) = ids.as_chunks::<4>();
+    let mut pos = 0usize;
     if codec.row_bits == 0 {
-        let base = ptrs[0].ptr;
-        let (chunks, rem) = ids.as_chunks::<4>();
-        let mut pos = 0usize;
         for &[r0, r1, r2, r3] in chunks {
-            // SAFETY: Every encoded row ID satisfies `r < batch.raw_len <= slice.len()`.
+            let vals = [
+                dense(r0 as usize),
+                dense(r1 as usize),
+                dense(r2 as usize),
+                dense(r3 as usize),
+            ];
+            // SAFETY: `pos + 3 < n`.
             unsafe {
-                dst.get_unchecked_mut(pos).write(*base.add(r0 as usize));
-                dst.get_unchecked_mut(pos + 1).write(*base.add(r1 as usize));
-                dst.get_unchecked_mut(pos + 2).write(*base.add(r2 as usize));
-                dst.get_unchecked_mut(pos + 3).write(*base.add(r3 as usize));
+                for (j, v) in vals.into_iter().enumerate() {
+                    dst.get_unchecked_mut(pos + j).write(v);
+                }
             }
             pos += 4;
         }
         for &r in rem {
-            // SAFETY: Every encoded row ID satisfies `r < batch.raw_len <= slice.len()`.
-            unsafe { dst.get_unchecked_mut(pos).write(*base.add(r as usize)) };
+            // SAFETY: `pos < n`.
+            unsafe { dst.get_unchecked_mut(pos).write(dense(r as usize)) };
             pos += 1;
         }
     } else {
-        let (chunks, rem) = ids.as_chunks::<4>();
-        let mut pos = 0usize;
         for &[id0, id1, id2, id3] in chunks {
-            let (b0, p0) = codec.decode(id0);
-            let (b1, p1) = codec.decode(id1);
-            let (b2, p2) = codec.decode(id2);
-            let (b3, p3) = codec.decode(id3);
-            // SAFETY: `build_col_gather_plans` verified `ptrs.len() == batches.len()` and
-            // `slice.len() >= batches[bi].raw_len` for every non-empty batch referenced by `ids`.
+            let ((b0, p0), (b1, p1), (b2, p2), (b3, p3)) = (
+                codec.decode(id0),
+                codec.decode(id1),
+                codec.decode(id2),
+                codec.decode(id3),
+            );
+            let vals = [multi(b0, p0), multi(b1, p1), multi(b2, p2), multi(b3, p3)];
+            // SAFETY: `pos + 3 < n`.
             unsafe {
-                dst.get_unchecked_mut(pos)
-                    .write(*ptrs.get_unchecked(b0).ptr.add(p0));
-                dst.get_unchecked_mut(pos + 1)
-                    .write(*ptrs.get_unchecked(b1).ptr.add(p1));
-                dst.get_unchecked_mut(pos + 2)
-                    .write(*ptrs.get_unchecked(b2).ptr.add(p2));
-                dst.get_unchecked_mut(pos + 3)
-                    .write(*ptrs.get_unchecked(b3).ptr.add(p3));
+                for (j, v) in vals.into_iter().enumerate() {
+                    dst.get_unchecked_mut(pos + j).write(v);
+                }
             }
             pos += 4;
         }
         for &id in rem {
             let (bi, phys) = codec.decode(id);
-            // SAFETY: Same verified batch/row bounds as above.
-            unsafe {
-                dst.get_unchecked_mut(pos)
-                    .write(*ptrs.get_unchecked(bi).ptr.add(phys));
-            }
+            // SAFETY: `pos < n`.
+            unsafe { dst.get_unchecked_mut(pos).write(multi(bi, phys)) };
             pos += 1;
         }
     }
     // SAFETY: Every slot in `0..n` was initialized above.
     unsafe { out.set_len(n) };
-    out
+    Ok(out)
 }
 
 #[inline]
-fn reconstruct_primary_col(
+fn gather_flat_ptrs<T: Copy>(
+    ptrs: &[ColPtr<'_, T>],
+    codec: RowAddrCodec,
+    ids: &[u32],
+) -> Result<Vec<T>, EngineError> {
+    let base = ptrs.first().map_or(core::ptr::null(), |p| p.ptr);
+    // SAFETY: `build_col_gather_plans` verified `bi < ptrs.len()` and `phys < raw_len <= slice.len()`.
+    gather_ids_4x(
+        ids,
+        codec,
+        |r| unsafe { *base.add(r) },
+        |bi, phys| unsafe { *ptrs.get_unchecked(bi).ptr.add(phys) },
+    )
+}
+
+#[inline]
+fn reconstruct_col<T>(
     sorted: &SortedRows,
-    kind: PrimaryFlatKind,
-    ty: LogicalType,
     lo: usize,
     hi: usize,
-) -> ColumnVector<'static> {
+    conv: impl Fn(u64) -> T,
+) -> Result<Vec<T>, EngineError> {
     let n = hi - lo;
-    macro_rules! build_reconstruct {
-        ($conv:expr, $var:ident) => {{
-            let mut out = Vec::with_capacity(n);
-            let dst = &mut out.spare_capacity_mut()[..n];
-            match sorted {
-                SortedRows::Compact8 {
-                    entries,
-                    min_key,
-                    descending,
-                    ..
-                } => {
-                    let desc = *descending;
-                    let base = *min_key;
-                    for (slot, &e) in dst.iter_mut().zip(&entries[lo..hi]) {
-                        let stored = base + (e >> 32);
-                        let raw = if desc { !stored } else { stored };
-                        slot.write($conv(raw));
-                    }
-                }
-                SortedRows::Full12 {
-                    entries,
-                    descending,
-                    ..
-                } => {
-                    let desc = *descending;
-                    for (slot, &e) in dst.iter_mut().zip(&entries[lo..hi]) {
-                        let stored = e.key();
-                        let raw = if desc { !stored } else { stored };
-                        slot.write($conv(raw));
-                    }
-                }
-                _ => unreachable!(),
+    let mut out = try_vec_with_capacity(n)?;
+    let dst = &mut out.spare_capacity_mut()[..n];
+    match sorted {
+        SortedRows::Compact8 {
+            entries,
+            min_key,
+            descending,
+            ..
+        } => {
+            let (desc, base) = (*descending, *min_key);
+            for (slot, &e) in dst.iter_mut().zip(&entries[lo..hi]) {
+                let stored = base + (e >> 32);
+                slot.write(conv(if desc { !stored } else { stored }));
             }
-            // SAFETY: Every slot in `0..n` was initialized above.
-            unsafe { out.set_len(n) };
-            ColumnVector::new(ty, ColumnData::$var(out))
-        }};
-    }
-    match kind {
-        PrimaryFlatKind::I64 => build_reconstruct!(|k: u64| (k ^ (1u64 << 63)) as i64, FlatI64),
-        PrimaryFlatKind::U64 => build_reconstruct!(|k: u64| k, FlatU64),
-        PrimaryFlatKind::I32 => {
-            build_reconstruct!(|k: u64| ((k as u32) ^ (1u32 << 31)) as i32, FlatI32)
         }
-        PrimaryFlatKind::F64 => build_reconstruct!(sortable_u64_to_f64, FlatF64),
-        PrimaryFlatKind::Bool => build_reconstruct!(|k: u64| k as u8, FlatBool),
+        SortedRows::Full12 {
+            entries,
+            descending,
+            ..
+        } => {
+            let desc = *descending;
+            for (slot, &e) in dst.iter_mut().zip(&entries[lo..hi]) {
+                let stored = e.key();
+                slot.write(conv(if desc { !stored } else { stored }));
+            }
+        }
+        _ => unreachable!(),
     }
+    // SAFETY: Every slot in `0..n` was initialized above.
+    unsafe { out.set_len(n) };
+    Ok(out)
 }
 
 #[inline]
@@ -412,22 +579,14 @@ fn gather_outline_sv<'a>(
     ty: &LogicalType,
     n: usize,
     ids: &[u32],
-    mut resolve: impl FnMut(u32) -> (StringView, &'a [BufferBacking<'a>]),
-) -> ColumnVector<'static> {
-    let mut views = Vec::with_capacity(n);
-    let mut buffers = BufferBackingList::Empty;
-    let mut arena = Vec::new();
-    for &id in ids {
-        let (sv, sb) = resolve(id);
-        if sv.is_inline() {
-            views.push(sv);
-        } else if let Ok(v) = append_arena_view(sv.as_bytes(sb), &mut arena, &mut buffers, None) {
-            views.push(v);
-        }
-    }
+    resolve: impl FnMut(u32) -> (StringView, &'a [BufferBacking<'a>]),
+) -> Result<ColumnVector<'static>, EngineError> {
+    let mut views = try_vec_with_capacity(n)?;
+    let (mut buffers, mut arena) = (BufferBackingList::Empty, Vec::new());
+    gather_string_views_2pass(ids, &mut views, &mut buffers, &mut arena, true, resolve)?;
     let mut data = ColumnData::StringView { views, buffers };
-    let _ = flush_col_arena(&mut data, &mut arena, None);
-    ColumnVector::new(ty.clone(), data)
+    flush_col_arena(&mut data, &mut arena, None)?;
+    Ok(ColumnVector::new(ty.clone(), data))
 }
 
 fn gather_sorted_chunk(
@@ -438,7 +597,7 @@ fn gather_sorted_chunk(
     plans: &[ColGatherPlan<'_>],
     range: core::ops::Range<usize>,
     seq: u64,
-) -> OwnedBatch {
+) -> Result<OwnedBatch, EngineError> {
     let (lo, hi) = (range.start, range.end);
     let n = hi - lo;
     let need_ids = plans.iter().any(|p| {
@@ -453,92 +612,107 @@ fn gather_sorted_chunk(
         sorted.copy_row_ids(lo, ids);
     }
 
-    macro_rules! gather_flat_arm {
-        ($ty:expr, $s:expr, $var:ident) => {
-            ColumnVector::new(
-                $ty.clone(),
-                ColumnData::$var(gather_flat_ptrs($s, codec, ids)),
-            )
-        };
-    }
-
     let mut columns = Vec::with_capacity(flat_schema.len());
     for (c_idx, (ty, plan)) in flat_schema.iter().zip(plans.iter()).enumerate() {
-        let col = match plan {
-            ColGatherPlan::PrimaryReconstruct(kind) => {
-                reconstruct_primary_col(sorted, *kind, ty.clone(), lo, hi)
-            }
-            ColGatherPlan::AllConstant(val) => ColumnVector::new(
-                ty.clone(),
-                ColumnData::Constant {
-                    value: val.clone(),
-                    len: n,
-                },
-            ),
-            ColGatherPlan::AllFlatI32(s) => gather_flat_arm!(ty, s, FlatI32),
-            ColGatherPlan::AllFlatI64(s) => gather_flat_arm!(ty, s, FlatI64),
-            ColGatherPlan::AllFlatU64(s) => gather_flat_arm!(ty, s, FlatU64),
-            ColGatherPlan::AllFlatI128(s) => gather_flat_arm!(ty, s, FlatI128),
-            ColGatherPlan::AllFlatF64(s) => gather_flat_arm!(ty, s, FlatF64),
-            ColGatherPlan::AllFlatBool(s) => gather_flat_arm!(ty, s, FlatBool),
-            ColGatherPlan::AllInlineStringView(s) => ColumnVector::new(
+        let inline_sv = |views| {
+            ColumnVector::new(
                 ty.clone(),
                 ColumnData::StringView {
-                    views: gather_flat_ptrs(s, codec, ids),
+                    views,
                     buffers: BufferBackingList::Empty,
                 },
-            ),
-            ColGatherPlan::AllStringView(s) => gather_outline_sv(ty, n, ids, |id| {
-                let (bi, phys) = codec.decode(id);
-                let (sv_slice, sb) = s[bi];
-                (sv_slice[phys], sb)
-            }),
-            ColGatherPlan::AllDictInlineStringView(s) => {
-                let mut views = Vec::with_capacity(n);
-                let dst = &mut views.spare_capacity_mut()[..n];
-                for (slot, &id) in dst.iter_mut().zip(ids.iter()) {
-                    let (bi, phys) = codec.decode(id);
-                    let (keys, vals) = s[bi];
-                    slot.write(vals[keys.get(phys)]);
-                }
-                // SAFETY: Every slot in `0..n` was initialized above.
-                unsafe { views.set_len(n) };
-                ColumnVector::new(
-                    ty.clone(),
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::Empty,
-                    },
-                )
-            }
-            ColGatherPlan::AllDictStringView(s) => gather_outline_sv(ty, n, ids, |id| {
-                let (bi, phys) = codec.decode(id);
-                let (keys, vals, sb) = s[bi];
-                (vals[keys.get(phys)], sb)
-            }),
-            ColGatherPlan::Generic => {
-                let mut dst = ColumnVector::new_empty(ty.clone(), n);
-                let mut dst_valid: Option<ValidityBitmap> = None;
-                let mut dst_absent: Option<alloc::boxed::Box<ValidityBitmap>> = None;
-                let mut arena = Vec::new();
-                for (row_out, &id) in ids.iter().enumerate() {
-                    let (bi, phys) = codec.decode(id);
-                    let src = &batches[bi].columns[c_idx];
-                    if col_row_is_null(src, phys) {
-                        record_null_absent(src, phys, row_out, n, &mut dst_valid, &mut dst_absent);
-                        push_default_slot(&mut dst.data);
-                    } else {
-                        let _ = copy_non_null_row_checked(src, phys, &mut dst.data, &mut arena);
+            )
+        };
+        macro_rules! match_gather {
+            ($(($var:ident, $pvar:ident),)+) => {
+                match plan {
+                    ColGatherPlan::PrimaryReconstruct(kind) => ColumnVector::new(
+                        ty.clone(),
+                        match kind {
+                            PrimaryFlatKind::I64 => ColumnData::FlatI64(reconstruct_col(sorted, lo, hi, |k| (k ^ (1u64 << 63)) as i64)?),
+                            PrimaryFlatKind::U64 => ColumnData::FlatU64(reconstruct_col(sorted, lo, hi, |k| k)?),
+                            PrimaryFlatKind::I32 => ColumnData::FlatI32(reconstruct_col(sorted, lo, hi, |k| ((k as u32) ^ (1u32 << 31)) as i32)?),
+                            PrimaryFlatKind::F64 => ColumnData::FlatF64(reconstruct_col(sorted, lo, hi, sortable_u64_to_f64)?),
+                            PrimaryFlatKind::Bool => ColumnData::FlatBool(reconstruct_col(sorted, lo, hi, |k| k as u8)?),
+                        },
+                    ),
+                    ColGatherPlan::AllConstant(val) => {
+                        ColumnVector::new(ty.clone(), ColumnData::Constant { value: val.clone(), len: n })
+                    }
+                    $(ColGatherPlan::$pvar(s) => {
+                        ColumnVector::new(ty.clone(), ColumnData::$var(gather_flat_ptrs(s, codec, ids)?))
+                    })+
+                    ColGatherPlan::AllInlineStringView(s) => inline_sv(gather_flat_ptrs(s, codec, ids)?),
+                    ColGatherPlan::AllStringView(s) => gather_outline_sv(ty, n, ids, |id| {
+                        let (bi, phys) = codec.decode(id);
+                        (s[bi].0[phys], s[bi].1)
+                    })?,
+                    ColGatherPlan::AllDictU16Flat { keys, dict, .. } => {
+                        let (kp, dp) = (keys.as_ptr(), dict.as_ptr());
+                        inline_sv(gather_ids_4x(
+                            ids,
+                            RowAddrCodec::DENSE,
+                            |id| {
+                                // SAFETY: Every packed `id < keys.len()` and every remapped key `< dict.len()`.
+                                unsafe { *dp.add(*kp.add(id) as usize) }
+                            },
+                            |_, _| unreachable!(),
+                        )?)
+                    }
+                    ColGatherPlan::AllDictU16InlineSv(entries) => {
+                        let (kp0, vp0) = (entries[0].0.ptr, entries[0].1.ptr);
+                        inline_sv(gather_ids_4x(
+                            ids,
+                            codec,
+                            |r| {
+                                // SAFETY: Pre-verified `r < keys[0].len()` and `k < vals[0].len()`.
+                                unsafe { *vp0.add(*kp0.add(r) as usize) }
+                            },
+                            |bi, phys| {
+                                // SAFETY: Pre-verified `bi < entries.len()`, `phys < keys.len()`, `k < vals.len()`.
+                                unsafe {
+                                    let &(kp, vp) = entries.get_unchecked(bi);
+                                    *vp.ptr.add(*kp.ptr.add(phys) as usize)
+                                }
+                            },
+                        )?)
+                    }
+                    ColGatherPlan::AllDictInlineStringView(s) => {
+                        let (k0, v0) = s[0];
+                        inline_sv(gather_ids_4x(
+                            ids,
+                            codec,
+                            |r| v0[k0.get(r)],
+                            |bi, phys| s[bi].1[s[bi].0.get(phys)],
+                        )?)
+                    }
+                    ColGatherPlan::AllDictStringView(s) => gather_outline_sv(ty, n, ids, |id| {
+                        let (bi, phys) = codec.decode(id);
+                        (s[bi].1[s[bi].0.get(phys)], s[bi].2)
+                    })?,
+                    ColGatherPlan::Generic => {
+                        let mut dst = ColumnVector::new_empty(ty.clone(), n);
+                        let (mut dst_valid, mut dst_absent, mut arena) = (None, None, Vec::new());
+                        for (row_out, &id) in ids.iter().enumerate() {
+                            let (bi, phys) = codec.decode(id);
+                            let src = &batches[bi].columns[c_idx];
+                            if col_row_is_null(src, phys) {
+                                record_null_absent(src, phys, row_out, n, &mut dst_valid, &mut dst_absent);
+                                push_default_slot(&mut dst.data);
+                            } else {
+                                copy_non_null_row_checked(src, phys, &mut dst.data, &mut arena)?;
+                            }
+                        }
+                        flush_col_arena(&mut dst.data, &mut arena, None)?;
+                        dst.set_validity_and_absent(dst_valid, dst_absent);
+                        dst
                     }
                 }
-                let _ = flush_col_arena(&mut dst.data, &mut arena, None);
-                dst.set_validity_and_absent(dst_valid, dst_absent);
-                dst
-            }
-        };
-        columns.push(col);
+            };
+        }
+        columns.push(with_flat_gather_plans!(match_gather));
     }
-    VectorBatch::dense(columns, n, seq)
+    Ok(VectorBatch::dense(columns, n, seq))
 }
 
 /// Bounded-wave multi-core gather streaming ordered [`BATCH_SIZE`] chunks directly into `sink`
@@ -560,23 +734,35 @@ fn gather_sorted_into_sink(
         return Ok(());
     }
     let flat_schema: Vec<LogicalType> = schema.iter().map(unwrap_dict_type).collect();
-    let primary_col = keys.first().map(|k| k.col);
     let plans = build_col_gather_plans(
         batches,
+        codec,
+        total,
         flat_schema.len(),
-        primary_col,
+        keys.first().map(|k| k.col),
         sorted.primary_reconstruct(),
+        budget,
+        exec,
     );
     let num_chunks = total.div_ceil(BATCH_SIZE);
+    let workers = exec.parallelism().min(num_chunks).max(1);
+    let mut wave_chunks = (workers * 16).clamp(64, 512);
+    if let Some(pool) = budget
+        && pool.limit() != usize::MAX
+    {
+        let est_row = (estimate_input_bytes(batches, &flat_schema) / total.max(1)).max(8);
+        let est_chunk = est_row.saturating_mul(BATCH_SIZE).max(1);
+        wave_chunks = wave_chunks.min(pool.limit().saturating_sub(pool.used()) / est_chunk);
+    }
 
-    if total < 16_384 || exec.parallelism() <= 1 || num_chunks <= 1 {
+    if total < 16_384 || exec.parallelism() <= 1 || num_chunks <= 1 || wave_chunks <= 1 {
         for seq in 0..num_chunks {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             let lo = seq * BATCH_SIZE;
-            let hi = (lo + BATCH_SIZE).min(total);
-            let b = gather_sorted_chunk(
+            let hi = lo.saturating_add(BATCH_SIZE).min(total);
+            sink.push_batch(gather_sorted_chunk(
                 batches,
                 codec,
                 sorted,
@@ -584,25 +770,11 @@ fn gather_sorted_into_sink(
                 &plans,
                 lo..hi,
                 seq as u64,
-            );
-            sink.push_batch(b)?;
+            )?)?;
         }
         return Ok(());
     }
 
-    let workers = exec.parallelism().min(num_chunks).max(1);
-    let est_chunk_bytes = flat_schema
-        .iter()
-        .map(logical_type_row_width)
-        .fold(0usize, usize::saturating_add)
-        .max(8)
-        .saturating_mul(BATCH_SIZE);
-    let mut wave_chunks = (workers * 16).clamp(64, 512);
-    if let Some(pool) = budget {
-        let avail = pool.limit().saturating_sub(pool.used());
-        let fit = (avail / est_chunk_bytes.max(1)).max(1);
-        wave_chunks = wave_chunks.min(fit);
-    }
     let mut wave_res = budget.map(|p| p.register_reservation(0));
     let mut wave_start = 0usize;
     while wave_start < num_chunks {
@@ -610,7 +782,8 @@ fn gather_sorted_into_sink(
             return Err(EngineError::Cancelled);
         }
         let wave_len = (num_chunks - wave_start).min(wave_chunks);
-        let mut wave_out: Vec<Option<(OwnedBatch, usize)>> = (0..wave_len).map(|_| None).collect();
+        let mut wave_out: Vec<Option<Result<(OwnedBatch, usize), EngineError>>> =
+            (0..wave_len).map(|_| None).collect();
         let next_idx = AtomicUsize::new(0);
         let track_wave = wave_res.is_some();
         {
@@ -622,8 +795,8 @@ fn gather_sorted_into_sink(
                 }
                 let seq = wave_start + i;
                 let lo = seq * BATCH_SIZE;
-                let hi = (lo + BATCH_SIZE).min(total);
-                let b = gather_sorted_chunk(
+                let hi = lo.saturating_add(BATCH_SIZE).min(total);
+                let res = gather_sorted_chunk(
                     batches,
                     codec,
                     sorted,
@@ -631,32 +804,40 @@ fn gather_sorted_into_sink(
                     &plans,
                     lo..hi,
                     seq as u64,
-                );
-                let bytes = if track_wave {
-                    estimate_batch_untracked_bytes(&b)
-                } else {
-                    0
-                };
+                )
+                .map(|b| {
+                    (
+                        if track_wave {
+                            estimate_batch_untracked_bytes(&b)
+                        } else {
+                            0
+                        },
+                        b,
+                    )
+                })
+                .map(|(bytes, b)| (b, bytes));
                 // SAFETY: each `i` in `0..wave_len` is claimed at most once via atomic `fetch_add`.
-                unsafe { *view.get_mut(i) = Some((b, bytes)) };
+                unsafe { *view.get_mut(i) = Some(res) };
             });
         }
-        if let Some(res) = wave_res.as_mut() {
-            let wave_bytes: usize = wave_out
-                .iter()
-                .flatten()
-                .map(|&(_, bytes)| bytes)
-                .fold(0usize, usize::saturating_add);
-            let _ = res.set_usage(wave_bytes);
+        let mut ready = Vec::with_capacity(wave_len);
+        let mut wave_bytes = 0usize;
+        for slot in wave_out.into_iter().flatten() {
+            let (b, bytes) = slot?;
+            wave_bytes = wave_bytes.saturating_add(bytes);
+            ready.push((b, bytes));
         }
-        for (b, bytes) in wave_out.into_iter().flatten() {
+        if let Some(res) = wave_res.as_mut() {
+            res.set_usage(wave_bytes)?;
+        }
+        for (b, bytes) in ready {
             if let Some(res) = wave_res.as_mut() {
                 res.release(bytes);
             }
             sink.push_batch(b)?;
         }
         if let Some(res) = wave_res.as_mut() {
-            let _ = res.set_usage(0);
+            res.set_usage(0)?;
         }
         wave_start += wave_len;
     }
@@ -703,8 +884,9 @@ fn emit_identity_batches<'a>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sort_and_emit_in_memory(
+/// Prepares in-memory [`SortedRows`] over `batches` (or a concatenated dense fallback) before
+/// emitting anything to `sink`, leaving `batches` intact on `OutOfMemory` for clean spill fallback.
+fn prepare_in_memory_sort(
     batches: &[VectorBatch<'_>],
     schema: &[LogicalType],
     keys: &[SortKey],
@@ -712,106 +894,72 @@ fn sort_and_emit_in_memory(
     budget: Option<&BudgetPool>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
-    sink: &mut dyn BatchSink,
-) -> Result<(), EngineError> {
+) -> Result<Option<(Option<OwnedBatch>, RowAddrCodec, SortedRows)>, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
     if let Some((codec, total_rows)) = RowAddrCodec::try_for_batches(batches) {
         if total_rows == 0 {
-            return Ok(());
+            return Ok(None);
         }
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let sorted = sort_batches_rows(batches, codec, total_rows, keys, cmp_mode, exec)?;
-        if matches!(sorted, SortedRows::Identity { .. }) {
-            return emit_identity_batches(batches.iter().cloned(), schema, cancel, sink);
-        }
-        return gather_sorted_into_sink(
-            batches, codec, &sorted, schema, keys, budget, exec, cancel, sink,
-        );
+        let sorted = sort_batches_rows(batches, codec, total_rows, keys, cmp_mode, budget, exec)?;
+        return Ok(Some((None, codec, sorted)));
     }
-
+    let _comb_guard = budget
+        .map(|p| p.reserve(estimate_input_bytes(batches, schema)))
+        .transpose()?;
     let combined = concat_to_owned_batch_parallel(batches, schema, exec);
     if combined.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-    let sorted = SortedRows::Indices(sort_dense_indices_parallel(
-        &combined, keys, cmp_mode, exec,
-    )?);
-    gather_sorted_into_sink(
+    let sorted = sort_batches_rows(
         core::slice::from_ref(&combined),
         RowAddrCodec::DENSE,
-        &sorted,
-        schema,
-        &[],
+        combined.len(),
+        keys,
+        cmp_mode,
         budget,
         exec,
-        cancel,
-        sink,
-    )
+    )?;
+    Ok(Some((Some(combined), RowAddrCodec::DENSE, sorted)))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sort_and_emit_owned_in_memory(
-    mut batches: Vec<OwnedBatch>,
+fn emit_prepared_sort(
+    batches: &[VectorBatch<'_>],
+    combined: Option<OwnedBatch>,
+    codec: RowAddrCodec,
+    sorted: &SortedRows,
     schema: &[LogicalType],
     keys: &[SortKey],
-    cmp_mode: CmpMode,
     budget: Option<&BudgetPool>,
-    held_res: &mut [MemoryReservation],
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    if let Some((codec, total_rows)) = RowAddrCodec::try_for_batches(&batches) {
-        if total_rows == 0 {
-            return Ok(());
-        }
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let sorted = sort_batches_rows(&batches, codec, total_rows, keys, cmp_mode, exec)?;
-        if matches!(sorted, SortedRows::Identity { .. }) {
-            return emit_identity_batches(batches, schema, cancel, sink);
-        }
-        // When the primary key column will be reconstructed directly from `sorted`, drop its
-        // input buffers immediately before gather allocates output chunks to reduce peak RSS.
-        if sorted.primary_reconstruct().is_some()
-            && let Some(primary) = keys.first()
-        {
-            let p_col = primary.col;
-            let mut freed = 0usize;
-            for b in &mut batches {
-                if let Some(col) = b.columns.get_mut(p_col) {
-                    let elem_bytes = match &col.data {
-                        ColumnData::FlatI64(v) => v.len() * 8,
-                        ColumnData::FlatU64(v) => v.len() * 8,
-                        ColumnData::FlatF64(v) => v.len() * 8,
-                        ColumnData::FlatI32(v) => v.len() * 4,
-                        ColumnData::FlatBool(v) => v.len(),
-                        _ => 0,
-                    };
-                    freed = freed.saturating_add(elem_bytes);
-                    col.data = ColumnData::FlatBool(Vec::new());
-                }
-            }
-            for r in held_res.iter_mut() {
-                if freed == 0 {
-                    break;
-                }
-                let rel = r.used().min(freed);
-                r.release(rel);
-                freed -= rel;
-            }
-        }
-        return gather_sorted_into_sink(
-            &batches, codec, &sorted, schema, keys, budget, exec, cancel, sink,
-        );
+    if let Some(comb) = combined {
+        return if matches!(sorted, SortedRows::Identity { .. }) {
+            emit_identity_batches(core::iter::once(comb), schema, cancel, sink)
+        } else {
+            gather_sorted_into_sink(
+                core::slice::from_ref(&comb),
+                codec,
+                sorted,
+                schema,
+                keys,
+                budget,
+                exec,
+                cancel,
+                sink,
+            )
+        };
     }
-
-    sort_and_emit_in_memory(&batches, schema, keys, cmp_mode, budget, exec, cancel, sink)
+    gather_sorted_into_sink(
+        batches, codec, sorted, schema, keys, budget, exec, cancel, sink,
+    )
 }
 
 /// Stateful external-memory sort collector with embedded [`MemoryReservation`], 1-FD
@@ -969,62 +1117,88 @@ impl SortCollector {
             if all_batches.is_empty() {
                 return Ok(());
             }
-            let held_bytes = held_res
-                .iter()
-                .map(MemoryReservation::used)
-                .fold(0usize, usize::saturating_add);
-            let tracked = all_batches
-                .iter()
-                .map(VectorBatch::tracked_buffer_bytes)
-                .fold(0usize, usize::saturating_add);
-            let extra = estimate_sort_bytes(&all_batches, &schema)
-                .saturating_sub(held_bytes.saturating_add(tracked));
-            let sort_guard = if extra > 0 {
-                match pool.reserve(extra) {
-                    Ok(g) => Some(g),
-                    Err(EngineError::OutOfMemory) if pool.spill_io().is_some() => {
-                        let spill_io = pool.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
-                        let runs = spill_batches_multiplexed(
-                            all_batches,
-                            &schema,
-                            &keys,
-                            cmp_mode,
-                            (pool.limit() / 2).max(64 * 1024),
-                            spill_chunk_rows_for_budget(&schema, pool.limit()),
-                            &spill_io,
-                            spilled_counter,
-                            cancel,
-                        )?;
-                        drop(held_res);
-                        return kway_merge_spill_runs_into_sink(
-                            runs,
-                            &schema,
-                            &keys,
-                            cmp_mode,
-                            &pool,
-                            spilled_counter,
-                            cancel,
-                            sink,
-                        );
-                    }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                None
-            };
             all_batches.sort_by_key(VectorBatch::seq);
-            let res = sort_and_emit_owned_in_memory(
-                all_batches,
+            let prepared = match prepare_in_memory_sort(
+                &all_batches,
                 &schema,
                 &keys,
                 cmp_mode,
                 Some(&pool),
-                &mut held_res,
                 exec,
                 cancel,
-                sink,
-            );
-            drop((held_res, sort_guard));
+            ) {
+                Ok(p) => p,
+                Err(EngineError::OutOfMemory) if pool.spill_io().is_some() => {
+                    let spill_io = pool.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
+                    let runs = spill_batches_multiplexed(
+                        all_batches,
+                        &schema,
+                        &keys,
+                        cmp_mode,
+                        (pool.limit() / 2).max(64 * 1024),
+                        spill_chunk_rows_for_budget(&schema, pool.limit()),
+                        &spill_io,
+                        spilled_counter,
+                        cancel,
+                    )?;
+                    drop(held_res);
+                    return kway_merge_spill_runs_into_sink(
+                        runs,
+                        &schema,
+                        &keys,
+                        cmp_mode,
+                        &pool,
+                        spilled_counter,
+                        cancel,
+                        sink,
+                    );
+                }
+                Err(e) => return Err(e),
+            };
+            let Some((combined, codec, sorted)) = prepared else {
+                return Ok(());
+            };
+            let res = if combined.is_none() && matches!(sorted, SortedRows::Identity { .. }) {
+                emit_identity_batches(all_batches, &schema, cancel, sink)
+            } else {
+                if combined.is_none()
+                    && sorted.primary_reconstruct().is_some()
+                    && let Some(primary) = keys.first()
+                {
+                    let mut freed = 0usize;
+                    for b in &mut all_batches {
+                        if let Some(col) = b.columns.get_mut(primary.col) {
+                            freed = freed.saturating_add(match &col.data {
+                                ColumnData::FlatI64(v) => v.len() * 8,
+                                ColumnData::FlatU64(v) => v.len() * 8,
+                                ColumnData::FlatF64(v) => v.len() * 8,
+                                ColumnData::FlatI32(v) => v.len() * 4,
+                                ColumnData::FlatBool(v) => v.len(),
+                                _ => 0,
+                            });
+                            col.data = ColumnData::FlatBool(Vec::new());
+                        }
+                    }
+                    for r in &mut held_res {
+                        let rel = r.used().min(freed);
+                        r.release(rel);
+                        freed -= rel;
+                    }
+                }
+                emit_prepared_sort(
+                    &all_batches,
+                    combined,
+                    codec,
+                    &sorted,
+                    &schema,
+                    &keys,
+                    Some(&pool),
+                    exec,
+                    cancel,
+                    sink,
+                )
+            };
+            drop((sorted, held_res));
             return res;
         }
 
@@ -1432,8 +1606,29 @@ pub(crate) fn sort_batches_into_sink(
         .iter()
         .map(|c| c.logical_type.clone())
         .collect();
-    let _budget_guard = if let Some(pool) = budget {
-        let est = estimate_sort_bytes(batches, &schema);
+    let spill_via_collector = |pool: &BudgetPool, sink: &mut dyn BatchSink| {
+        let mut collector = SortCollector::new(
+            schema.clone(),
+            keys.to_vec(),
+            cmp_mode,
+            pool.register_default_reservation(),
+        )?;
+        for b in batches {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            collector.push_batch(b, None, spilled_counter)?;
+        }
+        SortCollector::merge_and_finish_into_sink(
+            vec![collector],
+            spilled_counter,
+            exec,
+            cancel,
+            sink,
+        )
+    };
+    let input_guard = if let Some(pool) = budget {
+        let est = estimate_input_bytes(batches, &schema);
         match if est > 0 {
             pool.reserve(est).map(Some)
         } else {
@@ -1441,32 +1636,31 @@ pub(crate) fn sort_batches_into_sink(
         } {
             Ok(g) => g,
             Err(EngineError::OutOfMemory) if pool.spill_io().is_some() => {
-                let mut collector = SortCollector::new(
-                    schema,
-                    keys.to_vec(),
-                    cmp_mode,
-                    pool.register_default_reservation(),
-                )?;
-                for b in batches {
-                    if cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    collector.push_batch(b, None, spilled_counter)?;
-                }
-                return SortCollector::merge_and_finish_into_sink(
-                    vec![collector],
-                    spilled_counter,
-                    exec,
-                    cancel,
-                    sink,
-                );
+                return spill_via_collector(pool, sink);
             }
             Err(e) => return Err(e),
         }
     } else {
         None
     };
-    sort_and_emit_in_memory(batches, &schema, keys, cmp_mode, budget, exec, cancel, sink)
+    let prepared =
+        match prepare_in_memory_sort(batches, &schema, keys, cmp_mode, budget, exec, cancel) {
+            Ok(p) => p,
+            Err(EngineError::OutOfMemory) if budget.and_then(BudgetPool::spill_io).is_some() => {
+                drop(input_guard);
+                return spill_via_collector(budget.unwrap(), sink);
+            }
+            Err(e) => return Err(e),
+        };
+    let Some((combined, codec, sorted)) = prepared else {
+        return Ok(());
+    };
+    if combined.is_none() && matches!(sorted, SortedRows::Identity { .. }) {
+        return emit_identity_batches(batches.iter().cloned(), &schema, cancel, sink);
+    }
+    emit_prepared_sort(
+        batches, combined, codec, &sorted, &schema, keys, budget, exec, cancel, sink,
+    )
 }
 
 /// Sorts all rows across `batches` according to `keys` and `cmp_mode`, enforcing an optional
