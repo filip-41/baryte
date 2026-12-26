@@ -971,17 +971,20 @@ impl<'a> JqVmBatchSink<'a> {
             self.clock,
             self.cancel,
         );
-        self.exec.run_parallel(n, &|idx, _| {
-            let r = eval_pure_batch_to_json(
-                prog,
-                &batches[idx],
-                names,
-                as_obj,
-                cfg,
-                Some(clock),
-                Some(cancel),
-            );
-            results.with(|slot| slot[idx] = Some(r));
+        self.exec.run_parallel(n, &|wid, active| {
+            let step = active.max(1);
+            for idx in (wid..n).step_by(step) {
+                let r = eval_pure_batch_to_json(
+                    prog,
+                    &batches[idx],
+                    names,
+                    as_obj,
+                    cfg,
+                    Some(clock),
+                    Some(cancel),
+                );
+                results.with(|slot| slot[idx] = Some(r));
+            }
         });
         for item in results.into_inner().into_iter().flatten() {
             let (buf, em, lt, err, halted, code) = item;
@@ -2387,5 +2390,71 @@ mod tests {
             .unwrap();
         assert_eq!(d_oc.emitted, 32);
         assert_eq!(core::str::from_utf8(&d_out).unwrap().lines().count(), 32);
+    }
+
+    #[test]
+    fn jq_vm_parallel_window_active_one_fallback_preserves_all_batches_in_order() {
+        use crate::host::{Executor, NeverCancel, NoopClock};
+
+        /// Advertises `parallelism() == 4` so `JqVmBatchSink` accumulates parallel windows,
+        /// while `run_parallel` falls back to `active == 1` (permitted by `Executor` on
+        /// nested/contended pool execution).
+        struct FallbackActiveOneExec;
+        impl Executor for FallbackActiveOneExec {
+            fn parallelism(&self) -> usize {
+                4
+            }
+            fn run_parallel(&self, _workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+                task(0, 1);
+            }
+        }
+
+        let eng = QueryEngine::new();
+        let mut program = eng.compile_jq(".id * 10 + 1").unwrap().program;
+        // `compile_jq` interns 4 built-in globals (`ENV`, `DOCINDEX`, `FILEINDEX`, `FILENAME`);
+        // this pure expression never executes `Op::LoadGlobal`, so clearing `globals` enables
+        // `JqVmBatchSink`'s parallel window path for testing `flush_parallel_window`.
+        program.globals.clear();
+        let col_names = vec![String::from("id")];
+        let mut out = Vec::new();
+        let mut sink = JqVmBatchSink::new(
+            &eng,
+            &program,
+            &col_names,
+            true,
+            JqRunConfig::default(),
+            &FallbackActiveOneExec,
+            &NoopClock,
+            &NeverCancel,
+            &mut out,
+            false,
+        );
+        assert!(
+            sink.parallel_window_cap >= 2,
+            "test must exercise flush_parallel_window"
+        );
+
+        // Batch 0 flushes serially; batches 1..=7 exercise both a full parallel window
+        // flush (4 batches) and a partial trailing window flush on `finish()` (3 batches).
+        for bi in 0..8i64 {
+            let batch = VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![bi * 2, bi * 2 + 1]),
+                )],
+                2,
+                bi as u64,
+            );
+            sink.push_batch(batch).unwrap();
+        }
+        sink.finish().unwrap();
+        let oc = sink.into_outcome();
+
+        assert_eq!(oc.emitted, 16);
+        let lines: Vec<&str> = core::str::from_utf8(&out).unwrap().lines().collect();
+        let expected: Vec<String> = (0..16i64)
+            .map(|i| alloc::format!("{}", i * 10 + 1))
+            .collect();
+        assert_eq!(lines, expected);
     }
 }

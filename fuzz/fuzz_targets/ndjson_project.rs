@@ -8,8 +8,10 @@ use stury::formats::json::{
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::model::columnar::{BATCH_SIZE, NumericDriftMode, VectorBatch};
 
+const MAX_FUZZ_INPUT: usize = 32_768;
+
 fuzz_target!(|data: &[u8]| {
-    if data.is_empty() {
+    if data.is_empty() || data.len() > MAX_FUZZ_INPUT {
         return;
     }
     let flags = data[0];

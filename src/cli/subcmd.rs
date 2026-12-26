@@ -185,10 +185,12 @@ fn try_fast_binary_ndjson_fmt(
         let mut out = Vec::with_capacity(body.len());
         for wave in chunks.chunks(w) {
             let slots: Vec<_> = wave.iter().map(|_| Mutex::new(None)).collect();
-            exec.run_parallel(wave.len(), &|tid, _| {
-                let (s, e) = wave[tid];
-                let res = encode_ndjson_chunk_to_bin(&body[s..e], out_f, jopts, wo.sort_keys);
-                *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            exec.run_parallel(wave.len(), &|wid, active| {
+                for tid in (wid..wave.len()).step_by(active.max(1)) {
+                    let (s, e) = wave[tid];
+                    let res = encode_ndjson_chunk_to_bin(&body[s..e], out_f, jopts, wo.sort_keys);
+                    *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                }
             });
             for slot in slots {
                 let buf = slot

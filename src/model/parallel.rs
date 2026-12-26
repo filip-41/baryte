@@ -217,9 +217,12 @@ impl<'a> ChunkTapeWriter<'a> {
         local_counts: &mut Vec<ChildCount>,
     ) -> bool {
         let cur_g = self.tape_base + self.pos;
-        let rel = (open_global_idx - self.tape_base) as usize;
-        if rel < self.slice.len() {
-            // SAFETY: `open_global_idx` was previously written in this chunk's slice.
+        if let Some(rel) = open_global_idx.checked_sub(self.tape_base)
+            && (rel as usize) < (self.pos as usize)
+        {
+            let rel = rel as usize;
+            // SAFETY: `self.pos as usize <= self.slice.len()` and `self.slice[..self.pos as usize]`
+            // is initialized by prior `write` / `write_array_run` calls.
             let node = unsafe { self.slice.get_unchecked_mut(rel).assume_init_mut() };
             return patch_container_node(node, open_global_idx, cur_g, children, local_counts);
         }
@@ -231,13 +234,16 @@ impl<'a> ChunkTapeWriter<'a> {
     #[inline(always)]
     pub(crate) fn patch_local_array_small(&mut self, open_global_idx: u32, children: u32) {
         let cur_g = self.tape_base + self.pos;
-        let rel = (open_global_idx - self.tape_base) as usize;
-        if rel < self.slice.len() {
+        if let Some(rel) = open_global_idx.checked_sub(self.tape_base)
+            && (rel as usize) < (self.pos as usize)
+        {
+            let rel = rel as usize;
             let hi = u64::from(cur_g - open_global_idx)
                 | (u64::from(NodeKind::Array as u8) << 32)
                 | (u64::from(NodeRole::Value as u8) << 40)
                 | (u64::from(children) << 48);
-            // SAFETY: `rel < self.slice.len()`, `Node` is 8-byte aligned and initialized at `rel`.
+            // SAFETY: `rel < self.pos as usize <= self.slice.len()`, so `Node` at `rel` is
+            // 8-byte aligned and initialized.
             unsafe {
                 self.slice
                     .as_mut_ptr()
@@ -296,4 +302,35 @@ pub(crate) fn check_depth_peaks_before(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_tape_writer_patch_ignores_unwritten_or_out_of_range_indices() {
+        let mut backing = [MaybeUninit::<Node>::uninit(); 4];
+        let mut w = ChunkTapeWriter::new(&mut backing, 10);
+        let g0 = w.write(0, 1, NodeKind::Array, NodeRole::Value, 0);
+        assert_eq!(g0, 10);
+        assert_eq!(w.written(), 1);
+
+        let mut counts = Vec::new();
+        // Below `tape_base` and `>= tape_base + pos` (uninitialized slots) are safely ignored.
+        assert!(w.patch_local_close(9, 1, &mut counts));
+        assert!(w.patch_local_close(11, 1, &mut counts));
+        assert!(w.patch_local_close(13, 1, &mut counts));
+        w.patch_local_array_small(9, 1);
+        w.patch_local_array_small(11, 1);
+        w.patch_local_array_small(13, 1);
+
+        // Patching an initialized slot (`rel < pos`) updates it as expected.
+        let _g1 = w.write(1, 1, NodeKind::True, NodeRole::Value, 0);
+        w.patch_local_array_small(g0, 1);
+        // SAFETY: Slot 0 was written by `w.write` above.
+        let n0 = unsafe { backing[0].assume_init_read() };
+        assert_eq!(n0.n, 2);
+        assert_eq!(n0.flags, 1);
+    }
 }

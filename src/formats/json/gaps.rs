@@ -101,6 +101,12 @@ impl GapSlot {
 /// Lazily initialized per-parse (or per-worker NDJSON chunk) table learning repeating `, "key": `
 /// and `{\n  "key": ` literal gaps. Activates on the 3rd object at a tree position, retires
 /// individual noisy slots (`GAP_DEAD`) after 8 relearns, and auto-retires chaotic rows.
+///
+/// # Buffer Reuse Invariant
+///
+/// Callers invoking `parse_with_gaps` (which calls [`Self::ensure_slice`]) across multiple chunks
+/// that reuse the same backing buffer in-place at an identical `(ptr, len)` **must** call
+/// [`Self::reset`] after overwriting the buffer so stale gap offsets are never reused on new bytes.
 pub(crate) struct MemberGaps {
     rows: usize,
     misses: u32,
@@ -144,6 +150,14 @@ impl MemberGaps {
 
     /// Ensures learned slot offsets belong to `slice`, auto-resetting whenever its backing
     /// pointer or length changes so stale offsets can never over-read a different buffer.
+    ///
+    /// # Caller Invariant
+    ///
+    /// `ensure_slice` keys only on `(slice.as_ptr(), slice.len())`. Any caller of
+    /// `parse_with_gaps` / `ensure_slice` that overwrites a reused buffer in-place (keeping the
+    /// same pointer and length with different payload bytes) **must** call [`Self::reset`] before
+    /// parsing the new contents; otherwise learned gap slots from the previous payload would be
+    /// treated as valid for the new bytes.
     #[inline(always)]
     pub(crate) fn ensure_slice(&mut self, slice: &[u8]) {
         let ptr = slice.as_ptr() as usize;
