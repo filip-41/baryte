@@ -2084,8 +2084,9 @@ mod tests {
 
     #[test]
     fn compress_block_roundtrips_all_enabled_codecs() {
-        let mut big = Vec::with_capacity(80 * 1024);
-        for i in 0..2048u32 {
+        let mut big = Vec::with_capacity(if cfg!(miri) { 2048 } else { 80 * 1024 });
+        let n_recs = if cfg!(miri) { 32u32 } else { 2048u32 };
+        for i in 0..n_recs {
             big.extend_from_slice(b"{\"key\":\"stury-columnar-page\",\"n\":");
             big.extend_from_slice(&i.to_le_bytes());
             big.extend_from_slice(b",\"pad\":\"aaaaaaaaaaaaaaaa\"}\n");

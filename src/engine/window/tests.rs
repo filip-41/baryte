@@ -365,11 +365,12 @@ fn frame_bounds_reject_negative_and_handle_i64_max_safely() {
 fn streaming_window_partition_collector_nulls_strings_and_high_card_parity() {
     use alloc::format;
 
+    let n_rows = if cfg!(miri) { 32usize } else { 128usize };
     let schema = [LogicalType::Utf8, LogicalType::Int64, LogicalType::Float64];
-    let mut batch = VectorBatch::new_with_schema(&schema, 128);
+    let mut batch = VectorBatch::new_with_schema(&schema, n_rows);
     let mut arena = Vec::new();
-    let mut val_bm = ValidityBitmap::all_valid(128);
-    for i in 0..128usize {
+    let mut val_bm = ValidityBitmap::all_valid(n_rows);
+    for i in 0..n_rows {
         let key = format!("partition_key_long_{:03}", i % 40);
         if let ColumnData::StringView { views: v, .. } = &mut batch.columns[0].data {
             let off = arena.len() as u32;
@@ -381,7 +382,7 @@ fn streaming_window_partition_collector_nulls_strings_and_high_card_parity() {
             ));
         }
         if let ColumnData::FlatI64(v) = &mut batch.columns[1].data {
-            v.push((128 - i) as i64);
+            v.push((n_rows - i) as i64);
         }
         if let ColumnData::FlatF64(v) = &mut batch.columns[2].data {
             if i % 9 == 0 {
@@ -396,7 +397,7 @@ fn streaming_window_partition_collector_nulls_strings_and_high_card_parity() {
     if let ColumnData::StringView { buffers, .. } = &mut batch.columns[0].data {
         let _ = buffers.push(crate::model::columnar::BufferBacking::from_vec(arena));
     }
-    batch.raw_len = 128;
+    batch.raw_len = n_rows;
 
     let spec = WindowSpec::new(
         vec![0],
@@ -1437,7 +1438,11 @@ fn window_multi_chunk_variant_remap_absent_dict_constant_range_and_1fd_spill() {
             outlier_rows: None,
         }
     };
-    let chunk_n = crate::model::columnar::BATCH_SIZE;
+    let chunk_n = if cfg!(miri) {
+        64
+    } else {
+        crate::model::columnar::BATCH_SIZE
+    };
     let vb0 = make_var_batch(b"first_key", chunk_n, 0);
     let vb1 = make_var_batch(b"second_key", 16, chunk_n as i64);
     let v_schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Variant];
