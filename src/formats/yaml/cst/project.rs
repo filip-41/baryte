@@ -1723,16 +1723,16 @@ impl<'a> FastDoc<'a> {
     }
 }
 
-struct FastDocSink<'a, F> {
+struct FastDocSink<'a, 'f> {
     doc: FastDoc<'a>,
-    on_doc: F,
+    on_doc: &'f mut dyn FnMut(&FastDoc<'a>) -> Result<bool, EE>,
 }
 
-struct TapePolicy<'a, F>(core::marker::PhantomData<(&'a [u8], F)>);
+struct TapePolicy<'a, 'f>(core::marker::PhantomData<(&'a [u8], &'f mut ())>);
 
-impl<'a, F: FnMut(&FastDoc<'a>) -> Result<bool, EE>> YamlModePolicy for TapePolicy<'a, F> {
+impl<'a: 'f, 'f> YamlModePolicy for TapePolicy<'a, 'f> {
     const COLLECT_TRIVIA: bool = false;
-    type Sink = FastDocSink<'a, F>;
+    type Sink = FastDocSink<'a, 'f>;
     type NodeRef = u32;
     type Props = FastProps;
 
@@ -2091,19 +2091,28 @@ impl<'a, 'd> YamlBackend<'a> for FastBackend<'a, 'd> {
 fn parse_fast_yaml_docs<'a>(
     src: &'a [u8],
     max_depth: usize,
-    on_doc: impl FnMut(&FastDoc<'a>, YamlProjectionLimits) -> Result<bool, EE>,
+    mut on_doc: impl FnMut(&FastDoc<'a>, YamlProjectionLimits) -> Result<bool, EE>,
+) -> Result<(), EE> {
+    parse_fast_yaml_docs_dyn(src, max_depth, &mut on_doc)
+}
+
+#[inline(never)]
+fn parse_fast_yaml_docs_dyn<'a>(
+    src: &'a [u8],
+    max_depth: usize,
+    on_doc: &mut dyn FnMut(&FastDoc<'a>, YamlProjectionLimits) -> Result<bool, EE>,
 ) -> Result<(), EE> {
     check_yaml_input_bytes(src)?;
     let limits = YamlProjectionLimits {
         max_depth,
         ..YamlProjectionLimits::for_source_len(src.len())
     };
-    let mut on_doc = on_doc;
+    let mut cb = |doc: &FastDoc<'a>| on_doc(doc, limits);
     let sink = FastDocSink {
         doc: FastDoc::new(src),
-        on_doc: |doc: &FastDoc<'a>| on_doc(doc, limits),
+        on_doc: &mut cb,
     };
-    let _ = parse_yaml_with_policy::<TapePolicy<'a, _>>(sink, max_depth)?;
+    let _ = parse_yaml_with_policy::<TapePolicy<'a, '_>>(sink, max_depth)?;
     Ok(())
 }
 

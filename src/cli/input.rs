@@ -163,6 +163,17 @@ pub(crate) fn for_each_line(
     mem: Option<usize>,
     mut f: impl FnMut(i64, &[u8]) -> OptExit,
 ) -> OptExit {
+    for_each_line_dyn(r, nm, blanks, mem, &mut f)
+}
+
+#[inline(never)]
+fn for_each_line_dyn(
+    r: &mut dyn ByteRead,
+    nm: &str,
+    blanks: bool,
+    mem: Option<usize>,
+    f: &mut dyn FnMut(i64, &[u8]) -> OptExit,
+) -> OptExit {
     let cap = mem.unwrap_or(usize::MAX);
     let mut br = BufReader::new(ByteReadToStd(r));
     let (mut buf, mut ln) = (Vec::new(), 0i64);
@@ -264,6 +275,18 @@ pub(crate) fn for_each_json(
     u: bool,
     mut cb: impl FnMut(&[u8], &TreeTape<'_>, i64) -> OptExit,
 ) -> OptExit {
+    for_each_json_dyn(raw, f, md, mn, u, &mut cb)
+}
+
+#[inline(never)]
+fn for_each_json_dyn(
+    raw: &[u8],
+    f: &str,
+    md: Option<usize>,
+    mn: Option<usize>,
+    u: bool,
+    cb: &mut dyn FnMut(&[u8], &TreeTape<'_>, i64) -> OptExit,
+) -> OptExit {
     let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
     let po = jopts(md, true);
     let (mut pos, mut sc, mut ln) = (0usize, 0usize, 1i64);
@@ -299,6 +322,17 @@ pub(crate) fn for_each_rs_stream(
     mem: Option<usize>,
     skip_corrupt: bool,
     mut cb: impl FnMut(usize, usize, &[u8]) -> OptExit,
+) -> OptExit {
+    for_each_rs_stream_dyn(r, nm, mem, skip_corrupt, &mut cb)
+}
+
+#[inline(never)]
+fn for_each_rs_stream_dyn(
+    r: &mut dyn ByteRead,
+    nm: &str,
+    mem: Option<usize>,
+    skip_corrupt: bool,
+    cb: &mut dyn FnMut(usize, usize, &[u8]) -> OptExit,
 ) -> OptExit {
     let cap = mem.unwrap_or(usize::MAX);
     let mut std_r = ByteReadToStd(r);
@@ -468,6 +502,17 @@ pub(crate) fn for_each_doc(
     ro: &ReadOptions,
     mut f: impl FnMut(&TreeTape<'_>) -> OptExit,
 ) -> OptExit {
+    for_each_doc_dyn(raw, fmt, nm, ro, &mut f)
+}
+
+#[inline(never)]
+fn for_each_doc_dyn(
+    raw: &[u8],
+    fmt: F,
+    nm: &str,
+    ro: &ReadOptions,
+    f: &mut dyn FnMut(&TreeTape<'_>) -> OptExit,
+) -> OptExit {
     match for_each_doc_tape::<DocW>(raw, fmt, ro, |t, _| {
         f(t).map_err(DocW::Cli)?
             .map_or(Ok(()), |ex| Err(DocW::Stop(ex)))
@@ -525,6 +570,17 @@ pub(crate) fn drive_inputs(
     pt: Option<&PrimaryTable>,
     ndjson_tbl: bool,
     mut visit: impl FnMut(Item<'_>, DocCtx<'_>) -> OptExit,
+) -> OptExit {
+    drive_inputs_dyn(o, ex, pt, ndjson_tbl, &mut visit)
+}
+
+#[inline(never)]
+fn drive_inputs_dyn(
+    o: &CliOptions,
+    ex: &LazyExecutor,
+    pt: Option<&PrimaryTable>,
+    ndjson_tbl: bool,
+    visit: &mut dyn FnMut(Item<'_>, DocCtx<'_>) -> OptExit,
 ) -> OptExit {
     let files = input_files(o);
     let first = files.first().copied().flatten().unwrap_or("<stdin>");
