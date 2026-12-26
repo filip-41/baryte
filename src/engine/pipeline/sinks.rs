@@ -152,136 +152,16 @@ impl<W: FormatBatchWriter, O: ByteWrite> BatchSink for WriterBatchSink<W, O> {
     }
 }
 
-struct OrderedState<T> {
-    frontiers: Vec<u64>,
-    claimed: usize,
-    tie: u64,
-    map: BTreeMap<(BatchSeq, u64), (T, usize)>,
-    bytes: usize,
-    res: Option<MemoryReservation>,
-}
-
-/// Bounded-RAM deterministic [`BatchSeq`] reorder queue owning output sink `O` (lock order:
-/// always `out` -> `state`, ensuring ready items emit strictly in order without blocking `state`).
-pub(super) struct OrderedStream<T, O> {
-    state: SyncLock<OrderedState<T>>,
-    pub(super) out: SyncLock<O>,
-    caps: (usize, usize),
-}
-
-impl<T, O> OrderedStream<T, O> {
-    pub(super) fn new(
-        workers: usize,
-        res: Option<MemoryReservation>,
-        caps: (usize, usize),
-        out: O,
-    ) -> Self {
-        Self {
-            state: SyncLock::new(OrderedState {
-                frontiers: alloc::vec![0; workers],
-                claimed: 0,
-                tie: 0,
-                map: BTreeMap::new(),
-                bytes: 0,
-                res,
-            }),
-            out: SyncLock::new(out),
-            caps,
-        }
-    }
-
-    fn claim(&self, workers: usize) -> usize {
-        self.state.with(|s| {
-            if s.frontiers.is_empty() {
-                s.frontiers.resize(workers.max(1), 0);
-            }
-            let w = s.claimed;
-            s.claimed += 1;
-            if w >= s.frontiers.len() {
-                s.frontiers.push(0);
-            }
-            w
-        })
-    }
-
-    fn drain_ready(
-        &self,
-        mut emit: impl FnMut(&mut O, T) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
-        self.out.with(|o| -> Result<(), EngineError> {
-            while let Some(it) = self.state.with(|s| {
-                let wm = s.frontiers.iter().copied().min().unwrap_or(u64::MAX);
-                s.map
-                    .first_key_value()
-                    .is_some_and(|(k, _)| k.0.0 < wm)
-                    .then(|| {
-                        let (_, (it, est)) = s.map.pop_first().unwrap();
-                        s.bytes = s.bytes.saturating_sub(est);
-                        if let Some(r) = s.res.as_mut() {
-                            let _ = r.set_usage(s.bytes);
-                        }
-                        it
-                    })
-            }) {
-                emit(o, it)?;
-            }
-            Ok(())
-        })
-    }
-
-    pub(super) fn step(
-        &self,
-        wid: usize,
-        mut item: Option<(BatchSeq, u64, T, usize)>,
-        cancel: Option<&dyn CancelToken>,
-        mut emit: impl FnMut(&mut O, T) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
-        let nf = item.as_ref().map_or(u64::MAX, |x| x.1);
-        loop {
-            let (ready, over) = self.state.with(|s| -> Result<_, EngineError> {
-                if let Some((seq, f, val, est)) = item.take() {
-                    let next_bytes = s.bytes.saturating_add(est);
-                    if let Some(r) = s.res.as_mut() {
-                        r.set_usage(next_bytes)?;
-                    }
-                    s.bytes = next_bytes;
-                    s.tie += 1;
-                    s.map.insert((seq, s.tie), (val, est));
-                    s.frontiers[wid] = f;
-                } else if nf == u64::MAX {
-                    s.frontiers[wid] = u64::MAX;
-                }
-                let wm = s.frontiers.iter().copied().min().unwrap_or(u64::MAX);
-                let cap = if self.caps.1 == 0 {
-                    s.frontiers.len().saturating_mul(2).max(8)
-                } else {
-                    self.caps.1
-                };
-                let ready = s.map.first_key_value().is_some_and(|(k, _)| k.0.0 < wm);
-                let over = cancel.is_some_and(|c| !c.is_cancelled())
-                    && nf < u64::MAX
-                    && nf > wm
-                    && (s.bytes >= self.caps.0 || s.map.len() >= cap);
-                Ok((ready, over))
-            })?;
-            if ready {
-                self.drain_ready(&mut emit)?;
-            }
-            if !over {
-                return Ok(());
-            }
-            (0..64).for_each(|_| core::hint::spin_loop());
-        }
-    }
-
-    pub(super) fn drain_all(
-        &self,
-        emit: impl FnMut(&mut O, T) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
-        self.state.with(|s| s.frontiers.clear());
-        self.drain_ready(emit)
+impl crate::io::ordered::OrderedUsageHook<EngineError> for MemoryReservation {
+    #[inline]
+    fn set_usage(&mut self, bytes: usize) -> Result<(), EngineError> {
+        MemoryReservation::set_usage(self, bytes)
     }
 }
+
+/// Bounded-RAM deterministic [`BatchSeq`] reorder queue lifted to [`crate::io::ordered`].
+pub(super) type OrderedStream<T, O> =
+    crate::io::ordered::OrderedStream<T, O, BatchSeq, MemoryReservation>;
 
 enum WriteItem {
     Chunk(EncodedChunk),
@@ -386,10 +266,7 @@ impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> PipelineSink
         "ParallelWrite"
     }
     fn prepare_stage(&self) {
-        self.0.state.with(|s| {
-            s.frontiers.clear();
-            s.claimed = 0;
-        });
+        self.0.reset();
         let _ = self.0.drain_all(|_, _| Ok(()));
     }
     fn output_schema(&self, _: &[LogicalType]) -> Option<Vec<LogicalType>> {

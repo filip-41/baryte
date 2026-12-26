@@ -4,6 +4,7 @@
 
 pub mod checksum;
 pub mod compress;
+pub mod ordered;
 pub mod stream;
 #[cfg(feature = "io-gzip")]
 #[doc(hidden)]

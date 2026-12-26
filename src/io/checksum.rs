@@ -1,9 +1,12 @@
-//! IEEE 802.3 CRC-32 and Castagnoli CRC-32C checksums (`no_std`, `#![forbid(unsafe_code)]`).
+//! IEEE 802.3 CRC-32, Castagnoli CRC-32C, and xxHash32 checksums (`no_std`,
+//! `#![forbid(unsafe_code)]`).
 //!
 //! IEEE CRC-32 uses `zlib-rs` hardware acceleration on native targets when `io-gzip` is enabled
 //! and falls back to a pure-Rust slicing-by-8 lookup table on WebAssembly, Miri, or builds
 //! without `io-gzip`. Castagnoli CRC-32C uses a pure-Rust slicing-by-8 lookup table (`0x82F63B78`
 //! reflected polynomial) and exposes RocksDB-style [`mask_crc32c`] / [`unmask_crc32c`] helpers.
+//! [`Xxh32`] / [`xxh32`] / [`xxh32_seed0`] implement streaming and one-shot xxHash32 for LZ4
+//! frame headers, block checksums, and content checksums.
 
 #![forbid(unsafe_code)]
 
@@ -167,6 +170,144 @@ pub const fn unmask_crc32c(masked: u32) -> u32 {
     masked.wrapping_sub(CRC32C_MASK_DELTA).rotate_left(15)
 }
 
+const XXH32_P1: u32 = 2_654_435_761;
+const XXH32_P2: u32 = 2_246_822_519;
+const XXH32_P3: u32 = 3_266_489_917;
+const XXH32_P4: u32 = 668_265_263;
+const XXH32_P5: u32 = 374_761_393;
+
+#[inline(always)]
+const fn xxh32_round(acc: u32, lane: u32) -> u32 {
+    acc.wrapping_add(lane.wrapping_mul(XXH32_P2))
+        .rotate_left(13)
+        .wrapping_mul(XXH32_P1)
+}
+
+/// Incremental streaming xxHash32 hasher (`no_std`, zero `unsafe`).
+#[derive(Debug, Clone, Copy)]
+pub struct Xxh32 {
+    seed: u32,
+    total_len: u32,
+    large: bool,
+    v: [u32; 4],
+    buf: [u8; 16],
+    buf_len: usize,
+}
+
+impl Default for Xxh32 {
+    #[inline]
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Xxh32 {
+    /// Creates a new [`Xxh32`] hasher initialized with `seed`.
+    #[inline]
+    #[must_use]
+    pub const fn new(seed: u32) -> Self {
+        Self {
+            seed,
+            total_len: 0,
+            large: false,
+            v: [
+                seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2),
+                seed.wrapping_add(XXH32_P2),
+                seed,
+                seed.wrapping_sub(XXH32_P1),
+            ],
+            buf: [0u8; 16],
+            buf_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn absorb_stripe(&mut self, stripe: &[u8; 16]) {
+        let (lanes, _) = stripe.as_chunks::<4>();
+        for (a, lane) in self.v.iter_mut().zip(lanes) {
+            *a = xxh32_round(*a, u32::from_le_bytes(*lane));
+        }
+    }
+
+    /// Feeds `data` into the running xxHash32 state.
+    pub fn update(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(data.len() as u32);
+        if self.buf_len + data.len() < 16 {
+            self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+            self.buf_len += data.len();
+            return;
+        }
+        self.large = true;
+        if self.buf_len > 0 {
+            let need = 16 - self.buf_len;
+            self.buf[self.buf_len..16].copy_from_slice(&data[..need]);
+            let stripe = self.buf;
+            self.absorb_stripe(&stripe);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        let (stripes, rem) = data.as_chunks::<16>();
+        for stripe in stripes {
+            self.absorb_stripe(stripe);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    /// Finalizes and returns the 32-bit xxHash32 digest.
+    #[must_use]
+    pub fn finalize(self) -> u32 {
+        let mut h = if self.large {
+            self.v[0]
+                .rotate_left(1)
+                .wrapping_add(self.v[1].rotate_left(7))
+                .wrapping_add(self.v[2].rotate_left(12))
+                .wrapping_add(self.v[3].rotate_left(18))
+        } else {
+            self.seed.wrapping_add(XXH32_P5)
+        };
+        h = h.wrapping_add(self.total_len);
+        let tail = &self.buf[..self.buf_len];
+        let (words, rem) = tail.as_chunks::<4>();
+        for w in words {
+            h = h
+                .wrapping_add(u32::from_le_bytes(*w).wrapping_mul(XXH32_P3))
+                .rotate_left(17)
+                .wrapping_mul(XXH32_P4);
+        }
+        for &b in rem {
+            h = h
+                .wrapping_add(u32::from(b).wrapping_mul(XXH32_P5))
+                .rotate_left(11)
+                .wrapping_mul(XXH32_P1);
+        }
+        h = (h ^ (h >> 15)).wrapping_mul(XXH32_P2);
+        h = (h ^ (h >> 13)).wrapping_mul(XXH32_P3);
+        h ^ (h >> 16)
+    }
+}
+
+/// Computes the 32-bit xxHash32 digest of `data` with `seed`.
+#[inline]
+#[must_use]
+pub fn xxh32(data: &[u8], seed: u32) -> u32 {
+    let mut h = Xxh32::new(seed);
+    h.update(data);
+    h.finalize()
+}
+
+/// Computes the 32-bit xxHash32 digest of `data` with `seed = 0` (LZ4 frame standard).
+#[inline]
+#[must_use]
+pub fn xxh32_seed0(data: &[u8]) -> u32 {
+    xxh32(data, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +357,30 @@ mod tests {
             assert_ne!(masked, v);
             assert_eq!(unmask_crc32c(masked), v);
         }
+    }
+
+    #[test]
+    fn xxh32_standard_vectors_and_streaming_parity() {
+        // Official xxHash32 reference vectors (seed = 0).
+        assert_eq!(xxh32_seed0(b""), 0x02CC_5D05);
+        assert_eq!(xxh32_seed0(b"a"), 0x550D_7456);
+        assert_eq!(xxh32_seed0(b"abc"), 0x32D1_53FF);
+        assert_eq!(xxh32_seed0(b"123456789"), 0x937B_AD67);
+        assert_eq!(xxh32(b"", 0x9E37_79B1), 0x36B7_8AE7);
+
+        let data: [u8; 73] = core::array::from_fn(|i| (i as u8).wrapping_mul(41).wrapping_add(3));
+        let whole = xxh32_seed0(&data);
+        for split in [0, 1, 3, 4, 15, 16, 17, 31, 32, 48, 72, 73] {
+            let mut inc = Xxh32::new(0);
+            inc.update(&data[..split]);
+            inc.update(&data[split..]);
+            assert_eq!(inc.finalize(), whole, "split={split}");
+        }
+        // Byte-at-a-time streaming matches one-shot.
+        let mut by1 = Xxh32::new(0);
+        for &b in &data {
+            by1.update(core::slice::from_ref(&b));
+        }
+        assert_eq!(by1.finalize(), whole);
     }
 }

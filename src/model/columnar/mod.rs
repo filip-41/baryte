@@ -80,8 +80,8 @@ pub(crate) use morsel::impl_format_morsel_source;
 pub use morsel::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource};
 #[cfg(feature = "__columnar")]
 pub use predicate::{
-    CmpOp, ColumnPredicate, ColumnStats, DynamicFilterSlot, IndexStats, PredicateOp, ScanPredicate,
-    TableStats, eval_column_predicate,
+    CmpOp, ColumnPredicate, ColumnStats, DynamicFilterSlot, IndexStats, PredicateOp, PruningStats,
+    ScanPredicate, TableStats, eval_column_predicate,
 };
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]

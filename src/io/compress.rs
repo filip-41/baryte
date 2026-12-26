@@ -1,25 +1,27 @@
-//! `no_std + alloc` block decompression codecs (`UNCOMPRESSED`, `SNAPPY`, `LZ4_RAW`, `GZIP`, `ZSTD`).
+//! `no_std + alloc` block and frame compression codecs (`UNCOMPRESSED`, `SNAPPY`, `LZ4_RAW`,
+//! `LZ4_FRAME`, `GZIP`, `ZSTD`).
 //!
-//! Snappy and LZ4_RAW are implemented natively in pure `no_std` Rust with zero external
-//! dependencies and strict bounds checks. Gzip and Zstd are enabled when the corresponding
-//! feature gates are active. Every codec enforces `expected_len <= max_bytes`, and Zstd
-//! additionally enforces `window_log_max(25)` (32 MiB max window) across both C `zstd` and
-//! pure-Rust `ruzstd` to block Zstd window-bomb DoS attacks.
-
-#![cfg_attr(not(feature = "fmt-parquet"), allow(dead_code))]
+//! Snappy, `LZ4_RAW`, and `LZ4_FRAME` (including streaming [`Lz4FrameReader`]) are implemented
+//! natively in pure `no_std` Rust with SIMD match-copy acceleration, zero external dependencies,
+//! and strict bounds/checksum checks. Gzip uses `zlib-rs` on native targets (falling back to
+//! `miniz_oxide` on WebAssembly and Miri), and Zstd enforces `window_log_max(25)` (`32 MiB`)
+//! across both C `zstd` and pure-Rust `ruzstd` to block window-bomb DoS attacks.
 
 use alloc::vec::Vec;
 use core::fmt;
+
+use crate::host::{ByteRead, IoError};
+use crate::io::checksum::{Xxh32, xxh32_seed0};
 
 /// Default maximum allowed decompressed block/page size (`256 MiB`).
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Default maximum Zstandard window log (`25` => `32 MiB` window) guarding against window bombs.
-pub(crate) const DEFAULT_ZSTD_WINDOW_LOG_MAX: u32 = 25;
+pub const DEFAULT_ZSTD_WINDOW_LOG_MAX: u32 = 25;
 
 /// Compression codec identifier shared across Layer-4 I/O and format readers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Codec {
+pub enum Codec {
     /// Uncompressed raw bytes.
     Uncompressed,
     /// Snappy raw block format.
@@ -190,24 +192,26 @@ fn has_ssse3() -> bool {
 }
 
 /// Copies an overlapping or non-overlapping back-reference match of length `len` into
-/// `dst_base[out_pos..out_pos + len]` from `dst_base[out_pos - offset..]`.
+/// `dst_base[out_pos..out_pos + len]` from `dst_base[out_pos - offset..]`, enforcing
+/// `offset > 0 && offset <= *out_pos - history_start`.
 ///
 /// # Safety
 /// - `dst_base` must point to a valid writable allocation of at least `expected + WILD_COPY_SLACK`
 ///   bytes.
-/// - `dst_base[..out_pos]` must be fully initialized.
-/// - `out_pos <= expected`.
+/// - `dst_base[..*out_pos]` must be fully initialized.
+/// - `history_start <= *out_pos <= expected`.
 #[inline(always)]
 unsafe fn copy_match_raw(
     dst_base: *mut u8,
     out_pos: &mut usize,
+    history_start: usize,
     offset: usize,
     len: usize,
     expected: usize,
     #[cfg(all(target_arch = "x86_64", not(miri)))] ssse3: bool,
 ) -> Result<(), CompressError> {
     let cur = *out_pos;
-    if offset == 0 || offset > cur {
+    if offset == 0 || offset > cur - history_start {
         return Err(CompressError::Corrupt(
             "back-reference offset out of bounds",
         ));
@@ -358,7 +362,7 @@ fn validate_snappy_bounds(src: &[u8], expected: usize) -> Result<(), CompressErr
 }
 
 /// Decompresses a Snappy raw block into `out`, enforcing `max_bytes` against zip bombs.
-pub(crate) fn decompress_snappy(
+pub fn decompress_snappy(
     src: &[u8],
     out: &mut Vec<u8>,
     max_bytes: usize,
@@ -492,6 +496,7 @@ pub(crate) fn decompress_snappy(
             copy_match_raw(
                 dst_base,
                 &mut out_pos,
+                0,
                 offset,
                 len,
                 expected,
@@ -592,8 +597,180 @@ fn validate_lz4_raw_bounds(src: &[u8], expected_len: usize) -> Result<(), Compre
         ))
 }
 
+/// Ensures `out` has capacity for at least `need_end + WILD_COPY_SLACK` bytes without exceeding
+/// `cap_limit + WILD_COPY_SLACK`, preserving initialized bytes `0..out_pos`.
+///
+/// # Safety
+/// - `out[..out_pos]` must be fully initialized and `out_pos <= out.capacity()`.
+#[inline]
+unsafe fn grow_lz4_out(
+    out: &mut Vec<u8>,
+    out_pos: usize,
+    need_end: usize,
+    cap_limit: usize,
+) -> Result<(*mut u8, usize), CompressError> {
+    if need_end > cap_limit {
+        return Err(CompressError::Corrupt(
+            "decompressed block exceeds declared uncompressed size",
+        ));
+    }
+    let min_cap = need_end
+        .checked_add(WILD_COPY_SLACK)
+        .ok_or(CompressError::OutOfMemory)?;
+    if out.capacity() < min_cap {
+        // SAFETY: Caller guarantees `0..out_pos` is initialized and `<= capacity()`.
+        unsafe { out.set_len(out_pos) };
+        let grown = out
+            .capacity()
+            .max(1024)
+            .saturating_mul(2)
+            .max(min_cap)
+            .min(cap_limit.saturating_add(WILD_COPY_SLACK));
+        let add = grown.saturating_sub(out_pos);
+        out.try_reserve(add)
+            .map_err(|_| CompressError::OutOfMemory)?;
+    }
+    let buf_limit = out
+        .capacity()
+        .saturating_sub(WILD_COPY_SLACK)
+        .min(cap_limit);
+    Ok((out.as_mut_ptr(), buf_limit))
+}
+
+/// Decompresses a single LZ4 block from `src` appending into `out` (which may already contain
+/// prior history bytes), enforcing `offset <= cur - history_start` and writing at most
+/// `max_block_out` bytes using SIMD match copying. Returns the number of bytes appended.
+pub fn decompress_lz4_block(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    history_start: usize,
+    max_block_out: usize,
+) -> Result<usize, CompressError> {
+    let start_len = out.len();
+    if history_start > start_len {
+        return Err(CompressError::Corrupt("LZ4 history offset out of bounds"));
+    }
+    if src.is_empty() {
+        return Ok(0);
+    }
+    let cap_limit = start_len
+        .checked_add(max_block_out)
+        .ok_or(CompressError::OutOfMemory)?;
+    let init_extra = max_block_out.min(src.len().saturating_mul(4).max(256));
+    let init_cap = start_len
+        .checked_add(init_extra)
+        .and_then(|n| n.checked_add(WILD_COPY_SLACK))
+        .ok_or(CompressError::OutOfMemory)?;
+    if out.capacity() < init_cap {
+        out.try_reserve(init_cap - start_len)
+            .map_err(|_| CompressError::OutOfMemory)?;
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let ssse3 = has_ssse3();
+
+    let (src_len, src_ptr) = (src.len(), src.as_ptr());
+    let mut dst_base = out.as_mut_ptr();
+    let mut buf_limit = out
+        .capacity()
+        .saturating_sub(WILD_COPY_SLACK)
+        .min(cap_limit);
+    let (mut pos, mut out_pos) = (0usize, start_len);
+
+    while pos < src_len {
+        // SAFETY: `pos < src_len` checked by loop condition.
+        let token = unsafe { *src_ptr.add(pos) };
+        pos += 1;
+
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            // SAFETY: `src_ptr` is valid for reads of `src_len` bytes.
+            lit_len = unsafe {
+                read_lz4_extra(src_ptr, src_len, &mut pos, lit_len, cap_limit - out_pos)?
+            };
+        }
+        if lit_len > 0 {
+            let next_out = out_pos
+                .checked_add(lit_len)
+                .filter(|&e| e <= cap_limit)
+                .ok_or(CompressError::Corrupt("LZ4 literals exceed output"))?;
+            if next_out > buf_limit {
+                // SAFETY: `0..out_pos` is initialized.
+                (dst_base, buf_limit) = unsafe { grow_lz4_out(out, out_pos, next_out, cap_limit)? };
+            }
+            if lit_len <= 16 && src_len - pos >= 16 {
+                // SAFETY: `pos + 16 <= src_len` and `out_pos + 16 <= buf_limit + 16 <= capacity`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src_ptr.add(pos), dst_base.add(out_pos), 16);
+                }
+                pos += lit_len;
+                out_pos = next_out;
+            } else {
+                let lit_end = pos
+                    .checked_add(lit_len)
+                    .filter(|&e| e <= src_len)
+                    .ok_or(CompressError::Corrupt("truncated LZ4 literals"))?;
+                // SAFETY: `pos..lit_end <= src_len` and `out_pos..next_out <= buf_limit`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_ptr.add(pos),
+                        dst_base.add(out_pos),
+                        lit_len,
+                    );
+                }
+                (pos, out_pos) = (lit_end, next_out);
+            }
+        }
+        if pos == src_len {
+            break;
+        }
+        if pos + 2 > src_len {
+            return Err(CompressError::Corrupt("truncated LZ4 match offset"));
+        }
+        // SAFETY: `pos + 2 <= src_len` verified above.
+        let offset = unsafe {
+            u16::from_le(core::ptr::read_unaligned(src_ptr.add(pos).cast::<u16>())) as usize
+        };
+        pos += 2;
+        let mut match_len = ((token & 0x0F) as usize) + 4;
+        if (token & 0x0F) == 15 {
+            // SAFETY: `src_ptr` is valid for reads of `src_len` bytes.
+            match_len = unsafe {
+                read_lz4_extra(src_ptr, src_len, &mut pos, match_len, cap_limit - out_pos)?
+            };
+        }
+        let next_out = out_pos
+            .checked_add(match_len)
+            .filter(|&e| e <= cap_limit)
+            .ok_or(CompressError::Corrupt(
+                "decompressed block exceeds declared uncompressed size",
+            ))?;
+        if next_out > buf_limit {
+            // SAFETY: `0..out_pos` is initialized.
+            (dst_base, buf_limit) = unsafe { grow_lz4_out(out, out_pos, next_out, cap_limit)? };
+        }
+        // SAFETY: `dst_base` has capacity >= `buf_limit + WILD_COPY_SLACK` and `0..out_pos` is initialized.
+        unsafe {
+            copy_match_raw(
+                dst_base,
+                &mut out_pos,
+                history_start,
+                offset,
+                match_len,
+                buf_limit,
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                ssse3,
+            )?;
+        }
+    }
+
+    // SAFETY: Every byte in `0..out_pos` has been initialized and `out_pos <= out.capacity()`.
+    unsafe { out.set_len(out_pos) };
+    Ok(out_pos - start_len)
+}
+
 /// Decompresses an `LZ4_RAW` block into `out`, verifying `expected_len <= max_bytes`.
-pub(crate) fn decompress_lz4_raw(
+pub fn decompress_lz4_raw(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
@@ -624,90 +801,408 @@ pub(crate) fn decompress_lz4_raw(
         validate_lz4_raw_bounds(src, expected_len)?;
     }
     prepare_out(out, expected_len, max_bytes, false, WILD_COPY_SLACK)?;
-
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    let ssse3 = has_ssse3();
-
-    let (src_len, src_ptr, dst_base) = (src.len(), src.as_ptr(), out.as_mut_ptr());
-    let (mut pos, mut out_pos) = (0usize, 0usize);
-
-    while pos < src_len {
-        // SAFETY: `pos < src_len` checked by loop condition.
-        let token = unsafe { *src_ptr.add(pos) };
-        pos += 1;
-
-        let mut lit_len = (token >> 4) as usize;
-        if lit_len == 15 {
-            // SAFETY: `src_ptr` is valid for reads of `src_len` bytes.
-            lit_len = unsafe { read_lz4_extra(src_ptr, src_len, &mut pos, lit_len, expected_len)? };
-        }
-        if lit_len > 0 {
-            if lit_len <= 16 && src_len - pos >= 16 && expected_len - out_pos >= lit_len {
-                // SAFETY: `pos + 16 <= src_len` and `out_pos + 16 <= expected_len + 16`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(src_ptr.add(pos), dst_base.add(out_pos), 16);
-                }
-                pos += lit_len;
-                out_pos += lit_len;
-            } else {
-                let lit_end = pos
-                    .checked_add(lit_len)
-                    .filter(|&e| e <= src_len)
-                    .ok_or(CompressError::Corrupt("truncated LZ4_RAW literals"))?;
-                let next_out = out_pos
-                    .checked_add(lit_len)
-                    .filter(|&e| e <= expected_len)
-                    .ok_or(CompressError::Corrupt("LZ4_RAW literals exceed output"))?;
-                // SAFETY: `pos..lit_end <= src_len` and `out_pos..next_out <= expected_len`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src_ptr.add(pos),
-                        dst_base.add(out_pos),
-                        lit_len,
-                    );
-                }
-                (pos, out_pos) = (lit_end, next_out);
-            }
-        }
-        if pos == src_len {
-            break;
-        }
-        if pos + 2 > src_len {
-            return Err(CompressError::Corrupt("truncated LZ4_RAW match offset"));
-        }
-        // SAFETY: `pos + 2 <= src_len` verified above.
-        let offset = unsafe {
-            u16::from_le(core::ptr::read_unaligned(src_ptr.add(pos).cast::<u16>())) as usize
-        };
-        pos += 2;
-        let mut match_len = ((token & 0x0F) as usize) + 4;
-        if (token & 0x0F) == 15 {
-            // SAFETY: `src_ptr` is valid for reads of `src_len` bytes.
-            match_len =
-                unsafe { read_lz4_extra(src_ptr, src_len, &mut pos, match_len, expected_len)? };
-        }
-        // SAFETY: `dst_base` has capacity >= `expected_len + WILD_COPY_SLACK` and `..out_pos` is initialized.
-        unsafe {
-            copy_match_raw(
-                dst_base,
-                &mut out_pos,
-                offset,
-                match_len,
-                expected_len,
-                #[cfg(all(target_arch = "x86_64", not(miri)))]
-                ssse3,
-            )?;
-        }
-    }
-
-    if out_pos != expected_len {
+    let written = decompress_lz4_block(src, out, 0, expected_len)?;
+    if written != expected_len {
         return Err(CompressError::Corrupt(
             "LZ4_RAW decompressed length mismatch",
         ));
     }
-    // SAFETY: Every byte in `0..expected_len` has been initialized and capacity >= `expected_len`.
-    unsafe { out.set_len(expected_len) };
     Ok(())
+}
+
+/// Standard LZ4 Frame magic number (`0x184D2204`, little-endian).
+const LZ4_FRAME_MAGIC: u32 = 0x184D_2204;
+/// Maximum sliding-window history bytes retained across dependent LZ4 frame blocks (`64 KiB`).
+const LZ4_MAX_HISTORY: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct Lz4FrameDesc {
+    block_independent: bool,
+    block_checksum: bool,
+    content_checksum: bool,
+    content_size: Option<u64>,
+    block_max_size: usize,
+}
+
+fn parse_lz4_frame_desc(
+    flg: u8,
+    bd: u8,
+    rest: &[u8],
+) -> Result<(Lz4FrameDesc, usize), CompressError> {
+    if (flg >> 6) != 1 || (flg & 0x02) != 0 || (bd & 0x8F) != 0 {
+        return Err(CompressError::Corrupt("invalid LZ4 frame descriptor"));
+    }
+    if (flg & 0x01) != 0 {
+        return Err(CompressError::Unsupported("LZ4 frame DictID unsupported"));
+    }
+    let block_max_size = match (bd >> 4) & 7 {
+        4 => 64 << 10,
+        5 => 256 << 10,
+        6 => 1 << 20,
+        7 => 4 << 20,
+        _ => return Err(CompressError::Corrupt("invalid LZ4 block max size")),
+    };
+    let mut hdr = [0u8; 10];
+    hdr[0] = flg;
+    hdr[1] = bd;
+    let mut hlen = 2usize;
+    let mut pos = 0usize;
+    let content_size = if (flg & 0x08) != 0 {
+        let s = rest
+            .get(pos..pos + 8)
+            .ok_or(CompressError::Corrupt("truncated LZ4 content size"))?;
+        hdr[2..10].copy_from_slice(s);
+        hlen = 10;
+        pos += 8;
+        Some(u64::from_le_bytes(s.try_into().unwrap()))
+    } else {
+        None
+    };
+    let &hchk = rest
+        .get(pos)
+        .ok_or(CompressError::Corrupt("truncated LZ4 header checksum"))?;
+    pos += 1;
+    if hchk != ((xxh32_seed0(&hdr[..hlen]) >> 8) as u8) {
+        return Err(CompressError::Corrupt("LZ4 header checksum mismatch"));
+    }
+    Ok((
+        Lz4FrameDesc {
+            block_independent: (flg & 0x20) != 0,
+            block_checksum: (flg & 0x10) != 0,
+            content_checksum: (flg & 0x04) != 0,
+            content_size,
+            block_max_size,
+        },
+        pos,
+    ))
+}
+
+/// Decompresses an LZ4 Frame payload (`0x184D2204`, supporting independent & dependent blocks,
+/// optional block/content xxHash32 checksums, content size, and skippable frames) into `out`.
+///
+/// When `expected_len` is `Some(exp)`, enforces exact decoded length `== exp` and rejects
+/// declared content-size mismatches before decoding.
+pub fn decompress_lz4_frame(
+    src: &[u8],
+    expected_len: Option<usize>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<(), CompressError> {
+    let limit = match expected_len {
+        Some(exp) if exp > max_bytes => return Err(CompressError::OutOfMemory),
+        Some(exp) => exp,
+        None => max_bytes,
+    };
+    out.clear();
+    let mut reader = Lz4FrameReader::new(src).with_max_output_bytes(limit as u64);
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.try_reserve(n).map_err(|_| CompressError::OutOfMemory)?;
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(IoError::Unsupported) => {
+                return Err(CompressError::Unsupported("LZ4 frame DictID unsupported"));
+            }
+            Err(IoError::OutOfMemory) => {
+                return Err(if expected_len.is_some() {
+                    CompressError::Corrupt("LZ4 output exceeds expected length")
+                } else {
+                    CompressError::OutOfMemory
+                });
+            }
+            Err(_) => return Err(CompressError::Corrupt("invalid LZ4 frame")),
+        }
+    }
+    if let Some(exp) = expected_len
+        && out.len() != exp
+    {
+        return Err(CompressError::Corrupt(
+            "LZ4 frame decompressed length mismatch",
+        ));
+    }
+    Ok(())
+}
+
+/// Streaming LZ4 Frame (`0x184D2204`) reader implementing [`ByteRead`] in bounded
+/// `O(block_max_size)` RAM (`no_std + alloc`).
+///
+/// Validates header, optional block, and streaming content `xxHash32` checksums, supports both
+/// independent and 64 KiB sliding-window dependent blocks, skippable frames, and concatenated
+/// LZ4 frames.
+pub struct Lz4FrameReader<R> {
+    reader: R,
+    in_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    frame: Option<Lz4StreamFrame>,
+    total_out: u64,
+    max_output_bytes: Option<u64>,
+    saw_frame: bool,
+    eof: bool,
+}
+
+struct Lz4StreamFrame {
+    desc: Lz4FrameDesc,
+    frame_out: u64,
+    hasher: Option<Xxh32>,
+}
+
+impl<R> fmt::Debug for Lz4FrameReader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lz4FrameReader")
+            .field("total_out", &self.total_out)
+            .field("eof", &self.eof)
+            .finish()
+    }
+}
+
+impl<R> Lz4FrameReader<R> {
+    /// Wraps `reader` in a streaming [`Lz4FrameReader`].
+    #[inline]
+    #[must_use]
+    pub const fn new(reader: R) -> Self {
+        Self {
+            reader,
+            in_buf: Vec::new(),
+            out_buf: Vec::new(),
+            out_pos: 0,
+            frame: None,
+            total_out: 0,
+            max_output_bytes: None,
+            saw_frame: false,
+            eof: false,
+        }
+    }
+
+    /// Enforces a hard upper bound on total decompressed bytes yielded across the stream.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_output_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_output_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Consumes this reader and returns the underlying byte stream.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+}
+
+fn map_comp_to_io(e: CompressError) -> IoError {
+    match e {
+        CompressError::OutOfMemory => IoError::OutOfMemory,
+        CompressError::Unsupported(_) => IoError::Unsupported,
+        CompressError::Corrupt(_) => IoError::Corrupt,
+    }
+}
+
+impl<R: ByteRead> Lz4FrameReader<R> {
+    fn read_exact_inner(&mut self, mut dst: &mut [u8]) -> Result<(), IoError> {
+        while !dst.is_empty() {
+            let n = self.reader.read(dst)?;
+            if n == 0 {
+                return Err(IoError::UnexpectedEof);
+            }
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32, IoError> {
+        let mut b = [0u8; 4];
+        self.read_exact_inner(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// Reads 4 magic bytes; returns `Ok(None)` on clean EOF at a frame boundary.
+    fn read_magic_or_eof(&mut self) -> Result<Option<u32>, IoError> {
+        let mut b = [0u8; 4];
+        let mut got = 0usize;
+        while got < 4 {
+            let n = self.reader.read(&mut b[got..])?;
+            if n == 0 {
+                return if got == 0 {
+                    Ok(None)
+                } else {
+                    Err(IoError::UnexpectedEof)
+                };
+            }
+            got += n;
+        }
+        Ok(Some(u32::from_le_bytes(b)))
+    }
+
+    fn skip_bytes(&mut self, mut n: u64) -> Result<(), IoError> {
+        let mut scratch = [0u8; 256];
+        while n > 0 {
+            let want = (n as usize).min(scratch.len());
+            let got = self.reader.read(&mut scratch[..want])?;
+            if got == 0 {
+                return Err(IoError::UnexpectedEof);
+            }
+            n -= got as u64;
+        }
+        Ok(())
+    }
+
+    fn start_next_frame(&mut self) -> Result<bool, IoError> {
+        loop {
+            let Some(magic) = self.read_magic_or_eof()? else {
+                self.eof = true;
+                return if self.saw_frame {
+                    Ok(false)
+                } else {
+                    Err(IoError::Corrupt)
+                };
+            };
+            if (magic & 0xFFFF_FFF0) == 0x184D_2A50 {
+                let skip = u64::from(self.read_u32_le()?);
+                self.skip_bytes(skip)?;
+                self.saw_frame = true;
+                continue;
+            }
+            if magic != LZ4_FRAME_MAGIC {
+                return Err(IoError::Corrupt);
+            }
+            let mut fb = [0u8; 2];
+            self.read_exact_inner(&mut fb)?;
+            let rest_len = if (fb[0] & 0x08) != 0 { 9 } else { 1 };
+            let mut rest = [0u8; 9];
+            self.read_exact_inner(&mut rest[..rest_len])?;
+            let (desc, _) =
+                parse_lz4_frame_desc(fb[0], fb[1], &rest[..rest_len]).map_err(map_comp_to_io)?;
+            if let (Some(cs), Some(max_out)) = (desc.content_size, self.max_output_bytes)
+                && self.total_out.saturating_add(cs) > max_out
+            {
+                return Err(IoError::OutOfMemory);
+            }
+            self.out_buf.clear();
+            self.out_pos = 0;
+            self.saw_frame = true;
+            self.frame = Some(Lz4StreamFrame {
+                hasher: desc.content_checksum.then(|| Xxh32::new(0)),
+                desc,
+                frame_out: 0,
+            });
+            return Ok(true);
+        }
+    }
+
+    fn decode_next_block(&mut self) -> Result<bool, IoError> {
+        let rsz = self.read_u32_le()?;
+        if rsz == 0 {
+            let frame = self.frame.take().ok_or(IoError::Corrupt)?;
+            if let Some(hasher) = frame.hasher {
+                let want = self.read_u32_le()?;
+                if want != hasher.finalize() {
+                    return Err(IoError::Corrupt);
+                }
+            }
+            if let Some(cs) = frame.desc.content_size
+                && frame.frame_out != cs
+            {
+                return Err(IoError::Corrupt);
+            }
+            self.out_buf.clear();
+            self.out_pos = 0;
+            return Ok(false);
+        }
+
+        let desc = self.frame.as_ref().ok_or(IoError::Corrupt)?.desc;
+        let bsz = (rsz & 0x7FFF_FFFF) as usize;
+        if bsz > desc.block_max_size {
+            return Err(IoError::Corrupt);
+        }
+        self.in_buf.clear();
+        self.in_buf
+            .try_reserve(bsz)
+            .map_err(|_| IoError::OutOfMemory)?;
+        self.in_buf.resize(bsz, 0);
+        let mut filled = 0usize;
+        while filled < bsz {
+            let n = self.reader.read(&mut self.in_buf[filled..])?;
+            if n == 0 {
+                return Err(IoError::UnexpectedEof);
+            }
+            filled += n;
+        }
+        if desc.block_checksum {
+            let want = self.read_u32_le()?;
+            if want != xxh32_seed0(&self.in_buf) {
+                return Err(IoError::Corrupt);
+            }
+        }
+        if desc.block_independent {
+            self.out_buf.clear();
+        } else if self.out_buf.len() > LZ4_MAX_HISTORY {
+            let keep_start = self.out_buf.len() - LZ4_MAX_HISTORY;
+            self.out_buf.copy_within(keep_start.., 0);
+            self.out_buf.truncate(LZ4_MAX_HISTORY);
+        }
+        let block_start = self.out_buf.len();
+        let produced = if (rsz & 0x8000_0000) != 0 {
+            self.out_buf
+                .try_reserve(bsz)
+                .map_err(|_| IoError::OutOfMemory)?;
+            self.out_buf.extend_from_slice(&self.in_buf);
+            bsz
+        } else {
+            let hist = if desc.block_independent {
+                block_start
+            } else {
+                0
+            };
+            decompress_lz4_block(&self.in_buf, &mut self.out_buf, hist, desc.block_max_size)
+                .map_err(map_comp_to_io)?
+        };
+        let next_total = self
+            .total_out
+            .checked_add(produced as u64)
+            .ok_or(IoError::OutOfMemory)?;
+        if self.max_output_bytes.is_some_and(|m| next_total > m) {
+            return Err(IoError::OutOfMemory);
+        }
+        self.total_out = next_total;
+        if let Some(frame) = self.frame.as_mut() {
+            frame.frame_out = frame.frame_out.saturating_add(produced as u64);
+            if let Some(hasher) = frame.hasher.as_mut() {
+                hasher.update(&self.out_buf[block_start..]);
+            }
+        }
+        self.out_pos = block_start;
+        Ok(true)
+    }
+}
+
+impl<R: ByteRead> ByteRead for Lz4FrameReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.out_pos < self.out_buf.len() {
+                let n = buf.len().min(self.out_buf.len() - self.out_pos);
+                buf[..n].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
+                self.out_pos += n;
+                return Ok(n);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            if self.frame.is_none() {
+                if !self.start_next_frame()? {
+                    return Ok(0);
+                }
+            } else {
+                let _ = self.decode_next_block()?;
+            }
+        }
+    }
 }
 
 #[cfg(feature = "io-gzip")]
@@ -840,7 +1335,7 @@ fn decompress_gzip_incremental(
 
 /// Decompresses a Gzip block into `out`, using `zlib-rs` on native targets and `miniz_oxide` on
 /// WebAssembly / Miri.
-pub(crate) fn decompress_gzip(
+pub fn decompress_gzip(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
@@ -890,8 +1385,9 @@ pub(crate) fn decompress_gzip(
     }
 }
 
-#[cfg(feature = "io-zstd")]
-fn check_zstd_frame_window_limit(
+/// Validates RFC 8878 Zstandard frame framing, reserved bits, window size (`<= 1 << window_log_max`),
+/// block headers, and declared uncompressed size bounds without allocating.
+pub fn validate_zstd_frames(
     src: &[u8],
     window_log_max: u32,
     expected_len: usize,
@@ -923,6 +1419,9 @@ fn check_zstd_frame_window_limit(
         let &fhd = src
             .get(pos + 4)
             .ok_or(CompressError::Corrupt("truncated Zstd frame header"))?;
+        if (fhd & 0x08) != 0 {
+            return Err(CompressError::Corrupt("invalid Zstd frame header"));
+        }
         let (fcs_flag, single_segment, has_checksum) =
             (fhd >> 6, (fhd & 0x20) != 0, (fhd & 0x04) != 0);
         let mut cursor = pos + 5;
@@ -1189,7 +1688,7 @@ fn decompress_zstd_c_with(
     if expected_len > max_bytes {
         return Err(CompressError::OutOfMemory);
     }
-    check_zstd_frame_window_limit(src, window_log_max, expected_len)?;
+    validate_zstd_frames(src, window_log_max, expected_len)?;
     if zstd_should_stream(src.len(), expected_len) {
         return decompress_zstd_c_incremental(src, expected_len, out, window_log_max);
     }
@@ -1214,7 +1713,7 @@ fn new_zstd_dec(window_log_max: u32) -> Result<zstd::bulk::Decompressor<'static>
 
 /// Decompresses a Zstandard frame into `out` enforcing [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] (`25` =>
 /// `32 MiB` max window) and `expected_len <= max_bytes`.
-pub(crate) fn decompress_zstd(
+pub fn decompress_zstd(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
@@ -1230,7 +1729,7 @@ pub(crate) fn decompress_zstd(
 }
 
 /// Decompresses a Zstandard frame into `out` with an explicit `window_log_max` cap.
-pub(crate) fn decompress_zstd_with_window_log_max(
+pub fn decompress_zstd_with_window_log_max(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
@@ -1249,7 +1748,7 @@ pub(crate) fn decompress_zstd_with_window_log_max(
         }
         #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
         {
-            check_zstd_frame_window_limit(src, window_log_max, expected_len)?;
+            validate_zstd_frames(src, window_log_max, expected_len)?;
             if zstd_should_stream(src.len(), expected_len) {
                 return decompress_zstd_ruzstd_incremental(src, expected_len, out);
             }
@@ -1277,7 +1776,7 @@ pub(crate) fn decompress_zstd_with_window_log_max(
 /// Reusable block decompressor caching a Zstandard context (`window_log_max(25)` = 32 MiB) when
 /// native C `zstd` is enabled.
 #[derive(Default)]
-pub(crate) struct BlockDecompressor {
+pub struct BlockDecompressor {
     #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
     zstd_ctx: Option<zstd::bulk::Decompressor<'static>>,
 }
@@ -1301,7 +1800,7 @@ impl BlockDecompressor {
 
     /// Decompresses a Zstandard frame reusing the cached context with
     /// [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] enforced.
-    pub(crate) fn decompress_zstd(
+    pub fn decompress_zstd(
         &mut self,
         src: &[u8],
         expected_len: usize,
@@ -1332,7 +1831,7 @@ impl BlockDecompressor {
     }
 
     /// Decompresses a block payload into `out` according to `codec`, reusing cached decoder state.
-    pub(crate) fn decompress_block(
+    pub fn decompress_block(
         &mut self,
         codec: Codec,
         src: &[u8],
@@ -1348,7 +1847,7 @@ impl BlockDecompressor {
 }
 
 /// Decompresses a block payload into `out` according to `codec`, enforcing `max_bytes`.
-pub(crate) fn decompress_block(
+pub fn decompress_block(
     codec: Codec,
     src: &[u8],
     expected_uncompressed_len: usize,
@@ -1380,7 +1879,6 @@ pub(crate) fn decompress_block(
     }
 }
 
-#[allow(dead_code)]
 fn compress_snappy_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
     let len_u32 = u32::try_from(src.len()).map_err(|_| CompressError::OutOfMemory)?;
     dst.clear();
@@ -1491,8 +1989,8 @@ fn compress_snappy_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressErro
     Ok(())
 }
 
-#[allow(dead_code)]
-fn compress_lz4_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
+/// Compresses `src` as a raw LZ4 block into `dst` (clearing `dst` first).
+pub fn compress_lz4_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
     dst.clear();
     if src.is_empty() {
         return Ok(());
@@ -1523,11 +2021,11 @@ fn compress_lz4_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> 
         u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]])
     }
 
-    let mut tab = [u32::MAX; 1 << 11];
+    let mut tab = [u32::MAX; 1 << 12];
     let (mut anchor, mut ip) = (0usize, 0usize);
     let len = src.len();
     while ip + 12 < len {
-        let h = (ld32(src, ip).wrapping_mul(2_654_435_761) >> 21) as usize;
+        let h = (ld32(src, ip).wrapping_mul(2_654_435_761) >> 20) as usize;
         let cand = core::mem::replace(&mut tab[h], ip as u32) as usize;
         if cand == u32::MAX as usize || ip - cand > 65_535 || src[cand..cand + 4] != src[ip..ip + 4]
         {
@@ -1555,17 +2053,62 @@ fn compress_lz4_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> 
     Ok(())
 }
 
+/// Appends a standard LZ4 Frame (`0x184D2204`, independent 64 KiB blocks) encoding `src` to `dst`.
+pub fn append_lz4_frame(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
+    dst.try_reserve(15)
+        .map_err(|_| CompressError::OutOfMemory)?;
+    dst.extend_from_slice(&LZ4_FRAME_MAGIC.to_le_bytes());
+    dst.extend_from_slice(&[0x60, 0x40, (xxh32_seed0(&[0x60, 0x40]) >> 8) as u8]);
+    let mut blk = Vec::new();
+    for ch in src.chunks(64 << 10) {
+        compress_lz4_raw(ch, &mut blk)?;
+        let (hdr, payload) = if blk.len() < ch.len() {
+            (blk.len() as u32, blk.as_slice())
+        } else {
+            ((ch.len() as u32) | 0x8000_0000, ch)
+        };
+        dst.try_reserve(4 + payload.len())
+            .map_err(|_| CompressError::OutOfMemory)?;
+        dst.extend_from_slice(&hdr.to_le_bytes());
+        dst.extend_from_slice(payload);
+    }
+    dst.extend_from_slice(&0u32.to_le_bytes());
+    Ok(())
+}
+
+/// Compresses `src` as a standard LZ4 Frame (`0x184D2204`, independent 64 KiB blocks) into `dst`.
+pub fn compress_lz4_frame(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
+    dst.clear();
+    append_lz4_frame(src, dst)
+}
+
+/// Compresses `src` with Zstandard at `level`, appending the frame to `dst`.
+pub fn append_zstd_level(src: &[u8], level: i32, dst: &mut Vec<u8>) -> Result<(), CompressError> {
+    #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
+    {
+        let compressed = zstd::bulk::compress(src, level)
+            .map_err(|_| CompressError::Corrupt("Zstd compression failed"))?;
+        dst.try_reserve(compressed.len())
+            .map_err(|_| CompressError::OutOfMemory)?;
+        dst.extend_from_slice(&compressed);
+        Ok(())
+    }
+    #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
+    {
+        let _ = (src, level, dst);
+        Err(CompressError::Unsupported(
+            "Zstd compression requires native `io-zstd-c`",
+        ))
+    }
+}
+
 /// Compresses `src` into `dst` according to `codec` (`Uncompressed`, pure-Rust `Snappy` &
-/// `Lz4Raw`, `Gzip` when `io-gzip` is enabled, and native `Zstd` when `io-zstd-c` is active).
+/// `Lz4Raw`, `Gzip` via `zlib-rs` on native or `miniz_oxide` on Wasm/Miri when `io-gzip` is
+/// enabled, and native `Zstd` when `io-zstd-c` is active).
 ///
 /// Returns [`CompressError::Unsupported`] when the requested codec is unavailable on the current
 /// target or Cargo feature set (for example `Zstd` on non-C WebAssembly builds).
-#[allow(dead_code)]
-pub(crate) fn compress_block(
-    codec: Codec,
-    src: &[u8],
-    dst: &mut Vec<u8>,
-) -> Result<(), CompressError> {
+pub fn compress_block(codec: Codec, src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
     match codec {
         Codec::Uncompressed => {
             dst.clear();
@@ -1577,7 +2120,26 @@ pub(crate) fn compress_block(
         Codec::Snappy => compress_snappy_raw(src, dst),
         Codec::Lz4Raw => compress_lz4_raw(src, dst),
         Codec::Gzip => {
-            #[cfg(feature = "io-gzip")]
+            #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
+            {
+                let bound = zlib_rs::compress_bound(src.len()).saturating_add(32);
+                dst.clear();
+                dst.try_reserve(bound)
+                    .map_err(|_| CompressError::OutOfMemory)?;
+                dst.resize(bound, 0);
+                let cfg = zlib_rs::DeflateConfig {
+                    window_bits: 16 + 15,
+                    ..zlib_rs::DeflateConfig::new(6)
+                };
+                let (written, rc) = zlib_rs::compress_slice(dst, src, cfg);
+                if rc != zlib_rs::ReturnCode::Ok {
+                    return Err(CompressError::Corrupt("Gzip compression failed"));
+                }
+                let n = written.len();
+                dst.truncate(n);
+                Ok(())
+            }
+            #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri)))]
             {
                 let crc = crate::io::checksum::crc32_ieee(src);
                 let def = miniz_oxide::deflate::compress_to_vec(src, 6);
@@ -1599,20 +2161,8 @@ pub(crate) fn compress_block(
             }
         }
         Codec::Zstd => {
-            #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
-            {
-                let compressed = zstd::bulk::compress(src, 3)
-                    .map_err(|_| CompressError::Corrupt("Zstd compression failed"))?;
-                *dst = compressed;
-                Ok(())
-            }
-            #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
-            {
-                let _ = (src, dst);
-                Err(CompressError::Unsupported(
-                    "Zstd compression requires native `io-zstd-c`",
-                ))
-            }
+            dst.clear();
+            append_zstd_level(src, 3, dst)
         }
     }
 }
@@ -1739,13 +2289,23 @@ mod tests {
     #[test]
     fn snappy_and_lz4_exhaustive_offsets_1_to_20_and_lens_1_to_64() {
         let mut out = Vec::new();
-        for prefix_len in [1usize, 3, 7, 15, 16, 20, 24] {
+        let prefixes: &[usize] = if cfg!(miri) {
+            &[1, 7, 16, 20]
+        } else {
+            &[1, 3, 7, 15, 16, 20, 24]
+        };
+        let miri_offsets: &[usize] = &[1, 2, 3, 4, 7, 15, 16, 20];
+        let miri_lens: &[usize] = &[1, 4, 7, 15, 16, 17, 32, 64];
+        for &prefix_len in prefixes {
             let prefix: Vec<u8> = (0..prefix_len).map(|i| b'a' + (i as u8 % 26)).collect();
             for offset in 1..=20usize {
-                if offset > prefix_len {
+                if offset > prefix_len || (cfg!(miri) && !miri_offsets.contains(&offset)) {
                     continue;
                 }
                 for len in 1..=64usize {
+                    if cfg!(miri) && !miri_lens.contains(&len) {
+                        continue;
+                    }
                     let mut expected = prefix.clone();
                     for _ in 0..len {
                         let b = expected[expected.len() - offset];
@@ -1956,19 +2516,20 @@ mod tests {
     #[cfg(feature = "io-zstd")]
     #[test]
     fn zstd_corrupt_high_expansion_streams_without_eager_allocation() {
-        const CLAIMED: usize = 256 * 1024 * 1024;
-        // 8 KiB corrupt Zstd frame: valid 128 KiB window header + 2,048 fake 1-byte compressed
-        // blocks whose static upper bound reaches 256 MiB (`2048 * 128 KiB`).
+        let fake_blocks: usize = if cfg!(miri) { 12 } else { 2048 };
+        let claimed: usize = fake_blocks * (128 << 10);
+        // Corrupt Zstd frame: valid 128 KiB window header + fake 1-byte compressed blocks whose
+        // static upper bound reaches `claimed` (> 1 MiB and > 16x expansion).
         let build_corrupt = |with_fcs: bool| {
             let mut frame = Vec::new();
             frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
             frame.push(if with_fcs { 0xC0 } else { 0x00 }); // 8-byte FCS or none; single_segment=0
             frame.push(7u8 << 3); // window = 1 << 17 = 128 KiB
             if with_fcs {
-                frame.extend_from_slice(&(CLAIMED as u64).to_le_bytes());
+                frame.extend_from_slice(&(claimed as u64).to_le_bytes());
             }
-            for i in 0..2048usize {
-                let last = u32::from(i + 1 == 2048);
+            for i in 0..fake_blocks {
+                let last = u32::from(i + 1 == fake_blocks);
                 let hdr: u32 = (1u32 << 3) | (2u32 << 1) | last; // compressed block, 1 byte
                 frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
                 frame.push(0xFF); // invalid compressed block byte
@@ -1980,7 +2541,7 @@ mod tests {
             let corrupt = build_corrupt(with_fcs);
             let mut out = Vec::new();
             assert!(matches!(
-                decompress_zstd(&corrupt, CLAIMED, &mut out, CLAIMED),
+                decompress_zstd(&corrupt, claimed, &mut out, claimed),
                 Err(CompressError::Corrupt(_))
             ));
             assert!(
@@ -1991,7 +2552,7 @@ mod tests {
 
             let mut out_rust = Vec::new();
             assert!(matches!(
-                decompress_zstd_ruzstd_incremental(&corrupt, CLAIMED, &mut out_rust),
+                decompress_zstd_ruzstd_incremental(&corrupt, claimed, &mut out_rust),
                 Err(CompressError::Corrupt(_))
             ));
             assert!(
@@ -2001,26 +2562,31 @@ mod tests {
             );
         }
 
-        // Valid high-expansion multi-frame Zstd stream (> 1 MiB and > 16x expansion) via RLE blocks
-        // succeeds identically through both native and pure-Rust incremental paths.
+        // Valid multi-frame Zstd stream via RLE blocks succeeds identically through both native
+        // and pure-Rust incremental paths (sized > 1 MiB on native to exercise streaming trigger).
+        let (blk_sz, n_a, n_b): (usize, usize, usize) = if cfg!(miri) {
+            (8 << 10, 2, 1)
+        } else {
+            (128 << 10, 8, 4)
+        };
         let mut valid = Vec::new();
-        for (byte, blocks) in [(b'A', 8usize), (b'B', 4usize)] {
+        for (byte, blocks) in [(b'A', n_a), (b'B', n_b)] {
             valid.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
             valid.push(0x00); // no FCS, single_segment = 0
             valid.push(7u8 << 3); // 128 KiB window
             for i in 0..blocks {
                 let last = u32::from(i + 1 == blocks);
-                let hdr: u32 = ((128u32 << 10) << 3) | (1u32 << 1) | last; // RLE block, 128 KiB
+                let hdr: u32 = ((blk_sz as u32) << 3) | (1u32 << 1) | last; // RLE block
                 valid.extend_from_slice(&hdr.to_le_bytes()[..3]);
                 valid.push(byte);
             }
         }
-        let expected_len = 12 * (128 << 10);
+        let expected_len = (n_a + n_b) * blk_sz;
         let mut out_native = Vec::new();
         decompress_zstd(&valid, expected_len, &mut out_native, expected_len).unwrap();
         assert_eq!(out_native.len(), expected_len);
-        assert!(out_native[..8 * (128 << 10)].iter().all(|&b| b == b'A'));
-        assert!(out_native[8 * (128 << 10)..].iter().all(|&b| b == b'B'));
+        assert!(out_native[..n_a * blk_sz].iter().all(|&b| b == b'A'));
+        assert!(out_native[n_a * blk_sz..].iter().all(|&b| b == b'B'));
 
         let mut out_rust = Vec::new();
         decompress_zstd_ruzstd_incremental(&valid, expected_len, &mut out_rust).unwrap();
@@ -2145,5 +2711,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lz4_frame_dependent_blocks_checksums_and_streaming_reader() {
+        let mut payload = Vec::new();
+        let reps = if cfg!(miri) { 16u32 } else { 4096u32 };
+        for i in 0..reps {
+            payload.extend_from_slice(b"{\"id\":");
+            payload.extend_from_slice(&i.to_le_bytes());
+            payload.extend_from_slice(b",\"msg\":\"stury-lz4-stream-test-payload\"}\n");
+        }
+        let mut frame = Vec::new();
+        compress_lz4_frame(&payload, &mut frame).unwrap();
+        assert!(frame.len() < payload.len());
+
+        let mut oneshot = Vec::new();
+        decompress_lz4_frame(&frame, Some(payload.len()), &mut oneshot, payload.len()).unwrap();
+        assert_eq!(oneshot, payload);
+
+        let mut multi = Vec::new();
+        multi.extend_from_slice(&0x184D_2A53u32.to_le_bytes());
+        multi.extend_from_slice(&3u32.to_le_bytes());
+        multi.extend_from_slice(b"XYZ");
+        multi.extend_from_slice(&frame);
+        multi.extend_from_slice(&frame);
+
+        let mut reader = Lz4FrameReader::new(multi.as_slice());
+        let mut streamed = Vec::new();
+        let mut chunk = [0u8; 7];
+        loop {
+            let n = reader.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            streamed.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(streamed.len(), payload.len() * 2);
+        assert_eq!(&streamed[..payload.len()], payload.as_slice());
+        assert_eq!(&streamed[payload.len()..], payload.as_slice());
+
+        // Dependent multi-block frame with block checksum + content size + content checksum.
+        let mut dep = Vec::new();
+        dep.extend_from_slice(&LZ4_FRAME_MAGIC.to_le_bytes());
+        let mut hdr = [0u8; 10];
+        hdr[0] = 0x5C;
+        hdr[1] = 0x40;
+        hdr[2..10].copy_from_slice(&16u64.to_le_bytes());
+        dep.extend_from_slice(&hdr);
+        dep.push((xxh32_seed0(&hdr) >> 8) as u8);
+        let b1 = b"abcdefgh";
+        dep.extend_from_slice(&(8u32 | 0x8000_0000).to_le_bytes());
+        dep.extend_from_slice(b1);
+        dep.extend_from_slice(&xxh32_seed0(b1).to_le_bytes());
+        let b2: [u8; 3] = [0x04, 8, 0];
+        dep.extend_from_slice(&(b2.len() as u32).to_le_bytes());
+        dep.extend_from_slice(&b2);
+        dep.extend_from_slice(&xxh32_seed0(&b2).to_le_bytes());
+        dep.extend_from_slice(&0u32.to_le_bytes());
+        dep.extend_from_slice(&xxh32_seed0(b"abcdefghabcdefgh").to_le_bytes());
+
+        let mut dep_out = Vec::new();
+        decompress_lz4_frame(&dep, Some(16), &mut dep_out, 64).unwrap();
+        assert_eq!(&dep_out, b"abcdefghabcdefgh");
+
+        let mut dep_reader = Lz4FrameReader::new(dep.as_slice());
+        let mut dep_stream = [0u8; 32];
+        let mut total = 0;
+        loop {
+            let n = dep_reader.read(&mut dep_stream[total..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert_eq!(&dep_stream[..total], b"abcdefghabcdefgh");
+
+        // Corrupt content checksum rejected by both one-shot and streaming readers.
+        let mut bad_cchk = dep.clone();
+        *bad_cchk.last_mut().unwrap() ^= 0xFF;
+        assert!(decompress_lz4_frame(&bad_cchk, Some(16), &mut dep_out, 64).is_err());
+        let mut bad_reader = Lz4FrameReader::new(bad_cchk.as_slice());
+        let mut sink = [0u8; 32];
+        let mut saw_err = false;
+        loop {
+            match bad_reader.read(&mut sink) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) => {
+                    assert_eq!(e, IoError::Corrupt);
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err);
+
+        // Max output limit enforcement in streaming reader.
+        let mut capped = Lz4FrameReader::new(dep.as_slice()).with_max_output_bytes(8);
+        assert_eq!(capped.read(&mut sink), Err(IoError::OutOfMemory));
     }
 }

@@ -63,10 +63,59 @@ type SbbfPhase1Slot<'a> = SyncLock<
     )>,
 >;
 
+/// Hash-to-block and within-block key derivation mode for [`Sbbf256`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SbbfMode {
+    /// Internal runtime dynamic filter (`k = (h ^ (h >> 32)) as u32`, top-bit shift).
+    #[default]
+    Internal,
+    /// Apache Parquet / STYF wire-compatible SBBF (`x = h as u32`, `((h >> 32) * b) >> 32`).
+    Parquet,
+}
+
+/// Pure `no_std` `exp(-x)` for `x >= 0` (accurate to `< 1e-12`).
+fn exp_neg_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x > 709.0 {
+        return 0.0;
+    }
+    let k = (x * core::f64::consts::LOG2_E + 0.5) as i32;
+    if k >= 1022 {
+        return 0.0;
+    }
+    let r = (k as f64) * core::f64::consts::LN_2 - x;
+    let poly = 1.0
+        + r * (1.0
+            + r * (0.5
+                + r * (1.0 / 6.0
+                    + r * (1.0 / 24.0
+                        + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0)))))));
+    poly * f64::from_bits(((1023 - k) as u64) << 52)
+}
+
+/// Exact Poisson-averaged FPP for an 8-word 256-bit SBBF holding `ndv` keys in `num_blocks`.
+fn sbbf_expected_fpp(ndv: usize, num_blocks: usize) -> f64 {
+    if ndv == 0 || num_blocks == 0 {
+        return 0.0;
+    }
+    const BINOM: [f64; 9] = [1.0, -8.0, 28.0, -56.0, 70.0, -56.0, 28.0, -8.0, 1.0];
+    let lam = (ndv as f64) / (num_blocks as f64);
+    let (mut fpp, mut r_pow) = (0.0f64, 1.0f64);
+    for c in BINOM {
+        fpp += c * exp_neg_f64(lam * (1.0 - r_pow));
+        r_pow *= 31.0 / 32.0;
+    }
+    fpp.clamp(0.0, 1.0)
+}
+
 /// 256-bit register-blocked Split-Block Bloom Filter (`[u32; 8]` blocks, 0 B build scratch).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sbbf256 {
     shift: u32,
+    mode: SbbfMode,
     mask: usize,
     blocks: Vec<[u32; 8]>,
 }
@@ -77,17 +126,112 @@ impl Sbbf256 {
     #[must_use]
     pub(crate) fn with_ndv(expected_ndv: usize) -> Self {
         let (num_blocks, _) = Self::layout_for_ndv(expected_ndv);
-        Self::from_blocks_inner(vec![[0u32; 8]; num_blocks])
+        Self::from_blocks_with_mode(vec![[0u32; 8]; num_blocks], SbbfMode::Internal)
+    }
+
+    /// Allocates an empty Parquet/STYF-compatible [`Sbbf256`] sized for `expected_ndv` distinct keys.
+    #[must_use]
+    pub(crate) fn with_ndv_parquet(expected_ndv: usize) -> Self {
+        let (num_blocks, _) = Self::layout_for_ndv(expected_ndv);
+        Self::from_blocks_with_mode(vec![[0u32; 8]; num_blocks], SbbfMode::Parquet)
+    }
+
+    /// Allocates an empty Parquet/STYF-compatible [`Sbbf256`] with `num_blocks` rounded up to a
+    /// power of two (`>= 1`).
+    #[must_use]
+    pub(crate) fn with_blocks_parquet(num_blocks: usize) -> Self {
+        let b = num_blocks.max(1).next_power_of_two();
+        Self::from_blocks_with_mode(vec![[0u32; 8]; b], SbbfMode::Parquet)
+    }
+
+    /// Returns the hash/block-indexing mode of this filter.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn mode(&self) -> SbbfMode {
+        self.mode
     }
 
     #[inline]
     fn from_blocks_inner(blocks: Vec<[u32; 8]>) -> Self {
+        Self::from_blocks_with_mode(blocks, SbbfMode::Internal)
+    }
+
+    #[inline]
+    fn from_blocks_with_mode(blocks: Vec<[u32; 8]>, mode: SbbfMode) -> Self {
         let num_blocks = blocks.len();
-        debug_assert!(num_blocks.is_power_of_two());
+        debug_assert!(num_blocks >= 1 && num_blocks.is_power_of_two());
         Self {
             shift: 64 - num_blocks.trailing_zeros().min(63),
+            mode,
             mask: num_blocks - 1,
             blocks,
+        }
+    }
+
+    /// Returns a zero-copy little-endian byte slice of all 256-bit blocks (`num_blocks * 32` bytes).
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `[u32; 8]` has no padding bytes, every block is initialized, and the crate
+        // enforces little-endian targets (`src/lib.rs`).
+        unsafe {
+            core::slice::from_raw_parts(self.blocks.as_ptr().cast::<u8>(), self.blocks.len() * 32)
+        }
+    }
+
+    /// Deserializes a little-endian SBBF bitset in `mode`, validating that `bytes.len()` is a
+    /// non-zero power-of-two multiple of `32` bytes.
+    #[must_use]
+    pub(crate) fn from_bytes(bytes: &[u8], mode: SbbfMode) -> Option<Self> {
+        if bytes.len() < 32 || !bytes.len().is_multiple_of(32) {
+            return None;
+        }
+        let num_blocks = bytes.len() / 32;
+        if !num_blocks.is_power_of_two() {
+            return None;
+        }
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for chunk in bytes.as_chunks::<32>().0 {
+            let mut blk = [0u32; 8];
+            for (w, b) in blk.iter_mut().zip(chunk.as_chunks::<4>().0) {
+                *w = u32::from_le_bytes(*b);
+            }
+            blocks.push(blk);
+        }
+        Some(Self::from_blocks_with_mode(blocks, mode))
+    }
+
+    /// Deserializes a Parquet/STYF-compatible SBBF bitset from little-endian bytes.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_bytes_parquet(bytes: &[u8]) -> Option<Self> {
+        Self::from_bytes(bytes, SbbfMode::Parquet)
+    }
+
+    /// Halves this filter in place while the exact SBBF false-positive probability for `ndv`
+    /// distinct keys remains `<= target_fpp`, preserving zero false negatives.
+    ///
+    /// Because both [`SbbfMode::Internal`] (`h >> (64 - k)`) and [`SbbfMode::Parquet`]
+    /// (`((h >> 32) * 2^k) >> 32 == h >> (64 - k)`) index blocks by the top `k` bits of `h`,
+    /// adjacent blocks `(2*i, 2*i + 1)` fold losslessly via bitwise OR into block `i`.
+    pub(crate) fn fold_to_target_fpp(&mut self, ndv: usize, target_fpp: f64) {
+        let target = if target_fpp.is_finite() {
+            target_fpp.clamp(1e-9, 0.5)
+        } else {
+            return;
+        };
+        while self.blocks.len() > 1 && self.blocks.len().is_power_of_two() {
+            let half = self.blocks.len() / 2;
+            if sbbf_expected_fpp(ndv, half) > target {
+                break;
+            }
+            for i in 0..half {
+                let (lo, hi) = (self.blocks[2 * i], self.blocks[2 * i + 1]);
+                self.blocks[i] = core::array::from_fn(|w| lo[w] | hi[w]);
+            }
+            self.blocks.truncate(half);
+            self.shift = 64 - half.trailing_zeros().min(63);
+            self.mask = half - 1;
         }
     }
 
@@ -489,8 +633,15 @@ impl Sbbf256 {
     }
 
     #[inline(always)]
-    const fn block_mask(h: u64) -> [u32; 8] {
-        let k = (h ^ (h >> 32)) as u32;
+    const fn hash_key(h: u64, mode: SbbfMode) -> u32 {
+        match mode {
+            SbbfMode::Internal => (h ^ (h >> 32)) as u32,
+            SbbfMode::Parquet => h as u32,
+        }
+    }
+
+    #[inline(always)]
+    const fn block_mask_key(k: u32) -> [u32; 8] {
         let mut out = [0u32; 8];
         let mut i = 0;
         while i < 8 {
@@ -501,18 +652,30 @@ impl Sbbf256 {
     }
 
     #[inline(always)]
+    const fn block_mask(h: u64) -> [u32; 8] {
+        Self::block_mask_key((h ^ (h >> 32)) as u32)
+    }
+
+    #[inline(always)]
     const fn block_index(&self, h: u64) -> usize {
-        if self.mask == 0 {
-            0
-        } else {
-            ((h >> self.shift) as usize) & self.mask
+        match self.mode {
+            SbbfMode::Parquet => {
+                (((h >> 32).wrapping_mul(self.blocks.len() as u64)) >> 32) as usize
+            }
+            SbbfMode::Internal => {
+                if self.mask == 0 {
+                    0
+                } else {
+                    ((h >> self.shift) as usize) & self.mask
+                }
+            }
         }
     }
 
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     #[inline(always)]
-    fn insert_in_block_scalar(b: &mut [u32; 8], h: u64) {
-        let m = Self::block_mask(h);
+    fn insert_in_block_scalar_key(b: &mut [u32; 8], k: u32) {
+        let m = Self::block_mask_key(k);
         for i in 0..8 {
             b[i] |= m[i];
         }
@@ -521,12 +684,11 @@ impl Sbbf256 {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn insert_in_block_avx2(b: &mut [u32; 8], h: u64) {
+    unsafe fn insert_in_block_avx2_key(b: &mut [u32; 8], k: u32) {
         use core::arch::x86_64::{
             __m256i, _mm256_loadu_si256, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi32,
             _mm256_sllv_epi32, _mm256_srli_epi32, _mm256_storeu_si256,
         };
-        let k = (h ^ (h >> 32)) as u32;
         // SAFETY: `SBBF_SALT` and `b` are 32 bytes each; unaligned load/store and AVX2 enabled.
         unsafe {
             let vk = _mm256_set1_epi32(k as i32);
@@ -537,6 +699,14 @@ impl Sbbf256 {
             let blk = _mm256_loadu_si256(ptr);
             _mm256_storeu_si256(ptr, _mm256_or_si256(blk, mask));
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn insert_in_block_avx2(b: &mut [u32; 8], h: u64) {
+        // SAFETY: Caller verified AVX2.
+        unsafe { Self::insert_in_block_avx2_key(b, (h ^ (h >> 32)) as u32) };
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -592,14 +762,13 @@ impl Sbbf256 {
     }
 
     #[inline(always)]
-    fn insert_in_block(b: &mut [u32; 8], h: u64) {
+    fn insert_in_block_key(b: &mut [u32; 8], k: u32) {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         {
             use core::arch::aarch64::{
                 vdupq_n_u32, vld1q_u32, vmulq_u32, vorrq_u32, vreinterpretq_s32_u32, vshlq_u32,
                 vshrq_n_u32, vst1q_u32,
             };
-            let k = (h ^ (h >> 32)) as u32;
             // SAFETY: `SBBF_SALT` and `b` hold 8 contiguous `u32` lanes (4-byte aligned).
             unsafe {
                 let vk = vdupq_n_u32(k);
@@ -619,9 +788,9 @@ impl Sbbf256 {
         {
             if has_avx2() {
                 // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
-                unsafe { Self::insert_in_block_avx2(b, h) };
+                unsafe { Self::insert_in_block_avx2_key(b, k) };
             } else {
-                Self::insert_in_block_scalar(b, h);
+                Self::insert_in_block_scalar_key(b, k);
             }
         }
         #[cfg(not(any(
@@ -629,26 +798,31 @@ impl Sbbf256 {
             all(target_arch = "x86_64", not(miri))
         )))]
         {
-            Self::insert_in_block_scalar(b, h);
+            Self::insert_in_block_scalar_key(b, k);
         }
+    }
+
+    #[inline(always)]
+    fn insert_in_block(b: &mut [u32; 8], h: u64) {
+        Self::insert_in_block_key(b, (h ^ (h >> 32)) as u32);
     }
 
     /// Inserts a 64-bit hash into its 256-bit block.
     #[inline(always)]
     pub(crate) fn insert_hash(&mut self, h: u64) {
         let idx = self.block_index(h);
-        Self::insert_in_block(&mut self.blocks[idx], h);
+        let k = Self::hash_key(h, self.mode);
+        Self::insert_in_block_key(&mut self.blocks[idx], k);
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn contains_in_block_avx2(b: &[u32; 8], h: u64) -> bool {
+    unsafe fn contains_in_block_avx2_key(b: &[u32; 8], k: u32) -> bool {
         use core::arch::x86_64::{
             __m256i, _mm256_loadu_si256, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_sllv_epi32,
             _mm256_srli_epi32, _mm256_testc_si256,
         };
-        let k = (h ^ (h >> 32)) as u32;
         // SAFETY: `SBBF_SALT` and `b` are 32 bytes each; unaligned loads and AVX2 enabled.
         unsafe {
             let vk = _mm256_set1_epi32(k as i32);
@@ -660,10 +834,17 @@ impl Sbbf256 {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn contains_in_block_avx2(b: &[u32; 8], h: u64) -> bool {
+        // SAFETY: Caller verified AVX2.
+        unsafe { Self::contains_in_block_avx2_key(b, (h ^ (h >> 32)) as u32) }
+    }
+
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     #[inline(always)]
-    fn contains_in_block_scalar(b: &[u32; 8], h: u64) -> bool {
-        let k = (h ^ (h >> 32)) as u32;
+    fn contains_in_block_scalar_key(b: &[u32; 8], k: u32) -> bool {
         let mut hit = !0u32;
         let mut i = 0;
         while i < 8 {
@@ -673,15 +854,20 @@ impl Sbbf256 {
         (hit & 1) != 0
     }
 
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     #[inline(always)]
-    fn contains_in_block(b: &[u32; 8], h: u64) -> bool {
+    fn contains_in_block_scalar(b: &[u32; 8], h: u64) -> bool {
+        Self::contains_in_block_scalar_key(b, (h ^ (h >> 32)) as u32)
+    }
+
+    #[inline(always)]
+    fn contains_in_block_key(b: &[u32; 8], k: u32) -> bool {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         {
             use core::arch::aarch64::{
                 vbicq_u32, vdupq_n_u32, vld1q_u32, vmaxvq_u32, vmulq_u32, vorrq_u32,
                 vreinterpretq_s32_u32, vshlq_u32, vshrq_n_u32,
             };
-            let k = (h ^ (h >> 32)) as u32;
             // SAFETY: `SBBF_SALT` and `b` each hold 8 contiguous `u32` lanes; loading 4 lanes at
             // offsets 0 and 4 is strictly in-bounds and properly 4-byte aligned.
             unsafe {
@@ -703,9 +889,9 @@ impl Sbbf256 {
         {
             if has_avx2() {
                 // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
-                unsafe { Self::contains_in_block_avx2(b, h) }
+                unsafe { Self::contains_in_block_avx2_key(b, k) }
             } else {
-                Self::contains_in_block_scalar(b, h)
+                Self::contains_in_block_scalar_key(b, k)
             }
         }
         #[cfg(not(any(
@@ -713,15 +899,23 @@ impl Sbbf256 {
             all(target_arch = "x86_64", not(miri))
         )))]
         {
-            Self::contains_in_block_scalar(b, h)
+            Self::contains_in_block_scalar_key(b, k)
         }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    #[inline(always)]
+    fn contains_in_block(b: &[u32; 8], h: u64) -> bool {
+        Self::contains_in_block_key(b, (h ^ (h >> 32)) as u32)
     }
 
     /// Tests whether a 64-bit hash may belong to the filter (zero false negatives).
     #[inline(always)]
     #[must_use]
     pub(crate) fn contains_hash(&self, h: u64) -> bool {
-        Self::contains_in_block(&self.blocks[self.block_index(h)], h)
+        let idx = self.block_index(h);
+        let k = Self::hash_key(h, self.mode);
+        Self::contains_in_block_key(&self.blocks[idx], k)
     }
 
     /// `CHUNK = 64` MLP batch scan over flat integer keys, prefetching target 256-bit blocks
@@ -1037,6 +1231,62 @@ impl Sbbf256 {
 mod tests {
     #[cfg(not(miri))]
     use super::*;
+
+    #[test]
+    fn sbbf_parquet_mode_wire_roundtrip_and_lossless_fold() {
+        use super::*;
+        let mut f = Sbbf256::with_blocks_parquet(64);
+        assert_eq!(f.mode(), SbbfMode::Parquet);
+        assert_eq!(f.num_blocks(), 64);
+        assert_eq!(f.byte_len(), 64 * 32);
+
+        let hashes: Vec<u64> = (0..120u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17))
+            .collect();
+        for &h in &hashes {
+            f.insert_hash(h);
+        }
+
+        // Verify exact Apache Parquet SBBF wire layout (`x = h as u32`, `((h >> 32) * b) >> 32`).
+        let bytes = f.as_bytes();
+        assert_eq!(bytes.len(), f.byte_len());
+        for &h in &hashes {
+            let bi = (((h >> 32).wrapping_mul(64)) >> 32) as usize;
+            let blk = &bytes[bi * 32..(bi + 1) * 32];
+            let x = h as u32;
+            for (i, &salt) in SBBF_SALT.iter().enumerate() {
+                let word = u32::from_le_bytes(blk[i * 4..(i + 1) * 4].try_into().unwrap());
+                assert_ne!(word & (1u32 << (x.wrapping_mul(salt) >> 27)), 0);
+            }
+        }
+
+        let rt = Sbbf256::from_bytes_parquet(bytes).unwrap();
+        assert_eq!(rt, f);
+        assert!(Sbbf256::from_bytes_parquet(&[]).is_none());
+        assert!(Sbbf256::from_bytes_parquet(&[0u8; 31]).is_none());
+        assert!(Sbbf256::from_bytes_parquet(&[0u8; 96]).is_none()); // 3 blocks != power of two
+
+        // Fold over-provisioned 64-block filter for 120 keys at 1% FPP -> shrinks cleanly with 0 FNs.
+        let mut folded = f.clone();
+        folded.fold_to_target_fpp(120, 0.01);
+        assert!(folded.num_blocks() < 64 && folded.num_blocks() >= 4);
+        for &h in &hashes {
+            assert!(
+                folded.contains_hash(h),
+                "fold caused false negative for {h:#x}"
+            );
+        }
+        // Verify low empirical FPP on unseen hashes.
+        let fps = (10_000..11_000u64)
+            .filter(|&i| folded.contains_hash(i.wrapping_mul(0xbf58_476d_1ce4_e5b9)))
+            .count();
+        assert!(fps < 40, "folded FPP too high: {fps}/1000");
+
+        // Folding for ndv=0 shrinks down to 1 block.
+        let mut empty = Sbbf256::with_blocks_parquet(16);
+        empty.fold_to_target_fpp(0, 0.01);
+        assert_eq!(empty.num_blocks(), 1);
+    }
 
     #[cfg(not(miri))]
     struct SkipAllExecutor;

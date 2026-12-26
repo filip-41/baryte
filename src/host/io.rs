@@ -38,6 +38,8 @@ pub enum IoError {
     BrokenPipe,
     /// Input stream or frame data was structurally corrupt or invalid.
     Corrupt,
+    /// Storage handle was detached (for example, simulated power loss during DST).
+    Detached,
     /// Requested I/O operation is unsupported by this stream or backend.
     Unsupported,
     /// Unclassified host I/O error.
@@ -58,6 +60,7 @@ impl fmt::Display for IoError {
             Self::OutOfMemory => "out of memory",
             Self::BrokenPipe => "broken pipe",
             Self::Corrupt => "corrupt stream data",
+            Self::Detached => "storage handle detached",
             Self::Unsupported => "unsupported I/O operation",
             Self::Other => "host I/O error",
         })
@@ -686,6 +689,13 @@ impl PosFile {
         #[cfg(not(any(unix, windows)))]
         return self.0.with(|f| f.set_len(new_len).map_err(IoError::from));
     }
+
+    fn unlock(&self) -> Result<(), IoError> {
+        #[cfg(any(unix, windows))]
+        return self.0.unlock().map_err(IoError::from);
+        #[cfg(not(any(unix, windows)))]
+        return self.0.with(|f| f.unlock().map_err(IoError::from));
+    }
 }
 
 /// OS file-backed [`ReadAt`] using lock-free positional reads on Unix/Windows.
@@ -1119,8 +1129,15 @@ impl<W: WriteAt + ?Sized> WriteAt for Arc<W> {
 /// Durable random-access storage file handle (`no_std + alloc` compatible).
 ///
 /// Inherits positional reads and [`ReadAt::len`] from [`ReadAt`] and positional writes from
-/// [`WriteAt`], adding resize and durability barriers for persistent storage engines.
+/// [`WriteAt`], adding fallible length queries, resize, and durability barriers for persistent
+/// storage engines.
 pub trait StoreFile: ReadAt + WriteAt {
+    /// Returns the current byte length of the file, propagating underlying metadata errors.
+    #[inline]
+    fn file_len(&self) -> Result<u64, IoError> {
+        Ok(self.len())
+    }
+
     /// Truncates or zero-extends the file to exactly `new_len` bytes.
     fn set_len(&self, new_len: u64) -> Result<(), IoError>;
 
@@ -1133,8 +1150,9 @@ pub trait StoreFile: ReadAt + WriteAt {
 
 /// RAII exclusive advisory lock handle returned by [`StoreVfs::try_lock_exclusive`].
 ///
-/// Dropping this handle releases the lock.
-pub trait StoreLock: Send + Sync {}
+/// Inherits [`StoreFile`] so callers can read, write, and `sync_data()` lock metadata frames
+/// through the locked handle on both POSIX and Windows. Dropping this handle releases the lock.
+pub trait StoreLock: StoreFile {}
 
 /// Rooted virtual filesystem seam for persistent storage engines (`no_std + alloc` compatible).
 ///
@@ -1143,6 +1161,9 @@ pub trait StoreLock: Send + Sync {}
 pub trait StoreVfs: Send + Sync {
     /// Opens an existing file named `name` for positional read/write access.
     fn open_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError>;
+
+    /// Opens an existing file named `name` for read-only positional access.
+    fn open_read_only(&self, name: &str) -> Result<Box<dyn ReadAt>, IoError>;
 
     /// Creates a new file named `name` for positional read/write access, failing with
     /// [`IoError::AlreadyExists`] if it already exists.
@@ -1194,7 +1215,7 @@ pub struct OsStoreFile {
 impl fmt::Debug for OsStoreFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OsStoreFile")
-            .field("len", &self.len())
+            .field("len", &self.file_len().ok())
             .finish()
     }
 }
@@ -1214,7 +1235,7 @@ impl OsStoreFile {
 impl ReadAt for OsStoreFile {
     #[inline]
     fn len(&self) -> u64 {
-        self.file.len().unwrap_or(0)
+        self.file_len().unwrap_or(0)
     }
 
     #[inline]
@@ -1225,7 +1246,7 @@ impl ReadAt for OsStoreFile {
     #[inline]
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
         if buf.is_empty() {
-            return if offset <= self.len() {
+            return if offset <= self.file_len()? {
                 Ok(())
             } else {
                 Err(IoError::UnexpectedEof)
@@ -1254,6 +1275,11 @@ impl WriteAt for OsStoreFile {
 #[cfg(feature = "std")]
 impl StoreFile for OsStoreFile {
     #[inline]
+    fn file_len(&self) -> Result<u64, IoError> {
+        self.file.len()
+    }
+
+    #[inline]
     fn set_len(&self, new_len: u64) -> Result<(), IoError> {
         self.file.set_len(new_len)
     }
@@ -1269,11 +1295,65 @@ impl StoreFile for OsStoreFile {
     }
 }
 
-/// OS advisory file lock guard implementing [`StoreLock`].
+/// OS advisory file lock guard implementing [`StoreLock`] (and [`StoreFile`]).
 #[cfg(feature = "std")]
 #[derive(Debug)]
 pub struct OsStoreLock {
-    file: std::fs::File,
+    file: OsStoreFile,
+}
+
+#[cfg(feature = "std")]
+impl ReadAt for OsStoreLock {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+
+    #[inline]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
+        self.file.read_at(offset, buf)
+    }
+
+    #[inline]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        self.file.read_exact_at(offset, buf)
+    }
+}
+
+#[cfg(feature = "std")]
+impl WriteAt for OsStoreLock {
+    #[inline]
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
+        self.file.write_at(offset, buf)
+    }
+
+    #[inline]
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
+        self.file.write_all_at(offset, buf)
+    }
+}
+
+#[cfg(feature = "std")]
+impl StoreFile for OsStoreLock {
+    #[inline]
+    fn file_len(&self) -> Result<u64, IoError> {
+        self.file.file_len()
+    }
+
+    #[inline]
+    fn set_len(&self, new_len: u64) -> Result<(), IoError> {
+        self.file.set_len(new_len)
+    }
+
+    #[inline]
+    fn sync_data(&self) -> Result<(), IoError> {
+        self.file.sync_data()
+    }
+
+    #[inline]
+    fn sync_all(&self) -> Result<(), IoError> {
+        self.file.sync_all()
+    }
 }
 
 #[cfg(feature = "std")]
@@ -1282,7 +1362,7 @@ impl StoreLock for OsStoreLock {}
 #[cfg(feature = "std")]
 impl Drop for OsStoreLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let _ = self.file.file.unlock();
     }
 }
 
@@ -1323,6 +1403,12 @@ impl StoreVfs for OsStoreVfs {
             .write(true)
             .open(path)?;
         Ok(Box::new(OsStoreFile::from_file(file)))
+    }
+
+    fn open_read_only(&self, name: &str) -> Result<Box<dyn ReadAt>, IoError> {
+        let path = self.resolve(name)?;
+        let file = std::fs::OpenOptions::new().read(true).open(path)?;
+        Ok(Box::new(FileReadAt::from_file(file)?))
     }
 
     fn create_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError> {
@@ -1381,7 +1467,9 @@ impl StoreVfs for OsStoreVfs {
             .truncate(false)
             .open(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Box::new(OsStoreLock { file })),
+            Ok(()) => Ok(Box::new(OsStoreLock {
+                file: OsStoreFile::from_file(file),
+            })),
             Err(std::fs::TryLockError::WouldBlock) => Err(IoError::WouldBlock),
             Err(std::fs::TryLockError::Error(e)) => Err(IoError::from(e)),
         }
@@ -1685,6 +1773,7 @@ mod tests {
             (IoError::AlreadyExists, "resource already exists"),
             (IoError::WouldBlock, "operation would block"),
             (IoError::StorageFull, "storage full"),
+            (IoError::Detached, "storage handle detached"),
         ] {
             assert_eq!(alloc::format!("{err}"), expected);
             assert!(core::error::Error::source(&err).is_none());
@@ -1736,6 +1825,7 @@ mod tests {
         ] {
             assert_eq!(vfs.create_file(bad).err(), Some(IoError::InvalidInput));
             assert_eq!(vfs.open_file(bad).err(), Some(IoError::InvalidInput));
+            assert_eq!(vfs.open_read_only(bad).err(), Some(IoError::InvalidInput));
             assert_eq!(vfs.remove_file(bad), Err(IoError::InvalidInput));
             assert_eq!(vfs.rename(bad, "ok"), Err(IoError::InvalidInput));
             assert_eq!(vfs.rename("ok", bad), Err(IoError::InvalidInput));
@@ -1754,6 +1844,7 @@ mod tests {
         );
         f.write_all_at(0, b"hello storage world").unwrap();
         assert_eq!(f.len(), 19);
+        assert_eq!(f.file_len(), Ok(19));
         f.sync_data().unwrap();
         f.sync_all().unwrap();
 
@@ -1767,10 +1858,11 @@ mod tests {
 
         f.set_len(13).unwrap();
         assert_eq!(f.len(), 13);
+        assert_eq!(f.file_len(), Ok(13));
         assert_eq!(f.read_exact_at(10, &mut buf), Err(IoError::UnexpectedEof));
         drop(f);
 
-        // Rename, read_dir_names, sync_dir, open_file, remove_file.
+        // Rename, read_dir_names, sync_dir, open_file, open_read_only, remove_file.
         vfs.rename("seg1.tmp", "seg1.wal").unwrap();
         vfs.sync_dir().unwrap();
         assert_eq!(vfs.read_dir_names().unwrap(), alloc::vec!["seg1.wal"]);
@@ -1780,14 +1872,29 @@ mod tests {
         assert_eq!(&got, b"hello storage");
         drop(reopened);
 
-        // Exclusive lock contention and release on drop.
+        let ro = vfs.open_read_only("seg1.wal").unwrap();
+        assert_eq!(ro.len(), 13);
+        let mut got_ro = [0u8; 13];
+        ro.read_exact_at(0, &mut got_ro).unwrap();
+        assert_eq!(&got_ro, b"hello storage");
+        drop(ro);
+
+        // Exclusive lock contention, StoreFile frame write/sync through StoreLock, and release on drop.
         let lock1 = vfs.try_lock_exclusive("LOCK").unwrap();
+        let lock_frame = [0xA5u8; 64];
+        lock1.write_all_at(0, &lock_frame).unwrap();
+        lock1.sync_data().unwrap();
+        assert_eq!(lock1.file_len(), Ok(64));
+        let mut read_frame = [0u8; 64];
+        lock1.read_exact_at(0, &mut read_frame).unwrap();
+        assert_eq!(read_frame, lock_frame);
         assert_eq!(
             vfs.try_lock_exclusive("LOCK").err(),
             Some(IoError::WouldBlock)
         );
         drop(lock1);
         let lock2 = vfs.try_lock_exclusive("LOCK").unwrap();
+        assert_eq!(lock2.file_len(), Ok(64));
         drop(lock2);
 
         vfs.remove_file("seg1.wal").unwrap();

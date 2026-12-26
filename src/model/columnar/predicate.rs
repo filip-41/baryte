@@ -116,6 +116,58 @@ pub struct IndexStats {
     pub unique: bool,
 }
 
+/// Physical pruning and storage-level statistics for a column chunk, row group, or stripe
+/// (kept separate from logical [`IndexStats`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PruningStats {
+    /// Logical column summary (`ndv`, `null_count`, `min`, `max`).
+    pub column: ColumnStats,
+    /// Number of IEEE-754 `NaN` values observed in floating-point columns (`None` when unknown).
+    pub nan_count: Option<u64>,
+    /// Compressed byte size on disk (`None` when unknown).
+    pub compressed_bytes: Option<u64>,
+    /// Uncompressed raw byte size (`None` when unknown).
+    pub raw_bytes: Option<u64>,
+    /// `true` when page/stripe-level min/max zone maps are available for this column chunk.
+    pub has_zone_map: bool,
+    /// `true` when a Parquet/STYF Split-Block Bloom Filter (`SBBF`) is attached to this chunk.
+    pub has_bloom_filter: bool,
+    /// Optional byte offset of the attached SBBF payload inside the backing file/segment.
+    pub bloom_filter_offset: Option<u64>,
+    /// Optional byte length of the attached SBBF payload.
+    pub bloom_filter_length: Option<u32>,
+}
+
+impl PruningStats {
+    /// Returns the raw-to-compressed ratio when both sizes are known and `compressed_bytes > 0`.
+    #[inline]
+    #[must_use]
+    pub fn compression_ratio(&self) -> Option<f64> {
+        let raw = self.raw_bytes?;
+        let comp = self.compressed_bytes?;
+        (comp > 0).then(|| (raw as f64) / (comp as f64))
+    }
+
+    /// Sound 3VL zone-map pruning test using [`Self::column`] (`min`/`max`/`null_count`),
+    /// returning `true` conservatively whenever bounds are absent or `nan_count > 0` may affect
+    /// floating-point comparisons.
+    #[must_use]
+    pub fn may_match(&self, pred: &ScanPredicate, row_count: u64) -> bool {
+        if row_count == 0 {
+            return false;
+        }
+        let null_count = self.column.null_count.unwrap_or(0);
+        if self.nan_count.is_some_and(|n| n > 0)
+            && matches!(pred.op, PredicateOp::Cmp(CmpOp::Ne, _))
+        {
+            return true;
+        }
+        let min = self.column.min.as_ref().unwrap_or(&ScalarValue::Null);
+        let max = self.column.max.as_ref().unwrap_or(&ScalarValue::Null);
+        eval_stats_may_match(pred, min, max, null_count, row_count)
+    }
+}
+
 /// Table-level statistical and physical-layout metadata supplied to the query optimizer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TableStats {

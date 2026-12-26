@@ -9,6 +9,7 @@
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt;
 use core::ops::{BitAnd, BitOr, BitOrAssign, Sub};
 
 use crate::model::columnar::hash::{DEFAULT_HASH_SEED, hash_bytes, mix64};
@@ -100,6 +101,45 @@ impl BitOrAssign for FactMask {
     #[inline]
     fn bitor_assign(&mut self, rhs: Self) {
         self.0 |= rhs.0;
+    }
+}
+
+const FACT_MASK_NAMES: [(FactMask, &str); 14] = [
+    (FactMask::XML_ATTR, "xml-attr"),
+    (FactMask::XML_NAMESPACE, "xml-namespace"),
+    (FactMask::XML_PI, "xml-pi"),
+    (FactMask::XML_DOCTYPE, "xml-doctype"),
+    (FactMask::XML_CDATA, "xml-cdata"),
+    (FactMask::YAML_TAG, "yaml-tag"),
+    (FactMask::YAML_ANCHOR, "yaml-anchor"),
+    (FactMask::YAML_ALIAS, "yaml-alias"),
+    (FactMask::STYLE, "style"),
+    (FactMask::COMMENT, "comment"),
+    (FactMask::CBOR_TAG, "cbor-tag"),
+    (FactMask::MSGPACK_EXT, "msgpack-ext"),
+    (FactMask::RAW_NUMERIC, "raw-numeric"),
+    (FactMask::TEMPLATE_EXPR, "template-expr"),
+];
+
+impl fmt::Display for FactMask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_empty() {
+            return f.write_str("none");
+        }
+        let mut first = true;
+        for (bit, name) in FACT_MASK_NAMES {
+            if self.contains(bit) {
+                if !first {
+                    f.write_str(", ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        if first {
+            write!(f, "0x{:x}", self.0)?;
+        }
+        Ok(())
     }
 }
 
@@ -1305,5 +1345,22 @@ mod tests {
                 .prefix_seed(),
             first_f
         );
+    }
+
+    #[test]
+    fn fact_mask_display_is_human_readable() {
+        assert_eq!(alloc::format!("{}", FactMask::NONE), "none");
+        assert_eq!(alloc::format!("{}", FactMask::COMMENT), "comment");
+        assert_eq!(
+            alloc::format!(
+                "{}",
+                FactMask::XML_ATTR | FactMask::XML_NAMESPACE | FactMask::COMMENT
+            ),
+            "xml-attr, xml-namespace, comment"
+        );
+        let all = alloc::format!("{}", FactMask::ALL);
+        for (_, name) in FACT_MASK_NAMES {
+            assert!(all.contains(name), "missing {name} in {all}");
+        }
     }
 }

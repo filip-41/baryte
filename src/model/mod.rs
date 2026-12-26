@@ -4,9 +4,12 @@
 pub mod columnar;
 #[cfg(feature = "cst")]
 pub mod cst;
+pub mod diag;
 #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
 pub mod facts;
 pub mod format;
+#[cfg(feature = "__sketches")]
+pub mod sketches;
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
 pub mod stream;
@@ -501,10 +504,12 @@ pub struct SourceError {
     pub kind: SourceErrorKind,
     /// Human-readable diagnostic message from the underlying format reader.
     pub message: alloc::string::String,
+    /// Optional zero-based byte offset in the source where the error occurred.
+    pub offset: Option<u64>,
 }
 
 impl SourceError {
-    /// Creates a new [`SourceError`].
+    /// Creates a new [`SourceError`] with `offset: None`.
     #[inline]
     #[must_use]
     pub fn new(
@@ -516,7 +521,16 @@ impl SourceError {
             format,
             kind,
             message: message.into(),
+            offset: None,
         }
+    }
+
+    /// Attaches a zero-based byte `offset` to this [`SourceError`].
+    #[inline]
+    #[must_use]
+    pub const fn with_offset(mut self, off: u64) -> Self {
+        self.offset = Some(off);
+        self
     }
 }
 
@@ -545,7 +559,7 @@ impl From<ParseError> for SourceError {
             | ParseErrorKind::NodeLimitExceeded => SourceErrorKind::OutOfMemory,
             _ => SourceErrorKind::Corrupt,
         };
-        Self::new("json", kind, alloc::format!("{err}"))
+        Self::new("json", kind, alloc::format!("{err}")).with_offset(err.offset)
     }
 }
 
@@ -585,6 +599,12 @@ mod tests {
 
         let corrupt_err = SourceError::new("json", SourceErrorKind::Corrupt, "bad token");
         assert!(core::error::Error::source(&corrupt_err).is_none());
+        assert_eq!(corrupt_err.offset, None);
+
+        let located = corrupt_err.with_offset(42);
+        assert_eq!(located.offset, Some(42));
+        let from_parse = SourceError::from(ParseError::new(17, ParseErrorKind::InvalidNumber));
+        assert_eq!(from_parse.offset, Some(17));
     }
 
     #[test]
