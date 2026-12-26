@@ -679,15 +679,18 @@ fuzz_target!(|data: &[u8]| {
                     let (t_def, _, p_def) = project_yaml_tape(&tree)
                         .expect("default YAML limits must succeed when tight limits succeeded");
                     assert_eq!(t_def.nodes().len(), p_def.len());
-                    // Only treat initial doc as fully valid for strict verify_commit assertion
-                    // if no shadowed duplicate entry hides an undefined alias or invalid tag.
-                    project_yaml_document_tape_with_limits(
-                        &tree,
-                        0,
-                        DuplicateKeyPolicy::All,
-                        FUZZ_YAML_LIMITS,
-                    )
-                    .is_ok()
+                    // Only treat initial input as fully valid for strict verify_commit assertion
+                    // if every document in the stream projects cleanly (matching YamlCstAdapter::validate_bytes)
+                    // and no shadowed duplicate entry hides an undefined alias or invalid tag.
+                    (0..docs.len()).all(|di| {
+                        project_yaml_document_tape_with_limits(
+                            &tree,
+                            di,
+                            DuplicateKeyPolicy::All,
+                            FUZZ_YAML_LIMITS,
+                        )
+                        .is_ok()
+                    })
                 }
                 Err(_) => false,
             }
