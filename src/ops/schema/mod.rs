@@ -13,6 +13,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+/// Schema evolution impact analyzer and phased SQL migration planner.
+#[cfg(all(feature = "schema-tools", feature = "cst"))]
+pub mod impact;
 /// Frozen arena-indexed schema IR, Tarjan SCC tier classifier, peephole fusion, and regex normalizer.
 pub mod ir;
 /// SQL DDL (`CREATE TABLE` / `ALTER TABLE`) and `.sty` columnar schema loaders.
@@ -22,6 +25,16 @@ pub mod parse_json;
 /// W3C XML Schema (XSD) 1.0 loader with Counting Glushkov automata and compile-time UPA checking.
 #[cfg(feature = "fmt-xml")]
 pub mod parse_xsd;
+/// 0%-FP refutational bounded-DNF schema subsumption engine.
+#[cfg(feature = "schema-tools")]
+pub mod subsumption;
+/// 3-tier schema validator (Tier 1 streaming JSON, Tier 2 `TreeTape`/XSD/`VectorBatch`, Tier 3 dynamic/annotations).
+pub mod validate;
+#[cfg(all(feature = "schema-tools", feature = "cst"))]
+pub use impact::{
+    CompatMode, CompatVerdict, ImpactFinding, ImpactReport, MigrationPhase, MigrationPlan,
+    analyze_impact, analyze_json_schema_impact, plan_migration,
+};
 pub use ir::{
     ArrSpec, ArraySpec, BinSpec, BinaryEncoding, CondSpec, Constraint, CounterBound, CounterOp,
     CountingAutomaton, Decimal128, DepRequiredEntry, DepSchemaEntry, DynRefSpec, ExecTier,
@@ -32,6 +45,18 @@ pub use ir::{
     XsdComplexSpec, XsdContentModel, XsdElemSpec, XsdProcessContents, XsdSimpleSpec,
     XsdSimpleVariety, XsdWildcard, XsdWildcardNs, node_flags, normalize_pattern,
 };
+#[cfg(feature = "schema-tools")]
+pub use subsumption::{
+    Counterexample, SubsumptionOptions, SubsumptionVerdict, UnknownReason, is_subschema,
+};
+#[cfg(feature = "fmt-xml")]
+pub use validate::validate_xml_bytes;
+pub use validate::{
+    ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
+    validate_json_bytes, validate_tape,
+};
+#[cfg(feature = "__columnar")]
+pub use validate::{validate_batch, validate_batch_named};
 /// Source schema language / specification dialect.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 #[repr(u8)]
