@@ -453,6 +453,17 @@ pub(crate) fn eval_bytes_rows(
     logical_type: LogicalType,
     mut f: impl FnMut(usize) -> Result<Vec<u8>, EvalErrorCode>,
 ) -> Result<ColumnVector<'static>, EngineError> {
+    eval_bytes_rows_dyn(args, ctx, policy, logical_type, &mut f)
+}
+
+#[inline(never)]
+fn eval_bytes_rows_dyn(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+    logical_type: LogicalType,
+    f: &mut dyn FnMut(usize) -> Result<Vec<u8>, EvalErrorCode>,
+) -> Result<ColumnVector<'static>, EngineError> {
     let len = ctx.row_count;
     let (mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
         Vec::with_capacity(len),

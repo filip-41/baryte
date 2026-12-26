@@ -43,7 +43,7 @@ fn eval_str_unary(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
-    mut f: impl FnMut(&str) -> String,
+    f: fn(&str) -> String,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
         Ok(f(req_str(&a[0], r)?).into_bytes())
@@ -162,6 +162,18 @@ fn eval_bytes_oom(
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
     mut f: impl FnMut(usize, &mut bool) -> Result<Vec<u8>, EvalErrorCode>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    eval_bytes_oom_dyn(a, c, p, &mut f)
+}
+
+type OomBytesRowFn<'a> = &'a mut dyn FnMut(usize, &mut bool) -> Result<Vec<u8>, EvalErrorCode>;
+
+#[inline(never)]
+fn eval_bytes_oom_dyn(
+    a: &[ColumnVector<'_>],
+    c: &EvalContext<'_>,
+    p: &mut ErrorPolicy<'_>,
+    f: OomBytesRowFn<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     let mut oom = false;
     let res = eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| f(r, &mut oom))?;

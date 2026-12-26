@@ -291,8 +291,8 @@ trait HclParseSink {
     fn mark(&self) -> u32 {
         0
     }
-    fn trivia(&mut self, _k: TrK, _s: usize, _n: usize) -> Result<(), EditError> {
-        Ok(())
+    fn trivia_builder(&mut self) -> Option<&mut CstBuilder> {
+        None
     }
     fn start_root(&mut self) -> Result<Self::Body, EditError>;
     fn finish_eof(&mut self, _p: usize, _tr: Tr) -> Result<(), EditError> {
@@ -406,9 +406,8 @@ impl HclParseSink for CstSink {
         self.builder.mark_trivia()
     }
     #[inline(always)]
-    fn trivia(&mut self, k: TrK, s: usize, n: usize) -> Result<(), EditError> {
-        self.builder.push_src_trivia(k, s, n)?;
-        Ok(())
+    fn trivia_builder(&mut self) -> Option<&mut CstBuilder> {
+        Some(&mut self.builder)
     }
     fn start_root(&mut self) -> Result<(), EditError> {
         self.builder.start_node(SK::ROOT, 0, 0)?;
@@ -776,8 +775,7 @@ enum ParseFrame<S: HclParseSink> {
     ),
 }
 
-struct HclParser<S: HclParseSink> {
-    sink: S,
+struct HclState {
     pos: usize,
     limits: HclLimits,
     node_count: usize,
@@ -786,50 +784,130 @@ struct HclParser<S: HclParseSink> {
     names: NameTable,
 }
 
-impl<S: HclParseSink> HclParser<S> {
-    fn new(sink: S, limits: HclLimits) -> Self {
-        let rescan_budget = sink.src().len().saturating_mul(4).max(64 * 1024);
+impl HclState {
+    fn new(src_len: usize, limits: HclLimits) -> Self {
         Self {
-            sink,
             pos: 0,
             limits,
             node_count: 0,
-            rescan_budget,
+            rescan_budget: src_len.saturating_mul(4).max(64 * 1024),
             labels: Vec::new(),
             names: NameTable::new(),
         }
     }
-
     fwd! {
-        #[inline] fn src(&self) -> &[u8] { self.sink.src() }
         #[inline] fn bump(&mut self) -> Result<(), EditError> { self.node_count += 1; if self.limits.max_nodes > 0 && self.node_count > self.limits.max_nodes { return Err(EditError::Limit(CstLimitError::NodeLimitExceeded)); } Ok(()) }
         #[inline] fn check_depth(&self, d: usize) -> Result<(), EditError> { if d > self.limits.max_depth { return Err(EditError::Limit(CstLimitError::NodeLimitExceeded)); } Ok(()) }
-        #[inline] fn find_name(&self, start: usize, idx: Option<&NameIndex>, key: &[u8]) -> Option<u32> { self.names.find(self.sink.src(), start, idx, key) }
-        #[inline] fn push_name(&mut self, start: usize, idx: &mut Option<NameIndex>, e: KeyEntry) { self.names.push(self.sink.src(), start, idx, e); }
-        #[inline] fn push_src_name(&mut self, start: usize, idx: &mut Option<NameIndex>, s: usize, e: usize, tag: u32) { self.names.push_src(self.sink.src(), start, idx, s, e, tag); }
         #[inline] fn charge_rescan(&mut self, bytes: usize) -> Result<(), EditError> { if bytes > self.rescan_budget { return Err(EditError::Limit(CstLimitError::NodeLimitExceeded)); } self.rescan_budget -= bytes; Ok(()) }
-        #[inline] fn scan_quoted_at(&mut self, s: usize, d: usize) -> Result<(usize, bool), EditError> { let max_d = self.limits.max_depth.saturating_sub(d).saturating_add(1); scan_hcl_quoted_budgeted(self.sink.src(), s, max_d, &mut self.rescan_budget) }
+        #[inline] fn scan_quoted_at(&mut self, src: &[u8], s: usize, d: usize) -> Result<(usize, bool), EditError> { let max_d = self.limits.max_depth.saturating_sub(d).saturating_add(1); scan_hcl_quoted_budgeted(src, s, max_d, &mut self.rescan_budget) }
+    }
+    fn check_and_push_attr(
+        &mut self,
+        src: &[u8],
+        es: usize,
+        idx: &mut Option<NameIndex>,
+        s: usize,
+        e: usize,
+    ) -> Result<(), EditError> {
+        if self.names.find(src, es, idx.as_ref(), &src[s..e]).is_some() {
+            return Err(EditError::SyntaxError);
+        }
+        self.names.push_src(src, es, idx, s, e, ATTR_TAG);
+        self.bump()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn check_and_push_block(
+        &mut self,
+        src: &[u8],
+        es: usize,
+        idx: &mut Option<NameIndex>,
+        s: usize,
+        e: usize,
+        arity: usize,
+        depth: usize,
+    ) -> Result<usize, EditError> {
+        let next_depth = depth.saturating_add(1).saturating_add(arity);
+        match self.names.find(src, es, idx.as_ref(), &src[s..e]) {
+            Some(ATTR_TAG) => return Err(EditError::SyntaxError),
+            Some(p) if p as usize != arity => return Err(EditError::SyntaxError),
+            None => self.names.push_src(src, es, idx, s, e, arity as u32),
+            _ => {}
+        }
+        self.check_depth(next_depth)?;
+        self.bump()?;
+        Ok(next_depth)
+    }
+    fn scan_and_check_obj_key(
+        &mut self,
+        src: &[u8],
+        es: usize,
+        idx: &mut Option<NameIndex>,
+        c: u8,
+        depth: usize,
+    ) -> Result<(TK, u8, usize, usize, KeyEntry), EditError> {
+        self.bump()?;
+        let ks = self.pos;
+        let (ktk, ktf, ke) = scan_obj_key_raw(
+            src,
+            &mut self.pos,
+            ks,
+            c,
+            depth,
+            self.limits.max_depth,
+            &mut self.rescan_budget,
+        )?;
+        let ke_entry = self.names.intern_obj_key(src, ktk, ks, ke)?;
+        if self
+            .names
+            .find(
+                src,
+                es,
+                idx.as_ref(),
+                ke_entry.bytes(src, &self.names.arena),
+            )
+            .is_some()
+        {
+            return Err(EditError::SyntaxError);
+        }
+        self.names.push(src, es, idx, ke_entry);
+        Ok((ktk, ktf, ks, ke, ke_entry))
+    }
+}
+
+struct HclParser<S: HclParseSink> {
+    sink: S,
+    st: HclState,
+}
+
+impl<S: HclParseSink> HclParser<S> {
+    fn new(sink: S, limits: HclLimits) -> Self {
+        let st = HclState::new(sink.src().len(), limits);
+        Self { sink, st }
+    }
+
+    fwd! {
+        #[inline(always)] fn src(&self) -> &[u8] { self.sink.src() }
         #[cold] fn rollback_to_expr(&mut self, ExprSnap(sp, nc, l0, l1, bsnap): ExprSnap<S::Snap>, mut cont: S::Cont, se: bool, ab: bool, depth: usize) -> Result<(), EditError> {
             self.sink.delim_rollback(bsnap, &mut cont);
-            (self.pos, self.node_count) = (sp, nc);
-            let end = self.scan_general_expr(se, depth)?;
-            self.charge_rescan(end.saturating_sub(sp))?;
+            (self.st.pos, self.st.node_count) = (sp, nc);
+            let end = scan_general_expr_raw(self.sink.src(), &mut self.st.pos, se, depth, self.st.limits.max_depth, &mut self.st.rescan_budget)?;
+            self.st.charge_rescan(end.saturating_sub(sp))?;
             self.finish_val_trailing(se, ab)?;
             let t1 = self.sink.mark();
             self.sink.delim_expr((sp, end), (l0, l1, t1), cont)
         }
         #[allow(clippy::too_many_arguments)]
         fn close_delim(&mut self, l0: u32, l1: u32, se: bool, ab: bool, depth: usize, snap: ExprSnap<S::Snap>, cont: S::Cont) -> Result<(), EditError> {
-            let cp = self.pos;
+            let cp = self.st.pos;
             if has_expr_cont(self.src(), cp + 1, se) { return self.rollback_to_expr(snap, cont, se, ab, depth); }
-            self.pos = cp + 1;
+            self.st.pos = cp + 1;
             self.finish_val_trailing(se, ab)?;
             let t1 = self.sink.mark();
             self.sink.delim_close(cp, snap.0, (l0, l1, t1), cont)
         }
         fn finish_comma_item(&mut self, p0: u32, p1: u32) -> Result<(), EditError> {
-            let cp = self.pos;
-            self.pos += 1;
+            let cp = self.st.pos;
+            self.st.pos += 1;
             self.collect_inline_tail()?;
             let t1 = self.sink.mark();
             self.sink.comma_close(cp, (p0, p1, t1))
@@ -840,10 +918,12 @@ impl<S: HclParseSink> HclParser<S> {
         let root_state = self.sink.start_root()?;
         let mut has_bom = false;
         if self.src().starts_with(&[0xEF, 0xBB, 0xBF]) {
-            if S::COLLECT_TRIVIA {
-                self.sink.trivia(TrK::Other, 0, 3)?;
+            if S::COLLECT_TRIVIA
+                && let Some(b) = self.sink.trivia_builder()
+            {
+                b.push_src_trivia(TrK::Other, 0, 3)?;
             }
-            self.pos = 3;
+            self.st.pos = 3;
             has_bom = true;
         }
         let mut stack = vec![ParseFrame::Body(false, 0, None, false, 0, root_state)];
@@ -864,18 +944,18 @@ impl<S: HclParseSink> HclParser<S> {
                     };
                     let _ = self.collect_ws_nl()?;
                     let l1 = self.sink.mark();
-                    if self.pos >= self.src().len() {
+                    if self.st.pos >= self.src().len() {
                         if ib {
                             return Err(EditError::SyntaxError);
                         }
-                        self.sink.finish_eof(self.pos, (l0, l1, l1))?;
-                        self.names.entries.truncate(es);
+                        self.sink.finish_eof(self.st.pos, (l0, l1, l1))?;
+                        self.st.names.entries.truncate(es);
                         stack.pop();
                         break;
                     }
-                    if ib && self.src()[self.pos] == b'}' {
-                        let cp = self.pos;
-                        self.pos += 1;
+                    if ib && self.src()[self.st.pos] == b'}' {
+                        let cp = self.st.pos;
+                        self.st.pos += 1;
                         if !self.collect_stmt_tail(parent_in_blk)? {
                             return Err(EditError::SyntaxError);
                         }
@@ -884,27 +964,21 @@ impl<S: HclParseSink> HclParser<S> {
                             unreachable!()
                         };
                         self.sink.close_block(cp, (l0, l1, t1), bs)?;
-                        self.names.entries.truncate(es);
+                        self.st.names.entries.truncate(es);
                         continue;
                     }
-                    let start = self.pos;
+                    let start = self.st.pos;
                     let ie = scan_ident_end(self.src(), start)?.ok_or(EditError::SyntaxError)?;
-                    self.pos = ie;
+                    self.st.pos = ie;
                     self.collect_hws_bc()?;
                     let aid1 = self.sink.mark();
-                    if self.src().get(self.pos) == Some(&b'=')
-                        && !matches!(self.src().get(self.pos + 1), Some(b'=' | b'>'))
+                    if self.src().get(self.st.pos) == Some(&b'=')
+                        && !matches!(self.src().get(self.st.pos + 1), Some(b'=' | b'>'))
                     {
-                        if self
-                            .find_name(es, idx.as_ref(), &self.src()[start..ie])
-                            .is_some()
-                        {
-                            return Err(EditError::SyntaxError);
-                        }
-                        self.push_src_name(es, idx, start, ie, ATTR_TAG);
-                        self.bump()?;
-                        let eq = self.pos;
-                        self.pos += 1;
+                        self.st
+                            .check_and_push_attr(self.sink.src(), es, idx, start, ie)?;
+                        let eq = self.st.pos;
+                        self.st.pos += 1;
                         let eq0 = self.sink.mark();
                         self.collect_hws_bc()?;
                         let eq1 = self.sink.mark();
@@ -924,22 +998,23 @@ impl<S: HclParseSink> HclParser<S> {
                             self.sink.finish_node()?;
                         }
                     } else {
-                        self.labels.clear();
-                        while self.pos < self.src().len() && self.src()[self.pos] != b'{' {
-                            self.check_depth(
-                                depth.saturating_add(2).saturating_add(self.labels.len()),
+                        self.st.labels.clear();
+                        while self.st.pos < self.src().len() && self.src()[self.st.pos] != b'{' {
+                            self.st.check_depth(
+                                depth.saturating_add(2).saturating_add(self.st.labels.len()),
                             )?;
-                            let ls = self.pos;
+                            let ls = self.st.pos;
                             let (tk, tf, le) = if self.src()[ls] == b'"' {
-                                let (e, tpl) = self.scan_quoted_at(ls, depth)?;
-                                self.pos = e;
+                                let (e, tpl) =
+                                    self.st.scan_quoted_at(self.sink.src(), ls, depth)?;
+                                self.st.pos = e;
                                 (
                                     TK::STRING,
                                     TF::DOUBLE_QUOTED | if tpl { TF_TEMPLATE } else { 0 },
                                     e,
                                 )
                             } else if let Some(e) = scan_ident_end(self.src(), ls)? {
-                                self.pos = e;
+                                self.st.pos = e;
                                 (TK::IDENT, 0, e)
                             } else {
                                 return Err(EditError::SyntaxError);
@@ -947,29 +1022,29 @@ impl<S: HclParseSink> HclParser<S> {
                             let al0 = self.sink.mark();
                             self.collect_hws_bc()?;
                             let al1 = self.sink.mark();
-                            self.labels.push((tk, tf, ls, le - ls, al0, al1));
+                            self.st.labels.push((tk, tf, ls, le - ls, al0, al1));
                         }
-                        if self.src().get(self.pos) != Some(&b'{') {
+                        if self.src().get(self.st.pos) != Some(&b'{') {
                             return Err(EditError::SyntaxError);
                         }
-                        let arity = self.labels.len();
-                        let next_depth = depth.saturating_add(1).saturating_add(arity);
-                        match self.find_name(es, idx.as_ref(), &self.src()[start..ie]) {
-                            Some(ATTR_TAG) => return Err(EditError::SyntaxError),
-                            Some(p) if p as usize != arity => return Err(EditError::SyntaxError),
-                            None => self.push_src_name(es, idx, start, ie, arity as u32),
-                            _ => {}
-                        }
-                        self.check_depth(next_depth)?;
-                        self.bump()?;
-                        let op = self.pos;
-                        self.pos += 1;
+                        let arity = self.st.labels.len();
+                        let next_depth = self.st.check_and_push_block(
+                            self.sink.src(),
+                            es,
+                            idx,
+                            start,
+                            ie,
+                            arity,
+                            depth,
+                        )?;
+                        let op = self.st.pos;
+                        self.st.pos += 1;
                         let o0 = self.sink.mark();
                         let _ = self.collect_stmt_tail(true)?;
                         let o1 = self.sink.mark();
                         let child_state = self.sink.block_open(
                             (start, ie),
-                            &self.labels,
+                            &self.st.labels,
                             op,
                             (l0, l1, aid1),
                             (o0, o0, o1),
@@ -977,7 +1052,7 @@ impl<S: HclParseSink> HclParser<S> {
                         )?;
                         stack.push(ParseFrame::Body(
                             true,
-                            self.names.entries.len(),
+                            self.st.names.entries.len(),
                             None,
                             false,
                             next_depth,
@@ -992,7 +1067,7 @@ impl<S: HclParseSink> HclParser<S> {
                         let p0 = self.sink.mark();
                         let _ = self.collect_ws_nl()?;
                         let p1 = self.sink.mark();
-                        match self.src().get(self.pos) {
+                        match self.src().get(self.st.pos) {
                             Some(b',') => self.finish_comma_item(p0, p1)?,
                             Some(b']') => {
                                 self.sink.finish_node()?;
@@ -1009,7 +1084,7 @@ impl<S: HclParseSink> HclParser<S> {
                     let i0 = self.sink.mark();
                     let _ = self.collect_ws_nl()?;
                     let i1 = self.sink.mark();
-                    match *self.src().get(self.pos).ok_or(EditError::SyntaxError)? {
+                    match *self.src().get(self.st.pos).ok_or(EditError::SyntaxError)? {
                         b']' => {
                             let Some(ParseFrame::Tuple(_, _, _, _, _, _, cs)) = stack.pop() else {
                                 unreachable!()
@@ -1018,7 +1093,7 @@ impl<S: HclParseSink> HclParser<S> {
                         }
                         b',' => return Err(EditError::SyntaxError),
                         _ => {
-                            self.bump()?;
+                            self.st.bump()?;
                             let idx = *item_i;
                             (*item_i, *after_item) = (idx + 1, true);
                             let vm = self.sink.tuple_item(idx, cstate)?;
@@ -1042,19 +1117,19 @@ impl<S: HclParseSink> HclParser<S> {
                         (*se, *ab, *estart, *astart, *obj_depth, *snap);
                     let mut m0 = self.sink.mark();
                     if let Some(vs) = val_start.take() {
-                        let av = self.pos;
+                        let av = self.st.pos;
                         let pnl = self.collect_ws_nl()?;
                         let p1 = self.sink.mark();
                         let vnl = self.src()[vs..av].ends_with(b"\n");
-                        match self.src().get(self.pos) {
+                        match self.src().get(self.st.pos) {
                             Some(b',') => {
                                 self.finish_comma_item(m0, p1)?;
                                 m0 = self.sink.mark();
                             }
                             Some(b'}') => {
                                 self.sink.finish_node()?;
-                                self.names.entries.truncate(es);
-                                self.names.arena.truncate(as_);
+                                self.st.names.entries.truncate(es);
+                                self.st.names.arena.truncate(as_);
                                 let Some(ParseFrame::Object(_, _, _, _, _, _, _, _, cs)) =
                                     stack.pop()
                                 else {
@@ -1069,10 +1144,10 @@ impl<S: HclParseSink> HclParser<S> {
                     }
                     let _ = self.collect_ws_nl()?;
                     let m1 = self.sink.mark();
-                    let c = *self.src().get(self.pos).ok_or(EditError::SyntaxError)?;
+                    let c = *self.src().get(self.st.pos).ok_or(EditError::SyntaxError)?;
                     if c == b'}' {
-                        self.names.entries.truncate(es);
-                        self.names.arena.truncate(as_);
+                        self.st.names.entries.truncate(es);
+                        self.st.names.arena.truncate(as_);
                         let Some(ParseFrame::Object(_, _, _, _, _, _, _, _, cs)) = stack.pop()
                         else {
                             unreachable!()
@@ -1083,67 +1158,40 @@ impl<S: HclParseSink> HclParser<S> {
                     if c == b',' {
                         return Err(EditError::SyntaxError);
                     }
-                    self.bump()?;
-                    let ks = self.pos;
-                    let (ktk, ktf, ke) = self.scan_obj_key(ks, c, depth + 1)?;
-                    let ke_entry = self.names.intern_obj_key(self.sink.src(), ktk, ks, ke)?;
-                    if self
-                        .find_name(
-                            es,
-                            idx.as_ref(),
-                            ke_entry.bytes(self.src(), &self.names.arena),
-                        )
-                        .is_some()
-                    {
-                        return Err(EditError::SyntaxError);
-                    }
-                    self.push_name(es, idx, ke_entry);
+                    let (ktk, ktf, ks, ke, ke_entry) =
+                        self.st
+                            .scan_and_check_obj_key(self.sink.src(), es, idx, c, depth + 1)?;
                     let _ = self.collect_ws_nl()?;
                     let ak1 = self.sink.mark();
-                    let sp = self.pos;
+                    let sp = self.st.pos;
                     let sep = *self.src().get(sp).ok_or(EditError::SyntaxError)?;
                     if !matches!(sep, b'=' | b':')
                         || (sep == b'=' && matches!(self.src().get(sp + 1), Some(b'=' | b'>')))
                     {
                         return Err(EditError::SyntaxError);
                     }
-                    self.pos += 1;
+                    self.st.pos += 1;
                     let s0 = self.sink.mark();
                     let _ = self.collect_ws_nl()?;
                     let s1 = self.sink.mark();
                     let vm = self.sink.obj_member(
                         ke_entry,
-                        &self.names.arena,
+                        &self.st.names.arena,
                         (ktk, ktf, (ks, ke)),
                         sp,
                         (m0, m1, ak1),
                         (s0, s0, s1),
                         cstate,
                     )?;
-                    *val_start = Some(self.pos);
+                    *val_start = Some(self.st.pos);
                     let e0 = self.sink.mark();
                     let _ = self.start_expr(e0, e0, false, true, depth + 1, vm, &mut stack)?;
                 }
             }
         }
-        (self.pos >= self.src().len())
+        (self.st.pos >= self.src().len())
             .then_some(())
             .ok_or(EditError::SyntaxError)
-    }
-
-    fn scan_obj_key(&mut self, ks: usize, c: u8, d: usize) -> Result<(TK, u8, usize), EditError> {
-        let mut pos = self.pos;
-        let res = scan_obj_key_raw(
-            self.sink.src(),
-            &mut pos,
-            ks,
-            c,
-            d,
-            self.limits.max_depth,
-            &mut self.rescan_budget,
-        );
-        self.pos = pos;
-        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1157,16 +1205,16 @@ impl<S: HclParseSink> HclParser<S> {
         vm: S::ValMatch,
         stack: &mut Vec<ParseFrame<S>>,
     ) -> Result<bool, EditError> {
-        self.check_depth(d)?;
-        let s = self.pos;
+        self.st.check_depth(d)?;
+        let s = self.st.pos;
         let b = *self.src().get(s).ok_or(EditError::SyntaxError)?;
         if matches!(b, b'[' | b'{') && !looks_like_for(self.src(), s + 1, b) {
             let is_obj = b == b'{';
-            let saved_nc = self.node_count;
+            let saved_nc = self.st.node_count;
             let (bsnap, cstate) = self.sink.delim_open(is_obj, vm)?;
             let snap = ExprSnap(s, saved_nc, l0, l1, bsnap);
-            self.bump()?;
-            self.pos += 1;
+            self.st.bump()?;
+            self.st.pos += 1;
             self.collect_inline_tail()?;
             let t1 = self.sink.mark();
             self.sink.delim_punct(s, (l0, l1, t1))?;
@@ -1176,8 +1224,8 @@ impl<S: HclParseSink> HclParser<S> {
                 ParseFrame::Object(
                     se,
                     ab,
-                    self.names.entries.len(),
-                    self.names.arena.len(),
+                    self.st.names.entries.len(),
+                    self.st.names.arena.len(),
                     None,
                     None,
                     d,
@@ -1187,147 +1235,295 @@ impl<S: HclParseSink> HclParser<S> {
             });
             return Ok(true);
         }
-        let (sk, tk, fl, end) = self.scan_leaf_or_expr(s, b, se, d)?;
+        let (sk, tk, fl, end) = scan_leaf_or_expr_raw(
+            self.sink.src(),
+            &mut self.st.pos,
+            s,
+            b,
+            se,
+            d,
+            self.st.limits.max_depth,
+            &mut self.st.rescan_budget,
+        )?;
         self.finish_val_trailing(se, ab)?;
         let t1 = self.sink.mark();
         self.sink.leaf_val(sk, tk, fl, (s, end), (l0, l1, t1), vm)?;
         Ok(false)
     }
 
-    fn scan_leaf_or_expr(
-        &mut self,
-        s: usize,
-        b: u8,
-        se: bool,
-        d: usize,
-    ) -> Result<(SK, TK, u8, usize), EditError> {
-        let mut pos = self.pos;
-        let res = scan_leaf_or_expr_raw(
-            self.sink.src(),
-            &mut pos,
-            s,
-            b,
-            se,
-            d,
-            self.limits.max_depth,
-            &mut self.rescan_budget,
-        );
-        self.pos = pos;
-        res
+    #[inline(always)]
+    fn push_trivia(&mut self, k: TrK, s: usize, n: usize) -> Result<(), EditError> {
+        if S::COLLECT_TRIVIA
+            && let Some(b) = self.sink.trivia_builder()
+        {
+            b.push_src_trivia(k, s, n)?;
+        }
+        Ok(())
     }
-
-    fwd! {
-        #[inline(always)] fn finish_val_trailing(&mut self, se: bool, ab: bool) -> Result<(), EditError> {
-            if let Some(&b) = self.src().get(self.pos) {
-                if b == b'\n' {
-                    if S::COLLECT_TRIVIA { self.sink.trivia(TrK::Newline, self.pos, 1)?; }
-                    self.pos += 1;
-                    return Ok(());
-                }
-                if !se && matches!(b, b',' | b']' | b'}') { return Ok(()); }
-            }
-            if se {
-                if !self.collect_stmt_tail(ab)? && self.pos < self.src().len() && !(ab && self.src()[self.pos] == b'}') {
-                    return Err(EditError::SyntaxError);
-                }
-            } else {
-                self.collect_hws_bc()?;
-                if !matches!(self.src().get(self.pos), Some(b',' | b']' | b'}')) { self.collect_inline_tail()?; }
-            }
-            Ok(())
-        }
-        #[inline(always)] fn scan_lc(&mut self) -> Result<bool, EditError> {
-            let src = self.sink.src();
-            let lead = match (src.get(self.pos), src.get(self.pos + 1)) { (Some(b'#'), _) => 1, (Some(b'/'), Some(b'/')) => 2, _ => return Ok(false) };
-            let s = self.pos;
-            let end = match memchr::memchr(b'\n', &src[s + lead..]) { Some(rel) => { let nl = s + lead + rel; nl - usize::from(nl > s + lead && src[nl - 1] == b'\r') } None => src.len() };
-            self.pos = end;
-            if S::COLLECT_TRIVIA { self.sink.trivia(TrK::LineComment, s, end - s)?; }
-            Ok(true)
-        }
-        #[inline(always)] fn scan_eol(&mut self) -> Result<bool, EditError> {
-            let Some(next) = step_eol_at(self.src(), self.pos) else { return Ok(false); };
-            if S::COLLECT_TRIVIA { self.sink.trivia(TrK::Newline, self.pos, next - self.pos)?; }
-            self.pos = next;
-            Ok(true)
-        }
-        #[inline(always)] fn collect_hws_bc(&mut self) -> Result<(), EditError> {
-            let mut p = self.pos;
-            loop {
-                let src = self.sink.src();
-                let Some(&b) = src.get(p) else { self.pos = p; return Ok(()); };
-                if b == b' ' || b == b'\t' {
-                    let e = skip_run(src, p + 1, b);
-                    if S::COLLECT_TRIVIA { self.sink.trivia(if b == b' ' { TrK::Space } else { TrK::Tab }, p, e - p)?; }
-                    p = e;
-                    if b == b' ' && !matches!(self.sink.src().get(p), Some(b'\t' | b'/')) { self.pos = p; return Ok(()); }
-                } else if b == b'/' && src.get(p + 1) == Some(&b'*') {
-                    let e = skip_bc(src, p).ok_or(EditError::SyntaxError)?;
-                    if S::COLLECT_TRIVIA { self.sink.trivia(TrK::BlockComment, p, e - p)?; }
-                    p = e;
-                } else { self.pos = p; return Ok(()); }
-            }
-        }
-        #[inline(always)] fn collect_inline_tail(&mut self) -> Result<(), EditError> {
-            if self.src().get(self.pos) == Some(&b'\n') {
-                if S::COLLECT_TRIVIA { self.sink.trivia(TrK::Newline, self.pos, 1)?; }
-                self.pos += 1;
+    #[inline(always)]
+    fn finish_val_trailing(&mut self, se: bool, ab: bool) -> Result<(), EditError> {
+        if let Some(&b) = self.src().get(self.st.pos) {
+            if b == b'\n' {
+                self.push_trivia(TrK::Newline, self.st.pos, 1)?;
+                self.st.pos += 1;
                 return Ok(());
             }
-            self.collect_hws_bc()?;
-            let _ = self.scan_lc()?;
-            let _ = self.scan_eol()?;
-            Ok(())
-        }
-        #[inline(always)] fn collect_stmt_tail(&mut self, ab: bool) -> Result<bool, EditError> {
-            if self.src().get(self.pos) == Some(&b'\n') {
-                if S::COLLECT_TRIVIA { self.sink.trivia(TrK::Newline, self.pos, 1)?; }
-                self.pos += 1;
-                return Ok(true);
+            if !se && matches!(b, b',' | b']' | b'}') {
+                return Ok(());
             }
-            self.collect_hws_bc()?;
-            let (lc, eol) = (self.scan_lc()?, self.scan_eol()?);
-            Ok((self.pos >= self.src().len()) || lc || eol || (ab && self.src().get(self.pos) == Some(&b'}')))
         }
-        #[inline(always)] fn collect_ws_nl(&mut self) -> Result<bool, EditError> {
-            let (mut nl, mut p) = (false, self.pos);
-            loop {
-                let src = self.sink.src();
-                let Some(&b) = src.get(p) else { self.pos = p; return Ok(nl); };
-                match b {
-                    b' ' | b'\t' => {
-                        let e = skip_run(src, p + 1, b);
-                        if S::COLLECT_TRIVIA { self.sink.trivia(if b == b' ' { TrK::Space } else { TrK::Tab }, p, e - p)?; }
-                        p = e;
-                        if b == b' ' && self.sink.src().get(p).is_none_or(|&nb| nb > b' ' && nb != b'#' && nb != b'/') { self.pos = p; return Ok(nl); }
-                    }
-                    b'\n' => { if S::COLLECT_TRIVIA { self.sink.trivia(TrK::Newline, p, 1)?; } p += 1; nl = true; }
-                    b'\r' if src.get(p + 1) == Some(&b'\n') => { if S::COLLECT_TRIVIA { self.sink.trivia(TrK::Newline, p, 2)?; } p += 2; nl = true; }
-                    b'#' | b'/' if b == b'#' || src.get(p + 1) == Some(&b'/') => { self.pos = p; let _ = self.scan_lc()?; p = self.pos; nl = true; }
-                    b'/' if src.get(p + 1) == Some(&b'*') => {
-                        let e = skip_bc(src, p).ok_or(EditError::SyntaxError)?;
-                        nl |= memchr::memchr(b'\n', &src[p..e]).is_some();
-                        if S::COLLECT_TRIVIA { self.sink.trivia(TrK::BlockComment, p, e - p)?; }
-                        p = e;
-                    }
-                    _ => { self.pos = p; return Ok(nl); }
-                }
-            }
+        if S::COLLECT_TRIVIA {
+            finish_val_trailing_core::<true>(
+                &[],
+                &mut self.st.pos,
+                self.sink.trivia_builder(),
+                se,
+                ab,
+            )
+        } else {
+            finish_val_trailing_core::<false>(self.sink.src(), &mut self.st.pos, None, se, ab)
         }
     }
+    #[inline(always)]
+    fn collect_hws_bc(&mut self) -> Result<(), EditError> {
+        let (src, p) = (self.sink.src(), self.st.pos);
+        if src.get(p) == Some(&b' ') {
+            let e = skip_run(src, p + 1, b' ');
+            if !matches!(src.get(e), Some(b'\t' | b'/')) {
+                self.push_trivia(TrK::Space, p, e - p)?;
+                self.st.pos = e;
+                return Ok(());
+            }
+        }
+        if S::COLLECT_TRIVIA {
+            collect_hws_bc_core::<true>(&[], &mut self.st.pos, self.sink.trivia_builder())
+        } else {
+            collect_hws_bc_core::<false>(src, &mut self.st.pos, None)
+        }
+    }
+    #[inline(always)]
+    fn collect_inline_tail(&mut self) -> Result<(), EditError> {
+        let _ = self.collect_stmt_tail(false)?;
+        Ok(())
+    }
+    #[inline(always)]
+    fn collect_stmt_tail(&mut self, ab: bool) -> Result<bool, EditError> {
+        if self.src().get(self.st.pos) == Some(&b'\n') {
+            self.push_trivia(TrK::Newline, self.st.pos, 1)?;
+            self.st.pos += 1;
+            return Ok(true);
+        }
+        if S::COLLECT_TRIVIA {
+            collect_stmt_tail_core::<true>(&[], &mut self.st.pos, self.sink.trivia_builder(), ab)
+        } else {
+            collect_stmt_tail_core::<false>(self.sink.src(), &mut self.st.pos, None, ab)
+        }
+    }
+    #[inline(always)]
+    fn collect_ws_nl(&mut self) -> Result<bool, EditError> {
+        let (src, p) = (self.sink.src(), self.st.pos);
+        if src.get(p) == Some(&b' ') {
+            let e = skip_run(src, p + 1, b' ');
+            if src
+                .get(e)
+                .is_none_or(|&nb| nb > b' ' && nb != b'#' && nb != b'/')
+            {
+                self.push_trivia(TrK::Space, p, e - p)?;
+                self.st.pos = e;
+                return Ok(false);
+            }
+        }
+        if S::COLLECT_TRIVIA {
+            collect_ws_nl_core::<true>(&[], &mut self.st.pos, self.sink.trivia_builder())
+        } else {
+            collect_ws_nl_core::<false>(src, &mut self.st.pos, None)
+        }
+    }
+}
 
-    fn scan_general_expr(&mut self, stop_nl: bool, depth: usize) -> Result<usize, EditError> {
-        let mut pos = self.pos;
-        let res = scan_general_expr_raw(
-            self.sink.src(),
-            &mut pos,
-            stop_nl,
-            depth,
-            self.limits.max_depth,
-            &mut self.rescan_budget,
-        );
-        self.pos = pos;
-        res
+#[inline]
+fn scan_lc_raw(src: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let lead = match (src.get(pos), src.get(pos + 1)) {
+        (Some(b'#'), _) => 1,
+        (Some(b'/'), Some(b'/')) => 2,
+        _ => return None,
+    };
+    let end = match memchr::memchr(b'\n', &src[pos + lead..]) {
+        Some(rel) => {
+            let nl = pos + lead + rel;
+            nl - usize::from(nl > pos + lead && src[nl - 1] == b'\r')
+        }
+        None => src.len(),
+    };
+    Some((pos, end))
+}
+
+#[inline(always)]
+fn emit_tr<const TRIVIA: bool>(
+    b: &mut Option<&mut CstBuilder>,
+    k: TrK,
+    s: usize,
+    n: usize,
+) -> Result<(), EditError> {
+    if TRIVIA && let Some(builder) = b.as_deref_mut() {
+        builder.push_src_trivia(k, s, n)?;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn tr_src<'a>(src: &'a [u8], b: &'a Option<&mut CstBuilder>) -> &'a [u8] {
+    b.as_deref().map_or(src, CstBuilder::source_bytes)
+}
+
+#[inline(never)]
+fn collect_hws_bc_core<const TRIVIA: bool>(
+    src_in: &[u8],
+    pos: &mut usize,
+    mut builder: Option<&mut CstBuilder>,
+) -> Result<(), EditError> {
+    let mut p = *pos;
+    loop {
+        let src = tr_src(src_in, &builder);
+        let Some(&b) = src.get(p) else {
+            *pos = p;
+            return Ok(());
+        };
+        if b == b' ' || b == b'\t' {
+            let e = skip_run(src, p + 1, b);
+            emit_tr::<TRIVIA>(
+                &mut builder,
+                if b == b' ' { TrK::Space } else { TrK::Tab },
+                p,
+                e - p,
+            )?;
+            p = e;
+            if b == b' ' && !matches!(tr_src(src_in, &builder).get(p), Some(b'\t' | b'/')) {
+                *pos = p;
+                return Ok(());
+            }
+        } else if b == b'/' && src.get(p + 1) == Some(&b'*') {
+            let e = skip_bc(src, p).ok_or(EditError::SyntaxError)?;
+            emit_tr::<TRIVIA>(&mut builder, TrK::BlockComment, p, e - p)?;
+            p = e;
+        } else {
+            *pos = p;
+            return Ok(());
+        }
+    }
+}
+
+#[inline(never)]
+fn collect_stmt_tail_core<const TRIVIA: bool>(
+    src_in: &[u8],
+    pos: &mut usize,
+    mut builder: Option<&mut CstBuilder>,
+    ab: bool,
+) -> Result<bool, EditError> {
+    collect_hws_bc_core::<TRIVIA>(src_in, pos, builder.as_deref_mut())?;
+    let lc = if let Some((s, end)) = scan_lc_raw(tr_src(src_in, &builder), *pos) {
+        *pos = end;
+        emit_tr::<TRIVIA>(&mut builder, TrK::LineComment, s, end - s)?;
+        true
+    } else {
+        false
+    };
+    let eol = if let Some(next) = step_eol_at(tr_src(src_in, &builder), *pos) {
+        let s = *pos;
+        *pos = next;
+        emit_tr::<TRIVIA>(&mut builder, TrK::Newline, s, next - s)?;
+        true
+    } else {
+        false
+    };
+    let src = tr_src(src_in, &builder);
+    Ok((*pos >= src.len()) || lc || eol || (ab && src.get(*pos) == Some(&b'}')))
+}
+
+#[inline(never)]
+fn finish_val_trailing_core<const TRIVIA: bool>(
+    src_in: &[u8],
+    pos: &mut usize,
+    mut builder: Option<&mut CstBuilder>,
+    se: bool,
+    ab: bool,
+) -> Result<(), EditError> {
+    if se {
+        if !collect_stmt_tail_core::<TRIVIA>(src_in, pos, builder.as_deref_mut(), ab)? {
+            let src = tr_src(src_in, &builder);
+            if *pos < src.len() && !(ab && src[*pos] == b'}') {
+                return Err(EditError::SyntaxError);
+            }
+        }
+    } else {
+        collect_hws_bc_core::<TRIVIA>(src_in, pos, builder.as_deref_mut())?;
+        if !matches!(tr_src(src_in, &builder).get(*pos), Some(b',' | b']' | b'}')) {
+            let _ = collect_stmt_tail_core::<TRIVIA>(src_in, pos, builder, false)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn collect_ws_nl_core<const TRIVIA: bool>(
+    src_in: &[u8],
+    pos: &mut usize,
+    mut builder: Option<&mut CstBuilder>,
+) -> Result<bool, EditError> {
+    let (mut nl, mut p) = (false, *pos);
+    loop {
+        let src = tr_src(src_in, &builder);
+        let Some(&b) = src.get(p) else {
+            *pos = p;
+            return Ok(nl);
+        };
+        match b {
+            b' ' | b'\t' => {
+                let e = skip_run(src, p + 1, b);
+                emit_tr::<TRIVIA>(
+                    &mut builder,
+                    if b == b' ' { TrK::Space } else { TrK::Tab },
+                    p,
+                    e - p,
+                )?;
+                p = e;
+                if b == b' '
+                    && tr_src(src_in, &builder)
+                        .get(p)
+                        .is_none_or(|&nb| nb > b' ' && nb != b'#' && nb != b'/')
+                {
+                    *pos = p;
+                    return Ok(nl);
+                }
+            }
+            b'\n' => {
+                emit_tr::<TRIVIA>(&mut builder, TrK::Newline, p, 1)?;
+                p += 1;
+                nl = true;
+            }
+            b'\r' if src.get(p + 1) == Some(&b'\n') => {
+                emit_tr::<TRIVIA>(&mut builder, TrK::Newline, p, 2)?;
+                p += 2;
+                nl = true;
+            }
+            b'#' | b'/' if b == b'#' || src.get(p + 1) == Some(&b'/') => {
+                if let Some((s, end)) = scan_lc_raw(src, p) {
+                    emit_tr::<TRIVIA>(&mut builder, TrK::LineComment, s, end - s)?;
+                    p = end;
+                }
+                nl = true;
+            }
+            b'/' if src.get(p + 1) == Some(&b'*') => {
+                let e = skip_bc(src, p).ok_or(EditError::SyntaxError)?;
+                nl |= memchr::memchr(b'\n', &src[p..e]).is_some();
+                emit_tr::<TRIVIA>(&mut builder, TrK::BlockComment, p, e - p)?;
+                p = e;
+            }
+            _ => {
+                *pos = p;
+                return Ok(nl);
+            }
+        }
     }
 }
 
@@ -1684,6 +1880,11 @@ fwd! {
         if matches!(b, b',' | b']' | b'}') || (stop_nl && matches!(b, b'\n' | b'\r' | b'#')) {
             return false;
         }
+        has_expr_cont_slow(src, pos, stop_nl)
+    }
+    #[inline(never)]
+    fn has_expr_cont_slow(src: &[u8], pos: usize, stop_nl: bool) -> bool {
+        let b = src[pos];
         if !stop_nl && b == b'\n' {
             let p = skip_run(src, pos + 1, b' ');
             if src.get(p).is_some_and(|&nb| nb.is_ascii_alphabetic() || matches!(nb, b'_' | b'}' | b']' | b'"')) {

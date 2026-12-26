@@ -258,37 +258,16 @@ pub(super) fn parse_yaml_with_policy<P: YamlModePolicy>(
     max_depth: usize,
 ) -> Result<(P::Sink, usize, bool), EE> {
     let mut p = YamlParser::<P> {
-        pos: 0,
-        col: 0,
-        at_line_start: true,
-        has_pending: false,
-        last_token_end: 0,
-        pending: if P::COLLECT_TRIVIA {
-            Vec::with_capacity(16)
-        } else {
-            Vec::new()
-        },
-        trail_scratch: if P::COLLECT_TRIVIA {
-            Vec::with_capacity(8)
-        } else {
-            Vec::new()
-        },
-        la_cache: None,
-        colon_cache: None,
-        flow_close_cache: BTreeMap::new(),
-        flow_unclosed_line_end: 0,
-        last_flow_plain_key: None,
+        st: YamlState::new(P::COLLECT_TRIVIA, max_depth),
         sink,
-        max_depth,
-        depth: 0,
     };
     P::start_root(&mut p.sink)?;
     if p.src().starts_with(b"\xEF\xBB\xBF") {
         if P::COLLECT_TRIVIA {
-            TriviaPiece::push_split(&mut p.pending, TrK::Other, false, 0, 3)?;
+            TriviaPiece::push_split(&mut p.st.pending, TrK::Other, false, 0, 3)?;
         }
-        p.has_pending = true;
-        p.pos = 3;
+        p.st.has_pending = true;
+        p.st.pos = 3;
     }
     let (mut doc_idx, mut prev_had_end) = (0usize, false);
     loop {
@@ -298,7 +277,7 @@ pub(super) fn parse_yaml_with_policy<P: YamlModePolicy>(
                 p.eat_leading_trivia(false)?;
                 p.emit_empty_null(P::empty_props(), false)?;
                 if !P::finish_doc(&mut p.sink)? {
-                    return Ok((p.sink, p.pos, p.pending.is_empty()));
+                    return Ok((p.sink, p.st.pos, p.st.pending.is_empty()));
                 }
             }
             break;
@@ -306,15 +285,15 @@ pub(super) fn parse_yaml_with_policy<P: YamlModePolicy>(
         let (had_end, cont) = p.parse_document(doc_idx, prev_had_end)?;
         prev_had_end = had_end;
         if !cont {
-            return Ok((p.sink, p.pos, p.pending.is_empty()));
+            return Ok((p.sink, p.st.pos, p.st.pending.is_empty()));
         }
         doc_idx += 1;
     }
     p.eat_leading_trivia(false)?;
-    let eof = p.pos;
-    p.has_pending = false;
-    P::finish_root(&mut p.sink, eof, &mut p.pending)?;
-    Ok((p.sink, p.pos, p.pending.is_empty()))
+    let eof = p.st.pos;
+    p.st.has_pending = false;
+    P::finish_root(&mut p.sink, eof, &mut p.st.pending)?;
+    Ok((p.sink, p.st.pos, p.st.pending.is_empty()))
 }
 
 /// Parses a YAML 1.2 document or multi-document stream into a lossless [`CstTree`].
@@ -739,7 +718,7 @@ enum ParseFrame<P: YamlModePolicy> {
     FinishContainer,
 }
 
-struct YamlParser<P: YamlModePolicy> {
+struct YamlState {
     pos: usize,
     col: usize,
     at_line_start: bool,
@@ -752,9 +731,656 @@ struct YamlParser<P: YamlModePolicy> {
     flow_close_cache: BTreeMap<usize, usize>,
     flow_unclosed_line_end: usize,
     last_flow_plain_key: Option<(usize, usize)>,
-    sink: P::Sink,
     max_depth: usize,
     depth: usize,
+}
+
+impl YamlState {
+    fn new(collect_trivia: bool, max_depth: usize) -> Self {
+        Self {
+            pos: 0,
+            col: 0,
+            at_line_start: true,
+            has_pending: false,
+            last_token_end: 0,
+            pending: if collect_trivia {
+                Vec::with_capacity(16)
+            } else {
+                Vec::new()
+            },
+            trail_scratch: if collect_trivia {
+                Vec::with_capacity(8)
+            } else {
+                Vec::new()
+            },
+            la_cache: None,
+            colon_cache: None,
+            flow_close_cache: BTreeMap::new(),
+            flow_unclosed_line_end: 0,
+            last_flow_plain_key: None,
+            max_depth,
+            depth: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, n: usize) {
+        self.pos += n;
+        self.col += n;
+    }
+
+    #[inline(always)]
+    fn enter_depth(&mut self) -> Result<(), EE> {
+        if self.depth >= self.max_depth {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn eat_run<const TRIVIA: bool>(
+        &mut self,
+        src: &[u8],
+        byte: u8,
+        kind: TrK,
+        out: &mut Vec<TriviaPiece>,
+    ) -> Result<bool, EE> {
+        let start = self.pos;
+        while src.get(self.pos) == Some(&byte) {
+            self.advance(1);
+        }
+        if self.pos > start {
+            if TRIVIA {
+                TriviaPiece::push_split(out, kind, false, start, self.pos - start)?;
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn eat_newline_into<const TRIVIA: bool>(
+        &mut self,
+        src: &[u8],
+        out: &mut Vec<TriviaPiece>,
+    ) -> Result<bool, EE> {
+        if !src.get(self.pos).is_some_and(|&b| is_nl(b)) {
+            return Ok(false);
+        }
+        let (start, len) = (self.pos, eol_len(src, self.pos));
+        self.pos += len;
+        if TRIVIA {
+            TriviaPiece::push_split(out, TrK::Newline, false, start, len)?;
+        }
+        (self.col, self.at_line_start) = (0, true);
+        Ok(true)
+    }
+
+    fn eat_comment_into<const TRIVIA: bool>(
+        &mut self,
+        src: &[u8],
+        out: &mut Vec<TriviaPiece>,
+    ) -> Result<(), EE> {
+        let (start, end) = (self.pos, yaml_skip_to_eol(src, self.pos));
+        self.advance(end - start);
+        if TRIVIA {
+            TriviaPiece::push_split(out, TrK::LineComment, false, start, end - start)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn eat_same_line_trailing<const TRIVIA: bool>(
+        &mut self,
+        src: &[u8],
+        allow_nl: bool,
+        out: &mut Vec<TriviaPiece>,
+    ) -> Result<bool, EE> {
+        let mut saw_ws = false;
+        while self.eat_run::<TRIVIA>(src, b' ', TrK::Space, out)?
+            || self.eat_run::<TRIVIA>(src, b'\t', TrK::Tab, out)?
+        {
+            saw_ws = true;
+        }
+        if allow_nl {
+            if src.get(self.pos) == Some(&b'#') && (saw_ws || self.at_line_start || out.is_empty())
+            {
+                self.eat_comment_into::<TRIVIA>(src, out)?;
+            }
+            if self.eat_newline_into::<TRIVIA>(src, out)? {
+                return Ok(true);
+            }
+        }
+        Ok(self.pos >= src.len())
+    }
+
+    #[inline(never)]
+    fn eat_leading_trivia<const TRIVIA: bool>(
+        &mut self,
+        src: &[u8],
+        in_flow: bool,
+    ) -> Result<(), EE> {
+        let mut buf = if TRIVIA {
+            core::mem::take(&mut self.pending)
+        } else {
+            Vec::new()
+        };
+        let mut pushed = self.has_pending;
+        loop {
+            let (line_start, mut saw_tab) = (self.pos, false);
+            if self.at_line_start
+                && self.eat_run::<TRIVIA>(
+                    src,
+                    b' ',
+                    if in_flow { TrK::Space } else { TrK::Indent },
+                    &mut buf,
+                )?
+            {
+                pushed = true;
+            }
+            while let Some(&b @ (b' ' | b'\t')) = src.get(self.pos) {
+                saw_tab |= b == b'\t';
+                if self.eat_run::<TRIVIA>(
+                    src,
+                    b,
+                    if b == b'\t' { TrK::Tab } else { TrK::Space },
+                    &mut buf,
+                )? {
+                    pushed = true;
+                }
+            }
+            if src.get(self.pos) == Some(&b'#')
+                && (self.pos > line_start
+                    || self.at_line_start
+                    || pushed
+                    || self.pos.checked_sub(1).is_some_and(|p| is_hws(src[p])))
+            {
+                self.eat_comment_into::<TRIVIA>(src, &mut buf)?;
+                pushed = true;
+            }
+            if self.eat_newline_into::<TRIVIA>(src, &mut buf)? {
+                pushed = true;
+                continue;
+            }
+            if TRIVIA {
+                self.pending = buf;
+            }
+            self.has_pending = pushed;
+            if !in_flow && saw_tab && self.pos < src.len() {
+                let b = src[self.pos];
+                if self.at_line_start
+                    || (matches!(b, b'-' | b'?' | b':') && yaml_is_sep(src, self.pos + 1, false))
+                    || self.line_has_block_mapping_colon_cached(src, self.pos)
+                {
+                    return Err(EE::SyntaxError);
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    #[inline(always)]
+    fn peek_next_content(&mut self, src: &[u8]) -> Lookahead {
+        if let Some((cp, la)) = self.la_cache
+            && cp == self.pos
+        {
+            return la;
+        }
+        let la = yaml_peek_content_from(src, self.pos, self.col, self.at_line_start);
+        self.la_cache = Some((self.pos, la));
+        la
+    }
+
+    #[inline(always)]
+    fn line_has_block_mapping_colon_cached(&mut self, src: &[u8], i: usize) -> bool {
+        if let Some((cp, res)) = self.colon_cache
+            && cp == i
+        {
+            return res;
+        }
+        let res = self.has_mapping_colon_ahead::<false>(src, i);
+        self.colon_cache = Some((i, res));
+        res
+    }
+
+    #[inline]
+    fn is_rest_of_line_empty_or_comment(&self, src: &[u8]) -> bool {
+        let i = yaml_skip_hws(src, self.pos);
+        let ws = i > self.pos;
+        src.get(i)
+            .is_none_or(|&b| is_nl(b) || (b == b'#' && (ws || self.at_line_start)))
+    }
+
+    #[inline(never)]
+    fn scan_directive(
+        &mut self,
+        src: &[u8],
+        seen_yaml: &mut bool,
+        seen_tags: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<(usize, usize), EE> {
+        let (start, mut end) = (self.pos, self.pos);
+        while end < src.len()
+            && !is_nl(src[end])
+            && !(src[end] == b'#' && end > start && is_hws(src[end - 1]))
+        {
+            end += 1;
+        }
+        while end > start && is_hws(src[end - 1]) {
+            end -= 1;
+        }
+        validate_directive(&src[start..end], seen_yaml, seen_tags)?;
+        self.advance(end - start);
+        self.at_line_start = false;
+        self.last_token_end = end;
+        Ok((start, end))
+    }
+
+    #[inline(never)]
+    fn scan_quoted_scalar(
+        &mut self,
+        src: &[u8],
+        min_indent: isize,
+        in_flow: bool,
+        double: bool,
+    ) -> Result<(usize, usize), EE> {
+        let (start, quote, mut closed) = (self.pos, if double { b'"' } else { b'\'' }, false);
+        self.advance(1);
+        while self.pos < src.len() {
+            let b = src[self.pos];
+            if double && b == b'\\' {
+                self.advance(1);
+                if !is_nl(*src.get(self.pos).ok_or(EE::SyntaxError)?) {
+                    self.advance(1);
+                    continue;
+                }
+            } else if b == quote {
+                let step = 1 + usize::from(!double && src.get(self.pos + 1) == Some(&b'\''));
+                self.advance(step);
+                if step == 1 {
+                    closed = true;
+                    break;
+                }
+                continue;
+            } else if !is_nl(b) {
+                self.advance(1);
+                continue;
+            }
+            self.pos += eol_len(src, self.pos);
+            self.col = 0;
+            if yaml_is_any_doc_marker(src, self.pos, 0) {
+                return Err(EE::SyntaxError);
+            }
+            if !in_flow && min_indent >= 0 {
+                let sp = count_leading_spaces(&src[self.pos..]);
+                if src.get(self.pos + sp).is_some_and(|&c| !is_nl(c)) && (sp as isize) <= min_indent
+                {
+                    return Err(EE::SyntaxError);
+                }
+            }
+        }
+        if !closed {
+            return Err(EE::SyntaxError);
+        }
+        let end = self.pos;
+        if double {
+            decode_double_quoted_cow(&src[start..end])?;
+        }
+        Ok((start, end))
+    }
+
+    #[inline(never)]
+    fn scan_block_scalar(
+        &mut self,
+        src: &[u8],
+        parent_indent: isize,
+    ) -> Result<(usize, usize), EE> {
+        let start = self.pos;
+        let after_hdr = yaml_next_line_start(src, start);
+        let hdr = parse_block_scalar_header(&src[start..after_hdr])?;
+
+        let (mut cur, mut end) = (after_hdr, after_hdr);
+        let (mut content_indent, mut max_empty_sp) = (
+            hdr.explicit_indent
+                .map(|m| parent_indent.max(0) as usize + m),
+            0usize,
+        );
+        while cur < src.len() && !yaml_is_any_doc_marker(src, cur, 0) {
+            let sp = count_leading_spaces(&src[cur..]);
+            cur += sp;
+            if src.get(cur).is_none_or(|&b| is_nl(b)) {
+                if content_indent.is_none() {
+                    max_empty_sp = max_empty_sp.max(sp);
+                }
+                if cur < src.len() {
+                    cur += eol_len(src, cur);
+                }
+                end = cur;
+                continue;
+            }
+            let ci = match content_indent {
+                Some(c) => c,
+                None => {
+                    if (sp as isize) <= parent_indent
+                        || (parent_indent < 0 && sp == 0 && src[cur] == b'#')
+                    {
+                        break;
+                    }
+                    if max_empty_sp > sp {
+                        return Err(EE::SyntaxError);
+                    }
+                    content_indent = Some(sp);
+                    sp
+                }
+            };
+            if sp < ci {
+                break;
+            }
+            cur = yaml_next_line_start(src, cur);
+            end = cur;
+        }
+        let ended_nl = end > start && is_nl(src[end - 1]);
+        self.pos = end;
+        (self.col, self.at_line_start) = if ended_nl {
+            (0, true)
+        } else {
+            (self.col + end - start, false)
+        };
+        self.last_token_end = end;
+        self.has_pending = false;
+        Ok((start, end))
+    }
+
+    #[inline(never)]
+    fn scan_plain_scalar(
+        &mut self,
+        src: &[u8],
+        min_indent: isize,
+        in_flow: bool,
+        is_key: bool,
+    ) -> Result<(usize, usize), EE> {
+        let start = self.pos;
+        let sep_next = yaml_is_sep(src, self.pos + 1, in_flow);
+        if src.get(self.pos).is_some_and(|&b| {
+            b"@`%,[]{}|>#&*!'\"".contains(&b) || (matches!(b, b'-' | b'?' | b':') && sep_next)
+        }) {
+            return Err(EE::SyntaxError);
+        }
+        let (mut last_non_ws, mut cur, mut cur_col) = (start, start, self.col);
+        loop {
+            while cur < src.len() {
+                let b = src[cur];
+                if is_nl(b)
+                    || (in_flow && is_flow_indicator(b))
+                    || (b == b'#' && cur > start && is_hws(src[cur - 1]))
+                    || (b == b':' && yaml_is_sep(src, cur + 1, in_flow))
+                {
+                    break;
+                }
+                (cur, cur_col) = (cur + 1, cur_col + 1);
+                if !is_hws(b) {
+                    last_non_ws = cur;
+                }
+            }
+            if is_key {
+                break;
+            }
+            let next = yaml_skip_hws(src, cur);
+            if src.get(next).is_none_or(|&b| b == b'#') {
+                break;
+            }
+            let (mut scan, mut saw_nl) = (next, false);
+            while src.get(scan).is_some_and(|&b| is_nl(b)) {
+                (scan, saw_nl) = (scan + eol_len(src, scan), true);
+                let ws_end = yaml_skip_hws(src, scan);
+                if src.get(ws_end).is_some_and(|&b| is_nl(b)) {
+                    scan = ws_end;
+                } else {
+                    break;
+                }
+            }
+            if !saw_nl || scan >= src.len() {
+                break;
+            }
+            let next_col = count_leading_spaces(&src[scan..]);
+            scan += next_col;
+            if scan >= src.len()
+                || src[scan] == b'#'
+                || yaml_is_any_doc_marker(src, scan, next_col)
+                || (in_flow && is_flow_indicator(src[scan]))
+                || (!in_flow
+                    && ((next_col as isize) <= min_indent
+                        || yaml_is_indicator_at(src, scan, b':', false)
+                        || self.has_mapping_colon_ahead::<false>(src, scan)))
+            {
+                break;
+            }
+            (cur, cur_col) = (scan, next_col);
+        }
+        if last_non_ws == start {
+            return Err(EE::SyntaxError);
+        }
+        self.pos = last_non_ws;
+        self.col = cur_col.saturating_sub(cur.saturating_sub(last_non_ws));
+        Ok((start, last_non_ws))
+    }
+
+    #[inline(never)]
+    fn skip_balanced_flow(&mut self, src: &[u8], start: usize, same_line: bool) -> Option<usize> {
+        if let Some(&end) = self.flow_close_cache.get(&start) {
+            return (end != usize::MAX
+                && (!same_line || !src[start..end].iter().any(|&b| is_nl(b))))
+            .then_some(end);
+        }
+        if same_line && start < self.flow_unclosed_line_end {
+            return None;
+        }
+        let (mut i, mut opens) = (start, Vec::new());
+        while i < src.len() && (!same_line || !is_nl(src[i])) {
+            match src[i] {
+                b'[' | b'{' => {
+                    opens.push(i);
+                    i += 1;
+                }
+                b']' | b'}' => {
+                    let open_pos = opens.pop()?;
+                    i += 1;
+                    self.flow_close_cache.insert(open_pos, i);
+                    if opens.is_empty() {
+                        return Some(i);
+                    }
+                }
+                b'\'' | b'"' => i = yaml_skip_quoted_scan(src, i, same_line),
+                b'#' if i == 0 || is_hws(src[i - 1]) || is_nl(src[i - 1]) => {
+                    i = yaml_skip_to_eol(src, i);
+                    if same_line {
+                        break;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if !same_line {
+            for open_pos in opens {
+                self.flow_close_cache.insert(open_pos, usize::MAX);
+            }
+        } else {
+            self.flow_unclosed_line_end = self.flow_unclosed_line_end.max(i);
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn has_mapping_colon_ahead<const IN_FLOW: bool>(&mut self, src: &[u8], mut i: usize) -> bool {
+        for _ in 0..2 {
+            match src.get(i).copied() {
+                Some(b'&') => i = yaml_skip_hws(src, yaml_skip_anchor_bytes(src, i + 1)),
+                Some(b'!') => {
+                    i = yaml_skip_hws(src, yaml_scan_prop_end(src, i, false).unwrap_or(src.len()));
+                }
+                _ => break,
+            }
+        }
+        match src.get(i).copied() {
+            None => false,
+            Some(b'\n' | b'\r' | b'#') if !IN_FLOW => false,
+            Some(b']' | b'}' | b',') if IN_FLOW => false,
+            Some(b'?') if IN_FLOW && yaml_is_sep(src, i + 1, true) => true,
+            Some(b':') if yaml_is_sep(src, i + 1, IN_FLOW) => true,
+            Some(b'-' | b'?' | b'|' | b'>') if !IN_FLOW && yaml_is_sep(src, i + 1, false) => false,
+            Some(b'\'' | b'"') => {
+                let p = yaml_skip_hws(src, yaml_skip_quoted_scan(src, i, !IN_FLOW));
+                yaml_is_colon_at::<IN_FLOW>(src, p, true)
+            }
+            Some(b'[' | b'{') => self.skip_balanced_flow(src, i, !IN_FLOW).is_some_and(|p| {
+                let q = yaml_skip_hws(src, p);
+                yaml_is_colon_at::<IN_FLOW>(src, q, true)
+            }),
+            Some(b'*') => {
+                let p = yaml_skip_hws(src, yaml_skip_anchor_bytes(src, i + 1));
+                yaml_is_colon_at::<IN_FLOW>(src, p, false)
+            }
+            Some(_) => {
+                let ks = i;
+                while i < src.len() && !is_nl(src[i]) && (!IN_FLOW || !is_flow_indicator(src[i])) {
+                    if src[i] == b'#' && i > ks && is_hws(src[i - 1]) {
+                        return false;
+                    }
+                    if yaml_is_colon_at::<IN_FLOW>(src, i, false) {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn yaml_is_sep(src: &[u8], i: usize, in_flow: bool) -> bool {
+    src.get(i)
+        .is_none_or(|&b| is_hws(b) || is_nl(b) || (in_flow && is_flow_indicator(b)))
+}
+#[inline(always)]
+fn yaml_is_indicator_at(src: &[u8], pos: usize, ch: u8, in_flow: bool) -> bool {
+    src.get(pos) == Some(&ch) && yaml_is_sep(src, pos + 1, in_flow)
+}
+#[inline(always)]
+fn yaml_skip_hws(src: &[u8], mut i: usize) -> usize {
+    while i < src.len() && is_hws(src[i]) {
+        i += 1;
+    }
+    i
+}
+#[inline(always)]
+fn yaml_skip_to_eol(src: &[u8], mut i: usize) -> usize {
+    while i < src.len() && !is_nl(src[i]) {
+        i += 1;
+    }
+    i
+}
+fn yaml_next_line_start(src: &[u8], pos: usize) -> usize {
+    let i = yaml_skip_to_eol(src, pos);
+    if i < src.len() {
+        i + eol_len(src, i)
+    } else {
+        i
+    }
+}
+fn yaml_skip_anchor_bytes(src: &[u8], mut i: usize) -> usize {
+    while i < src.len() {
+        let b = src[i];
+        if b < 0x80 {
+            if !is_anchor_byte(b) {
+                break;
+            }
+            i += 1;
+        } else {
+            let Ok(s) = core::str::from_utf8(&src[i..src.len().min(i + 4)])
+                .or_else(|e| core::str::from_utf8(&src[i..i + e.valid_up_to()]))
+            else {
+                break;
+            };
+            let Some(ch) = s.chars().next() else { break };
+            if !is_yaml_anchor_char(ch) {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    i
+}
+#[inline(always)]
+fn yaml_is_doc_marker_at(src: &[u8], pos: usize, col: usize, m: &[u8; 3]) -> bool {
+    col == 0 && src.get(pos..pos + 3) == Some(m.as_slice()) && yaml_is_sep(src, pos + 3, false)
+}
+#[inline(always)]
+fn yaml_is_any_doc_marker(src: &[u8], pos: usize, col: usize) -> bool {
+    yaml_is_doc_marker_at(src, pos, col, b"---") || yaml_is_doc_marker_at(src, pos, col, b"...")
+}
+fn yaml_peek_content_from(src: &[u8], mut i: usize, mut col: usize, mut at_ls: bool) -> Lookahead {
+    loop {
+        let ls = i;
+        let next = yaml_skip_hws(src, i);
+        col += next - i;
+        i = next;
+        if src.get(i) == Some(&b'#') && (at_ls || i > ls) {
+            i = yaml_skip_to_eol(src, i);
+        }
+        if src.get(i).is_some_and(|&b| is_nl(b)) {
+            (i, col, at_ls) = (i + eol_len(src, i), 0, true);
+            continue;
+        }
+        return Lookahead {
+            pos: i,
+            col,
+            eof: i >= src.len(),
+        };
+    }
+}
+fn yaml_scan_prop_end(src: &[u8], start: usize, is_anc: bool) -> Result<usize, EE> {
+    let i = start + 1;
+    if is_anc {
+        let end = yaml_skip_anchor_bytes(src, i);
+        return (end > i).then_some(end).ok_or(EE::SyntaxError);
+    }
+    if src.get(i) == Some(&b'<') {
+        let rel = src[i + 1..]
+            .iter()
+            .position(|&b| b == b'>' || b <= 0x20)
+            .ok_or(EE::SyntaxError)?;
+        return (src[i + 1 + rel] == b'>')
+            .then_some(i + 2 + rel)
+            .ok_or(EE::SyntaxError);
+    }
+    Ok(yaml_skip_anchor_bytes(src, i))
+}
+fn yaml_skip_quoted_scan(src: &[u8], mut i: usize, same_line: bool) -> usize {
+    let q = src[i];
+    i += 1;
+    while i < src.len() && (!same_line || !is_nl(src[i])) {
+        if q == b'"' && src[i] == b'\\' {
+            i = (i + 2).min(src.len());
+        } else if src[i] == q {
+            if q == b'\'' && src.get(i + 1) == Some(&b'\'') {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+#[inline(always)]
+fn yaml_is_colon_at<const IN_FLOW: bool>(src: &[u8], p: usize, json_key: bool) -> bool {
+    src.get(p) == Some(&b':') && ((IN_FLOW && json_key) || yaml_is_sep(src, p + 1, IN_FLOW))
+}
+
+struct YamlParser<P: YamlModePolicy> {
+    st: YamlState,
+    sink: P::Sink,
 }
 
 impl<P: YamlModePolicy> YamlParser<P> {
@@ -764,304 +1390,104 @@ impl<P: YamlModePolicy> YamlParser<P> {
     }
     #[inline(always)]
     fn peek(&self) -> Option<u8> {
-        self.src().get(self.pos).copied()
-    }
-    #[inline(always)]
-    fn peek_at(&self, i: usize) -> Option<u8> {
-        self.src().get(i).copied()
-    }
-    #[inline(always)]
-    fn advance(&mut self, n: usize) {
-        self.pos += n;
-        self.col += n;
+        self.src().get(self.st.pos).copied()
     }
     #[inline(always)]
     fn is_sep(&self, i: usize, in_flow: bool) -> bool {
-        self.src()
-            .get(i)
-            .is_none_or(|&b| is_hws(b) || is_nl(b) || (in_flow && is_flow_indicator(b)))
+        yaml_is_sep(self.src(), i, in_flow)
     }
     #[inline(always)]
     fn is_indicator_at(&self, pos: usize, ch: u8, in_flow: bool) -> bool {
-        self.peek_at(pos) == Some(ch) && self.is_sep(pos + 1, in_flow)
-    }
-    #[inline(always)]
-    fn skip_hws(&self, mut i: usize) -> usize {
-        let src = self.src();
-        while i < src.len() && is_hws(src[i]) {
-            i += 1;
-        }
-        i
-    }
-    #[inline(always)]
-    fn skip_to_eol(&self, mut i: usize) -> usize {
-        let src = self.src();
-        while i < src.len() && !is_nl(src[i]) {
-            i += 1;
-        }
-        i
-    }
-    fn next_line_start(&self, pos: usize) -> usize {
-        let i = self.skip_to_eol(pos);
-        if i < self.src().len() {
-            i + eol_len(self.src(), i)
-        } else {
-            i
-        }
-    }
-    fn skip_anchor_bytes(&self, mut i: usize) -> usize {
-        let src = self.src();
-        while i < src.len() {
-            let b = src[i];
-            if b < 0x80 {
-                if !is_anchor_byte(b) {
-                    break;
-                }
-                i += 1;
-            } else {
-                let Ok(s) = core::str::from_utf8(&src[i..src.len().min(i + 4)])
-                    .or_else(|e| core::str::from_utf8(&src[i..i + e.valid_up_to()]))
-                else {
-                    break;
-                };
-                let Some(ch) = s.chars().next() else { break };
-                if !is_yaml_anchor_char(ch) {
-                    break;
-                }
-                i += ch.len_utf8();
-            }
-        }
-        i
+        yaml_is_indicator_at(self.src(), pos, ch, in_flow)
     }
     #[inline(always)]
     fn is_doc_marker_at(&self, pos: usize, col: usize, m: &[u8; 3]) -> bool {
-        col == 0
-            && self.src().get(pos..pos + 3) == Some(m.as_slice())
-            && self.is_sep(pos + 3, false)
+        yaml_is_doc_marker_at(self.src(), pos, col, m)
     }
     #[inline(always)]
     fn is_any_doc_marker(&self, pos: usize, col: usize) -> bool {
-        self.is_doc_marker_at(pos, col, b"---") || self.is_doc_marker_at(pos, col, b"...")
+        yaml_is_any_doc_marker(self.src(), pos, col)
     }
-
-    fn eat_run(&mut self, byte: u8, kind: TrK, out: &mut Vec<TriviaPiece>) -> Result<bool, EE> {
-        let start = self.pos;
-        while self.peek() == Some(byte) {
-            self.advance(1);
-        }
-        if self.pos > start {
-            if P::COLLECT_TRIVIA {
-                TriviaPiece::push_split(out, kind, false, start, self.pos - start)?;
-            }
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn eat_newline_into(&mut self, out: &mut Vec<TriviaPiece>) -> Result<bool, EE> {
-        if !self.peek().is_some_and(is_nl) {
-            return Ok(false);
-        }
-        let (start, len) = (self.pos, eol_len(self.src(), self.pos));
-        self.pos += len;
-        if P::COLLECT_TRIVIA {
-            TriviaPiece::push_split(out, TrK::Newline, false, start, len)?;
-        }
-        (self.col, self.at_line_start) = (0, true);
-        Ok(true)
-    }
-
-    fn eat_comment_into(&mut self, out: &mut Vec<TriviaPiece>) -> Result<(), EE> {
-        let (start, end) = (self.pos, self.skip_to_eol(self.pos));
-        self.advance(end - start);
-        if P::COLLECT_TRIVIA {
-            TriviaPiece::push_split(out, TrK::LineComment, false, start, end - start)?;
-        }
-        Ok(())
-    }
-
+    #[inline(always)]
     fn eat_same_line_trailing(
         &mut self,
         allow_nl: bool,
         out: &mut Vec<TriviaPiece>,
     ) -> Result<bool, EE> {
-        let mut saw_ws = false;
-        while self.eat_run(b' ', TrK::Space, out)? || self.eat_run(b'\t', TrK::Tab, out)? {
-            saw_ws = true;
-        }
-        if allow_nl {
-            if self.peek() == Some(b'#') && (saw_ws || self.at_line_start || out.is_empty()) {
-                self.eat_comment_into(out)?;
-            }
-            if self.eat_newline_into(out)? {
-                return Ok(true);
-            }
-        }
-        Ok(self.pos >= self.src().len())
-    }
-
-    fn eat_leading_trivia(&mut self, in_flow: bool) -> Result<(), EE> {
-        let mut buf = if P::COLLECT_TRIVIA {
-            core::mem::take(&mut self.pending)
+        let src = P::src(&self.sink);
+        if P::COLLECT_TRIVIA {
+            self.st.eat_same_line_trailing::<true>(src, allow_nl, out)
         } else {
-            Vec::new()
-        };
-        let mut pushed = self.has_pending;
-        loop {
-            let (line_start, mut saw_tab) = (self.pos, false);
-            if self.at_line_start
-                && self.eat_run(
-                    b' ',
-                    if in_flow { TrK::Space } else { TrK::Indent },
-                    &mut buf,
-                )?
-            {
-                pushed = true;
-            }
-            while let Some(b @ (b' ' | b'\t')) = self.peek() {
-                saw_tab |= b == b'\t';
-                if self.eat_run(b, if b == b'\t' { TrK::Tab } else { TrK::Space }, &mut buf)? {
-                    pushed = true;
-                }
-            }
-            if self.peek() == Some(b'#')
-                && (self.pos > line_start
-                    || self.at_line_start
-                    || pushed
-                    || self
-                        .pos
-                        .checked_sub(1)
-                        .is_some_and(|p| is_hws(self.src()[p])))
-            {
-                self.eat_comment_into(&mut buf)?;
-                pushed = true;
-            }
-            if self.eat_newline_into(&mut buf)? {
-                pushed = true;
-                continue;
-            }
-            if P::COLLECT_TRIVIA {
-                self.pending = buf;
-            }
-            self.has_pending = pushed;
-            if !in_flow && saw_tab && self.pos < self.src().len() {
-                let b = self.src()[self.pos];
-                if self.at_line_start
-                    || (matches!(b, b'-' | b'?' | b':') && self.is_sep(self.pos + 1, false))
-                    || self.line_has_block_mapping_colon_cached(self.pos)
-                {
-                    return Err(EE::SyntaxError);
-                }
-            }
-            return Ok(());
+            self.st.eat_same_line_trailing::<false>(src, allow_nl, out)
         }
     }
-
-    fn peek_content_from(&self, mut i: usize, mut col: usize, mut at_ls: bool) -> Lookahead {
-        let src = self.src();
-        loop {
-            let ls = i;
-            let next = self.skip_hws(i);
-            col += next - i;
-            i = next;
-            if src.get(i) == Some(&b'#') && (at_ls || i > ls) {
-                i = self.skip_to_eol(i);
-            }
-            if src.get(i).is_some_and(|&b| is_nl(b)) {
-                (i, col, at_ls) = (i + eol_len(src, i), 0, true);
-                continue;
-            }
-            return Lookahead {
-                pos: i,
-                col,
-                eof: i >= src.len(),
-            };
+    #[inline(always)]
+    fn eat_leading_trivia(&mut self, in_flow: bool) -> Result<(), EE> {
+        let src = P::src(&self.sink);
+        if P::COLLECT_TRIVIA {
+            self.st.eat_leading_trivia::<true>(src, in_flow)
+        } else {
+            self.st.eat_leading_trivia::<false>(src, in_flow)
         }
     }
-
     #[inline(always)]
     fn peek_next_content(&mut self) -> Lookahead {
-        if let Some((cp, la)) = self.la_cache
-            && cp == self.pos
-        {
-            return la;
-        }
-        let la = self.peek_content_from(self.pos, self.col, self.at_line_start);
-        self.la_cache = Some((self.pos, la));
-        la
+        let src = P::src(&self.sink);
+        self.st.peek_next_content(src)
+    }
+    #[inline(always)]
+    fn line_has_block_mapping_colon_cached(&mut self, i: usize) -> bool {
+        let src = P::src(&self.sink);
+        self.st.line_has_block_mapping_colon_cached(src, i)
+    }
+    #[inline(always)]
+    fn is_rest_of_line_empty_or_comment(&self) -> bool {
+        self.st.is_rest_of_line_empty_or_comment(self.src())
     }
 
     #[inline(always)]
-    fn line_has_block_mapping_colon_cached(&mut self, i: usize) -> bool {
-        if let Some((cp, res)) = self.colon_cache
-            && cp == i
-        {
-            return res;
-        }
-        let res = self.has_mapping_colon_ahead::<false>(i);
-        self.colon_cache = Some((i, res));
-        res
-    }
-
-    fn is_rest_of_line_empty_or_comment(&self) -> bool {
-        let i = self.skip_hws(self.pos);
-        let ws = i > self.pos;
-        self.src()
-            .get(i)
-            .is_none_or(|&b| is_nl(b) || (b == b'#' && (ws || self.at_line_start)))
-    }
-
-    fn emit_punct(&mut self, len: usize, allow_eol: bool) -> Result<bool, EE> {
-        let start = self.pos;
-        self.advance(len);
-        self.at_line_start = false;
-        self.last_token_end = start + len;
-        let eol = allow_eol && self.is_rest_of_line_empty_or_comment();
-        let mut tr = if P::COLLECT_TRIVIA {
-            core::mem::take(&mut self.trail_scratch)
+    fn with_trail<R>(
+        &mut self,
+        eat_tr: bool,
+        allow_nl: bool,
+        f: impl FnOnce(&mut P::Sink, &mut Vec<TriviaPiece>, &[TriviaPiece]) -> Result<R, EE>,
+    ) -> Result<R, EE> {
+        let mut tr = if P::COLLECT_TRIVIA && eat_tr {
+            core::mem::take(&mut self.st.trail_scratch)
         } else {
             Vec::new()
         };
         tr.clear();
-        self.eat_same_line_trailing(eol, &mut tr)?;
-        self.has_pending = false;
-        let res = P::on_punct(&mut self.sink, start, start + len, &mut self.pending, &tr);
-        if P::COLLECT_TRIVIA {
-            tr.clear();
-            self.trail_scratch = tr;
+        if eat_tr {
+            self.eat_same_line_trailing(allow_nl, &mut tr)?;
         }
-        res?;
+        self.st.has_pending = false;
+        let res = f(&mut self.sink, &mut self.st.pending, &tr);
+        if P::COLLECT_TRIVIA && eat_tr {
+            tr.clear();
+            self.st.trail_scratch = tr;
+        }
+        res
+    }
+
+    fn emit_punct(&mut self, len: usize, allow_eol: bool) -> Result<bool, EE> {
+        let start = self.st.pos;
+        self.st.advance(len);
+        self.st.at_line_start = false;
+        self.st.last_token_end = start + len;
+        let eol = allow_eol && self.is_rest_of_line_empty_or_comment();
+        self.with_trail(true, eol, |s, pend, tr| {
+            P::on_punct(s, start, start + len, pend, tr)
+        })?;
         Ok(eol)
     }
 
     fn emit_empty_null(&mut self, props: P::Props, eat_eol: bool) -> Result<(), EE> {
-        let p = self.pos;
-        self.last_token_end = p;
-        let mut tr = if P::COLLECT_TRIVIA && eat_eol {
-            core::mem::take(&mut self.trail_scratch)
-        } else {
-            Vec::new()
-        };
-        tr.clear();
-        if eat_eol {
-            self.eat_same_line_trailing(true, &mut tr)?;
-        }
-        self.has_pending = false;
-        let res = P::on_empty_null(&mut self.sink, props, p, &mut self.pending, &tr);
-        if P::COLLECT_TRIVIA && eat_eol {
-            tr.clear();
-            self.trail_scratch = tr;
-        }
-        res
-    }
-
-    fn enter_depth(&mut self) -> Result<(), EE> {
-        if self.depth >= self.max_depth {
-            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
-        }
-        self.depth += 1;
-        Ok(())
+        let p = self.st.pos;
+        self.st.last_token_end = p;
+        self.with_trail(eat_eol, true, |s, pend, tr| {
+            P::on_empty_null(s, props, p, pend, tr)
+        })
     }
 
     fn parse_document(&mut self, doc_idx: usize, prev_had_end: bool) -> Result<(bool, bool), EE> {
@@ -1080,34 +1506,12 @@ impl<P: YamlModePolicy> YamlParser<P> {
             !la.eof && la.col == 0 && self.src()[la.pos] == b'%'
         } {
             self.eat_leading_trivia(false)?;
-            let (start, mut end, src) = (self.pos, self.pos, self.src());
-            while end < src.len()
-                && !is_nl(src[end])
-                && !(src[end] == b'#' && end > start && is_hws(src[end - 1]))
-            {
-                end += 1;
-            }
-            while end > start && is_hws(src[end - 1]) {
-                end -= 1;
-            }
-            validate_directive(&src[start..end], &mut seen_yaml, &mut seen_tags)?;
-            self.advance(end - start);
-            self.at_line_start = false;
-            self.last_token_end = end;
-            let mut tr = if P::COLLECT_TRIVIA {
-                core::mem::take(&mut self.trail_scratch)
-            } else {
-                Vec::new()
-            };
-            tr.clear();
-            self.eat_same_line_trailing(true, &mut tr)?;
-            self.has_pending = false;
-            let res = P::on_directive(&mut self.sink, start, end, &mut self.pending, &tr);
-            if P::COLLECT_TRIVIA {
-                tr.clear();
-                self.trail_scratch = tr;
-            }
-            res?;
+            let (start, end) =
+                self.st
+                    .scan_directive(P::src(&self.sink), &mut seen_yaml, &mut seen_tags)?;
+            self.with_trail(true, true, |s, pend, tr| {
+                P::on_directive(s, start, end, pend, tr)
+            })?;
             had_dir = true;
         }
         let la = self.peek_next_content();
@@ -1155,15 +1559,15 @@ impl<P: YamlModePolicy> YamlParser<P> {
             };
             self.eat_leading_trivia(in_flow)?;
             let lead = if P::COLLECT_TRIVIA {
-                core::mem::take(&mut self.pending)
+                core::mem::take(&mut self.st.pending)
             } else {
                 Vec::new()
             };
-            self.has_pending = false;
-            let start = self.pos;
-            let end = self.scan_prop_end(start, is_anc)?;
-            self.advance(end - start);
-            self.last_token_end = end;
+            self.st.has_pending = false;
+            let start = self.st.pos;
+            let end = yaml_scan_prop_end(self.src(), start, is_anc)?;
+            self.st.advance(end - start);
+            self.st.last_token_end = end;
             if is_anc {
                 has_anc = true;
             } else {
@@ -1174,7 +1578,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
             if !sep_ok {
                 return Err(EE::SyntaxError);
             }
-            self.at_line_start = false;
+            self.st.at_line_start = false;
             let mut trail = Vec::new();
             let eol = self.is_rest_of_line_empty_or_comment();
             let ended_line = self.eat_same_line_trailing(eol, &mut trail)?;
@@ -1183,27 +1587,9 @@ impl<P: YamlModePolicy> YamlParser<P> {
         Ok(props)
     }
 
-    fn scan_prop_end(&self, start: usize, is_anc: bool) -> Result<usize, EE> {
-        let (src, i) = (self.src(), start + 1);
-        if is_anc {
-            let end = self.skip_anchor_bytes(i);
-            return (end > i).then_some(end).ok_or(EE::SyntaxError);
-        }
-        if src.get(i) == Some(&b'<') {
-            let rel = src[i + 1..]
-                .iter()
-                .position(|&b| b == b'>' || b <= 0x20)
-                .ok_or(EE::SyntaxError)?;
-            return (src[i + 1 + rel] == b'>')
-                .then_some(i + 2 + rel)
-                .ok_or(EE::SyntaxError);
-        }
-        Ok(self.skip_anchor_bytes(i))
-    }
-
     fn finish_container(&mut self) -> Result<(), EE> {
-        P::finish_container(&mut self.sink, self.last_token_end)?;
-        self.depth -= 1;
+        P::finish_container(&mut self.sink, self.st.last_token_end)?;
+        self.st.depth -= 1;
         Ok(())
     }
 
@@ -1225,7 +1611,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
         stack: &mut Vec<ParseFrame<P>>,
     ) -> Result<(), EE> {
         let mut has_q = false;
-        if self.is_indicator_at(self.pos, b'?', true) {
+        if self.is_indicator_at(self.st.pos, b'?', true) {
             self.emit_punct(1, true)?;
             self.eat_leading_trivia(true)?;
             has_q = true;
@@ -1245,10 +1631,10 @@ impl<P: YamlModePolicy> YamlParser<P> {
         if self.peek() == Some(b',') && !has_q && P::props_is_empty(&kprops) {
             return Err(EE::SyntaxError);
         }
-        if self.is_indicator_at(self.pos, b':', true)
+        if self.is_indicator_at(self.st.pos, b':', true)
             || self.peek().is_some_and(|b| b == b',' || b == close_delim)
         {
-            self.last_flow_plain_key = None;
+            self.st.last_flow_plain_key = None;
             self.emit_empty_null(kprops, false)?;
         } else {
             stack.push(ParseFrame::FlowNode(kprops, true));
@@ -1261,32 +1647,22 @@ impl<P: YamlModePolicy> YamlParser<P> {
         map_col: usize,
         stack: &mut Vec<ParseFrame<P>>,
     ) -> Result<(), EE> {
-        let c_start = self.pos;
-        self.advance(1);
-        self.at_line_start = false;
-        self.last_token_end = c_start + 1;
+        let c_start = self.st.pos;
+        self.st.advance(1);
+        self.st.at_line_start = false;
+        self.st.last_token_end = c_start + 1;
         let eol = self.is_rest_of_line_empty_or_comment();
         let has_nested = eol && {
-            let la = self.peek_content_from(self.next_line_start(self.pos), 0, true);
+            let src = self.src();
+            let la = yaml_peek_content_from(src, yaml_next_line_start(src, self.st.pos), 0, true);
             !la.eof
-                && !self.is_any_doc_marker(la.pos, la.col)
+                && !yaml_is_any_doc_marker(src, la.pos, la.col)
                 && (la.col > map_col
-                    || (la.col == map_col && self.is_indicator_at(la.pos, b'-', false)))
+                    || (la.col == map_col && yaml_is_indicator_at(src, la.pos, b'-', false)))
         };
-        let mut tr = if P::COLLECT_TRIVIA {
-            core::mem::take(&mut self.trail_scratch)
-        } else {
-            Vec::new()
-        };
-        tr.clear();
-        self.eat_same_line_trailing(has_nested, &mut tr)?;
-        self.has_pending = false;
-        let res = P::on_punct(&mut self.sink, c_start, c_start + 1, &mut self.pending, &tr);
-        if P::COLLECT_TRIVIA {
-            tr.clear();
-            self.trail_scratch = tr;
-        }
-        res?;
+        self.with_trail(true, has_nested, |s, pend, tr| {
+            P::on_punct(s, c_start, c_start + 1, pend, tr)
+        })?;
         if eol && !has_nested {
             self.emit_empty_null(P::empty_props(), true)
         } else {
@@ -1310,14 +1686,14 @@ impl<P: YamlModePolicy> YamlParser<P> {
     ) -> Result<Option<P::Props>, EE> {
         match self.peek() {
             Some(b @ (b'{' | b'[')) => {
-                self.enter_depth()?;
+                self.st.enter_depth()?;
                 let is_map = b == b'{';
                 let nid = P::start_container(
                     &mut self.sink,
                     if is_map { SK::MAPPING } else { SK::SEQUENCE },
                     true,
                     0,
-                    self.pos,
+                    self.st.pos,
                     props,
                 )?;
                 self.emit_punct(1, true)?;
@@ -1328,14 +1704,33 @@ impl<P: YamlModePolicy> YamlParser<P> {
                 if !P::props_is_empty(&props) {
                     return Err(EE::SyntaxError);
                 }
-                let start = self.pos;
-                let end = self.scan_prop_end(start, true)?;
-                self.advance(end - start);
+                let start = self.st.pos;
+                let end = yaml_scan_prop_end(self.src(), start, true)?;
+                self.st.advance(end - start);
                 self.emit_alias_leaf(in_flow, start, end, eat_eol)?;
                 Ok(None)
             }
             Some(q @ (b'\'' | b'"')) => {
-                self.parse_quoted_node(min_indent, in_flow, eat_eol, q == b'"', props)?;
+                let double = q == b'"';
+                let (start, end) =
+                    self.st
+                        .scan_quoted_scalar(P::src(&self.sink), min_indent, in_flow, double)?;
+                let tf = if double {
+                    TF::DOUBLE_QUOTED
+                } else {
+                    TF::SINGLE_QUOTED
+                };
+                self.emit_scalar_leaf(
+                    in_flow,
+                    TK::STRING,
+                    tf,
+                    0,
+                    start,
+                    end,
+                    eat_eol,
+                    true,
+                    props,
+                )?;
                 Ok(None)
             }
             _ => Ok(Some(props)),
@@ -1382,13 +1777,13 @@ impl<P: YamlModePolicy> YamlParser<P> {
                         self.emit_empty_null(props, false)?;
                         continue;
                     }
-                    let inline_same_line = !self.at_line_start
-                        && !self.src().get(self.pos..la.pos).is_some_and(has_nl_byte);
+                    let inline_same_line = !self.st.at_line_start
+                        && !self.src().get(self.st.pos..la.pos).is_some_and(has_nl_byte);
                     if is_seq || is_map {
                         if inline_same_line && !allow_inline_block {
                             return Err(EE::SyntaxError);
                         }
-                        self.enter_depth()?;
+                        self.st.enter_depth()?;
                         let (kind, off) = if is_seq {
                             let o = if parent_indent >= 0 {
                                 (la.col as isize - parent_indent).max(0) as u16
@@ -1442,7 +1837,23 @@ impl<P: YamlModePolicy> YamlParser<P> {
                     };
                     match self.peek() {
                         None => self.emit_empty_null(props, false)?,
-                        Some(b'|' | b'>') => self.parse_block_scalar(parent_indent, props)?,
+                        Some(b'|' | b'>') => {
+                            let (start, end) = self
+                                .st
+                                .scan_block_scalar(P::src(&self.sink), parent_indent)?;
+                            P::on_scalar(
+                                &mut self.sink,
+                                false,
+                                TK::SCALAR,
+                                TF::BLOCK_SCALAR,
+                                parent_indent.max(0) as usize,
+                                start,
+                                end,
+                                props,
+                                &mut self.st.pending,
+                                &[],
+                            )?;
+                        }
                         Some(_) => {
                             self.parse_plain_scalar_node(parent_indent, false, false, true, props)?;
                         }
@@ -1502,7 +1913,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                     else {
                         continue;
                     };
-                    if self.is_indicator_at(self.pos, b':', false) {
+                    if self.is_indicator_at(self.st.pos, b':', false) {
                         self.emit_empty_null(props, false)?;
                     } else {
                         let no_props = P::props_is_empty(&props);
@@ -1528,7 +1939,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                         }
                     }
                     self.eat_leading_trivia(false)?;
-                    if !self.is_indicator_at(self.pos, b':', false) {
+                    if !self.is_indicator_at(self.st.pos, b':', false) {
                         return Err(EE::SyntaxError);
                     }
                     self.push_block_mapping_value(map_col, &mut stack)?;
@@ -1551,14 +1962,17 @@ impl<P: YamlModePolicy> YamlParser<P> {
                                 self.start_flow_pair_body(mn, en, b'}', false, &mut stack)?;
                             } else {
                                 P::start_item(&mut self.sink, true)?;
-                                if self.has_mapping_colon_ahead::<true>(self.pos) {
-                                    self.enter_depth()?;
+                                if self.st.has_mapping_colon_ahead::<true>(
+                                    P::src(&self.sink),
+                                    self.st.pos,
+                                ) {
+                                    self.st.enter_depth()?;
                                     let mn = P::start_container(
                                         &mut self.sink,
                                         SK::MAPPING,
                                         true,
                                         0,
-                                        self.pos,
+                                        self.st.pos,
                                         P::empty_props(),
                                     )?;
                                     let en = P::start_entry(&mut self.sink, true)?;
@@ -1597,6 +2011,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                 ) => {
                     if !is_json_key
                         && self
+                            .st
                             .last_flow_plain_key
                             .take()
                             .is_some_and(|(s, e)| &self.src()[s..e] == b"<<")
@@ -1604,7 +2019,8 @@ impl<P: YamlModePolicy> YamlParser<P> {
                         P::mark_merge_key(&mut self.sink, entry_nid, map_nid, true);
                     }
                     self.eat_leading_trivia(true)?;
-                    if self.peek() == Some(b':') && (is_json_key || self.is_sep(self.pos + 1, true))
+                    if self.peek() == Some(b':')
+                        && (is_json_key || self.is_sep(self.st.pos + 1, true))
                     {
                         self.emit_punct(1, true)?;
                         self.eat_leading_trivia(true)?;
@@ -1621,7 +2037,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                     }
                 }
                 ParseFrame::FlowNode(props, is_key) => {
-                    self.last_flow_plain_key = None;
+                    self.st.last_flow_plain_key = None;
                     self.eat_leading_trivia(true)?;
                     let Some(props) = self.parse_common_atom(-1, true, false, props, &mut stack)?
                     else {
@@ -1636,7 +2052,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                         let no_props = P::props_is_empty(&props);
                         let span = self.parse_plain_scalar_node(-1, true, is_key, false, props)?;
                         if is_key && no_props {
-                            self.last_flow_plain_key = Some(span);
+                            self.st.last_flow_plain_key = Some(span);
                         }
                     }
                 }
@@ -1652,28 +2068,15 @@ impl<P: YamlModePolicy> YamlParser<P> {
         end: usize,
         eat_eol: bool,
     ) -> Result<(), EE> {
-        self.at_line_start = false;
-        self.last_token_end = end;
+        self.st.at_line_start = false;
+        self.st.last_token_end = end;
         let has_eol = eat_eol && self.is_rest_of_line_empty_or_comment();
         if eat_eol && !has_eol {
             return Err(EE::SyntaxError);
         }
-        let mut tr = if P::COLLECT_TRIVIA && has_eol {
-            core::mem::take(&mut self.trail_scratch)
-        } else {
-            Vec::new()
-        };
-        tr.clear();
-        if has_eol {
-            self.eat_same_line_trailing(true, &mut tr)?;
-        }
-        self.has_pending = false;
-        let res = P::on_alias(&mut self.sink, in_flow, start, end, &mut self.pending, &tr);
-        if P::COLLECT_TRIVIA && has_eol {
-            tr.clear();
-            self.trail_scratch = tr;
-        }
-        res
+        self.with_trail(has_eol, true, |s, pend, tr| {
+            P::on_alias(s, in_flow, start, end, pend, tr)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1689,166 +2092,26 @@ impl<P: YamlModePolicy> YamlParser<P> {
         require_eol: bool,
         props: P::Props,
     ) -> Result<(), EE> {
-        self.at_line_start = false;
-        self.last_token_end = end;
+        self.st.at_line_start = false;
+        self.st.last_token_end = end;
         let has_eol = eat_eol && self.is_rest_of_line_empty_or_comment();
         if eat_eol && require_eol && !has_eol {
             return Err(EE::SyntaxError);
         }
-        let mut tr = if P::COLLECT_TRIVIA && has_eol {
-            core::mem::take(&mut self.trail_scratch)
-        } else {
-            Vec::new()
-        };
-        tr.clear();
-        if has_eol {
-            self.eat_same_line_trailing(true, &mut tr)?;
-        }
-        self.has_pending = false;
-        let res = P::on_scalar(
-            &mut self.sink,
-            in_flow,
-            kind,
-            flags,
-            parent_indent,
-            start,
-            end,
-            props,
-            &mut self.pending,
-            &tr,
-        );
-        if P::COLLECT_TRIVIA && has_eol {
-            tr.clear();
-            self.trail_scratch = tr;
-        }
-        res
-    }
-
-    fn parse_quoted_node(
-        &mut self,
-        min_indent: isize,
-        in_flow: bool,
-        eat_eol: bool,
-        double: bool,
-        props: P::Props,
-    ) -> Result<(), EE> {
-        let (start, quote, mut closed) = (self.pos, if double { b'"' } else { b'\'' }, false);
-        self.advance(1);
-        while self.pos < self.src().len() {
-            let b = self.src()[self.pos];
-            if double && b == b'\\' {
-                self.advance(1);
-                if !is_nl(self.peek().ok_or(EE::SyntaxError)?) {
-                    self.advance(1);
-                    continue;
-                }
-            } else if b == quote {
-                let step = 1 + usize::from(!double && self.peek_at(self.pos + 1) == Some(b'\''));
-                self.advance(step);
-                if step == 1 {
-                    closed = true;
-                    break;
-                }
-                continue;
-            } else if !is_nl(b) {
-                self.advance(1);
-                continue;
-            }
-            self.pos += eol_len(self.src(), self.pos);
-            self.col = 0;
-            if self.is_any_doc_marker(self.pos, 0) {
-                return Err(EE::SyntaxError);
-            }
-            if !in_flow && min_indent >= 0 {
-                let sp = count_leading_spaces(&self.src()[self.pos..]);
-                if self.peek_at(self.pos + sp).is_some_and(|c| !is_nl(c))
-                    && (sp as isize) <= min_indent
-                {
-                    return Err(EE::SyntaxError);
-                }
-            }
-        }
-        if !closed {
-            return Err(EE::SyntaxError);
-        }
-        let end = self.pos;
-        if double {
-            decode_double_quoted_cow(&self.src()[start..end])?;
-        }
-        let tf = if double {
-            TF::DOUBLE_QUOTED
-        } else {
-            TF::SINGLE_QUOTED
-        };
-        self.emit_scalar_leaf(in_flow, TK::STRING, tf, 0, start, end, eat_eol, true, props)
-    }
-
-    fn parse_block_scalar(&mut self, parent_indent: isize, props: P::Props) -> Result<(), EE> {
-        let (start, src) = (self.pos, self.src());
-        let after_hdr = self.next_line_start(start);
-        let hdr = parse_block_scalar_header(&src[start..after_hdr])?;
-
-        let (mut cur, mut end) = (after_hdr, after_hdr);
-        let (mut content_indent, mut max_empty_sp) = (
-            hdr.explicit_indent
-                .map(|m| parent_indent.max(0) as usize + m),
-            0usize,
-        );
-        while cur < src.len() && !self.is_any_doc_marker(cur, 0) {
-            let sp = count_leading_spaces(&src[cur..]);
-            cur += sp;
-            if src.get(cur).is_none_or(|&b| is_nl(b)) {
-                if content_indent.is_none() {
-                    max_empty_sp = max_empty_sp.max(sp);
-                }
-                if cur < src.len() {
-                    cur += eol_len(src, cur);
-                }
-                end = cur;
-                continue;
-            }
-            let ci = match content_indent {
-                Some(c) => c,
-                None => {
-                    if (sp as isize) <= parent_indent
-                        || (parent_indent < 0 && sp == 0 && src[cur] == b'#')
-                    {
-                        break;
-                    }
-                    if max_empty_sp > sp {
-                        return Err(EE::SyntaxError);
-                    }
-                    content_indent = Some(sp);
-                    sp
-                }
-            };
-            if sp < ci {
-                break;
-            }
-            cur = self.next_line_start(cur);
-            end = cur;
-        }
-        let ended_nl = end > start && is_nl(src[end - 1]);
-        self.pos = end;
-        (self.col, self.at_line_start) = if ended_nl {
-            (0, true)
-        } else {
-            (self.col + end - start, false)
-        };
-        self.last_token_end = end;
-        self.has_pending = false;
-        P::on_scalar(
-            &mut self.sink,
-            false,
-            TK::SCALAR,
-            TF::BLOCK_SCALAR,
-            parent_indent.max(0) as usize,
-            start,
-            end,
-            props,
-            &mut self.pending,
-            &[],
-        )
+        self.with_trail(has_eol, true, |s, pend, tr| {
+            P::on_scalar(
+                s,
+                in_flow,
+                kind,
+                flags,
+                parent_indent,
+                start,
+                end,
+                props,
+                pend,
+                tr,
+            )
+        })
     }
 
     fn parse_plain_scalar_node(
@@ -1859,74 +2122,14 @@ impl<P: YamlModePolicy> YamlParser<P> {
         eat_eol: bool,
         props: P::Props,
     ) -> Result<(usize, usize), EE> {
-        let start = self.pos;
-        let sep_next = self.is_sep(self.pos + 1, in_flow);
-        if self.peek().is_some_and(|b| {
-            b"@`%,[]{}|>#&*!'\"".contains(&b) || (matches!(b, b'-' | b'?' | b':') && sep_next)
-        }) {
-            return Err(EE::SyntaxError);
-        }
-        let (mut last_non_ws, mut cur, mut cur_col) = (start, start, self.col);
-        loop {
-            while cur < self.src().len() {
-                let b = self.src()[cur];
-                if is_nl(b)
-                    || (in_flow && is_flow_indicator(b))
-                    || (b == b'#' && cur > start && is_hws(self.src()[cur - 1]))
-                    || (b == b':' && self.is_sep(cur + 1, in_flow))
-                {
-                    break;
-                }
-                (cur, cur_col) = (cur + 1, cur_col + 1);
-                if !is_hws(b) {
-                    last_non_ws = cur;
-                }
-            }
-            if is_key {
-                break;
-            }
-            let next = self.skip_hws(cur);
-            if self.peek_at(next).is_none_or(|b| b == b'#') {
-                break;
-            }
-            let (mut scan, mut saw_nl) = (next, false);
-            while self.peek_at(scan).is_some_and(is_nl) {
-                (scan, saw_nl) = (scan + eol_len(self.src(), scan), true);
-                let ws_end = self.skip_hws(scan);
-                if self.peek_at(ws_end).is_some_and(is_nl) {
-                    scan = ws_end;
-                } else {
-                    break;
-                }
-            }
-            if !saw_nl || scan >= self.src().len() {
-                break;
-            }
-            let next_col = count_leading_spaces(&self.src()[scan..]);
-            scan += next_col;
-            if scan >= self.src().len()
-                || self.src()[scan] == b'#'
-                || self.is_any_doc_marker(scan, next_col)
-                || (in_flow && is_flow_indicator(self.src()[scan]))
-                || (!in_flow
-                    && ((next_col as isize) <= min_indent
-                        || self.is_indicator_at(scan, b':', false)
-                        || self.has_mapping_colon_ahead::<false>(scan)))
-            {
-                break;
-            }
-            (cur, cur_col) = (scan, next_col);
-        }
-        if last_non_ws == start {
-            return Err(EE::SyntaxError);
-        }
+        let (start, last_non_ws) =
+            self.st
+                .scan_plain_scalar(P::src(&self.sink), min_indent, in_flow, is_key)?;
         let kind = if P::COLLECT_TRIVIA {
             classify_plain_token_kind_fast(&self.src()[start..last_non_ws])
         } else {
             TK::SCALAR
         };
-        self.pos = last_non_ws;
-        self.col = cur_col.saturating_sub(cur.saturating_sub(last_non_ws));
         self.emit_scalar_leaf(
             in_flow,
             kind,
@@ -1939,123 +2142,6 @@ impl<P: YamlModePolicy> YamlParser<P> {
             props,
         )?;
         Ok((start, last_non_ws))
-    }
-
-    fn skip_quoted_scan(&self, mut i: usize, same_line: bool) -> usize {
-        let (src, q) = (self.src(), self.src()[i]);
-        i += 1;
-        while i < src.len() && (!same_line || !is_nl(src[i])) {
-            if q == b'"' && src[i] == b'\\' {
-                i = (i + 2).min(src.len());
-            } else if src[i] == q {
-                if q == b'\'' && src.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                } else {
-                    return i + 1;
-                }
-            } else {
-                i += 1;
-            }
-        }
-        i
-    }
-
-    fn skip_balanced_flow(&mut self, start: usize, same_line: bool) -> Option<usize> {
-        if let Some(&end) = self.flow_close_cache.get(&start) {
-            return (end != usize::MAX
-                && (!same_line || !self.src()[start..end].iter().any(|&b| is_nl(b))))
-            .then_some(end);
-        }
-        if same_line && start < self.flow_unclosed_line_end {
-            return None;
-        }
-        let (mut i, mut opens) = (start, Vec::new());
-        while i < self.src().len() && (!same_line || !is_nl(self.src()[i])) {
-            match self.src()[i] {
-                b'[' | b'{' => {
-                    opens.push(i);
-                    i += 1;
-                }
-                b']' | b'}' => {
-                    let open_pos = opens.pop()?;
-                    i += 1;
-                    self.flow_close_cache.insert(open_pos, i);
-                    if opens.is_empty() {
-                        return Some(i);
-                    }
-                }
-                b'\'' | b'"' => i = self.skip_quoted_scan(i, same_line),
-                b'#' if i == 0 || is_hws(self.src()[i - 1]) || is_nl(self.src()[i - 1]) => {
-                    i = self.skip_to_eol(i);
-                    if same_line {
-                        break;
-                    }
-                }
-                _ => i += 1,
-            }
-        }
-        if !same_line {
-            for open_pos in opens {
-                self.flow_close_cache.insert(open_pos, usize::MAX);
-            }
-        } else {
-            self.flow_unclosed_line_end = self.flow_unclosed_line_end.max(i);
-        }
-        None
-    }
-
-    #[inline]
-    fn has_mapping_colon_ahead<const IN_FLOW: bool>(&mut self, mut i: usize) -> bool {
-        let src = self.src();
-        for _ in 0..2 {
-            match src.get(i).copied() {
-                Some(b'&') => i = self.skip_hws(self.skip_anchor_bytes(i + 1)),
-                Some(b'!') => i = self.skip_hws(self.scan_prop_end(i, false).unwrap_or(src.len())),
-                _ => break,
-            }
-        }
-        let first = self.src().get(i).copied();
-        match first {
-            None => false,
-            Some(b'\n' | b'\r' | b'#') if !IN_FLOW => false,
-            Some(b']' | b'}' | b',') if IN_FLOW => false,
-            Some(b'?') if IN_FLOW && self.is_sep(i + 1, true) => true,
-            Some(b':') if self.is_sep(i + 1, IN_FLOW) => true,
-            Some(b'-' | b'?' | b'|' | b'>') if !IN_FLOW && self.is_sep(i + 1, false) => false,
-            Some(b'\'' | b'"') => {
-                let p = self.skip_hws(self.skip_quoted_scan(i, !IN_FLOW));
-                self.is_colon_at::<IN_FLOW>(p, true)
-            }
-            Some(b'[' | b'{') => self.skip_balanced_flow(i, !IN_FLOW).is_some_and(|p| {
-                let q = self.skip_hws(p);
-                self.is_colon_at::<IN_FLOW>(q, true)
-            }),
-            Some(b'*') => {
-                let p = self.skip_hws(self.skip_anchor_bytes(i + 1));
-                self.is_colon_at::<IN_FLOW>(p, false)
-            }
-            Some(_) => {
-                let ks = i;
-                while i < self.src().len()
-                    && !is_nl(self.src()[i])
-                    && (!IN_FLOW || !is_flow_indicator(self.src()[i]))
-                {
-                    if self.src()[i] == b'#' && i > ks && is_hws(self.src()[i - 1]) {
-                        return false;
-                    }
-                    if self.is_colon_at::<IN_FLOW>(i, false) {
-                        return true;
-                    }
-                    i += 1;
-                }
-                false
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn is_colon_at<const IN_FLOW: bool>(&self, p: usize, json_key: bool) -> bool {
-        self.src().get(p) == Some(&b':') && ((IN_FLOW && json_key) || self.is_sep(p + 1, IN_FLOW))
     }
 }
 
