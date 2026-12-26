@@ -968,14 +968,14 @@ impl JsonSerializer {
 macro_rules! json_ser_methods {
     (scalars: $($fn_name:ident ($ty:ty) => $m:ident ($conv:expr)),*; nulls: $($nf:ident ($($na:ty),*)),*;
      vars: $($vf:ident => $is_obj:expr),+; wraps: $($wf:ident ($($wa:ty),*)),+; fwds: $($ff:ident ($($fa:ty),*) -> $ret:ty => $body:expr),*;) => {
-        $(fn $fn_name(self, v: $ty) -> Result<(), BridgeError> { self.enc.$m($conv(v)); Ok(()) })*
-        $(fn $nf(self, $(_: $na),*) -> Result<(), BridgeError> { self.enc.write_null(); Ok(()) })*
-        $(fn $vf(self, _: &'static str, _: u32, var: &'static str, _: usize) -> Result<JsonCompound<'a>, BridgeError> { Ok(self.begin_var(var, $is_obj)) })+
-        $(fn $wf<T: serde::Serialize + ?Sized>(self, $(_: $wa,)* v: &T) -> Result<(), BridgeError> { v.serialize(self) })+
-        $(fn $ff(self, $(_: $fa),*) -> Result<$ret, BridgeError> { $body(self) })*
-        fn serialize_char(self, v: char) -> Result<(), BridgeError> { let mut b = [0u8; 4]; self.enc.write_str(v.encode_utf8(&mut b)); Ok(()) }
-        fn serialize_unit_variant(self, _: &'static str, _: u32, var: &'static str) -> Result<(), BridgeError> { self.enc.write_str(var); Ok(()) }
-        fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, var: &'static str, v: &T) -> Result<(), BridgeError> {
+        $(#[inline] fn $fn_name(self, v: $ty) -> Result<(), BridgeError> { self.enc.$m($conv(v)); Ok(()) })*
+        $(#[inline] fn $nf(self, $(_: $na),*) -> Result<(), BridgeError> { self.enc.write_null(); Ok(()) })*
+        $(#[inline] fn $vf(self, _: &'static str, _: u32, var: &'static str, _: usize) -> Result<JsonCompound<'a>, BridgeError> { Ok(self.begin_var(var, $is_obj)) })+
+        $(#[inline] fn $wf<T: serde::Serialize + ?Sized>(self, $(_: $wa,)* v: &T) -> Result<(), BridgeError> { v.serialize(self) })+
+        $(#[inline] fn $ff(self, $(_: $fa),*) -> Result<$ret, BridgeError> { $body(self) })*
+        #[inline] fn serialize_char(self, v: char) -> Result<(), BridgeError> { let mut b = [0u8; 4]; self.enc.write_str(v.encode_utf8(&mut b)); Ok(()) }
+        #[inline] fn serialize_unit_variant(self, _: &'static str, _: u32, var: &'static str) -> Result<(), BridgeError> { self.enc.write_str(var); Ok(()) }
+        #[inline] fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, var: &'static str, v: &T) -> Result<(), BridgeError> {
             self.open_var(var); v.serialize(&mut *self)?; self.enc.end_object(); Ok(())
         }
     };
@@ -1016,13 +1016,13 @@ pub struct JsonCompound<'a> {
 #[cfg(feature = "fmt-json")]
 macro_rules! impl_json_compound {
     (arr: $($tr:ident :: $m:ident),*; obj: $($otr:ident),+) => {
-        $(impl $tr for JsonCompound<'_> { type Ok = (); type Error = BridgeError; fn $m<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { self.ser.enc.array_sep(&mut self.first); v.serialize(&mut *self.ser) } fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_array(); if self.close_outer { self.ser.enc.end_object(); } Ok(()) } })*
-        $(impl $otr for JsonCompound<'_> { type Ok = (); type Error = BridgeError; fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, key: &'static str, v: &T) -> Result<(), BridgeError> { self.ser.enc.object_key(key, &mut self.first); v.serialize(&mut *self.ser) } fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_object(); if self.close_outer { self.ser.enc.end_object(); } Ok(()) } })+
+        $(impl $tr for JsonCompound<'_> { type Ok = (); type Error = BridgeError; #[inline] fn $m<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { self.ser.enc.array_sep(&mut self.first); v.serialize(&mut *self.ser) } #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_array(); if self.close_outer { self.ser.enc.end_object(); } Ok(()) } })*
+        $(impl $otr for JsonCompound<'_> { type Ok = (); type Error = BridgeError; #[inline] fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, key: &'static str, v: &T) -> Result<(), BridgeError> { self.ser.enc.object_key(key, &mut self.first); v.serialize(&mut *self.ser) } #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_object(); if self.close_outer { self.ser.enc.end_object(); } Ok(()) } })+
         impl SerializeMap for JsonCompound<'_> {
             type Ok = (); type Error = BridgeError;
-            fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, key: &T) -> Result<(), BridgeError> { key.serialize(MapKeySerializer(&mut self.ser.enc, &mut self.first)) }
-            fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { v.serialize(&mut *self.ser) }
-            fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_object(); Ok(()) }
+            #[inline] fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, key: &T) -> Result<(), BridgeError> { key.serialize(MapKeySerializer(&mut self.ser.enc, &mut self.first)) }
+            #[inline] fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { v.serialize(&mut *self.ser) }
+            #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_object(); Ok(()) }
         }
     };
 }

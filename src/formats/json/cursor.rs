@@ -131,15 +131,65 @@ impl<'a> JsonCursor<'a> {
 
     #[inline(always)]
     fn skip_ws(&mut self) {
-        let (src, mut p) = (self.src, self.pos);
-        while p < src.len() {
-            let b = src[p];
-            if b > b' ' || !matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
-                break;
-            }
-            p += 1;
+        if self.src.get(self.pos).is_none_or(|&b| b <= b' ') {
+            self.skip_ws_slow();
         }
-        self.pos = p;
+    }
+    fn skip_ws_slow(&mut self) {
+        let s = self.src;
+        while self.pos < s.len() && matches!(s[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
+            self.pos += 1;
+        }
+    }
+    #[inline(always)]
+    fn expect_byte(&mut self, ch: u8) -> Result<(), ParseError> {
+        if self.peek_byte()? != ch {
+            return Err(self.err(ParseErrorKind::UnexpectedByte));
+        }
+        self.pos += 1;
+        Ok(())
+    }
+
+    /// Speculatively matches pre-encoded `"key":` / `,"key":` at `pos`, clearing `first` on hit.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn eat_key_lit(&mut self, first: &mut bool, lit: &[u8], comma_lit: &[u8]) -> bool {
+        let (rest, fast) = (&self.src[self.pos..], if *first { lit } else { comma_lit });
+        if rest.starts_with(fast) {
+            (self.pos, *first) = (self.pos + fast.len(), false);
+            return true;
+        }
+        rest.first()
+            .is_some_and(|&b| b <= b' ' || (!*first && b == b','))
+            && self.eat_key_lit_ws(first, lit)
+    }
+    fn eat_key_lit_ws(&mut self, first: &mut bool, lit: &[u8]) -> bool {
+        self.skip_ws_slow();
+        let save = self.pos;
+        if !*first {
+            if self.src.get(self.pos) != Some(&b',') {
+                return false;
+            }
+            self.pos += 1;
+            self.skip_ws_slow();
+        }
+        if self.src[self.pos..].starts_with(lit) {
+            (self.pos, *first) = (self.pos + lit.len(), false);
+            return true;
+        }
+        self.pos = save;
+        false
+    }
+
+    /// Consumes closing `}` (after optional ASCII whitespace) if present, decrementing depth.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn eat_close_object(&mut self) -> bool {
+        let ok = self.peek_byte().ok() == Some(b'}');
+        if ok {
+            (self.pos, self.depth) = (self.pos + 1, self.depth.saturating_sub(1));
+        }
+        ok
     }
 
     /// Validates the RFC 8259 follow delimiter after a root value when `allow_trailing` is set.
@@ -176,9 +226,18 @@ impl<'a> JsonCursor<'a> {
             b'"' => Ok(JsonKind::String), b'[' => Ok(JsonKind::Array), b'{' => Ok(JsonKind::Object), _ => Err(s.err(ParseErrorKind::UnexpectedByte)),
         };
         /// Consumes a `null` literal.
-        fn next_null() -> Result<(), ParseError> => |s| { if s.peek_byte()? != b'n' { return Err(s.err(ParseErrorKind::UnexpectedByte)); } let (np, k) = cursor_scan_literal(s.src, s.pos)?; debug_assert_eq!(k, NodeKind::Null); s.pos = np; Ok(()) };
+        fn next_null() -> Result<(), ParseError> => |s| {
+            if s.peek_byte()? != b'n' { return Err(s.err(ParseErrorKind::UnexpectedByte)); }
+            if s.src[s.pos..].starts_with(b"null") { s.pos += 4; return Ok(()); }
+            s.pos = cursor_scan_literal(s.src, s.pos)?.0; Ok(())
+        };
         /// Consumes a `true` or `false` boolean literal.
-        fn next_bool() -> Result<bool, ParseError> => |s| { if !matches!(s.peek_byte()?, b't' | b'f') { return Err(s.err(ParseErrorKind::UnexpectedByte)); } let (np, k) = cursor_scan_literal(s.src, s.pos)?; s.pos = np; Ok(k == NodeKind::True) };
+        fn next_bool() -> Result<bool, ParseError> => |s| match s.peek_byte()? {
+            b't' if s.src[s.pos..].starts_with(b"true") => { s.pos += 4; Ok(true) }
+            b'f' if s.src[s.pos..].starts_with(b"false") => { s.pos += 5; Ok(false) }
+            b't' | b'f' => { let (np, k) = cursor_scan_literal(s.src, s.pos)?; s.pos = np; Ok(k == NodeKind::True) }
+            _ => Err(s.err(ParseErrorKind::UnexpectedByte)),
+        };
         /// Consumes a strict RFC 8259 number token and returns its raw ASCII slice and [`node_flags`].
         fn next_number_raw() -> Result<(&'a [u8], u16), ParseError> => |s| { let (_, r, f) = s.next_num_str()?; Ok((r.as_bytes(), f)) };
         /// Consumes a JSON integer into `i64`.
@@ -200,7 +259,11 @@ impl<'a> JsonCursor<'a> {
             parse_u64_digits(raw.as_bytes()).ok_or_else(|| parse_err(st, ParseErrorKind::InvalidNumber))
         };
         /// Consumes a JSON number into IEEE-754 `f64`, rejecting overflow to infinity.
-        fn next_f64() -> Result<f64, ParseError> => |s| s.next_float::<f64>(f64::is_finite);
+        fn next_f64() -> Result<f64, ParseError> => |s| {
+            s.skip_ws();
+            if let Some((v, np)) = s.scan_f64_inline(s.pos) { s.pos = np; return Ok(v); }
+            s.next_float::<f64>(f64::is_finite)
+        };
         /// Consumes a JSON string (`Cow::Borrowed` when unescaped, `Cow::Owned` when escaped).
         fn next_str() -> Result<Cow<'a, str>, ParseError> => |s| { if s.peek_byte()? != b'"' { return Err(s.err(ParseErrorKind::UnexpectedByte)); } s.next_str_after_quote() };
         /// Consumes an unescaped JSON string as a zero-copy `&'a str`.
@@ -226,8 +289,7 @@ impl<'a> JsonCursor<'a> {
             let Some(b) = s.step_container(first, b'}')? else { return Ok(None); };
             if b != b'"' { return Err(s.err(ParseErrorKind::UnexpectedByte)); }
             let key = s.next_str_after_quote()?;
-            if s.src.get(s.pos) != Some(&b':') && s.peek_byte()? != b':' { return Err(s.err(ParseErrorKind::UnexpectedByte)); }
-            s.pos += 1;
+            s.expect_byte(b':')?;
             Ok(Some(key))
         };
         /// Single-pass fast path for internally tagged objects when `tag_key` is the first member.
@@ -296,6 +358,76 @@ impl<'a> JsonCursor<'a> {
     }
 
     #[inline]
+    fn scan_f64_inline(&self, start: usize) -> Option<(f64, usize)> {
+        let s = &self.src[start..];
+        let neg = s.first() == Some(&b'-');
+        let mut p = usize::from(neg);
+        let (mut mantissa, mut sig, mut exp10) = (0u64, 0u32, 0i32);
+        match *s.get(p)? {
+            b'0' => {
+                p += 1;
+                if s.get(p).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => p = scan_dec_digits(s, p, &mut mantissa, &mut sig)?,
+            _ => return None,
+        }
+        if s.get(p) == Some(&b'.') {
+            p += 1;
+            let frac_start = p;
+            while sig <= 11
+                && let Some(c) = parse_8_digits_swar(s, p)
+            {
+                (mantissa, p) = (mantissa * 100_000_000 + c, p + 8);
+                sig += u32::from(mantissa != 0) * 8;
+            }
+            if sig <= 15
+                && let Some(c) = parse_4_digits_swar(s, p)
+            {
+                (mantissa, p) = (mantissa * 10_000 + c, p + 4);
+                sig += u32::from(mantissa != 0) * 4;
+            }
+            p = scan_dec_digits(s, p, &mut mantissa, &mut sig)?;
+            if p == frac_start {
+                return None;
+            }
+            exp10 = -((p - frac_start) as i32);
+        }
+        if s.get(p).is_some_and(|&b| (b | 0x20) == b'e') {
+            p += 1;
+            let en = s.get(p) == Some(&b'-');
+            p += usize::from(en || s.get(p) == Some(&b'+'));
+            let (es, mut pe) = (p, 0i32);
+            while let Some(d) = s.get(p).map(|b| b.wrapping_sub(b'0')).filter(|&d| d < 10) {
+                pe = (pe * 10 + i32::from(d)).min(10_000);
+                p += 1;
+            }
+            if p == es {
+                return None;
+            }
+            exp10 = if pe >= 10_000 {
+                10_000
+            } else {
+                exp10 + if en { -pe } else { pe }
+            };
+        }
+        if mantissa == 0 {
+            return (p <= 1024).then_some((if neg { -0.0 } else { 0.0 }, start + p));
+        }
+        if mantissa <= (1u64 << 53) && (-22..=22).contains(&exp10) {
+            let m = mantissa as f64;
+            let v = if exp10 >= 0 {
+                m * POW10_F64[exp10 as usize]
+            } else {
+                m / POW10_F64[(-exp10) as usize]
+            };
+            return Some((if neg { -v } else { v }, start + p));
+        }
+        eisel_lemire_f64(neg, mantissa, exp10).map(|v| (v, start + p))
+    }
+
+    #[inline]
     fn next_num_str(&mut self) -> Result<(usize, &'a str, u16), ParseError> {
         let b = self.peek_byte()?;
         if b != b'-' && !b.is_ascii_digit() {
@@ -337,28 +469,22 @@ impl<'a> JsonCursor<'a> {
             None => cursor_unescape_string(&self.src[start..end], start).map(Cow::Owned),
         }
     }
-    #[inline]
+    #[inline(always)]
     fn open_delim(&mut self, open: u8) -> Result<(), ParseError> {
-        if self.peek_byte()? != open {
-            return Err(self.err(ParseErrorKind::UnexpectedByte));
-        }
-        if self.depth >= self.max_depth {
+        if self.depth >= self.max_depth && self.peek_byte()? == open {
             return Err(self.err(ParseErrorKind::DepthExceeded));
         }
+        self.expect_byte(open)?;
         self.depth += 1;
-        self.pos += 1;
         Ok(())
     }
-    #[inline]
+    #[inline(always)]
     fn close_delim(&mut self, close: u8) -> Result<(), ParseError> {
-        if self.peek_byte()? != close {
-            return Err(self.err(ParseErrorKind::UnexpectedByte));
-        }
-        self.pos += 1;
+        self.expect_byte(close)?;
         self.depth = self.depth.saturating_sub(1);
         Ok(())
     }
-    #[inline]
+    #[inline(always)]
     fn step_container(&mut self, first: &mut bool, close: u8) -> Result<Option<u8>, ParseError> {
         let b = self.peek_byte()?;
         if b == close {
@@ -651,8 +777,14 @@ impl JsonEncoder {
         fn write_i64(v: i64) => |s| write_i64_bytes(v, &mut s.buf);
         /// Writes an unsigned 64-bit integer.
         fn write_u64(v: u64) => |s| write_u64_bytes(v, &mut s.buf);
+        /// Writes an IEEE-754 `f32` (`null` if non-finite) without heap allocation.
+        fn write_f32(v: f32) => |s| write_f32_json_bytes(v, &mut s.buf);
+        /// Writes an IEEE-754 `f64` (`null` if non-finite).
+        fn write_f64(v: f64) => |s| write_f64_json_bytes(v, &mut s.buf);
         /// Writes a double-quoted RFC 8259 JSON string using SIMD escaping.
         fn write_str(st: &str) => |s| write_json_escaped_str(st.as_bytes(), false, &mut s.buf);
+        /// Appends pre-encoded RFC 8259 JSON bytes verbatim (used by `stury-derive`).
+        #[doc(hidden)] fn write_raw(raw: &[u8]) => |s| s.buf.extend_from_slice(raw);
         /// Writes `[`.
         fn begin_array() => |s| s.buf.push(b'[');
         /// Writes `]`.
@@ -671,10 +803,6 @@ impl JsonEncoder {
         fn write_i128(v: i128) => |s| write_i128_bytes(v, &mut s.buf);
         /// Writes an unsigned 128-bit integer without heap allocation.
         fn write_u128(v: u128) => |s| if let Ok(iv) = i128::try_from(v) { write_i128_bytes(iv, &mut s.buf); } else { let _ = write!(VecFmt(&mut s.buf), "{v}"); };
-        /// Writes an IEEE-754 `f32` (`null` if non-finite) without heap allocation.
-        fn write_f32(v: f32) => |s| write_f32_json_bytes(v, &mut s.buf);
-        /// Writes an IEEE-754 `f64` (`null` if non-finite).
-        fn write_f64(v: f64) => |s| if v.is_finite() { write_f64_json_bytes(v, &mut s.buf); } else { s.write_null(); };
         /// Writes a byte slice as a JSON array of unsigned bytes.
         fn write_bytes(bytes: &[u8]) => |s| bytes.encode_json(s);
         /// Splices the inner fields of an encoded JSON object (`{...}`) into the current open object.
@@ -765,6 +893,130 @@ pub fn to_json_vec<T: SturyEncode + ?Sized>(val: &T) -> Vec<u8> {
     enc.into_bytes()
 }
 
+/// Exact powers of 10 representable with zero rounding error in IEEE-754 `f64` (`10^0..=10^22`).
+static POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+const EL_Q_MIN: i32 = -326;
+const EL_Q_MAX: i32 = 308;
+static POW10_128: [(u64, u64); (EL_Q_MAX - EL_Q_MIN + 1) as usize] = build_pow10_128();
+
+const fn build_pow10_128() -> [(u64, u64); (EL_Q_MAX - EL_Q_MIN + 1) as usize] {
+    let mut t = [(0u64, 0u64); (EL_Q_MAX - EL_Q_MIN + 1) as usize];
+    let (mut pos, mut hi, mut k) = ([0u64; 14], 2usize, 0i32);
+    pos[2] = 1;
+    while k <= EL_Q_MAX {
+        let (sh, w2, w1, w0) = (pos[hi].leading_zeros(), pos[hi], pos[hi - 1], pos[hi - 2]);
+        let r = if sh == 0 { 0 } else { 64 - sh };
+        t[(k - EL_Q_MIN) as usize] = (
+            (w2 << sh) | if sh == 0 { 0 } else { w1 >> r },
+            (w1 << sh) | if sh == 0 { 0 } else { w0 >> r },
+        );
+        let (mut c, mut i) = (0u128, 2usize);
+        while k < EL_Q_MAX && i < 14 {
+            let p = (pos[i] as u128) * 5 + c;
+            (pos[i], c) = (p as u64, p >> 64);
+            i += 1;
+        }
+        if hi + 1 < 14 && pos[hi + 1] != 0 {
+            hi += 1;
+        }
+        k += 1;
+    }
+    let (mut neg, mut m) = ([0u64; 17], 1i32);
+    neg[16] = 1u64 << 63;
+    while m <= -EL_Q_MIN {
+        let (mut rem, mut i) = (0u128, 17usize);
+        while i > 0 {
+            i -= 1;
+            let cur = (rem << 64) | (neg[i] as u128);
+            (neg[i], rem) = ((cur / 5) as u64, cur % 5);
+        }
+        let (lz, mut j) = (neg[16].leading_zeros(), 16usize);
+        while j > 0 {
+            neg[j] = (neg[j] << lz) | (neg[j - 1] >> (64 - lz));
+            j -= 1;
+        }
+        neg[0] <<= lz;
+        t[(-m - EL_Q_MIN) as usize] = (neg[16], neg[15]);
+        m += 1;
+    }
+    t
+}
+
+#[inline(always)]
+fn eisel_lemire_f64(neg: bool, mantissa: u64, q: i32) -> Option<f64> {
+    if !(EL_Q_MIN..=EL_Q_MAX).contains(&q) {
+        return None;
+    }
+    let ((w_hi, w_lo), lz) = (POW10_128[(q - EL_Q_MIN) as usize], mantissa.leading_zeros());
+    let m_norm = mantissa << lz;
+    let hi_prod = u128::from(m_norm) * u128::from(w_hi);
+    let x = (hi_prod >> 64) as u64;
+    let mut ub = (x >> 63) as u32;
+    let low_mask = (1u64 << (9 + ub)) - 1;
+    let mut sig = if (x & low_mask).wrapping_sub(1) < low_mask - 1 {
+        (x >> (10 + ub)) + ((x >> (9 + ub)) & 1)
+    } else {
+        let p = hi_prod + ((u128::from(m_norm) * u128::from(w_lo)) >> 64);
+        ub = (p >> 127) as u32;
+        let m2 = (1u128 << (73 + ub)) - 1;
+        if (p & m2).wrapping_sub(1) >= m2 - 1 {
+            return None;
+        }
+        ((p >> (74 + ub)) as u64) + (((p >> (73 + ub)) & 1) as u64)
+    };
+    let mut exp = ((q * 1_741_647) >> 19) - (lz as i32) + (ub as i32) + 1086;
+    if sig == (1u64 << 53) {
+        (sig, exp) = (sig >> 1, exp + 1);
+    }
+    (exp > 0 && exp < 2047).then(|| {
+        f64::from_bits((u64::from(neg) << 63) | ((exp as u64) << 52) | (sig & ((1u64 << 52) - 1)))
+    })
+}
+
+#[inline(always)]
+fn scan_dec_digits(s: &[u8], mut p: usize, m: &mut u64, sig: &mut u32) -> Option<usize> {
+    while let Some(d) = s.get(p).map(|b| b.wrapping_sub(b'0')).filter(|&d| d < 10) {
+        if *m != 0 || d != 0 {
+            *sig += 1;
+            if *sig > 19 {
+                return None;
+            }
+            *m = *m * 10 + u64::from(d);
+        }
+        p += 1;
+    }
+    Some(p)
+}
+
+#[inline(always)]
+fn parse_8_digits_swar(src: &[u8], pos: usize) -> Option<u64> {
+    let v = u64::from_le_bytes(src.get(pos..pos + 8)?.try_into().ok()?);
+    let lo = v & 0x0F0F_0F0F_0F0F_0F0F;
+    let bad = ((v & 0xF0F0_F0F0_F0F0_F0F0) ^ 0x3030_3030_3030_3030)
+        | ((lo + 0x0606_0606_0606_0606) & 0x1010_1010_1010_1010);
+    if bad != 0 {
+        return None;
+    }
+    let v2 = ((lo & 0x00FF_00FF_00FF_00FF) * 10) + ((lo >> 8) & 0x00FF_00FF_00FF_00FF);
+    let v4 = ((v2 & 0x0000_FFFF_0000_FFFF) * 100) + ((v2 >> 16) & 0x0000_FFFF_0000_FFFF);
+    Some(((v4 & 0x0000_0000_FFFF_FFFF) * 10_000) + (v4 >> 32))
+}
+
+#[inline(always)]
+fn parse_4_digits_swar(src: &[u8], pos: usize) -> Option<u64> {
+    let v = u32::from_le_bytes(src.get(pos..pos + 4)?.try_into().ok()?);
+    let lo = v & 0x0F0F_0F0F;
+    if (((v & 0xF0F0_F0F0) ^ 0x3030_3030) | ((lo + 0x0606_0606) & 0x1010_1010)) != 0 {
+        return None;
+    }
+    let v2 = ((lo & 0x00FF_00FF) * 10) + ((lo >> 8) & 0x00FF_00FF);
+    Some(u64::from(((v2 & 0x0000_FFFF) * 100) + (v2 >> 16)))
+}
+
 /// Parses an ASCII unsigned 64-bit decimal integer using SWAR 8-digit blocks.
 #[inline]
 pub(crate) fn parse_u64_digits(digits: &[u8]) -> Option<u64> {
@@ -773,21 +1025,12 @@ pub(crate) fn parse_u64_digits(digits: &[u8]) -> Option<u64> {
     }
     let mut val = 0u64;
     if digits.len() <= 18 {
-        let (chunks, rem) = digits.as_chunks::<8>();
-        for &c in chunks {
-            let v = u64::from_le_bytes(c);
-            let lo = v & 0x0F0F_0F0F_0F0F_0F0F;
-            if (((v & 0xF0F0_F0F0_F0F0_F0F0) ^ 0x3030_3030_3030_3030)
-                | ((lo + 0x0606_0606_0606_0606) & 0x1010_1010_1010_1010))
-                != 0
-            {
-                return None;
-            }
-            let v2 = ((lo & 0x00FF_00FF_00FF_00FF) * 10) + ((lo >> 8) & 0x00FF_00FF_00FF_00FF);
-            let v4 = ((v2 & 0x0000_FFFF_0000_FFFF) * 100) + ((v2 >> 16) & 0x0000_FFFF_0000_FFFF);
-            val = val * 100_000_000 + (((v4 & 0x0000_0000_FFFF_FFFF) * 10_000) + (v4 >> 32));
+        let mut i = 0usize;
+        while i + 8 <= digits.len() {
+            val = val * 100_000_000 + parse_8_digits_swar(digits, i)?;
+            i += 8;
         }
-        for &b in rem {
+        for &b in &digits[i..] {
             val = val * 10 + u64::from(b.checked_sub(b'0').filter(|&d| d < 10)?);
         }
     } else {
@@ -931,13 +1174,21 @@ impl<'de, T: SturyDecode<'de>> SturyDecode<'de> for Box<T> {
     }
 }
 impl<'de, T: SturyDecode<'de>> SturyDecode<'de> for Vec<T> {
+    #[inline]
     fn decode_json(cur: &mut JsonCursor<'de>) -> Result<Self, ParseError> {
         cur.begin_array()?;
-        let (mut out, mut first) = (Vec::new(), true);
-        while cur.has_next(&mut first)? {
-            out.push(T::decode_json(cur)?);
+        let mut out = Vec::new();
+        if cur.peek_byte()? != b']' {
+            loop {
+                out.push(T::decode_json(cur)?);
+                match cur.peek_byte()? {
+                    b',' => cur.pos += 1,
+                    b']' => break,
+                    _ => return Err(cur.err(ParseErrorKind::UnexpectedByte)),
+                }
+            }
         }
-        cur.end_array()?;
+        (cur.pos, cur.depth) = (cur.pos + 1, cur.depth.saturating_sub(1));
         Ok(out)
     }
     #[inline]
@@ -946,12 +1197,15 @@ impl<'de, T: SturyDecode<'de>> SturyDecode<'de> for Vec<T> {
     }
 }
 impl<T: SturyEncode> SturyEncode for [T] {
+    #[inline]
     fn encode_json(&self, enc: &mut JsonEncoder) {
         enc.begin_array();
-        let mut first = true;
-        for item in self {
-            enc.array_sep(&mut first);
-            item.encode_json(enc);
+        if let Some((head, tail)) = self.split_first() {
+            head.encode_json(enc);
+            for item in tail {
+                enc.buf.push(b',');
+                item.encode_json(enc);
+            }
         }
         enc.end_array();
     }
@@ -997,16 +1251,12 @@ impl<'de, T: SturyDecode<'de>, const N: usize> SturyDecode<'de> for [T; N] {
     #[inline]
     fn decode_json(cur: &mut JsonCursor<'de>) -> Result<Self, ParseError> {
         cur.begin_array()?;
-        let (start, mut first) = (cur.pos, true);
-        let arr = try_init_array::<T, ParseError, N>(|_| {
-            if !cur.has_next(&mut first)? {
-                return Err(parse_err(start, ParseErrorKind::UnexpectedByte));
+        let arr = try_init_array::<T, ParseError, N>(|i| {
+            if i > 0 {
+                cur.expect_byte(b',')?;
             }
             T::decode_json(cur)
         })?;
-        if cur.has_next(&mut first)? {
-            return Err(cur.err(ParseErrorKind::UnexpectedByte));
-        }
         cur.end_array()?;
         Ok(arr)
     }
@@ -1020,15 +1270,14 @@ macro_rules! impl_tuples {
     ($(($($idx:tt : $T:ident),+)),* $(,)?) => {$(
         impl<'de, $($T: SturyDecode<'de>),+> SturyDecode<'de> for ($($T,)+) {
             fn decode_json(cur: &mut JsonCursor<'de>) -> Result<Self, ParseError> {
-                cur.begin_array()?; let mut first = true;
-                let res = ($({ if !cur.has_next(&mut first)? { return Err(cur.err(ParseErrorKind::UnexpectedByte)); } $T::decode_json(cur)? },)+);
-                if cur.has_next(&mut first)? { return Err(cur.err(ParseErrorKind::UnexpectedByte)); }
+                cur.begin_array()?;
+                let res = ($({ if $idx > 0 { cur.expect_byte(b',')?; } $T::decode_json(cur)? },)+);
                 cur.end_array()?; Ok(res)
             }
             #[inline] fn accepts_kind(k: JsonKind) -> bool { k == JsonKind::Array }
         }
         impl<$($T: SturyEncode),+> SturyEncode for ($($T,)+) {
-            fn encode_json(&self, enc: &mut JsonEncoder) { enc.begin_array(); let mut f = true; $(enc.array_sep(&mut f); self.$idx.encode_json(enc);)+ enc.end_array(); }
+            fn encode_json(&self, enc: &mut JsonEncoder) { enc.begin_array(); $(if $idx > 0 { enc.write_raw(b","); } self.$idx.encode_json(enc);)+ enc.end_array(); }
         }
     )*};
 }
