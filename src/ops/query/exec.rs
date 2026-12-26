@@ -520,7 +520,6 @@ fn single_distinct_agg_col(spec: &AggregateSpec) -> Option<usize> {
 
 pub(super) fn is_pure_jq_vm_program(program: &JqProgram) -> bool {
     program.embeds.is_empty()
-        && program.globals.is_empty()
         && program.module_meta.is_empty()
         && program.patterns.is_empty()
         && !program

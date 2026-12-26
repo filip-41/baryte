@@ -1179,6 +1179,7 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "fmt-xml")]
     use crate::ops::query::QueryOptions;
 
     #[test]
