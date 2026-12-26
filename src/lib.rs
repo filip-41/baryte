@@ -163,8 +163,12 @@ pub mod model;
     feature = "schema-validate"
 ))]
 pub mod ops;
+#[cfg(feature = "serde")]
+pub mod serde_bridge;
 
 pub use api::*;
+#[cfg(feature = "derive")]
+pub use stury_derive::{SturyDecode, SturyEncode};
 
 /// Crate version string (`CARGO_PKG_VERSION`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

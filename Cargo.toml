@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/stury-derive"]
+
 [package]
 name = "stury"
 version = "0.0.1-dev"
@@ -102,6 +105,8 @@ query-core = ["__columnar", "__sketches", "query-peg", "query-nav", "dep:base64"
 schema-validate = ["__regex", "__sketches", "fmt-json"]
 schema-tools = ["schema-validate"]
 schema = ["schema-validate", "schema-tools"]
+derive = ["dep:stury-derive", "fmt-json"]
+serde = ["dep:serde"]
 
 [dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
@@ -111,6 +116,8 @@ memchr = { version = "2", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
 regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "dfa-build", "dfa-search", "dfa-onepass", "hybrid", "nfa-thompson", "nfa-pikevm", "perf-literal", "unicode-case", "unicode-perl", "unicode-gencat", "unicode-script", "unicode-word-boundary"], optional = true }
 ruzstd = { version = "0.8", default-features = false, optional = true }
+serde = { version = "1", default-features = false, features = ["alloc"], optional = true }
+stury-derive = { path = "crates/stury-derive", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 zlib-rs = { version = "0.6", default-features = false, features = ["rust-allocator"], optional = true }

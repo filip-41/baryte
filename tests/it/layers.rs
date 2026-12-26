@@ -20,6 +20,7 @@ fn allowed_deps(layer: &str) -> Option<&'static [&'static str]> {
         "api" => Some(&[
             "host", "model", "io", "formats", "ir", "engine", "lang", "ops", "api",
         ]),
+        "serde_bridge" => Some(&["host", "model", "formats", "serde_bridge"]),
         "cli" => Some(&[
             "kern", "host", "model", "io", "formats", "ir", "engine", "lang", "ops", "api", "cli",
         ]),

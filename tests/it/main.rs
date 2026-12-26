@@ -49,6 +49,9 @@ mod cst_yaml;
 #[cfg(all(feature = "std", feature = "fmt-csv"))]
 mod csv_conformance;
 
+#[cfg(feature = "derive")]
+mod derive_conformance;
+
 #[cfg(all(feature = "std", feature = "fmt-json", feature = "query-core"))]
 mod dialect_conformance;
 
