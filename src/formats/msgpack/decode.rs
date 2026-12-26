@@ -6,7 +6,9 @@ use alloc::vec::Vec;
 
 use crate::kern::utf8::validate_utf8;
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
-use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags};
+use crate::model::{
+    DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, ValidateSink, node_flags,
+};
 
 use super::{
     MsgPackDocument, MsgPackError, MsgPackOptions, decode_timestamp, timestamp_to_node_parts,
@@ -17,14 +19,42 @@ fn need(ok: bool, e: MsgPackError) -> Result<(), MsgPackError> {
     if ok { Ok(()) } else { Err(e) }
 }
 
-/// Validates a single MessagePack document with default [`MsgPackOptions`].
+/// Validates a single MessagePack document with default [`MsgPackOptions`] without allocating a
+/// tape or facts side-table.
 pub fn validate(src: &[u8]) -> Result<(), MsgPackError> {
-    parse_with_options(src, MsgPackOptions::default()).map(|_| ())
+    validate_with_options(src, MsgPackOptions::default())
 }
 
-/// Validates a single MessagePack document with explicit [`MsgPackOptions`].
+/// Validates a single MessagePack document with explicit [`MsgPackOptions`] without allocating a
+/// tape or facts side-table.
 pub fn validate_with_options(src: &[u8], opts: MsgPackOptions) -> Result<(), MsgPackError> {
-    parse_with_options(src, opts).map(|_| ())
+    need(!src.is_empty(), MsgPackError::Empty)?;
+    let (mut dec, mut stack) = (
+        Decoder::<ValidateSink, false>::with_sink(src, opts, ValidateSink),
+        Vec::with_capacity(16),
+    );
+    let end = dec.decode_one(0, &mut stack)?;
+    need(end == src.len(), MsgPackError::TrailingBytes(end as u64))?;
+    Ok(())
+}
+
+/// Validates a concatenated MessagePack multi-document stream with default [`MsgPackOptions`]
+/// without allocating a tape or facts side-table.
+pub fn validate_stream(src: &[u8]) -> Result<(), MsgPackError> {
+    validate_stream_with_options(src, MsgPackOptions::default())
+}
+
+/// Validates a concatenated MessagePack multi-document stream with explicit [`MsgPackOptions`]
+/// without allocating a tape or facts side-table.
+pub fn validate_stream_with_options(src: &[u8], opts: MsgPackOptions) -> Result<(), MsgPackError> {
+    let mut dec = Decoder::<ValidateSink, false>::with_sink(src, opts, ValidateSink);
+    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
+    while pos < src.len() {
+        dec.node_count = 0;
+        dec.regs = dec.sink.init_regs();
+        pos = dec.decode_one(pos, &mut stack)?;
+    }
+    Ok(())
 }
 
 /// Parses a single MessagePack document into a [`MsgPackDocument`] with default options.

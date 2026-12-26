@@ -31,6 +31,25 @@ pub fn parse_xml_to_tape(src: &[u8]) -> Result<(TreeTape<'_>, Option<TreeFacts>)
     parse_xml_to_tape_with_depth(src, MAX_XML_DEPTH)
 }
 
+/// Strictly validates UTF-8 XML 1.0 + Namespaces `src` without allocating a CST, tape, or facts,
+/// enforcing [`MAX_XML_DEPTH`].
+pub fn validate_xml(src: &[u8]) -> Result<(), EE> {
+    validate_xml_with_depth(src, MAX_XML_DEPTH)
+}
+
+/// Strictly validates UTF-8 XML 1.0 + Namespaces `src` without allocating a CST, tape, or facts,
+/// enforcing `max_depth`.
+pub fn validate_xml_with_depth(src: &[u8], max_depth: usize) -> Result<(), EE> {
+    XmlParser::<ValidatePolicy<'_>>::new(
+        src,
+        max_depth,
+        SourceEncoding::Utf8 { has_bom: false },
+        16,
+    )
+    .parse_document()
+    .map(|_| ())
+}
+
 /// Parses UTF-8 XML 1.0 + Namespaces `src` directly into a [`TreeTape`] and optional
 /// [`TreeFacts`] without building a CST, enforcing `max_depth`.
 pub fn parse_xml_to_tape_with_depth(
@@ -541,6 +560,111 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
     }
 }
 
+struct ValidatePolicy<'a>(PhantomData<&'a [u8]>);
+impl sealed::Sealed for ValidatePolicy<'_> {}
+
+#[inline]
+fn validate_xml_refs(mut raw: &[u8]) -> Result<(), EE> {
+    while let Some(i) = memchr::memchr(b'&', raw) {
+        let (_, len) = super::cst::decode_xml_ref(&raw[i..])?;
+        raw = &raw[i + len..];
+    }
+    Ok(())
+}
+
+impl<'a> XmlModePolicy for ValidatePolicy<'a> {
+    const FAST_PATH: bool = true;
+    type Sink = &'a [u8];
+    type AttrExtra = ();
+    type FrameExtra = ();
+
+    #[inline(always)]
+    fn bytes(s: &Self::Sink) -> &[u8] {
+        s
+    }
+    #[inline(always)]
+    fn doc(s: &mut Self::Sink, pos: &mut usize, ev: DocEv) -> Result<(), EE> {
+        if matches!(ev, DocEv::Ws) {
+            skip_ws(s, pos);
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn trail(_: &mut Self::Sink, _: &mut usize, _: TrailEv) -> Result<usize, EE> {
+        Ok(0)
+    }
+    #[inline(always)]
+    fn mk_attr(_: Span, _: Span, _: usize, _: Span, _: Span, _: bool) {}
+    #[inline(always)]
+    fn fast_start(
+        s: &mut Self::Sink,
+        cx: &mut ParseCtx<Self>,
+        name: Span,
+        _: bool,
+    ) -> Result<bool, EE> {
+        cx.pos += 1;
+        let tb = &s[name.0..name.1];
+        let pres = cx.frames.last().is_some_and(|f| f.1);
+        if let Some(&b0) = s.get(cx.pos)
+            && !matches!(b0, b'<' | b' ' | b'\t' | b'\r' | b'\n')
+        {
+            let ts = cx.pos;
+            let (te, _, amp_cr, _) = scan_text_end(s, ts)?;
+            let (cs, cgt) = (te + 2, te + 2 + tb.len());
+            if !amp_cr
+                && s.get(te..cs) == Some(b"</")
+                && s.get(cs..cgt) == Some(tb)
+                && s.get(cgt) == Some(&b'>')
+            {
+                cx.pos = cgt + 1;
+                return Ok(true);
+            }
+            if amp_cr {
+                validate_xml_refs(&s[ts..te])?;
+            }
+            cx.pos = te;
+            cx.ns.enter_plain();
+            cx.frames.push((name, pres, ()));
+            return Ok(true);
+        }
+        cx.ns.enter_plain();
+        cx.frames.push((name, pres, ()));
+        Ok(true)
+    }
+    #[inline(always)]
+    fn start_tag(_: &mut Self::Sink, cx: &mut ParseCtx<Self>, h: TagHead) -> Result<(), EE> {
+        if h.bit(TH_EMPTY) {
+            if h.bit(TH_XMLNS) || h.bit(TH_COL) {
+                cx.ns.pop();
+            }
+        } else {
+            cx.frames.push((h.name, h.bit(TH_EPRES), ()));
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn in_cd(_: &Self::Sink, _: &ParseCtx<Self>) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn content(s: &mut Self::Sink, _: &mut ParseCtx<Self>, ev: ContEv) -> Result<(), EE> {
+        if let ContEv::Text(lo, hi, _, true, _) = ev {
+            return validate_xml_refs(&s[lo..hi]);
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn close_tag(
+        _: &mut Self::Sink,
+        _: &mut ParseCtx<Self>,
+        _: (usize, Span, usize),
+        _: (),
+        _: bool,
+    ) -> Result<(), EE> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +695,13 @@ mod tests {
                 ))
             });
         let direct_res = parse_xml_to_tape(xml);
+        let val_res = validate_xml(xml);
+        assert_eq!(
+            val_res.is_ok(),
+            direct_res.is_ok(),
+            "validate_xml mismatch for {:?}",
+            core::str::from_utf8(xml)
+        );
         match (cst_res, direct_res) {
             (Err(_), Err(_)) => {}
             (Ok((c_nodes, c_counts, c_raw, c_ns, c_rc, c_facts)), Ok((d_tape, d_facts))) => {
@@ -683,6 +814,8 @@ mod tests {
         let deep = b"<a><b><c/></b></a>";
         assert!(parse_xml_to_tape_with_depth(deep, 3).is_ok());
         assert!(parse_xml_to_tape_with_depth(deep, 2).is_err());
+        assert!(validate_xml_with_depth(deep, 3).is_ok());
+        assert!(validate_xml_with_depth(deep, 2).is_err());
         assert!(parse_xml_cst_with_depth(SourceBuf::from_utf8(deep.to_vec()).unwrap(), 2).is_err());
     }
 

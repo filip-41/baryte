@@ -29,9 +29,12 @@ use crate::model::cst::trivia::{detect_indent, leading_indent_bytes};
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
 
 pub use format::convert_yaml_to_json;
-pub use parse::{parse_yaml_cst, parse_yaml_cst_with_depth};
+pub use parse::{
+    parse_yaml_cst, parse_yaml_cst_with_depth, validate_yaml, validate_yaml_with_depth,
+};
 pub use project::{
-    DuplicateKeyPolicy, YamlProjectionLimits, project_yaml_document_tape,
+    DuplicateKeyPolicy, YamlProjectionLimits, for_each_yaml_doc_tape, parse_yaml_to_tape,
+    parse_yaml_to_tape_with_depth, project_yaml_document_tape,
     project_yaml_document_tape_with_limits, project_yaml_tape, project_yaml_tape_with_policy,
 };
 pub use scalar::QuotingPolicy;

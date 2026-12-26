@@ -10,4 +10,6 @@ mod tape;
 /// Streaming XML 1.0 + Namespaces document and columnar batch writers.
 pub mod write;
 
-pub use tape::{parse_xml_to_tape, parse_xml_to_tape_with_depth};
+pub use tape::{
+    parse_xml_to_tape, parse_xml_to_tape_with_depth, validate_xml, validate_xml_with_depth,
+};

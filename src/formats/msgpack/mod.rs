@@ -17,7 +17,8 @@ use crate::model::{ParseError, SourceError, SourceErrorKind, TreeTape};
 
 pub use decode::{
     parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
-    parse_stream_with_options, parse_with_options, validate, validate_with_options,
+    parse_stream_with_options, parse_with_options, validate, validate_stream,
+    validate_stream_with_options, validate_with_options,
 };
 #[doc(hidden)]
 pub use transcode::MsgPackEncodeSink;

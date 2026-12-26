@@ -8,7 +8,11 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::{string::String, vec, vec::Vec};
 
-use super::parse::{MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES, parse_tag_directive};
+use super::parse::{
+    DEFAULT_YAML_MAX_DEPTH, FastProps, MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES,
+    YamlModePolicy, check_yaml_input_bytes, parse_tag_directive, parse_yaml_with_policy,
+    push_fast_prop, record_fast_tag_directive, resolve_fast_tag,
+};
 use super::scalar::{
     ResolvedKey as RK, YamlNumStyle, YamlScalarStyle as YSS, YamlScalarValue as YSV,
     decode_block_scalar, decode_double_quoted_cow, decode_plain_scalar_cow,
@@ -22,11 +26,13 @@ use crate::model::columnar::hash::{hash_bytes, mix64};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::record_token_comments_to_facts;
 use crate::model::cst::layout::EditError as EE;
-use crate::model::cst::tree::{ChildId, CstToken, CstTree, NodeId, TokenId, node_flags as NF};
+use crate::model::cst::tree::{
+    ChildId, CstToken, CstTree, NodeId, TokenId, TriviaPiece, node_flags as NF, token_flags as TF,
+};
 use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{FactKind as FK, FactSpan, FactStyle as FS, TreeFacts};
 use crate::model::{
-    DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape,
+    DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape, ValidateSink,
     node_flags as tape_flags,
 };
 
@@ -36,7 +42,7 @@ const MAX_ALIAS_EXPANSION_NODES: usize = 65_536;
 const BASE_ALIAS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INPUT_FOR_ALIAS_BUDGET: usize = 32 * 1024 * 1024;
 const NODE_COST_BYTES: usize = 256;
-const MAX_EXPANDED_TAG_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_EXPANDED_TAG_BYTES: usize = 16 * 1024 * 1024;
 const SMALL_MAP_DEDUP_THRESHOLD: usize = 16;
 
 /// Resource caps enforced during YAML CST-to-`TreeTape` projection.
@@ -314,11 +320,14 @@ fn reset_hash_slots(slots: &mut Vec<u32>, len: usize) {
     }
 }
 
-fn dedup_entries(
-    entries: &mut [MapEntry<'_>],
+fn dedup_keyed<T>(
+    entries: &mut [T],
     policy: DuplicateKeyPolicy,
     seed: u64,
     slots: &mut Vec<u32>,
+    key_of: impl Fn(&T) -> Option<&RK<'_>>,
+    is_kept: impl Fn(&T) -> bool,
+    drop_entry: impl Fn(&mut T),
 ) -> Result<(), EE> {
     if policy == DuplicateKeyPolicy::All {
         return Ok(());
@@ -326,24 +335,24 @@ fn dedup_entries(
     reset_hash_slots(slots, entries.len());
     let use_hash = !slots.is_empty();
     for i in 0..entries.len() {
-        let Some(rk_i) = entries[i].1.as_ref() else {
+        let Some(rk_i) = key_of(&entries[i]) else {
             continue;
         };
         let (slot_idx, prev_opt) = if use_hash {
-            let idx = probe_slot(slots, rk_i, seed, |j| entries[j].1.as_ref() == Some(rk_i));
+            let idx = probe_slot(slots, rk_i, seed, |j| key_of(&entries[j]) == Some(rk_i));
             (idx, (slots[idx] != u32::MAX).then_some(slots[idx] as usize))
         } else {
             (
                 0,
-                (0..i).find(|&j| entries[j].3 && entries[j].1.as_ref() == Some(rk_i)),
+                (0..i).find(|&j| is_kept(&entries[j]) && key_of(&entries[j]) == Some(rk_i)),
             )
         };
         match prev_opt {
             Some(prev) => match policy {
                 DuplicateKeyPolicy::Refuse => return Err(EE::SyntaxError),
-                DuplicateKeyPolicy::First => entries[i].3 = false,
+                DuplicateKeyPolicy::First => drop_entry(&mut entries[i]),
                 DuplicateKeyPolicy::Last => {
-                    entries[prev].3 = false;
+                    drop_entry(&mut entries[prev]);
                     if use_hash {
                         slots[slot_idx] = i as u32;
                     }
@@ -355,6 +364,23 @@ fn dedup_entries(
         }
     }
     Ok(())
+}
+
+fn dedup_entries(
+    entries: &mut [MapEntry<'_>],
+    policy: DuplicateKeyPolicy,
+    seed: u64,
+    slots: &mut Vec<u32>,
+) -> Result<(), EE> {
+    dedup_keyed(
+        entries,
+        policy,
+        seed,
+        slots,
+        |e| e.1.as_ref(),
+        |e| e.3,
+        |e| e.3 = false,
+    )
 }
 
 struct KeySet<'a> {
@@ -1321,4 +1347,1345 @@ pub(crate) fn decode_scalar_token(
     parent_indent: usize,
 ) -> Result<Vec<u8>, EE> {
     decode_scalar_token_cow(raw, style, parent_indent).map(|(b, _)| b.into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Zero-CST YAML fast path (`TapePolicy` + `FastDoc` + `FastYamlProjector`)
+// ---------------------------------------------------------------------------
+
+const MERGE_KEY_BIT: u32 = 1u32 << 31;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum FastKind {
+    EmptyNull,
+    Plain,
+    Single,
+    Double,
+    Literal,
+    Folded,
+    Alias,
+    Seq,
+    Map,
+}
+
+impl FastKind {
+    #[inline(always)]
+    const fn scalar_style(self) -> Option<YSS> {
+        match self {
+            Self::EmptyNull | Self::Plain => Some(YSS::Plain),
+            Self::Single => Some(YSS::Single),
+            Self::Double => Some(YSS::Double),
+            Self::Literal => Some(YSS::Literal),
+            Self::Folded => Some(YSS::Folded),
+            Self::Alias | Self::Seq | Self::Map => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FastNode {
+    kind: FastKind,
+    aux: u16,
+    start: u32,
+    end: u32,
+    child_start: u32,
+    child_len: u32,
+    prop_idx: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FastProp {
+    anchor: Option<(u32, u32)>,
+    tag: Option<(u32, u32)>,
+}
+
+struct FastDoc<'a> {
+    src: &'a [u8],
+    nodes: Vec<FastNode>,
+    children: Vec<u32>,
+    props: Vec<FastProp>,
+    pending_children: Vec<u32>,
+    open_containers: Vec<(u32, usize)>,
+    tag_handles: BTreeMap<&'a str, &'a str>,
+}
+
+impl<'a> FastDoc<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        Self {
+            src,
+            nodes: Vec::with_capacity((src.len() >> 4).clamp(16, 4096)),
+            children: Vec::with_capacity((src.len() >> 4).clamp(16, 4096)),
+            props: Vec::new(),
+            pending_children: Vec::with_capacity(64),
+            open_containers: Vec::with_capacity(32),
+            tag_handles: BTreeMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.children.clear();
+        self.props.clear();
+        self.pending_children.clear();
+        self.open_containers.clear();
+        self.tag_handles.clear();
+    }
+
+    #[inline(always)]
+    fn push_props(&mut self, p: FastProps) -> Result<u32, EE> {
+        if p.anchor.is_none() && p.tag.is_none() {
+            return Ok(u32::MAX);
+        }
+        let idx = u32::try_from(self.props.len())
+            .map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))?;
+        self.props.push(FastProp {
+            anchor: p.anchor,
+            tag: p.tag,
+        });
+        Ok(idx)
+    }
+
+    #[inline(always)]
+    fn push_node(&mut self, node: FastNode) -> Result<u32, EE> {
+        let len = self.nodes.len();
+        if len >= MERGE_KEY_BIT as usize {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        let id = len as u32;
+        self.nodes.push(node);
+        self.pending_children.push(id);
+        Ok(id)
+    }
+
+    #[inline(always)]
+    fn anchor_bytes(&self, node: &FastNode) -> Option<&'a [u8]> {
+        if node.prop_idx == u32::MAX {
+            return None;
+        }
+        let (s, e) = self.props[node.prop_idx as usize].anchor?;
+        let raw = &self.src[s as usize..e as usize];
+        Some(raw.strip_prefix(b"&").unwrap_or(raw))
+    }
+
+    #[inline(always)]
+    fn tag_str(&self, node: &FastNode) -> Result<Option<&'a str>, EE> {
+        if node.prop_idx == u32::MAX {
+            return Ok(None);
+        }
+        let Some((s, e)) = self.props[node.prop_idx as usize].tag else {
+            return Ok(None);
+        };
+        core::str::from_utf8(&self.src[s as usize..e as usize])
+            .map(Some)
+            .map_err(|_| EE::SyntaxError)
+    }
+
+    #[inline(always)]
+    fn children_of(&self, node: &FastNode) -> &[u32] {
+        let s = node.child_start as usize;
+        &self.children[s..s + node.child_len as usize]
+    }
+}
+
+struct FastDocSink<'a, F> {
+    doc: FastDoc<'a>,
+    on_doc: F,
+}
+
+struct TapePolicy<'a, F>(core::marker::PhantomData<(&'a [u8], F)>);
+
+impl<'a, F: FnMut(&FastDoc<'a>) -> Result<bool, EE>> YamlModePolicy for TapePolicy<'a, F> {
+    const COLLECT_TRIVIA: bool = false;
+    type Sink = FastDocSink<'a, F>;
+    type NodeRef = u32;
+    type Props = FastProps;
+
+    #[inline(always)]
+    fn src(s: &Self::Sink) -> &[u8] {
+        s.doc.src
+    }
+    #[inline(always)]
+    fn empty_props() -> Self::Props {
+        FastProps::default()
+    }
+    #[inline(always)]
+    fn props_is_empty(p: &Self::Props) -> bool {
+        p.anchor.is_none() && p.tag.is_none()
+    }
+    #[inline(always)]
+    fn props_last_ended_line(p: &Self::Props) -> bool {
+        p.last_ended_line
+    }
+    #[inline(always)]
+    fn push_prop(
+        p: &mut Self::Props,
+        kind: TK,
+        start: usize,
+        end: usize,
+        _: Vec<TriviaPiece>,
+        _: Vec<TriviaPiece>,
+        ended_line: bool,
+    ) -> Result<(), EE> {
+        push_fast_prop(p, kind, start, end, ended_line)
+    }
+    #[inline(always)]
+    fn start_doc(s: &mut Self::Sink) -> Result<(), EE> {
+        s.doc.clear();
+        Ok(())
+    }
+    fn finish_doc(s: &mut Self::Sink) -> Result<bool, EE> {
+        (s.on_doc)(&s.doc)
+    }
+    fn on_directive(
+        s: &mut Self::Sink,
+        start: usize,
+        end: usize,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        record_fast_tag_directive(s.doc.src, start, end, &mut s.doc.tag_handles)
+    }
+    fn start_container(
+        s: &mut Self::Sink,
+        kind: SK,
+        _: bool,
+        _: u32,
+        open_pos: usize,
+        props: Self::Props,
+    ) -> Result<Self::NodeRef, EE> {
+        let start = props.first_start.unwrap_or(open_pos as u32);
+        let prop_idx = s.doc.push_props(props)?;
+        let fkind = if kind == SK::SEQUENCE {
+            FastKind::Seq
+        } else {
+            FastKind::Map
+        };
+        let nid = s.doc.push_node(FastNode {
+            kind: fkind,
+            aux: 0,
+            start,
+            end: start,
+            child_start: 0,
+            child_len: 0,
+            prop_idx,
+        })?;
+        let mark = s.doc.pending_children.len();
+        s.doc.open_containers.push((nid, mark));
+        Ok(nid)
+    }
+    fn finish_container(s: &mut Self::Sink, end_pos: usize) -> Result<(), EE> {
+        let (nid, mark) = s.doc.open_containers.pop().ok_or(EE::InvalidTarget)?;
+        let child_start = u32::try_from(s.doc.children.len())
+            .map_err(|_| EE::Limit(CstLimitError::ChildLimitExceeded))?;
+        s.doc
+            .children
+            .extend_from_slice(&s.doc.pending_children[mark..]);
+        s.doc.pending_children.truncate(mark);
+        let child_len = u32::try_from(s.doc.children.len() - child_start as usize)
+            .map_err(|_| EE::Limit(CstLimitError::ChildLimitExceeded))?;
+        let node = &mut s.doc.nodes[nid as usize];
+        node.end = end_pos as u32;
+        node.child_start = child_start;
+        node.child_len = child_len;
+        Ok(())
+    }
+    #[inline(always)]
+    fn start_entry(_: &mut Self::Sink, _: bool) -> Result<Self::NodeRef, EE> {
+        Ok(0)
+    }
+    #[inline(always)]
+    fn mark_merge_key(s: &mut Self::Sink, _: u32, _: u32, _: bool) {
+        if let Some(last) = s.doc.pending_children.last_mut() {
+            *last |= MERGE_KEY_BIT;
+        }
+    }
+    fn on_empty_null(
+        s: &mut Self::Sink,
+        props: Self::Props,
+        pos: usize,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        let prop_idx = s.doc.push_props(props)?;
+        let _ = s.doc.push_node(FastNode {
+            kind: FastKind::EmptyNull,
+            aux: 0,
+            start: pos as u32,
+            end: pos as u32,
+            child_start: u32::MAX,
+            child_len: 0,
+            prop_idx,
+        })?;
+        Ok(())
+    }
+    fn on_alias(
+        s: &mut Self::Sink,
+        _: bool,
+        start: usize,
+        end: usize,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        let _ = s.doc.push_node(FastNode {
+            kind: FastKind::Alias,
+            aux: 0,
+            start: start as u32,
+            end: end as u32,
+            child_start: u32::MAX,
+            child_len: 0,
+            prop_idx: u32::MAX,
+        })?;
+        Ok(())
+    }
+    fn on_scalar(
+        s: &mut Self::Sink,
+        _: bool,
+        _: TK,
+        flags: u8,
+        parent_indent: usize,
+        start: usize,
+        end: usize,
+        props: Self::Props,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        let prop_idx = s.doc.push_props(props)?;
+        let fkind = if (flags & TF::SINGLE_QUOTED) != 0 {
+            FastKind::Single
+        } else if (flags & TF::DOUBLE_QUOTED) != 0 {
+            FastKind::Double
+        } else if (flags & TF::BLOCK_SCALAR) != 0 {
+            if s.doc.src.get(start) == Some(&b'>') {
+                FastKind::Folded
+            } else {
+                FastKind::Literal
+            }
+        } else {
+            FastKind::Plain
+        };
+        let _ = s.doc.push_node(FastNode {
+            kind: fkind,
+            aux: parent_indent.min(u16::MAX as usize) as u16,
+            start: start as u32,
+            end: end as u32,
+            child_start: u32::MAX,
+            child_len: 0,
+            prop_idx,
+        })?;
+        Ok(())
+    }
+}
+
+struct FastPreparedScalar<'a> {
+    nid: u32,
+    off: u64,
+    raw: &'a [u8],
+    style: YSS,
+    val: YSV<'a>,
+}
+
+enum FastPreparedKey<'a> {
+    Scalar(FastPreparedScalar<'a>),
+    Node(u32),
+}
+
+struct FastMapEntry<'a>(u32, u32, Option<RK<'a>>, Option<FastPreparedKey<'a>>, bool);
+
+enum FastEmitTask<'a> {
+    Node(u32, NR, bool),
+    PreparedKey(FastPreparedScalar<'a>, bool),
+    RegisterAnchors(u32),
+    ExpandMerge(u32, bool),
+    PopMergeFrame,
+    CloseContainer(u64, NK),
+    PopAlias,
+}
+
+enum FastMergeTask {
+    Target(u32, usize),
+    PopAlias,
+}
+
+struct FastAnchorTimeline<'a> {
+    by_name: BTreeMap<&'a [u8], Vec<u32>>,
+}
+
+impl<'a> FastAnchorTimeline<'a> {
+    fn build(doc: &FastDoc<'a>) -> Self {
+        let mut by_name: BTreeMap<&'a [u8], Vec<u32>> = BTreeMap::new();
+        for (i, node) in doc.nodes.iter().enumerate() {
+            if let Some(name) = doc.anchor_bytes(node) {
+                by_name.entry(name).or_default().push(i as u32);
+            }
+        }
+        Self { by_name }
+    }
+
+    #[inline]
+    fn latest_before(&self, name: &[u8], before_nid: u32) -> Option<u32> {
+        let list = self.by_name.get(name)?;
+        let idx = list.partition_point(|&p| p < before_nid);
+        idx.checked_sub(1).map(|i| list[i])
+    }
+}
+
+fn dedup_fast_entries(
+    entries: &mut [FastMapEntry<'_>],
+    policy: DuplicateKeyPolicy,
+    seed: u64,
+    slots: &mut Vec<u32>,
+) -> Result<(), EE> {
+    dedup_keyed(
+        entries,
+        policy,
+        seed,
+        slots,
+        |e| e.2.as_ref(),
+        |e| e.4,
+        |e| e.4 = false,
+    )
+}
+
+struct FastYamlProjector<'a, 'd, S: DemandSink> {
+    doc: &'d FastDoc<'a>,
+    sink: S,
+    regs: S::Regs,
+    anchors: BTreeMap<&'a [u8], u32>,
+    anchor_timeline: Option<FastAnchorTimeline<'a>>,
+    dup_policy: DuplicateKeyPolicy,
+    limits: YamlProjectionLimits,
+    hash_seed: u64,
+    depth: usize,
+    expanding: Vec<u32>,
+    expanded_nodes: usize,
+    expanded_bytes: usize,
+    expanded_tag_bytes: usize,
+    merge_frames: Vec<(KeySet<'a>, KeySet<'a>)>,
+    scratch_direct: Vec<FastMapEntry<'a>>,
+    scratch_hash_slots: Vec<u32>,
+    scratch_merge_out: Vec<FastMapEntry<'a>>,
+    scratch_merge_local: Vec<FastMapEntry<'a>>,
+    scratch_merge_stack: Vec<FastMergeTask>,
+}
+
+impl<'a, 'd, S: DemandSink> FastYamlProjector<'a, 'd, S> {
+    fn new(
+        doc: &'d FastDoc<'a>,
+        mut sink: S,
+        dup_policy: DuplicateKeyPolicy,
+        limits: YamlProjectionLimits,
+    ) -> Self {
+        let regs = sink.init_regs();
+        Self {
+            doc,
+            sink,
+            regs,
+            anchors: BTreeMap::new(),
+            anchor_timeline: None,
+            dup_policy,
+            limits,
+            hash_seed: mix64(0x9E37_79B9_7F4A_7C15 ^ (doc.src.len() as u64)),
+            depth: 0,
+            expanding: Vec::new(),
+            expanded_nodes: 0,
+            expanded_bytes: 0,
+            expanded_tag_bytes: 0,
+            merge_frames: Vec::new(),
+            scratch_direct: Vec::new(),
+            scratch_hash_slots: Vec::new(),
+            scratch_merge_out: Vec::new(),
+            scratch_merge_local: Vec::new(),
+            scratch_merge_stack: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn enter_depth(&mut self) -> Result<(), EE> {
+        charge_budget(&mut self.depth, 1, self.limits.max_depth)
+    }
+    #[inline(always)]
+    fn charge_expansion_bytes(&mut self, bytes: usize) -> Result<(), EE> {
+        charge_budget(&mut self.expanded_bytes, bytes, self.limits.max_alias_bytes)
+    }
+    #[inline(always)]
+    fn charge_expansion_node(&mut self, extra_bytes: usize) -> Result<(), EE> {
+        charge_budget(&mut self.expanded_nodes, 1, self.limits.max_alias_nodes)?;
+        self.charge_expansion_bytes(NODE_COST_BYTES.saturating_add(extra_bytes))
+    }
+    #[inline(always)]
+    fn check_act(&mut self, (regs, act): (S::Regs, SinkAction)) -> Result<(), EE> {
+        self.regs = regs;
+        (act == SinkAction::Continue)
+            .then_some(())
+            .ok_or(EE::Limit(CstLimitError::NodeLimitExceeded))
+    }
+
+    fn register_anchor_of(&mut self, nid: u32) {
+        if let Some(name) = self.doc.anchor_bytes(&self.doc.nodes[nid as usize]) {
+            self.anchors.insert(name, nid);
+        }
+    }
+
+    fn register_subtree_anchors(&mut self, root: u32) {
+        let mut stack = vec![root];
+        while let Some(nid) = stack.pop() {
+            let node = &self.doc.nodes[nid as usize];
+            if let Some(name) = self.doc.anchor_bytes(node) {
+                self.anchors.insert(name, nid);
+            }
+            if matches!(node.kind, FastKind::Seq | FastKind::Map) {
+                for &c in self.doc.children_of(node).iter().rev() {
+                    stack.push(c & !MERGE_KEY_BIT);
+                }
+            }
+        }
+    }
+
+    fn resolve_tag(&mut self, nid: u32) -> Result<Option<Cow<'a, str>>, EE> {
+        let Some(raw) = self.doc.tag_str(&self.doc.nodes[nid as usize])? else {
+            return Ok(None);
+        };
+        resolve_fast_tag(
+            raw,
+            &self.doc.tag_handles,
+            &mut self.expanded_tag_bytes,
+            self.limits.max_expanded_tag_bytes,
+        )
+        .map(Some)
+    }
+
+    fn lookup_anchor_at(&self, alias_nid: u32, direct_pos: Option<u32>) -> Result<u32, EE> {
+        let node = &self.doc.nodes[alias_nid as usize];
+        let name = self.doc.src[node.start as usize..node.end as usize]
+            .strip_prefix(b"*")
+            .ok_or(EE::SyntaxError)?;
+        if let Some(pos) = direct_pos
+            && let Some(tl) = &self.anchor_timeline
+        {
+            tl.latest_before(name, pos).ok_or(EE::SyntaxError)
+        } else {
+            self.anchors.get(name).copied().ok_or(EE::SyntaxError)
+        }
+    }
+
+    fn push_alias_target(&mut self, target: u32) -> Result<(), EE> {
+        if self.expanding.len() >= self.limits.max_alias_depth {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        if self.expanding.contains(&target) {
+            return Err(EE::SyntaxError);
+        }
+        self.expanding.push(target);
+        Ok(())
+    }
+
+    fn prepare_scalar(&mut self, nid: u32) -> Result<FastPreparedScalar<'a>, EE> {
+        let node = self.doc.nodes[nid as usize];
+        let style = node.kind.scalar_style().ok_or(EE::InvalidTarget)?;
+        let raw = if node.kind == FastKind::EmptyNull {
+            b""
+        } else {
+            &self.doc.src[node.start as usize..node.end as usize]
+        };
+        let parent_indent = if matches!(node.kind, FastKind::Literal | FastKind::Folded) {
+            node.aux as usize
+        } else {
+            0
+        };
+        let (decoded, _) = decode_scalar_token_cow(raw, style, parent_indent)?;
+        let tag = self.resolve_tag(nid)?;
+        let val = resolve_yaml_scalar(decoded, style, tag.as_deref())?;
+        Ok(FastPreparedScalar {
+            nid,
+            off: u64::from(node.start),
+            raw,
+            style,
+            val,
+        })
+    }
+
+    #[inline(always)]
+    fn emit_atom(
+        &mut self,
+        zero_copy: bool,
+        off: u64,
+        bytes: &[u8],
+        kind: NK,
+        role: NR,
+        flags: u16,
+    ) -> Result<(), EE> {
+        let act = if zero_copy {
+            self.sink
+                .on_scalar(self.regs, off, bytes.len() as u32, kind, role, flags)
+        } else {
+            self.sink
+                .on_scalar_bytes(self.regs, bytes, kind, role, flags)
+        };
+        self.check_act(act)
+    }
+
+    fn emit_prepared_scalar(
+        &mut self,
+        sc: FastPreparedScalar<'a>,
+        role: NR,
+        is_direct: bool,
+    ) -> Result<(), EE> {
+        if is_direct {
+            self.register_anchor_of(sc.nid);
+        } else {
+            self.charge_expansion_bytes(sc.raw.len())?;
+        }
+        match sc.val {
+            YSV::Null => self.emit_atom(true, sc.off, b"", NK::Null, role, 0),
+            YSV::Bool(b) => {
+                let k = if b { NK::True } else { NK::False };
+                self.emit_atom(true, sc.off, sc.raw, k, role, 0)
+            }
+            YSV::Int(dec, _) => {
+                let dec_b = dec.as_ref();
+                let fl = if dec_b.strip_prefix(b"-").unwrap_or(dec_b).len() <= 18 {
+                    tape_flags::INT_FAST
+                } else {
+                    0
+                };
+                self.emit_atom(dec_b == sc.raw, sc.off, dec_b, NK::Number, role, fl)
+            }
+            YSV::Float(dec) => self.emit_atom(
+                dec.as_ref() == sc.raw,
+                sc.off,
+                dec.as_ref(),
+                NK::Number,
+                role,
+                tape_flags::HAS_FRAC_OR_EXP,
+            ),
+            YSV::NonFinite(f) => {
+                let act = self
+                    .sink
+                    .on_typed_scalar(self.regs, f.to_bits(), 0, NK::Float, role, 0);
+                self.check_act(act)
+            }
+            YSV::String(bytes) => {
+                let slice = bytes.as_ref();
+                let fl = if slice.is_ascii() {
+                    tape_flags::PURE_ASCII
+                } else {
+                    0
+                };
+                self.emit_atom(
+                    sc.style == YSS::Plain && slice == sc.raw,
+                    sc.off,
+                    slice,
+                    NK::String,
+                    role,
+                    fl,
+                )
+            }
+        }
+    }
+
+    fn canonical_complex_key(&self, nid: u32, max_bytes: Option<usize>) -> Result<&'a [u8], EE> {
+        let node = self.doc.nodes[nid as usize];
+        let slice = &self.doc.src[node.start as usize..node.end as usize];
+        if let Some(cap) = max_bytes
+            && slice.len() > cap
+        {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        let s = core::str::from_utf8(slice).map_err(|_| EE::SyntaxError)?;
+        Ok(s.trim().as_bytes())
+    }
+
+    fn emit_complex_key(&mut self, nid: u32, is_direct: bool) -> Result<(), EE> {
+        self.resolve_tag(nid)?;
+        if is_direct {
+            self.register_subtree_anchors(nid);
+        }
+        let budget = (!is_direct).then(|| {
+            self.limits
+                .max_alias_bytes
+                .saturating_sub(self.expanded_bytes)
+        });
+        let repr = self.canonical_complex_key(nid, budget)?;
+        if !is_direct {
+            self.charge_expansion_bytes(repr.len())?;
+        }
+        let fl = if repr.is_ascii() {
+            tape_flags::PURE_ASCII
+        } else {
+            0
+        };
+        let act = self
+            .sink
+            .on_scalar_bytes(self.regs, repr, NK::String, NR::Key, fl);
+        self.check_act(act)
+    }
+
+    fn resolve_key_prepared(
+        &mut self,
+        key_nid: u32,
+        expanded: bool,
+        direct_pos: Option<u32>,
+    ) -> Result<(RK<'a>, FastPreparedKey<'a>), EE> {
+        let node = self.doc.nodes[key_nid as usize];
+        if node.kind.scalar_style().is_some() {
+            if expanded {
+                let raw_len = if node.kind == FastKind::EmptyNull {
+                    0
+                } else {
+                    (node.end - node.start) as usize
+                };
+                self.charge_expansion_bytes(raw_len)?;
+            }
+            let sc = self.prepare_scalar(key_nid)?;
+            let rk = RK::from_scalar(&sc.val);
+            if expanded {
+                let dec_len = rk_byte_len(&rk);
+                if dec_len > sc.raw.len() {
+                    self.charge_expansion_bytes(dec_len - sc.raw.len())?;
+                }
+            }
+            return Ok((rk, FastPreparedKey::Scalar(sc)));
+        }
+        let (mut cur, saved_exp_len, mut via_alias) = (key_nid, self.expanding.len(), false);
+        let res = (|| -> Result<RK<'a>, EE> {
+            loop {
+                let charge = expanded || via_alias;
+                let cn = self.doc.nodes[cur as usize];
+                if cn.kind.scalar_style().is_some() {
+                    if charge {
+                        let raw_len = if cn.kind == FastKind::EmptyNull {
+                            0
+                        } else {
+                            (cn.end - cn.start) as usize
+                        };
+                        self.charge_expansion_bytes(raw_len)?;
+                    }
+                    let sc = self.prepare_scalar(cur)?;
+                    let rk = RK::from_scalar(&sc.val);
+                    if charge {
+                        let dec_len = rk_byte_len(&rk);
+                        if dec_len > sc.raw.len() {
+                            self.charge_expansion_bytes(dec_len - sc.raw.len())?;
+                        }
+                    }
+                    return Ok(rk);
+                }
+                if cn.kind == FastKind::Alias {
+                    self.charge_expansion_node(0)?;
+                    let target = self.lookup_anchor_at(cur, direct_pos)?;
+                    self.push_alias_target(target)?;
+                    via_alias = true;
+                    cur = target;
+                } else {
+                    let budget = charge.then(|| {
+                        self.limits
+                            .max_alias_bytes
+                            .saturating_sub(self.expanded_bytes)
+                    });
+                    let repr = self.canonical_complex_key(cur, budget)?;
+                    if charge {
+                        self.charge_expansion_bytes(repr.len())?;
+                    }
+                    return Ok(RK::Complex(repr.to_vec()));
+                }
+            }
+        })();
+        self.expanding.truncate(saved_exp_len);
+        Ok((res?, FastPreparedKey::Node(key_nid)))
+    }
+
+    fn push_mapping_tasks(
+        &mut self,
+        nid: u32,
+        is_direct: bool,
+        stack: &mut Vec<FastEmitTask<'a>>,
+    ) -> Result<(), EE> {
+        let node = self.doc.nodes[nid as usize];
+        self.resolve_tag(nid)?;
+        if is_direct {
+            self.register_anchor_of(nid);
+        }
+        let mut direct = core::mem::take(&mut self.scratch_direct);
+        let mut slots = core::mem::take(&mut self.scratch_hash_slots);
+        direct.clear();
+
+        let res: Result<(), EE> = (|| {
+            let mut has_any_merge = false;
+            let cs = node.child_start as usize;
+            let clen = node.child_len as usize;
+            let mut i = 0usize;
+            while i + 1 < clen {
+                let raw_k = self.doc.children[cs + i];
+                let vn = self.doc.children[cs + i + 1];
+                i += 2;
+                if (raw_k & MERGE_KEY_BIT) != 0 {
+                    has_any_merge = true;
+                    direct.push(FastMapEntry(raw_k & !MERGE_KEY_BIT, vn, None, None, true));
+                } else {
+                    let kn = raw_k;
+                    let direct_pos =
+                        if is_direct && self.doc.nodes[kn as usize].kind == FastKind::Alias {
+                            let _ = self
+                                .anchor_timeline
+                                .get_or_insert_with(|| FastAnchorTimeline::build(self.doc));
+                            Some(kn)
+                        } else {
+                            None
+                        };
+                    let (rk, prepared) = self.resolve_key_prepared(kn, !is_direct, direct_pos)?;
+                    direct.push(FastMapEntry(kn, vn, Some(rk), Some(prepared), true));
+                }
+            }
+            let seed = self.hash_seed;
+            dedup_fast_entries(&mut direct, self.dup_policy, seed, &mut slots)?;
+            let open = self
+                .sink
+                .on_open(self.regs, u64::from(node.start), NK::Object, NR::Value);
+            self.check_act(open)?;
+            stack.push(FastEmitTask::CloseContainer(
+                u64::from(node.end),
+                NK::Object,
+            ));
+            if has_any_merge {
+                let mut direct_keys = KeySet::new();
+                for entry in direct.iter_mut() {
+                    if entry.4
+                        && let Some(rk) = entry.2.take()
+                    {
+                        direct_keys.insert(rk, seed);
+                    }
+                }
+                self.merge_frames.push((direct_keys, KeySet::new()));
+                stack.push(FastEmitTask::PopMergeFrame);
+            }
+            let mark = stack.len();
+            for entry in &mut direct {
+                if !entry.4 {
+                    if is_direct {
+                        stack.push(FastEmitTask::RegisterAnchors(entry.0));
+                        stack.push(FastEmitTask::RegisterAnchors(entry.1));
+                    } else {
+                        self.charge_expansion_node(0)?;
+                    }
+                    continue;
+                }
+                if let Some(prepared) = entry.3.take() {
+                    match prepared {
+                        FastPreparedKey::Scalar(key) => {
+                            stack.push(FastEmitTask::PreparedKey(key, is_direct));
+                        }
+                        FastPreparedKey::Node(kn) => {
+                            stack.push(FastEmitTask::Node(kn, NR::Key, is_direct));
+                        }
+                    }
+                    stack.push(FastEmitTask::Node(entry.1, NR::Value, is_direct));
+                } else {
+                    stack.push(FastEmitTask::ExpandMerge(entry.1, is_direct));
+                }
+            }
+            stack[mark..].reverse();
+            Ok(())
+        })();
+        direct.clear();
+        (self.scratch_direct, self.scratch_hash_slots) = (direct, slots);
+        res
+    }
+
+    fn collect_merge_entries(
+        &mut self,
+        root_target: u32,
+        out: &mut Vec<FastMapEntry<'a>>,
+    ) -> Result<(), EE> {
+        let mut stack = core::mem::take(&mut self.scratch_merge_stack);
+        let mut local = core::mem::take(&mut self.scratch_merge_local);
+        let mut slots = core::mem::take(&mut self.scratch_hash_slots);
+        stack.clear();
+        stack.push(FastMergeTask::Target(root_target, 0));
+        let (max_merge_depth, saved_exp) =
+            (self.limits.max_alias_depth.max(1), self.expanding.len());
+        let res: Result<(), EE> = (|| {
+            while let Some(task) = stack.pop() {
+                match task {
+                    FastMergeTask::PopAlias => {
+                        self.expanding.pop();
+                    }
+                    FastMergeTask::Target(target, mdepth) => {
+                        if mdepth >= max_merge_depth {
+                            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                        }
+                        self.charge_expansion_node(0)?;
+                        let node = self.doc.nodes[target as usize];
+                        match node.kind {
+                            FastKind::Alias => {
+                                let anchor = self.lookup_anchor_at(target, None)?;
+                                self.push_alias_target(anchor)?;
+                                stack.push(FastMergeTask::PopAlias);
+                                stack.push(FastMergeTask::Target(anchor, mdepth + 1));
+                            }
+                            FastKind::Map => {
+                                local.clear();
+                                let nested_mark = stack.len();
+                                let cs = node.child_start as usize;
+                                let clen = node.child_len as usize;
+                                let mut i = 0usize;
+                                while i + 1 < clen {
+                                    let raw_k = self.doc.children[cs + i];
+                                    let vn = self.doc.children[cs + i + 1];
+                                    i += 2;
+                                    self.charge_expansion_node(0)?;
+                                    if (raw_k & MERGE_KEY_BIT) != 0 {
+                                        stack.push(FastMergeTask::Target(vn, mdepth + 1));
+                                    } else {
+                                        let (rk, prepared) =
+                                            self.resolve_key_prepared(raw_k, true, None)?;
+                                        local.push(FastMapEntry(
+                                            raw_k,
+                                            vn,
+                                            Some(rk),
+                                            Some(prepared),
+                                            true,
+                                        ));
+                                    }
+                                }
+                                stack[nested_mark..].reverse();
+                                dedup_fast_entries(
+                                    &mut local,
+                                    self.dup_policy,
+                                    self.hash_seed,
+                                    &mut slots,
+                                )?;
+                                out.extend(local.drain(..).filter(|e| e.4));
+                            }
+                            FastKind::Seq => {
+                                let mark = stack.len();
+                                let cs = node.child_start as usize;
+                                let clen = node.child_len as usize;
+                                for idx in 0..clen {
+                                    let elem = self.doc.children[cs + idx];
+                                    if !matches!(
+                                        self.doc.nodes[elem as usize].kind,
+                                        FastKind::Alias | FastKind::Map
+                                    ) {
+                                        return Err(EE::SyntaxError);
+                                    }
+                                    stack.push(FastMergeTask::Target(elem, mdepth + 1));
+                                }
+                                stack[mark..].reverse();
+                            }
+                            _ => return Err(EE::SyntaxError),
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.expanding.truncate(saved_exp);
+        stack.clear();
+        local.clear();
+        (
+            self.scratch_merge_stack,
+            self.scratch_merge_local,
+            self.scratch_hash_slots,
+        ) = (stack, local, slots);
+        res
+    }
+
+    fn run(mut self) -> Result<S, EE> {
+        if self.doc.nodes.is_empty() {
+            return Err(EE::InvalidTarget);
+        }
+        let mut stack: Vec<FastEmitTask<'a>> = Vec::with_capacity(64);
+        stack.push(FastEmitTask::Node(0, NR::Value, true));
+        while let Some(task) = stack.pop() {
+            match task {
+                FastEmitTask::PopAlias => {
+                    self.expanding.pop();
+                }
+                FastEmitTask::PopMergeFrame => {
+                    self.merge_frames.pop();
+                }
+                FastEmitTask::RegisterAnchors(nid) => self.register_subtree_anchors(nid),
+                FastEmitTask::CloseContainer(close_off, kind) => {
+                    let close = self.sink.on_close(self.regs, close_off, kind);
+                    self.check_act(close)?;
+                    self.depth -= 1;
+                }
+                FastEmitTask::ExpandMerge(mv, is_direct) => {
+                    let mut merge_out = core::mem::take(&mut self.scratch_merge_out);
+                    merge_out.clear();
+                    let res = self.collect_merge_entries(mv, &mut merge_out);
+                    if res.is_ok() {
+                        if is_direct {
+                            self.register_subtree_anchors(mv);
+                        }
+                        let (mark, seed) = (stack.len(), self.hash_seed);
+                        let (direct_keys, merged_seen) =
+                            self.merge_frames.last_mut().ok_or(EE::InvalidTarget)?;
+                        for FastMapEntry(_, vn, rk, prepared, _) in merge_out.drain(..) {
+                            let (Some(rk), Some(prepared)) = (rk, prepared) else {
+                                continue;
+                            };
+                            if direct_keys.contains(&rk, seed) || !merged_seen.insert(rk, seed) {
+                                continue;
+                            }
+                            match prepared {
+                                FastPreparedKey::Scalar(key) => {
+                                    stack.push(FastEmitTask::PreparedKey(key, false));
+                                }
+                                FastPreparedKey::Node(kn) => {
+                                    stack.push(FastEmitTask::Node(kn, NR::Key, false));
+                                }
+                            }
+                            stack.push(FastEmitTask::Node(vn, NR::Value, false));
+                        }
+                        stack[mark..].reverse();
+                    }
+                    merge_out.clear();
+                    self.scratch_merge_out = merge_out;
+                    res?;
+                }
+                FastEmitTask::PreparedKey(key, is_direct) => {
+                    if !is_direct {
+                        self.charge_expansion_node(0)?;
+                    }
+                    self.emit_prepared_scalar(key, NR::Key, is_direct)?;
+                }
+                FastEmitTask::Node(nid, role, is_direct) => {
+                    if !is_direct {
+                        self.charge_expansion_node(0)?;
+                    }
+                    let node = self.doc.nodes[nid as usize];
+                    match node.kind {
+                        FastKind::EmptyNull
+                        | FastKind::Plain
+                        | FastKind::Single
+                        | FastKind::Double
+                        | FastKind::Literal
+                        | FastKind::Folded => {
+                            let sc = self.prepare_scalar(nid)?;
+                            self.emit_prepared_scalar(sc, role, is_direct)?;
+                        }
+                        FastKind::Alias => {
+                            let target = self.lookup_anchor_at(nid, None)?;
+                            self.push_alias_target(target)?;
+                            stack.push(FastEmitTask::PopAlias);
+                            stack.push(FastEmitTask::Node(target, role, false));
+                        }
+                        FastKind::Seq | FastKind::Map if role == NR::Key => {
+                            self.enter_depth()?;
+                            let res = self.emit_complex_key(nid, is_direct);
+                            self.depth -= 1;
+                            res?;
+                        }
+                        FastKind::Seq => {
+                            self.enter_depth()?;
+                            self.resolve_tag(nid)?;
+                            if is_direct {
+                                self.register_anchor_of(nid);
+                            }
+                            let open = self.sink.on_open(
+                                self.regs,
+                                u64::from(node.start),
+                                NK::Array,
+                                NR::Value,
+                            );
+                            self.check_act(open)?;
+                            stack
+                                .push(FastEmitTask::CloseContainer(u64::from(node.end), NK::Array));
+                            let cs = node.child_start as usize;
+                            let clen = node.child_len as usize;
+                            for idx in (0..clen).rev() {
+                                stack.push(FastEmitTask::Node(
+                                    self.doc.children[cs + idx],
+                                    NR::Value,
+                                    is_direct,
+                                ));
+                            }
+                        }
+                        FastKind::Map => {
+                            self.enter_depth()?;
+                            self.push_mapping_tasks(nid, is_direct, &mut stack)?;
+                        }
+                    }
+                }
+            }
+        }
+        self.sink.finish_regs(self.regs);
+        Ok(self.sink)
+    }
+}
+
+pub(super) fn validate_yaml_docs_fast(
+    src: &[u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+) -> Result<(), EE> {
+    check_yaml_input_bytes(src)?;
+    let limits = YamlProjectionLimits {
+        max_depth,
+        ..YamlProjectionLimits::for_source_len(src.len())
+    };
+    let sink = FastDocSink {
+        doc: FastDoc::new(src),
+        on_doc: |doc: &FastDoc<'_>| {
+            let _ = FastYamlProjector::new(doc, ValidateSink, dup_policy, limits).run()?;
+            Ok(true)
+        },
+    };
+    let _ = parse_yaml_with_policy::<TapePolicy<'_, _>>(sink, max_depth)?;
+    Ok(())
+}
+
+/// Parses the first document of a YAML 1.2 input directly into a zero-copy [`TreeTape`]
+/// without cloning `src` or constructing a [`CstTree`], enforcing the default maximum container
+/// nesting depth (`128`) and [`DuplicateKeyPolicy::Last`].
+pub fn parse_yaml_to_tape(src: &[u8]) -> Result<TreeTape<'_>, EE> {
+    parse_yaml_to_tape_with_depth(src, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::Last)
+}
+
+/// Parses the first document of a YAML 1.2 input directly into a zero-copy [`TreeTape`]
+/// without building a [`CstTree`], validating any trailing documents in the stream.
+pub fn parse_yaml_to_tape_with_depth<'a>(
+    src: &'a [u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+) -> Result<TreeTape<'a>, EE> {
+    check_yaml_input_bytes(src)?;
+    let limits = YamlProjectionLimits {
+        max_depth,
+        ..YamlProjectionLimits::for_source_len(src.len())
+    };
+    let mut first_tape: Option<TreeTape<'a>> = None;
+    let sink = FastDocSink {
+        doc: FastDoc::new(src),
+        on_doc: |doc: &FastDoc<'a>| {
+            if first_tape.is_none() {
+                let ts = TapeSink::with_capacity(doc.src, doc.nodes.len());
+                let ts = FastYamlProjector::new(doc, ts, dup_policy, limits).run()?;
+                let root_close = doc
+                    .nodes
+                    .first()
+                    .map_or(doc.src.len() as u64, |n| u64::from(n.end));
+                let tape = ts
+                    .finish(root_close)
+                    .map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))?;
+                first_tape = Some(tape);
+            } else {
+                let _ = FastYamlProjector::new(doc, ValidateSink, dup_policy, limits).run()?;
+            }
+            Ok(true)
+        },
+    };
+    let _ = parse_yaml_with_policy::<TapePolicy<'a, _>>(sink, max_depth)?;
+    first_tape.ok_or(EE::InvalidTarget)
+}
+
+/// Streams every document in a YAML 1.2 input directly into a reused zero-copy [`TreeTape`]
+/// buffer without cloning `src` or building a [`CstTree`].
+pub fn for_each_yaml_doc_tape<'a, E: From<EE>>(
+    src: &'a [u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+    mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
+) -> Result<(), E> {
+    check_yaml_input_bytes(src)?;
+    let limits = YamlProjectionLimits {
+        max_depth,
+        ..YamlProjectionLimits::for_source_len(src.len())
+    };
+    let mut reusable_sink = Some(TapeSink::with_capacity(src, (src.len() >> 4).min(256)));
+    let mut user_err: Option<E> = None;
+    let parse_res = {
+        let sink = FastDocSink {
+            doc: FastDoc::new(src),
+            on_doc: |doc: &FastDoc<'a>| {
+                let mut ts = reusable_sink.take().unwrap();
+                ts.reset();
+                let mut ts = FastYamlProjector::new(doc, ts, dup_policy, limits).run()?;
+                let root_close = doc
+                    .nodes
+                    .first()
+                    .map_or(doc.src.len() as u64, |n| u64::from(n.end));
+                let res = {
+                    let tape = ts
+                        .finish_in_place(root_close)
+                        .map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))?;
+                    on_doc(tape)
+                };
+                reusable_sink = Some(ts);
+                match res {
+                    Ok(()) => Ok(true),
+                    Err(e) => {
+                        user_err = Some(e);
+                        Ok(false)
+                    }
+                }
+            },
+        };
+        parse_yaml_with_policy::<TapePolicy<'a, _>>(sink, max_depth).map(|_| ())
+    };
+    if let Some(e) = user_err {
+        return Err(e);
+    }
+    parse_res?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod zero_cst_tests {
+    use super::*;
+    use crate::formats::yaml::cst::{parse_yaml_cst, validate_yaml, validate_yaml_with_depth};
+    use crate::model::cst::source::SourceBuf;
+
+    fn assert_yaml_zero_cst_matches_cst(src: &[u8], policy: DuplicateKeyPolicy) {
+        let cst_res = SourceBuf::from_utf8(src.to_vec())
+            .map_err(EE::Limit)
+            .and_then(|sb| {
+                let tree = parse_yaml_cst(sb)?;
+                let mut docs = Vec::new();
+                for i in 0..document_nodes(&tree).len() {
+                    let (tape, _, _) = project_yaml_document_tape(&tree, i, policy)?;
+                    let nodes = tape.nodes().to_vec();
+                    let raw: Vec<Option<Vec<u8>>> = nodes
+                        .iter()
+                        .map(|&n| tape.raw_bytes(n).map(<[u8]>::to_vec))
+                        .collect();
+                    let lens: Vec<(u32, u32)> = (0..nodes.len() as u32)
+                        .filter_map(|idx| tape.container_len(idx).map(|c| (idx, c)))
+                        .collect();
+                    docs.push((nodes, raw, lens, tape.root_close()));
+                }
+                Ok(docs)
+            });
+
+        let mut fast_docs = Vec::new();
+        let fast_res = for_each_yaml_doc_tape::<EE>(src, DEFAULT_YAML_MAX_DEPTH, policy, |tape| {
+            let nodes = tape.nodes().to_vec();
+            let raw: Vec<Option<Vec<u8>>> = nodes
+                .iter()
+                .map(|&n| tape.raw_bytes(n).map(<[u8]>::to_vec))
+                .collect();
+            let lens: Vec<(u32, u32)> = (0..nodes.len() as u32)
+                .filter_map(|idx| tape.container_len(idx).map(|c| (idx, c)))
+                .collect();
+            fast_docs.push((nodes, raw, lens, tape.root_close()));
+            Ok(())
+        });
+
+        if policy == DuplicateKeyPolicy::Last {
+            let val_res = validate_yaml(src);
+            assert_eq!(
+                val_res.is_ok(),
+                cst_res.is_ok(),
+                "validate_yaml mismatch for {:?}: cst={:?}, val={:?}",
+                core::str::from_utf8(src),
+                cst_res.as_ref().err(),
+                val_res.err()
+            );
+            let single_res = parse_yaml_to_tape(src);
+            assert_eq!(
+                single_res.is_ok(),
+                cst_res.is_ok(),
+                "parse_yaml_to_tape mismatch for {:?}",
+                core::str::from_utf8(src)
+            );
+        }
+
+        match (cst_res, fast_res) {
+            (Err(_), Err(_)) => {}
+            (Ok(cd), Ok(())) => {
+                assert_eq!(
+                    fast_docs.len(),
+                    cd.len(),
+                    "doc count mismatch for {:?}",
+                    core::str::from_utf8(src)
+                );
+                for (di, ((cn, cr, cl, crc), (fnodes, fraw, flens, frc))) in
+                    cd.iter().zip(fast_docs.iter()).enumerate()
+                {
+                    assert_eq!(
+                        fnodes.len(),
+                        cn.len(),
+                        "doc {di} node count mismatch for {:?}",
+                        core::str::from_utf8(src)
+                    );
+                    for (ni, (&c, &f)) in cn.iter().zip(fnodes.iter()).enumerate() {
+                        assert_eq!(
+                            (f.kind(), f.role(), f.flags(), f.n()),
+                            (c.kind(), c.role(), c.flags(), c.n()),
+                            "doc {di} node {ni} meta mismatch for {:?}",
+                            core::str::from_utf8(src)
+                        );
+                        if (f.flags() & tape_flags::IN_ARENA) == 0
+                            && (c.flags() & tape_flags::IN_ARENA) == 0
+                        {
+                            assert_eq!(f.lo, c.lo, "doc {di} node {ni} lo mismatch");
+                        }
+                        assert_eq!(fraw[ni], cr[ni], "doc {di} node {ni} raw mismatch");
+                    }
+                    assert_eq!(flens, cl, "doc {di} container lens mismatch");
+                    assert_eq!(frc, crc, "doc {di} root_close mismatch");
+                }
+            }
+            (c, f) => panic!(
+                "verdict mismatch ({policy:?}) for {:?}: cst={:?}, fast={:?}",
+                core::str::from_utf8(src),
+                c.err(),
+                f.err()
+            ),
+        }
+    }
+
+    #[test]
+    fn zero_cst_yaml_matches_cst_across_yaml12_corpus() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"# only comment\n",
+            b"\xEF\xBB\xBFa: 1\nb: true\nc: null\nd: 0x10\ne: 0o77\nf: .inf\ng: -.inf\nh: .nan\n",
+            b"%YAML 1.2\n%TAG !e! tag:example.com,2000:app/\n---\n!e!foo bar\n...\n---\n[1, {a: 'it''s', b: \"a\\nb\"}, [k: v]]\n",
+            b"base: &b\n  x: 1\n  y: 2\nchild:\n  <<: *b\n  y: 9\n  z: *b\n",
+            b"a: &a\n  k: 1\nb: &b\n  k: 2\n  m: 3\nc:\n  <<: [*a, *b]\n  n: 4\n",
+            b"? &k [1, 2]\n: first\n*k : second\n",
+            b"a: &x old\nold: 0\n? [&x new]\n: 1\n*x : 2\n",
+            b"lit: |-\n  line1\n  line2\nfold: >2+\n    p1\n    p2\n\n",
+            b"a: 1\na: 2\n",
+            b"1: int\n'1': str\n0x1: hex\n",
+            b"!!str 123\n",
+            b"!!int '42'\n",
+            b"!!bool true\n",
+            b"!!null ~\n",
+            b"!!float 3\n",
+            b"a:\n",
+            b"---\n---\n",
+            // Invalid cases
+            b"a: *missing\n",
+            b"a: &c [*c]\n",
+            b"a:\n  <<: 123\n",
+            b"a:\n  <<: [123]\n",
+            b"!!int 'not_a_number'\n",
+            b"!!bool 'maybe'\n",
+            b"!undef!tag val\n",
+            b"a: \"unterminated\n",
+            b"a:\n\t- bad_tab\n",
+            b"a: \x01ctrl\n",
+            b"a: \xFF\xFE\n",
+            b"[1, 2",
+        ];
+        for &src in cases {
+            for policy in [
+                DuplicateKeyPolicy::Last,
+                DuplicateKeyPolicy::First,
+                DuplicateKeyPolicy::All,
+                DuplicateKeyPolicy::Refuse,
+            ] {
+                assert_yaml_zero_cst_matches_cst(src, policy);
+            }
+        }
+        let deep = b"a:\n  b:\n    c: 1\n";
+        assert!(validate_yaml_with_depth(deep, 3).is_ok());
+        assert!(validate_yaml_with_depth(deep, 2).is_err());
+        assert!(parse_yaml_to_tape_with_depth(deep, 3, DuplicateKeyPolicy::Last).is_ok());
+        assert!(parse_yaml_to_tape_with_depth(deep, 2, DuplicateKeyPolicy::Last).is_err());
+    }
 }

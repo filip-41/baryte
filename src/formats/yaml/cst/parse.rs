@@ -1,12 +1,17 @@
-//! Lossless YAML 1.2 Concrete Syntax Tree (CST) parser.
+//! Dual-mode YAML 1.2 parser (`YamlModePolicy`) driving lossless Concrete Syntax Tree
+//! construction (`CstPolicy`), zero-CST `TreeTape` projection (`TapePolicy`), and zero-alloc
+//! validation (`ValidatePolicy`).
 
 #![forbid(unsafe_code)]
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
+use super::project::{MAX_EXPANDED_TAG_BYTES, decode_scalar_token_cow};
 use super::scalar::{
-    classify_plain_token_kind_fast, decode_double_quoted_cow, parse_block_scalar_header,
+    YamlScalarStyle as YSS, classify_plain_token_kind_fast, decode_double_quoted_cow,
+    parse_block_scalar_header, resolve_yaml_scalar,
 };
 use super::{
     count_leading_spaces, has_nl_byte, is_anchor_byte, is_flow_indicator, is_hws, is_nl,
@@ -16,7 +21,7 @@ use crate::model::cst::helpers::eol_len;
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
-    CstBuilder, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece, node_flags as NF,
+    CstBuilder, CstTree, NodeId, TriviaKind as TrK, TriviaPiece, node_flags as NF,
     token_flags as TF,
 };
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
@@ -24,6 +29,293 @@ use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as 
 pub(crate) const DEFAULT_YAML_MAX_DEPTH: usize = 128;
 pub(crate) const MAX_TAG_HANDLES_PER_DOC: usize = 64;
 pub(crate) const MAX_TAG_PREFIX_BYTES: usize = 4096;
+
+/// Stack-allocated anchor/tag spans used by zero-CST [`YamlModePolicy`] implementations.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FastProps {
+    pub(super) anchor: Option<(u32, u32)>,
+    pub(super) tag: Option<(u32, u32)>,
+    pub(super) first_start: Option<u32>,
+    pub(super) last_ended_line: bool,
+}
+
+/// ZST mode policy specializing [`YamlParser`] across lossless CST, zero-CST tape, and validation.
+pub(super) trait YamlModePolicy: Sized {
+    const COLLECT_TRIVIA: bool;
+    type Sink;
+    type NodeRef: Copy;
+    type Props;
+
+    fn src(s: &Self::Sink) -> &[u8];
+    fn empty_props() -> Self::Props;
+    fn props_is_empty(p: &Self::Props) -> bool;
+    fn props_last_ended_line(p: &Self::Props) -> bool;
+    fn push_prop(
+        p: &mut Self::Props,
+        kind: TK,
+        start: usize,
+        end: usize,
+        lead: Vec<TriviaPiece>,
+        trail: Vec<TriviaPiece>,
+        ended_line: bool,
+    ) -> Result<(), EE>;
+
+    #[inline(always)]
+    fn start_root(_: &mut Self::Sink) -> Result<(), EE> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn finish_root(_: &mut Self::Sink, _: usize, _: &mut Vec<TriviaPiece>) -> Result<(), EE> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn start_doc(_: &mut Self::Sink) -> Result<(), EE> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn finish_doc(_: &mut Self::Sink) -> Result<bool, EE> {
+        Ok(true)
+    }
+    fn on_directive(
+        s: &mut Self::Sink,
+        start: usize,
+        end: usize,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE>;
+
+    fn start_container(
+        s: &mut Self::Sink,
+        kind: SK,
+        flow: bool,
+        meta: u32,
+        open_pos: usize,
+        props: Self::Props,
+    ) -> Result<Self::NodeRef, EE>;
+    #[inline(always)]
+    fn finish_container(_: &mut Self::Sink, _: usize) -> Result<(), EE> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn start_item(_: &mut Self::Sink, _: bool) -> Result<(), EE> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn finish_item(_: &mut Self::Sink) -> Result<(), EE> {
+        Ok(())
+    }
+    fn start_entry(s: &mut Self::Sink, flow: bool) -> Result<Self::NodeRef, EE>;
+    #[inline(always)]
+    fn finish_entry(_: &mut Self::Sink) -> Result<(), EE> {
+        Ok(())
+    }
+    fn mark_merge_key(s: &mut Self::Sink, entry: Self::NodeRef, map: Self::NodeRef, flow: bool);
+
+    #[inline(always)]
+    fn on_punct(
+        _: &mut Self::Sink,
+        _: usize,
+        _: usize,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        Ok(())
+    }
+
+    fn on_empty_null(
+        s: &mut Self::Sink,
+        props: Self::Props,
+        pos: usize,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE>;
+
+    fn on_alias(
+        s: &mut Self::Sink,
+        flow: bool,
+        start: usize,
+        end: usize,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_scalar(
+        s: &mut Self::Sink,
+        flow: bool,
+        kind: TK,
+        flags: u8,
+        parent_indent: usize,
+        start: usize,
+        end: usize,
+        props: Self::Props,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE>;
+}
+
+pub(super) fn record_fast_tag_directive<'a>(
+    src: &'a [u8],
+    start: usize,
+    end: usize,
+    handles: &mut BTreeMap<&'a str, &'a str>,
+) -> Result<(), EE> {
+    if let Ok(text) = core::str::from_utf8(&src[start..end])
+        && let Some((handle, pfx)) = parse_tag_directive(text, MAX_TAG_PREFIX_BYTES)?
+    {
+        if handles.len() >= MAX_TAG_HANDLES_PER_DOC {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        if handles.insert(handle, pfx).is_some() {
+            return Err(EE::SyntaxError);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+pub(super) fn check_yaml_input_bytes(src: &[u8]) -> Result<(), EE> {
+    if src.len() > u32::MAX as usize {
+        return Err(EE::Limit(CstLimitError::SourceTooLarge));
+    }
+    if !crate::kern::utf8::validate_utf8(src) {
+        return Err(EE::Limit(CstLimitError::InvalidUtf8));
+    }
+    if src
+        .iter()
+        .any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F)
+    {
+        return Err(EE::SyntaxError);
+    }
+    Ok(())
+}
+
+#[inline]
+pub(super) fn push_fast_prop(
+    p: &mut FastProps,
+    kind: TK,
+    start: usize,
+    end: usize,
+    ended_line: bool,
+) -> Result<(), EE> {
+    let s = u32::try_from(start).map_err(|_| EE::Limit(CstLimitError::SourceTooLarge))?;
+    let e = u32::try_from(end).map_err(|_| EE::Limit(CstLimitError::SourceTooLarge))?;
+    if p.first_start.is_none() {
+        p.first_start = Some(s);
+    }
+    if kind == TK::ANCHOR {
+        p.anchor = Some((s, e));
+    } else {
+        p.tag = Some((s, e));
+    }
+    p.last_ended_line = ended_line;
+    Ok(())
+}
+
+pub(super) fn resolve_fast_tag<'a>(
+    raw: &'a str,
+    tag_handles: &BTreeMap<&'a str, &'a str>,
+    expanded_tag_bytes: &mut usize,
+    max_expanded_tag_bytes: usize,
+) -> Result<Cow<'a, str>, EE> {
+    let borrowed = if let Some(inner) = raw.strip_prefix("!<").and_then(|s| s.strip_suffix('>')) {
+        inner
+    } else if raw == "!" {
+        raw
+    } else {
+        let rest = raw.strip_prefix('!').ok_or(EE::SyntaxError)?;
+        let (handle, suffix, named) = match rest.find('!') {
+            Some(b2) => (&raw[..=b2 + 1], &rest[b2 + 1..], true),
+            None => ("!", rest, false),
+        };
+        if let Some(&pfx) = tag_handles.get(handle) {
+            let total = pfx.len().saturating_add(suffix.len());
+            let next = expanded_tag_bytes.saturating_add(total);
+            if next > max_expanded_tag_bytes {
+                return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+            }
+            *expanded_tag_bytes = next;
+            let mut full = alloc::string::String::with_capacity(total);
+            full.push_str(pfx);
+            full.push_str(suffix);
+            return Ok(Cow::Owned(full));
+        }
+        if named && handle != "!!" {
+            return Err(EE::SyntaxError);
+        }
+        raw
+    };
+    let next = expanded_tag_bytes.saturating_add(borrowed.len());
+    if next > max_expanded_tag_bytes {
+        return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+    }
+    *expanded_tag_bytes = next;
+    Ok(Cow::Borrowed(borrowed))
+}
+
+pub(super) fn parse_yaml_with_policy<P: YamlModePolicy>(
+    sink: P::Sink,
+    max_depth: usize,
+) -> Result<(P::Sink, usize, bool), EE> {
+    let mut p = YamlParser::<P> {
+        pos: 0,
+        col: 0,
+        at_line_start: true,
+        has_pending: false,
+        last_token_end: 0,
+        pending: if P::COLLECT_TRIVIA {
+            Vec::with_capacity(16)
+        } else {
+            Vec::new()
+        },
+        trail_scratch: if P::COLLECT_TRIVIA {
+            Vec::with_capacity(8)
+        } else {
+            Vec::new()
+        },
+        la_cache: None,
+        colon_cache: None,
+        flow_close_cache: BTreeMap::new(),
+        flow_unclosed_line_end: 0,
+        last_flow_plain_key: None,
+        sink,
+        max_depth,
+        depth: 0,
+    };
+    P::start_root(&mut p.sink)?;
+    if p.src().starts_with(b"\xEF\xBB\xBF") {
+        if P::COLLECT_TRIVIA {
+            TriviaPiece::push_split(&mut p.pending, TrK::Other, false, 0, 3)?;
+        }
+        p.has_pending = true;
+        p.pos = 3;
+    }
+    let (mut doc_idx, mut prev_had_end) = (0usize, false);
+    loop {
+        if p.peek_next_content().eof {
+            if doc_idx == 0 {
+                P::start_doc(&mut p.sink)?;
+                p.eat_leading_trivia(false)?;
+                p.emit_empty_null(P::empty_props(), false)?;
+                if !P::finish_doc(&mut p.sink)? {
+                    return Ok((p.sink, p.pos, p.pending.is_empty()));
+                }
+            }
+            break;
+        }
+        let (had_end, cont) = p.parse_document(doc_idx, prev_had_end)?;
+        prev_had_end = had_end;
+        if !cont {
+            return Ok((p.sink, p.pos, p.pending.is_empty()));
+        }
+        doc_idx += 1;
+    }
+    p.eat_leading_trivia(false)?;
+    let eof = p.pos;
+    p.has_pending = false;
+    P::finish_root(&mut p.sink, eof, &mut p.pending)?;
+    Ok((p.sink, p.pos, p.pending.is_empty()))
+}
 
 /// Parses a YAML 1.2 document or multi-document stream into a lossless [`CstTree`].
 pub fn parse_yaml_cst(src: SourceBuf) -> Result<CstTree, EE> {
@@ -40,49 +332,390 @@ pub fn parse_yaml_cst_with_depth(src: SourceBuf, max_depth: usize) -> Result<Cst
         return Err(EE::SyntaxError);
     }
     let expected_len = src.len();
-    let mut p = YamlParser {
-        pos: 0,
-        col: 0,
-        at_line_start: true,
-        pending: Vec::with_capacity(16),
-        trail_scratch: Vec::with_capacity(8),
-        la_cache: None,
-        colon_cache: None,
-        flow_close_cache: BTreeMap::new(),
-        flow_unclosed_line_end: 0,
-        last_flow_plain_key: None,
-        builder: CstBuilder::new(FormatId::Yaml, src),
-        max_depth,
-        depth: 0,
-    };
-    p.builder.start_node(SK::ROOT, 0, 0)?;
-    if p.src().starts_with(b"\xEF\xBB\xBF") {
-        TriviaPiece::push_split(&mut p.pending, TrK::Other, false, 0, 3)?;
-        p.pos = 3;
-    }
-    let (mut doc_idx, mut prev_had_end) = (0usize, false);
-    loop {
-        if p.peek_next_content().eof {
-            if doc_idx == 0 {
-                p.builder.start_node(SK::YAML_DOCUMENT, 0, 0)?;
-                p.eat_leading_trivia(false)?;
-                p.emit_empty_null(Vec::new(), false)?;
-                p.builder.finish_node()?;
-            }
-            break;
-        }
-        prev_had_end = p.parse_document(doc_idx, prev_had_end)?;
-        doc_idx += 1;
-    }
-    p.eat_leading_trivia(false)?;
-    let eof = p.pos;
-    p.emit_token_no_trail(TK::EOF, 0, eof, eof)?;
-    p.builder.finish_node()?;
-    let (end_pos, pending_empty) = (p.pos, p.pending.is_empty());
-    let tree = p.builder.finish()?;
+    let (builder, end_pos, pending_empty) =
+        parse_yaml_with_policy::<CstPolicy>(CstBuilder::new(FormatId::Yaml, src), max_depth)?;
+    let tree = builder.finish()?;
     debug_assert_eq!(end_pos, expected_len, "lossless YAML parser dropped bytes");
     debug_assert!(pending_empty, "unattached YAML trivia at EOF");
     Ok(tree)
+}
+
+/// Strictly validates a YAML 1.2 document or multi-document stream without building a CST or
+/// tape, enforcing the default maximum container nesting depth (`128`).
+pub fn validate_yaml(src: &[u8]) -> Result<(), EE> {
+    validate_yaml_with_depth(src, DEFAULT_YAML_MAX_DEPTH)
+}
+
+/// Strictly validates a YAML 1.2 document or multi-document stream without building a CST or
+/// tape, enforcing `max_depth`.
+pub fn validate_yaml_with_depth(src: &[u8], max_depth: usize) -> Result<(), EE> {
+    check_yaml_input_bytes(src)?;
+    let st = ValidateState {
+        src,
+        tag_handles: BTreeMap::new(),
+        expanded_tag_bytes: 0,
+        needs_full_resolve: false,
+    };
+    let (done, _, _) = parse_yaml_with_policy::<ValidatePolicy<'_>>(st, max_depth)?;
+    if done.needs_full_resolve {
+        super::project::validate_yaml_docs_fast(
+            src,
+            max_depth,
+            super::project::DuplicateKeyPolicy::Last,
+        )?;
+    }
+    Ok(())
+}
+
+struct PendingProp(TK, SpanRef, Vec<TriviaPiece>, Vec<TriviaPiece>, bool);
+
+struct CstPolicy;
+
+impl CstPolicy {
+    fn emit_props(b: &mut CstBuilder, props: Vec<PendingProp>) -> Result<(), EE> {
+        for PendingProp(kind, span, lead, trail, _) in props {
+            b.push_token(kind, 0, span, &lead, &trail)?;
+        }
+        Ok(())
+    }
+}
+
+impl YamlModePolicy for CstPolicy {
+    const COLLECT_TRIVIA: bool = true;
+    type Sink = CstBuilder;
+    type NodeRef = NodeId;
+    type Props = Vec<PendingProp>;
+
+    #[inline]
+    fn src(s: &Self::Sink) -> &[u8] {
+        s.source_bytes()
+    }
+    #[inline]
+    fn empty_props() -> Self::Props {
+        Vec::new()
+    }
+    #[inline]
+    fn props_is_empty(p: &Self::Props) -> bool {
+        p.is_empty()
+    }
+    #[inline]
+    fn props_last_ended_line(p: &Self::Props) -> bool {
+        p.last().is_some_and(|x| x.4)
+    }
+    fn push_prop(
+        p: &mut Self::Props,
+        kind: TK,
+        start: usize,
+        end: usize,
+        lead: Vec<TriviaPiece>,
+        trail: Vec<TriviaPiece>,
+        ended_line: bool,
+    ) -> Result<(), EE> {
+        p.push(PendingProp(
+            kind,
+            SpanRef::source(start, end - start)?,
+            lead,
+            trail,
+            ended_line,
+        ));
+        Ok(())
+    }
+    fn start_root(s: &mut Self::Sink) -> Result<(), EE> {
+        s.start_node(SK::ROOT, 0, 0)?;
+        Ok(())
+    }
+    fn finish_root(
+        s: &mut Self::Sink,
+        eof: usize,
+        pending: &mut Vec<TriviaPiece>,
+    ) -> Result<(), EE> {
+        s.push_token(TK::EOF, 0, SpanRef::source(eof, 0)?, pending, &[])?;
+        pending.clear();
+        s.finish_node()?;
+        Ok(())
+    }
+    fn start_doc(s: &mut Self::Sink) -> Result<(), EE> {
+        s.start_node(SK::YAML_DOCUMENT, 0, 0)?;
+        Ok(())
+    }
+    fn finish_doc(s: &mut Self::Sink) -> Result<bool, EE> {
+        s.finish_node()?;
+        Ok(true)
+    }
+    fn on_directive(
+        s: &mut Self::Sink,
+        start: usize,
+        end: usize,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        s.start_node(SK::YAML_DIRECTIVE, 0, 0)?;
+        s.push_token(
+            TK::DIRECTIVE,
+            0,
+            SpanRef::source(start, end - start)?,
+            pending,
+            trail,
+        )?;
+        pending.clear();
+        s.finish_node()?;
+        Ok(())
+    }
+    fn start_container(
+        s: &mut Self::Sink,
+        kind: SK,
+        flow: bool,
+        meta: u32,
+        _open_pos: usize,
+        props: Self::Props,
+    ) -> Result<Self::NodeRef, EE> {
+        let nid = s.start_node(kind, if flow { NF::FLOW } else { 0 }, meta)?;
+        Self::emit_props(s, props)?;
+        Ok(nid)
+    }
+    fn finish_container(s: &mut Self::Sink, _end_pos: usize) -> Result<(), EE> {
+        s.finish_node()?;
+        Ok(())
+    }
+    fn start_item(s: &mut Self::Sink, flow: bool) -> Result<(), EE> {
+        s.start_node(SK::ITEM, if flow { NF::FLOW } else { 0 }, 0)?;
+        Ok(())
+    }
+    fn finish_item(s: &mut Self::Sink) -> Result<(), EE> {
+        s.finish_node()?;
+        Ok(())
+    }
+    fn start_entry(s: &mut Self::Sink, flow: bool) -> Result<Self::NodeRef, EE> {
+        Ok(s.start_node(SK::ENTRY, if flow { NF::FLOW } else { 0 }, 0)?)
+    }
+    fn finish_entry(s: &mut Self::Sink) -> Result<(), EE> {
+        s.finish_node()?;
+        Ok(())
+    }
+    fn mark_merge_key(s: &mut Self::Sink, entry: Self::NodeRef, map: Self::NodeRef, flow: bool) {
+        s.set_node_kind(entry, SK::YAML_MERGE_KEY);
+        s.set_node_flags(map, (if flow { NF::FLOW } else { 0 }) | NF::MERGED_MAP);
+    }
+    fn on_punct(
+        s: &mut Self::Sink,
+        start: usize,
+        end: usize,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        s.push_token(
+            TK::PUNCT,
+            0,
+            SpanRef::source(start, end - start)?,
+            pending,
+            trail,
+        )?;
+        pending.clear();
+        Ok(())
+    }
+    fn on_empty_null(
+        s: &mut Self::Sink,
+        props: Self::Props,
+        pos: usize,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        s.start_node(SK::SCALAR, 0, 0)?;
+        Self::emit_props(s, props)?;
+        s.push_token(TK::NULL, 0, SpanRef::source(pos, 0)?, pending, trail)?;
+        pending.clear();
+        s.finish_node()?;
+        Ok(())
+    }
+    fn on_alias(
+        s: &mut Self::Sink,
+        flow: bool,
+        start: usize,
+        end: usize,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        s.start_node(SK::YAML_ALIAS, if flow { NF::FLOW } else { 0 }, 0)?;
+        s.push_token(
+            TK::ALIAS,
+            0,
+            SpanRef::source(start, end - start)?,
+            pending,
+            trail,
+        )?;
+        pending.clear();
+        s.finish_node()?;
+        Ok(())
+    }
+    fn on_scalar(
+        s: &mut Self::Sink,
+        flow: bool,
+        kind: TK,
+        flags: u8,
+        _parent_indent: usize,
+        start: usize,
+        end: usize,
+        props: Self::Props,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        s.start_node(SK::SCALAR, if flow { NF::FLOW } else { 0 }, 0)?;
+        Self::emit_props(s, props)?;
+        s.push_token(
+            kind,
+            flags,
+            SpanRef::source(start, end - start)?,
+            pending,
+            trail,
+        )?;
+        pending.clear();
+        s.finish_node()?;
+        Ok(())
+    }
+}
+
+struct ValidateState<'a> {
+    src: &'a [u8],
+    tag_handles: BTreeMap<&'a str, &'a str>,
+    expanded_tag_bytes: usize,
+    needs_full_resolve: bool,
+}
+
+impl<'a> ValidateState<'a> {
+    #[cold]
+    fn check_tag(&mut self, ts: u32, te: u32) -> Result<Cow<'a, str>, EE> {
+        let raw = core::str::from_utf8(&self.src[ts as usize..te as usize])
+            .map_err(|_| EE::SyntaxError)?;
+        resolve_fast_tag(
+            raw,
+            &self.tag_handles,
+            &mut self.expanded_tag_bytes,
+            MAX_EXPANDED_TAG_BYTES,
+        )
+    }
+}
+
+struct ValidatePolicy<'a>(core::marker::PhantomData<&'a [u8]>);
+
+impl<'a> YamlModePolicy for ValidatePolicy<'a> {
+    const COLLECT_TRIVIA: bool = false;
+    type Sink = ValidateState<'a>;
+    type NodeRef = ();
+    type Props = FastProps;
+
+    #[inline(always)]
+    fn src(s: &Self::Sink) -> &[u8] {
+        s.src
+    }
+    #[inline(always)]
+    fn empty_props() -> Self::Props {
+        FastProps::default()
+    }
+    #[inline(always)]
+    fn props_is_empty(p: &Self::Props) -> bool {
+        p.anchor.is_none() && p.tag.is_none()
+    }
+    #[inline(always)]
+    fn props_last_ended_line(p: &Self::Props) -> bool {
+        p.last_ended_line
+    }
+    #[inline(always)]
+    fn push_prop(
+        p: &mut Self::Props,
+        kind: TK,
+        start: usize,
+        end: usize,
+        _: Vec<TriviaPiece>,
+        _: Vec<TriviaPiece>,
+        ended_line: bool,
+    ) -> Result<(), EE> {
+        push_fast_prop(p, kind, start, end, ended_line)
+    }
+    #[inline(always)]
+    fn start_doc(s: &mut Self::Sink) -> Result<(), EE> {
+        s.tag_handles.clear();
+        s.expanded_tag_bytes = 0;
+        Ok(())
+    }
+    fn on_directive(
+        s: &mut Self::Sink,
+        start: usize,
+        end: usize,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        record_fast_tag_directive(s.src, start, end, &mut s.tag_handles)
+    }
+    #[inline(always)]
+    fn start_container(
+        s: &mut Self::Sink,
+        _: SK,
+        _: bool,
+        _: u32,
+        _: usize,
+        props: Self::Props,
+    ) -> Result<(), EE> {
+        if let Some((ts, te)) = props.tag {
+            s.check_tag(ts, te)?;
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn start_entry(_: &mut Self::Sink, _: bool) -> Result<(), EE> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn mark_merge_key(s: &mut Self::Sink, _: (), _: (), _: bool) {
+        s.needs_full_resolve = true;
+    }
+    #[inline(always)]
+    fn on_empty_null(
+        s: &mut Self::Sink,
+        props: Self::Props,
+        _: usize,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        if let Some((ts, te)) = props.tag {
+            let tag = s.check_tag(ts, te)?;
+            resolve_yaml_scalar(Cow::Borrowed(b""), YSS::Plain, Some(tag.as_ref()))?;
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    fn on_alias(
+        s: &mut Self::Sink,
+        _: bool,
+        _: usize,
+        _: usize,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        s.needs_full_resolve = true;
+        Ok(())
+    }
+    #[inline(always)]
+    fn on_scalar(
+        s: &mut Self::Sink,
+        _: bool,
+        _: TK,
+        flags: u8,
+        parent_indent: usize,
+        start: usize,
+        end: usize,
+        props: Self::Props,
+        _: &mut Vec<TriviaPiece>,
+        _: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        if let Some((ts, te)) = props.tag {
+            let tag = s.check_tag(ts, te)?;
+            let raw = &s.src[start..end];
+            let style = super::style_from_flags(flags, Some(raw));
+            let (decoded, _) = decode_scalar_token_cow(raw, style, parent_indent)?;
+            resolve_yaml_scalar(decoded, style, Some(tag.as_ref()))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -92,24 +725,26 @@ struct Lookahead {
     eof: bool,
 }
 
-struct PendingProp(TK, SpanRef, Vec<TriviaPiece>, Vec<TriviaPiece>, bool);
-
-enum ParseFrame {
-    BlockNode(isize, bool, bool, Vec<PendingProp>),
+enum ParseFrame<P: YamlModePolicy> {
+    BlockNode(isize, bool, bool, P::Props),
     BlockSeqLoop(usize),
-    BlockMapLoop(NodeId, usize),
+    BlockMapLoop(P::NodeRef, usize),
     EntryValue(usize, bool),
-    FlowLoop(Option<NodeId>, bool),
-    FlowAfterItem(Option<NodeId>, bool),
-    FlowPairAfterKey(NodeId, NodeId, u8, bool, bool),
-    FlowNode(Vec<PendingProp>, bool),
-    FinishNode(bool),
+    FlowLoop(Option<P::NodeRef>, bool),
+    FlowAfterItem(Option<P::NodeRef>, bool),
+    FlowPairAfterKey(P::NodeRef, P::NodeRef, u8, bool, bool),
+    FlowNode(P::Props, bool),
+    FinishItem,
+    FinishEntry,
+    FinishContainer,
 }
 
-struct YamlParser {
+struct YamlParser<P: YamlModePolicy> {
     pos: usize,
     col: usize,
     at_line_start: bool,
+    has_pending: bool,
+    last_token_end: usize,
     pending: Vec<TriviaPiece>,
     trail_scratch: Vec<TriviaPiece>,
     la_cache: Option<(usize, Lookahead)>,
@@ -117,40 +752,40 @@ struct YamlParser {
     flow_close_cache: BTreeMap<usize, usize>,
     flow_unclosed_line_end: usize,
     last_flow_plain_key: Option<(usize, usize)>,
-    builder: CstBuilder,
+    sink: P::Sink,
     max_depth: usize,
     depth: usize,
 }
 
-impl YamlParser {
-    #[inline]
+impl<P: YamlModePolicy> YamlParser<P> {
+    #[inline(always)]
     fn src(&self) -> &[u8] {
-        self.builder.source_bytes()
+        P::src(&self.sink)
     }
-    #[inline]
+    #[inline(always)]
     fn peek(&self) -> Option<u8> {
         self.src().get(self.pos).copied()
     }
-    #[inline]
+    #[inline(always)]
     fn peek_at(&self, i: usize) -> Option<u8> {
         self.src().get(i).copied()
     }
-    #[inline]
+    #[inline(always)]
     fn advance(&mut self, n: usize) {
         self.pos += n;
         self.col += n;
     }
-    #[inline]
+    #[inline(always)]
     fn is_sep(&self, i: usize, in_flow: bool) -> bool {
         self.src()
             .get(i)
             .is_none_or(|&b| is_hws(b) || is_nl(b) || (in_flow && is_flow_indicator(b)))
     }
-    #[inline]
+    #[inline(always)]
     fn is_indicator_at(&self, pos: usize, ch: u8, in_flow: bool) -> bool {
         self.peek_at(pos) == Some(ch) && self.is_sep(pos + 1, in_flow)
     }
-    #[inline]
+    #[inline(always)]
     fn skip_hws(&self, mut i: usize) -> usize {
         let src = self.src();
         while i < src.len() && is_hws(src[i]) {
@@ -158,7 +793,7 @@ impl YamlParser {
         }
         i
     }
-    #[inline]
+    #[inline(always)]
     fn skip_to_eol(&self, mut i: usize) -> usize {
         let src = self.src();
         while i < src.len() && !is_nl(src[i]) {
@@ -198,13 +833,13 @@ impl YamlParser {
         }
         i
     }
-    #[inline]
+    #[inline(always)]
     fn is_doc_marker_at(&self, pos: usize, col: usize, m: &[u8; 3]) -> bool {
         col == 0
             && self.src().get(pos..pos + 3) == Some(m.as_slice())
             && self.is_sep(pos + 3, false)
     }
-    #[inline]
+    #[inline(always)]
     fn is_any_doc_marker(&self, pos: usize, col: usize) -> bool {
         self.is_doc_marker_at(pos, col, b"---") || self.is_doc_marker_at(pos, col, b"...")
     }
@@ -215,7 +850,9 @@ impl YamlParser {
             self.advance(1);
         }
         if self.pos > start {
-            TriviaPiece::push_split(out, kind, false, start, self.pos - start)?;
+            if P::COLLECT_TRIVIA {
+                TriviaPiece::push_split(out, kind, false, start, self.pos - start)?;
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -228,7 +865,9 @@ impl YamlParser {
         }
         let (start, len) = (self.pos, eol_len(self.src(), self.pos));
         self.pos += len;
-        TriviaPiece::push_split(out, TrK::Newline, false, start, len)?;
+        if P::COLLECT_TRIVIA {
+            TriviaPiece::push_split(out, TrK::Newline, false, start, len)?;
+        }
         (self.col, self.at_line_start) = (0, true);
         Ok(true)
     }
@@ -236,7 +875,9 @@ impl YamlParser {
     fn eat_comment_into(&mut self, out: &mut Vec<TriviaPiece>) -> Result<(), EE> {
         let (start, end) = (self.pos, self.skip_to_eol(self.pos));
         self.advance(end - start);
-        TriviaPiece::push_split(out, TrK::LineComment, false, start, end - start)?;
+        if P::COLLECT_TRIVIA {
+            TriviaPiece::push_split(out, TrK::LineComment, false, start, end - start)?;
+        }
         Ok(())
     }
 
@@ -261,35 +902,49 @@ impl YamlParser {
     }
 
     fn eat_leading_trivia(&mut self, in_flow: bool) -> Result<(), EE> {
-        let mut buf = core::mem::take(&mut self.pending);
+        let mut buf = if P::COLLECT_TRIVIA {
+            core::mem::take(&mut self.pending)
+        } else {
+            Vec::new()
+        };
+        let mut pushed = self.has_pending;
         loop {
             let (line_start, mut saw_tab) = (self.pos, false);
-            if self.at_line_start {
-                self.eat_run(
+            if self.at_line_start
+                && self.eat_run(
                     b' ',
                     if in_flow { TrK::Space } else { TrK::Indent },
                     &mut buf,
-                )?;
+                )?
+            {
+                pushed = true;
             }
             while let Some(b @ (b' ' | b'\t')) = self.peek() {
                 saw_tab |= b == b'\t';
-                self.eat_run(b, if b == b'\t' { TrK::Tab } else { TrK::Space }, &mut buf)?;
+                if self.eat_run(b, if b == b'\t' { TrK::Tab } else { TrK::Space }, &mut buf)? {
+                    pushed = true;
+                }
             }
             if self.peek() == Some(b'#')
                 && (self.pos > line_start
                     || self.at_line_start
-                    || !buf.is_empty()
+                    || pushed
                     || self
                         .pos
                         .checked_sub(1)
                         .is_some_and(|p| is_hws(self.src()[p])))
             {
                 self.eat_comment_into(&mut buf)?;
+                pushed = true;
             }
             if self.eat_newline_into(&mut buf)? {
+                pushed = true;
                 continue;
             }
-            self.pending = buf;
+            if P::COLLECT_TRIVIA {
+                self.pending = buf;
+            }
+            self.has_pending = pushed;
             if !in_flow && saw_tab && self.pos < self.src().len() {
                 let b = self.src()[self.pos];
                 if self.at_line_start
@@ -325,7 +980,7 @@ impl YamlParser {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn peek_next_content(&mut self) -> Lookahead {
         if let Some((cp, la)) = self.la_cache
             && cp == self.pos
@@ -337,7 +992,7 @@ impl YamlParser {
         la
     }
 
-    #[inline]
+    #[inline(always)]
     fn line_has_block_mapping_colon_cached(&mut self, i: usize) -> bool {
         if let Some((cp, res)) = self.colon_cache
             && cp == i
@@ -357,85 +1012,48 @@ impl YamlParser {
             .is_none_or(|&b| is_nl(b) || (b == b'#' && (ws || self.at_line_start)))
     }
 
-    fn emit_token_with_trail(
-        &mut self,
-        kind: TK,
-        flags: u8,
-        start: usize,
-        end: usize,
-        trail: &[TriviaPiece],
-    ) -> Result<TokenId, EE> {
-        let tid = self.builder.push_token(
-            kind,
-            flags,
-            SpanRef::source(start, end - start)?,
-            &self.pending,
-            trail,
-        )?;
-        self.pending.clear();
-        Ok(tid)
-    }
-
-    fn emit_token_no_trail(
-        &mut self,
-        kind: TK,
-        flags: u8,
-        start: usize,
-        end: usize,
-    ) -> Result<TokenId, EE> {
-        self.emit_token_with_trail(kind, flags, start, end, &[])
-    }
-
-    fn emit_token_eat_trail(
-        &mut self,
-        kind: TK,
-        flags: u8,
-        start: usize,
-        end: usize,
-        allow_nl: bool,
-    ) -> Result<TokenId, EE> {
-        let mut tr = core::mem::take(&mut self.trail_scratch);
-        tr.clear();
-        self.eat_same_line_trailing(allow_nl, &mut tr)?;
-        let res = self.emit_token_with_trail(kind, flags, start, end, &tr);
-        tr.clear();
-        self.trail_scratch = tr;
-        res
-    }
-
     fn emit_punct(&mut self, len: usize, allow_eol: bool) -> Result<bool, EE> {
         let start = self.pos;
         self.advance(len);
         self.at_line_start = false;
+        self.last_token_end = start + len;
         let eol = allow_eol && self.is_rest_of_line_empty_or_comment();
-        self.emit_token_eat_trail(TK::PUNCT, 0, start, start + len, eol)?;
+        let mut tr = if P::COLLECT_TRIVIA {
+            core::mem::take(&mut self.trail_scratch)
+        } else {
+            Vec::new()
+        };
+        tr.clear();
+        self.eat_same_line_trailing(eol, &mut tr)?;
+        self.has_pending = false;
+        let res = P::on_punct(&mut self.sink, start, start + len, &mut self.pending, &tr);
+        if P::COLLECT_TRIVIA {
+            tr.clear();
+            self.trail_scratch = tr;
+        }
+        res?;
         Ok(eol)
     }
 
-    fn emit_props(&mut self, props: Vec<PendingProp>) -> Result<(), EE> {
-        for PendingProp(kind, span, lead, trail, _) in props {
-            self.builder.push_token(kind, 0, span, &lead, &trail)?;
-        }
-        Ok(())
-    }
-
-    fn emit_empty_null(&mut self, props: Vec<PendingProp>, eat_eol: bool) -> Result<(), EE> {
-        self.builder.start_node(SK::SCALAR, 0, 0)?;
-        self.emit_props(props)?;
+    fn emit_empty_null(&mut self, props: P::Props, eat_eol: bool) -> Result<(), EE> {
         let p = self.pos;
-        if eat_eol {
-            self.emit_token_eat_trail(TK::NULL, 0, p, p, true)?;
+        self.last_token_end = p;
+        let mut tr = if P::COLLECT_TRIVIA && eat_eol {
+            core::mem::take(&mut self.trail_scratch)
         } else {
-            self.emit_token_no_trail(TK::NULL, 0, p, p)?;
+            Vec::new()
+        };
+        tr.clear();
+        if eat_eol {
+            self.eat_same_line_trailing(true, &mut tr)?;
         }
-        self.builder.finish_node()?;
-        Ok(())
-    }
-
-    fn mark_merge_key(&mut self, entry_nid: NodeId, map_nid: NodeId, map_flags: u16) {
-        self.builder.set_node_kind(entry_nid, SK::YAML_MERGE_KEY);
-        self.builder
-            .set_node_flags(map_nid, map_flags | NF::MERGED_MAP);
+        self.has_pending = false;
+        let res = P::on_empty_null(&mut self.sink, props, p, &mut self.pending, &tr);
+        if P::COLLECT_TRIVIA && eat_eol {
+            tr.clear();
+            self.trail_scratch = tr;
+        }
+        res
     }
 
     fn enter_depth(&mut self) -> Result<(), EE> {
@@ -446,7 +1064,7 @@ impl YamlParser {
         Ok(())
     }
 
-    fn parse_document(&mut self, doc_idx: usize, prev_had_end: bool) -> Result<bool, EE> {
+    fn parse_document(&mut self, doc_idx: usize, prev_had_end: bool) -> Result<(bool, bool), EE> {
         let la0 = self.peek_next_content();
         if doc_idx > 0
             && !prev_had_end
@@ -455,14 +1073,13 @@ impl YamlParser {
         {
             return Err(EE::SyntaxError);
         }
-        self.builder.start_node(SK::YAML_DOCUMENT, 0, 0)?;
+        P::start_doc(&mut self.sink)?;
         let (mut had_dir, mut seen_yaml, mut seen_tags) = (false, false, BTreeSet::new());
         while {
             let la = self.peek_next_content();
             !la.eof && la.col == 0 && self.src()[la.pos] == b'%'
         } {
             self.eat_leading_trivia(false)?;
-            self.builder.start_node(SK::YAML_DIRECTIVE, 0, 0)?;
             let (start, mut end, src) = (self.pos, self.pos, self.src());
             while end < src.len()
                 && !is_nl(src[end])
@@ -476,8 +1093,21 @@ impl YamlParser {
             validate_directive(&src[start..end], &mut seen_yaml, &mut seen_tags)?;
             self.advance(end - start);
             self.at_line_start = false;
-            self.emit_token_eat_trail(TK::DIRECTIVE, 0, start, end, true)?;
-            self.builder.finish_node()?;
+            self.last_token_end = end;
+            let mut tr = if P::COLLECT_TRIVIA {
+                core::mem::take(&mut self.trail_scratch)
+            } else {
+                Vec::new()
+            };
+            tr.clear();
+            self.eat_same_line_trailing(true, &mut tr)?;
+            self.has_pending = false;
+            let res = P::on_directive(&mut self.sink, start, end, &mut self.pending, &tr);
+            if P::COLLECT_TRIVIA {
+                tr.clear();
+                self.trail_scratch = tr;
+            }
+            res?;
             had_dir = true;
         }
         let la = self.peek_next_content();
@@ -491,9 +1121,9 @@ impl YamlParser {
         }
         let la2 = self.peek_next_content();
         if la2.eof || self.is_any_doc_marker(la2.pos, la2.col) {
-            self.emit_empty_null(Vec::new(), false)?;
+            self.emit_empty_null(P::empty_props(), false)?;
         } else {
-            self.parse_block_node(-1, false, false, Vec::new())?;
+            self.parse_block_node(-1, false, false, P::empty_props())?;
         }
         let la3 = self.peek_next_content();
         let had_end = if !la3.eof && self.is_doc_marker_at(la3.pos, la3.col, b"...") {
@@ -505,22 +1135,16 @@ impl YamlParser {
         } else {
             false
         };
-        self.builder.finish_node()?;
-        Ok(had_end)
+        let cont = P::finish_doc(&mut self.sink)?;
+        Ok((had_end, cont))
     }
 
-    fn eat_node_properties(
-        &mut self,
-        in_flow: bool,
-        min_indent: isize,
-    ) -> Result<Vec<PendingProp>, EE> {
-        let (mut props, mut has_anc, mut has_tag) = (Vec::<PendingProp>::new(), false, false);
+    fn eat_node_properties(&mut self, in_flow: bool, min_indent: isize) -> Result<P::Props, EE> {
+        let (mut props, mut has_anc, mut has_tag) = (P::empty_props(), false, false);
         loop {
             let la = self.peek_next_content();
             if la.eof
-                || (!in_flow
-                    && props.last().is_some_and(|p| p.4)
-                    && (la.col as isize) <= min_indent)
+                || (!in_flow && P::props_last_ended_line(&props) && (la.col as isize) <= min_indent)
             {
                 break;
             }
@@ -530,9 +1154,16 @@ impl YamlParser {
                 _ => break,
             };
             self.eat_leading_trivia(in_flow)?;
-            let (lead, start) = (core::mem::take(&mut self.pending), self.pos);
+            let lead = if P::COLLECT_TRIVIA {
+                core::mem::take(&mut self.pending)
+            } else {
+                Vec::new()
+            };
+            self.has_pending = false;
+            let start = self.pos;
             let end = self.scan_prop_end(start, is_anc)?;
             self.advance(end - start);
+            self.last_token_end = end;
             if is_anc {
                 has_anc = true;
             } else {
@@ -547,13 +1178,7 @@ impl YamlParser {
             let mut trail = Vec::new();
             let eol = self.is_rest_of_line_empty_or_comment();
             let ended_line = self.eat_same_line_trailing(eol, &mut trail)?;
-            props.push(PendingProp(
-                kind,
-                SpanRef::source(start, end - start)?,
-                lead,
-                trail,
-                ended_line,
-            ));
+            P::push_prop(&mut props, kind, start, end, lead, trail, ended_line)?;
         }
         Ok(props)
     }
@@ -577,27 +1202,27 @@ impl YamlParser {
     }
 
     fn finish_container(&mut self) -> Result<(), EE> {
-        self.builder.finish_node()?;
+        P::finish_container(&mut self.sink, self.last_token_end)?;
         self.depth -= 1;
         Ok(())
     }
 
-    #[inline]
-    fn eat_opt_props(&mut self, in_flow: bool, min_indent: isize) -> Result<Vec<PendingProp>, EE> {
+    #[inline(always)]
+    fn eat_opt_props(&mut self, in_flow: bool, min_indent: isize) -> Result<P::Props, EE> {
         if matches!(self.peek(), Some(b'&' | b'!')) {
             self.eat_node_properties(in_flow, min_indent)
         } else {
-            Ok(Vec::new())
+            Ok(P::empty_props())
         }
     }
 
     fn start_flow_pair_body(
         &mut self,
-        map_nid: NodeId,
-        entry_nid: NodeId,
+        map_nid: P::NodeRef,
+        entry_nid: P::NodeRef,
         close_delim: u8,
         require_colon: bool,
-        stack: &mut Vec<ParseFrame>,
+        stack: &mut Vec<ParseFrame<P>>,
     ) -> Result<(), EE> {
         let mut has_q = false;
         if self.is_indicator_at(self.pos, b'?', true) {
@@ -606,7 +1231,7 @@ impl YamlParser {
             has_q = true;
         }
         let kprops = self.eat_opt_props(true, -1)?;
-        if !kprops.is_empty() {
+        if !P::props_is_empty(&kprops) {
             self.eat_leading_trivia(true)?;
         }
         let is_json_key = matches!(self.peek(), Some(b'"' | b'\'' | b'{' | b'['));
@@ -617,7 +1242,7 @@ impl YamlParser {
             require_colon,
             is_json_key,
         ));
-        if self.peek() == Some(b',') && !has_q && kprops.is_empty() {
+        if self.peek() == Some(b',') && !has_q && P::props_is_empty(&kprops) {
             return Err(EE::SyntaxError);
         }
         if self.is_indicator_at(self.pos, b':', true)
@@ -634,11 +1259,12 @@ impl YamlParser {
     fn push_block_mapping_value(
         &mut self,
         map_col: usize,
-        stack: &mut Vec<ParseFrame>,
+        stack: &mut Vec<ParseFrame<P>>,
     ) -> Result<(), EE> {
         let c_start = self.pos;
         self.advance(1);
         self.at_line_start = false;
+        self.last_token_end = c_start + 1;
         let eol = self.is_rest_of_line_empty_or_comment();
         let has_nested = eol && {
             let la = self.peek_content_from(self.next_line_start(self.pos), 0, true);
@@ -647,16 +1273,28 @@ impl YamlParser {
                 && (la.col > map_col
                     || (la.col == map_col && self.is_indicator_at(la.pos, b'-', false)))
         };
-        if eol && !has_nested {
-            self.emit_token_eat_trail(TK::PUNCT, 0, c_start, c_start + 1, false)?;
-            self.emit_empty_null(Vec::new(), true)
+        let mut tr = if P::COLLECT_TRIVIA {
+            core::mem::take(&mut self.trail_scratch)
         } else {
-            self.emit_token_eat_trail(TK::PUNCT, 0, c_start, c_start + 1, has_nested)?;
+            Vec::new()
+        };
+        tr.clear();
+        self.eat_same_line_trailing(has_nested, &mut tr)?;
+        self.has_pending = false;
+        let res = P::on_punct(&mut self.sink, c_start, c_start + 1, &mut self.pending, &tr);
+        if P::COLLECT_TRIVIA {
+            tr.clear();
+            self.trail_scratch = tr;
+        }
+        res?;
+        if eol && !has_nested {
+            self.emit_empty_null(P::empty_props(), true)
+        } else {
             stack.push(ParseFrame::BlockNode(
                 map_col as isize,
                 true,
                 false,
-                Vec::new(),
+                P::empty_props(),
             ));
             Ok(())
         }
@@ -667,34 +1305,33 @@ impl YamlParser {
         min_indent: isize,
         in_flow: bool,
         eat_eol: bool,
-        props: Vec<PendingProp>,
-        stack: &mut Vec<ParseFrame>,
-    ) -> Result<Option<Vec<PendingProp>>, EE> {
+        props: P::Props,
+        stack: &mut Vec<ParseFrame<P>>,
+    ) -> Result<Option<P::Props>, EE> {
         match self.peek() {
             Some(b @ (b'{' | b'[')) => {
                 self.enter_depth()?;
                 let is_map = b == b'{';
-                let nid = self.builder.start_node(
+                let nid = P::start_container(
+                    &mut self.sink,
                     if is_map { SK::MAPPING } else { SK::SEQUENCE },
-                    NF::FLOW,
+                    true,
                     0,
+                    self.pos,
+                    props,
                 )?;
-                self.emit_props(props)?;
                 self.emit_punct(1, true)?;
                 stack.push(ParseFrame::FlowLoop(is_map.then_some(nid), eat_eol));
                 Ok(None)
             }
             Some(b'*') => {
-                if !props.is_empty() {
+                if !P::props_is_empty(&props) {
                     return Err(EE::SyntaxError);
                 }
-                self.builder
-                    .start_node(SK::YAML_ALIAS, if in_flow { NF::FLOW } else { 0 }, 0)?;
                 let start = self.pos;
                 let end = self.scan_prop_end(start, true)?;
                 self.advance(end - start);
-                self.emit_leaf_token(TK::ALIAS, 0, start, end, eat_eol, true)?;
-                self.builder.finish_node()?;
+                self.emit_alias_leaf(in_flow, start, end, eat_eol)?;
                 Ok(None)
             }
             Some(q @ (b'\'' | b'"')) => {
@@ -710,7 +1347,7 @@ impl YamlParser {
         parent_indent: isize,
         allow_same_seq: bool,
         allow_inline_block: bool,
-        props: Vec<PendingProp>,
+        props: P::Props,
     ) -> Result<(), EE> {
         let mut stack = Vec::with_capacity(32);
         stack.push(ParseFrame::BlockNode(
@@ -721,12 +1358,9 @@ impl YamlParser {
         ));
         while let Some(frame) = stack.pop() {
             match frame {
-                ParseFrame::FinishNode(leave_depth) => {
-                    self.builder.finish_node()?;
-                    if leave_depth {
-                        self.depth -= 1;
-                    }
-                }
+                ParseFrame::FinishItem => P::finish_item(&mut self.sink)?,
+                ParseFrame::FinishEntry => P::finish_entry(&mut self.sink)?,
+                ParseFrame::FinishContainer => self.finish_container()?,
                 ParseFrame::BlockNode(
                     parent_indent,
                     allow_same_seq,
@@ -765,12 +1399,14 @@ impl YamlParser {
                         } else {
                             (SK::MAPPING, 0)
                         };
-                        let nid = self.builder.start_node(
+                        let nid = P::start_container(
+                            &mut self.sink,
                             kind,
-                            0,
+                            false,
                             pack_yaml_meta(la.col.min(u16::MAX as usize) as u16, off),
+                            la.pos,
+                            props,
                         )?;
-                        self.emit_props(props)?;
                         stack.push(if is_seq {
                             ParseFrame::BlockSeqLoop(la.col)
                         } else {
@@ -778,9 +1414,9 @@ impl YamlParser {
                         });
                         continue;
                     }
-                    if props.is_empty() && matches!(b, b'&' | b'!') {
+                    if P::props_is_empty(&props) && matches!(b, b'&' | b'!') {
                         props = self.eat_node_properties(false, parent_indent)?;
-                        if props.last().is_some_and(|p| p.4) {
+                        if P::props_last_ended_line(&props) {
                             stack.push(ParseFrame::BlockNode(
                                 parent_indent,
                                 allow_same_seq,
@@ -823,15 +1459,15 @@ impl YamlParser {
                         continue;
                     }
                     self.eat_leading_trivia(false)?;
-                    self.builder.start_node(SK::ITEM, 0, 0)?;
+                    P::start_item(&mut self.sink, false)?;
                     let eol = self.emit_punct(1, true)?;
                     stack.push(ParseFrame::BlockSeqLoop(seq_col));
-                    stack.push(ParseFrame::FinishNode(false));
+                    stack.push(ParseFrame::FinishItem);
                     stack.push(ParseFrame::BlockNode(
                         seq_col as isize,
                         false,
                         !eol,
-                        Vec::new(),
+                        P::empty_props(),
                     ));
                 }
                 ParseFrame::BlockMapLoop(map_nid, map_col) => {
@@ -847,8 +1483,8 @@ impl YamlParser {
                     }
                     stack.push(ParseFrame::BlockMapLoop(map_nid, map_col));
                     self.eat_leading_trivia(false)?;
-                    let entry_nid = self.builder.start_node(SK::ENTRY, 0, 0)?;
-                    stack.push(ParseFrame::FinishNode(false));
+                    let entry_nid = P::start_entry(&mut self.sink, false)?;
+                    stack.push(ParseFrame::FinishEntry);
                     stack.push(ParseFrame::EntryValue(map_col, is_explicit));
                     if is_explicit {
                         self.emit_punct(1, true)?;
@@ -856,7 +1492,7 @@ impl YamlParser {
                             map_col as isize,
                             true,
                             false,
-                            Vec::new(),
+                            P::empty_props(),
                         ));
                         continue;
                     }
@@ -869,7 +1505,7 @@ impl YamlParser {
                     if self.is_indicator_at(self.pos, b':', false) {
                         self.emit_empty_null(props, false)?;
                     } else {
-                        let no_props = props.is_empty();
+                        let no_props = P::props_is_empty(&props);
                         let span = self.parse_plain_scalar_node(
                             map_col as isize,
                             false,
@@ -878,7 +1514,7 @@ impl YamlParser {
                             props,
                         )?;
                         if no_props && &self.src()[span.0..span.1] == b"<<" {
-                            self.mark_merge_key(entry_nid, map_nid, 0);
+                            P::mark_merge_key(&mut self.sink, entry_nid, map_nid, false);
                         }
                     }
                 }
@@ -887,7 +1523,7 @@ impl YamlParser {
                         let la = self.peek_next_content();
                         if la.eof || la.col != map_col || !self.is_indicator_at(la.pos, b':', false)
                         {
-                            self.emit_empty_null(Vec::new(), false)?;
+                            self.emit_empty_null(P::empty_props(), false)?;
                             continue;
                         }
                     }
@@ -911,16 +1547,23 @@ impl YamlParser {
                         _ => {
                             stack.push(ParseFrame::FlowAfterItem(map_nid, eat_eol));
                             if let Some(mn) = map_nid {
-                                let en = self.builder.start_node(SK::ENTRY, NF::FLOW, 0)?;
+                                let en = P::start_entry(&mut self.sink, true)?;
                                 self.start_flow_pair_body(mn, en, b'}', false, &mut stack)?;
                             } else {
-                                self.builder.start_node(SK::ITEM, NF::FLOW, 0)?;
+                                P::start_item(&mut self.sink, true)?;
                                 if self.has_mapping_colon_ahead::<true>(self.pos) {
                                     self.enter_depth()?;
-                                    let mn = self.builder.start_node(SK::MAPPING, NF::FLOW, 0)?;
-                                    let en = self.builder.start_node(SK::ENTRY, NF::FLOW, 0)?;
-                                    stack.push(ParseFrame::FinishNode(true));
-                                    stack.push(ParseFrame::FinishNode(false));
+                                    let mn = P::start_container(
+                                        &mut self.sink,
+                                        SK::MAPPING,
+                                        true,
+                                        0,
+                                        self.pos,
+                                        P::empty_props(),
+                                    )?;
+                                    let en = P::start_entry(&mut self.sink, true)?;
+                                    stack.push(ParseFrame::FinishContainer);
+                                    stack.push(ParseFrame::FinishEntry);
                                     self.start_flow_pair_body(mn, en, b']', true, &mut stack)?;
                                 } else {
                                     let ip = self.eat_opt_props(true, -1)?;
@@ -938,7 +1581,11 @@ impl YamlParser {
                     } else if self.peek() != Some(close) {
                         return Err(EE::SyntaxError);
                     }
-                    self.builder.finish_node()?;
+                    if map_nid.is_some() {
+                        P::finish_entry(&mut self.sink)?;
+                    } else {
+                        P::finish_item(&mut self.sink)?;
+                    }
                     stack.push(ParseFrame::FlowLoop(map_nid, eat_eol));
                 }
                 ParseFrame::FlowPairAfterKey(
@@ -954,7 +1601,7 @@ impl YamlParser {
                             .take()
                             .is_some_and(|(s, e)| &self.src()[s..e] == b"<<")
                     {
-                        self.mark_merge_key(entry_nid, map_nid, NF::FLOW);
+                        P::mark_merge_key(&mut self.sink, entry_nid, map_nid, true);
                     }
                     self.eat_leading_trivia(true)?;
                     if self.peek() == Some(b':') && (is_json_key || self.is_sep(self.pos + 1, true))
@@ -962,7 +1609,7 @@ impl YamlParser {
                         self.emit_punct(1, true)?;
                         self.eat_leading_trivia(true)?;
                         if self.peek().is_some_and(|b| b == b',' || b == close_delim) {
-                            self.emit_empty_null(Vec::new(), false)?;
+                            self.emit_empty_null(P::empty_props(), false)?;
                         } else {
                             let vp = self.eat_opt_props(true, -1)?;
                             stack.push(ParseFrame::FlowNode(vp, false));
@@ -970,7 +1617,7 @@ impl YamlParser {
                     } else if require_colon {
                         return Err(EE::SyntaxError);
                     } else {
-                        self.emit_empty_null(Vec::new(), false)?;
+                        self.emit_empty_null(P::empty_props(), false)?;
                     }
                 }
                 ParseFrame::FlowNode(props, is_key) => {
@@ -981,12 +1628,12 @@ impl YamlParser {
                         continue;
                     };
                     if matches!(self.peek(), Some(b',' | b']' | b'}') | None) {
-                        if props.is_empty() {
+                        if P::props_is_empty(&props) {
                             return Err(EE::SyntaxError);
                         }
                         self.emit_empty_null(props, false)?;
                     } else {
-                        let no_props = props.is_empty();
+                        let no_props = P::props_is_empty(&props);
                         let span = self.parse_plain_scalar_node(-1, true, is_key, false, props)?;
                         if is_key && no_props {
                             self.last_flow_plain_key = Some(span);
@@ -998,25 +1645,83 @@ impl YamlParser {
         Ok(())
     }
 
-    #[inline]
-    fn emit_leaf_token(
+    fn emit_alias_leaf(
         &mut self,
+        in_flow: bool,
+        start: usize,
+        end: usize,
+        eat_eol: bool,
+    ) -> Result<(), EE> {
+        self.at_line_start = false;
+        self.last_token_end = end;
+        let has_eol = eat_eol && self.is_rest_of_line_empty_or_comment();
+        if eat_eol && !has_eol {
+            return Err(EE::SyntaxError);
+        }
+        let mut tr = if P::COLLECT_TRIVIA && has_eol {
+            core::mem::take(&mut self.trail_scratch)
+        } else {
+            Vec::new()
+        };
+        tr.clear();
+        if has_eol {
+            self.eat_same_line_trailing(true, &mut tr)?;
+        }
+        self.has_pending = false;
+        let res = P::on_alias(&mut self.sink, in_flow, start, end, &mut self.pending, &tr);
+        if P::COLLECT_TRIVIA && has_eol {
+            tr.clear();
+            self.trail_scratch = tr;
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scalar_leaf(
+        &mut self,
+        in_flow: bool,
         kind: TK,
         flags: u8,
+        parent_indent: usize,
         start: usize,
         end: usize,
         eat_eol: bool,
         require_eol: bool,
+        props: P::Props,
     ) -> Result<(), EE> {
         self.at_line_start = false;
-        if eat_eol && self.is_rest_of_line_empty_or_comment() {
-            self.emit_token_eat_trail(kind, flags, start, end, true)?;
-        } else if eat_eol && require_eol {
+        self.last_token_end = end;
+        let has_eol = eat_eol && self.is_rest_of_line_empty_or_comment();
+        if eat_eol && require_eol && !has_eol {
             return Err(EE::SyntaxError);
-        } else {
-            self.emit_token_no_trail(kind, flags, start, end)?;
         }
-        Ok(())
+        let mut tr = if P::COLLECT_TRIVIA && has_eol {
+            core::mem::take(&mut self.trail_scratch)
+        } else {
+            Vec::new()
+        };
+        tr.clear();
+        if has_eol {
+            self.eat_same_line_trailing(true, &mut tr)?;
+        }
+        self.has_pending = false;
+        let res = P::on_scalar(
+            &mut self.sink,
+            in_flow,
+            kind,
+            flags,
+            parent_indent,
+            start,
+            end,
+            props,
+            &mut self.pending,
+            &tr,
+        );
+        if P::COLLECT_TRIVIA && has_eol {
+            tr.clear();
+            self.trail_scratch = tr;
+        }
+        res
     }
 
     fn parse_quoted_node(
@@ -1025,11 +1730,8 @@ impl YamlParser {
         in_flow: bool,
         eat_eol: bool,
         double: bool,
-        props: Vec<PendingProp>,
+        props: P::Props,
     ) -> Result<(), EE> {
-        self.builder
-            .start_node(SK::SCALAR, if in_flow { NF::FLOW } else { 0 }, 0)?;
-        self.emit_props(props)?;
         let (start, quote, mut closed) = (self.pos, if double { b'"' } else { b'\'' }, false);
         self.advance(1);
         while self.pos < self.src().len() {
@@ -1078,18 +1780,10 @@ impl YamlParser {
         } else {
             TF::SINGLE_QUOTED
         };
-        self.emit_leaf_token(TK::STRING, tf, start, end, eat_eol, true)?;
-        self.builder.finish_node()?;
-        Ok(())
+        self.emit_scalar_leaf(in_flow, TK::STRING, tf, 0, start, end, eat_eol, true, props)
     }
 
-    fn parse_block_scalar(
-        &mut self,
-        parent_indent: isize,
-        props: Vec<PendingProp>,
-    ) -> Result<(), EE> {
-        self.builder.start_node(SK::SCALAR, 0, 0)?;
-        self.emit_props(props)?;
+    fn parse_block_scalar(&mut self, parent_indent: isize, props: P::Props) -> Result<(), EE> {
         let (start, src) = (self.pos, self.src());
         let after_hdr = self.next_line_start(start);
         let hdr = parse_block_scalar_header(&src[start..after_hdr])?;
@@ -1141,9 +1835,20 @@ impl YamlParser {
         } else {
             (self.col + end - start, false)
         };
-        self.emit_token_no_trail(TK::SCALAR, TF::BLOCK_SCALAR, start, end)?;
-        self.builder.finish_node()?;
-        Ok(())
+        self.last_token_end = end;
+        self.has_pending = false;
+        P::on_scalar(
+            &mut self.sink,
+            false,
+            TK::SCALAR,
+            TF::BLOCK_SCALAR,
+            parent_indent.max(0) as usize,
+            start,
+            end,
+            props,
+            &mut self.pending,
+            &[],
+        )
     }
 
     fn parse_plain_scalar_node(
@@ -1152,11 +1857,8 @@ impl YamlParser {
         in_flow: bool,
         is_key: bool,
         eat_eol: bool,
-        props: Vec<PendingProp>,
+        props: P::Props,
     ) -> Result<(usize, usize), EE> {
-        self.builder
-            .start_node(SK::SCALAR, if in_flow { NF::FLOW } else { 0 }, 0)?;
-        self.emit_props(props)?;
         let start = self.pos;
         let sep_next = self.is_sep(self.pos + 1, in_flow);
         if self.peek().is_some_and(|b| {
@@ -1218,11 +1920,24 @@ impl YamlParser {
         if last_non_ws == start {
             return Err(EE::SyntaxError);
         }
-        let kind = classify_plain_token_kind_fast(&self.src()[start..last_non_ws]);
+        let kind = if P::COLLECT_TRIVIA {
+            classify_plain_token_kind_fast(&self.src()[start..last_non_ws])
+        } else {
+            TK::SCALAR
+        };
         self.pos = last_non_ws;
         self.col = cur_col.saturating_sub(cur.saturating_sub(last_non_ws));
-        self.emit_leaf_token(kind, 0, start, last_non_ws, eat_eol, false)?;
-        self.builder.finish_node()?;
+        self.emit_scalar_leaf(
+            in_flow,
+            kind,
+            0,
+            0,
+            start,
+            last_non_ws,
+            eat_eol,
+            false,
+            props,
+        )?;
         Ok((start, last_non_ws))
     }
 
@@ -1338,7 +2053,7 @@ impl YamlParser {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_colon_at<const IN_FLOW: bool>(&self, p: usize, json_key: bool) -> bool {
         self.src().get(p) == Some(&b':') && ((IN_FLOW && json_key) || self.is_sep(p + 1, IN_FLOW))
     }

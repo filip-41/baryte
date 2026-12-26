@@ -6,7 +6,9 @@ use alloc::vec::Vec;
 
 use crate::kern::utf8::validate_utf8;
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
-use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags};
+use crate::model::{
+    DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, ValidateSink, node_flags,
+};
 
 use super::{
     CborDocument, CborError, CborOptions, epoch_to_timestamp64, f16_to_f64_bits,
@@ -25,14 +27,43 @@ fn bad_tag(pos: usize, m: &'static str) -> CborError {
     CborError::InvalidTagContent(pos as u64, m)
 }
 
-/// Validates a single RFC 8949 CBOR document with default [`CborOptions`].
+/// Validates a single RFC 8949 CBOR document with default [`CborOptions`] without allocating a
+/// tape or facts side-table.
 pub fn validate(src: &[u8]) -> Result<(), CborError> {
-    parse_with_options(src, CborOptions::default()).map(|_| ())
+    validate_with_options(src, CborOptions::default())
 }
 
-/// Validates a single RFC 8949 CBOR document with explicit [`CborOptions`].
+/// Validates a single RFC 8949 CBOR document with explicit [`CborOptions`] without allocating a
+/// tape or facts side-table.
 pub fn validate_with_options(src: &[u8], opts: CborOptions) -> Result<(), CborError> {
-    parse_with_options(src, opts).map(|_| ())
+    need(!src.is_empty(), CborError::Empty)?;
+    let (mut dec, mut stack) = (
+        Decoder::<ValidateSink, false>::with_sink(src, opts, 0, ValidateSink),
+        Vec::with_capacity(16),
+    );
+    let end = dec.decode_one(0, &mut stack)?;
+    need(end == src.len(), CborError::TrailingBytes(end as u64))?;
+    Ok(())
+}
+
+/// Validates an RFC 8742 CBOR sequence (zero or more concatenated CBOR items) with default
+/// [`CborOptions`] without allocating a tape or facts side-table.
+pub fn validate_stream(src: &[u8]) -> Result<(), CborError> {
+    validate_stream_with_options(src, CborOptions::default())
+}
+
+/// Validates an RFC 8742 CBOR sequence with explicit [`CborOptions`] without allocating a tape or
+/// facts side-table.
+pub fn validate_stream_with_options(src: &[u8], opts: CborOptions) -> Result<(), CborError> {
+    let mut dec = Decoder::<ValidateSink, false>::with_sink(src, opts, 0, ValidateSink);
+    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
+    while pos < src.len() {
+        dec.tags.clear();
+        (dec.node_count, dec.allocated_bytes) = (0, 0);
+        dec.regs = dec.sink.init_regs();
+        pos = dec.decode_one(pos, &mut stack)?;
+    }
+    Ok(())
 }
 
 /// Parses a single RFC 8949 CBOR document into a [`CborDocument`] with default [`CborOptions`].
@@ -415,7 +446,7 @@ impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS>
                     if self.tags.len() > 1
                         && self.tags[..self.tags.len() - 1]
                             .iter()
-                            .any(|t| matches!(t, 0 | 1 | 2 | 3 | 4 | 24))
+                            .any(|t| matches!(t, 0 | 1 | 2 | 3 | 4 | 24 | 37))
                     {
                         return Err(bad_tag(item_start, "semantic tag cannot wrap tag"));
                     }
@@ -456,6 +487,7 @@ impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS>
                         }
                         Some(4) => Some(self.decode_tag4(pos, role)?),
                         Some(24) => Some(self.decode_tag24(pos, role, stack.len())?),
+                        Some(37) => Some(self.decode_tag37(pos, role)?),
                         _ => None,
                     } {
                         pos = end;
@@ -598,12 +630,16 @@ impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS>
         let s = strip_leading_zeros(raw);
         need(s.len() <= 4096, CborError::LimitExceeded(pos as u64))?;
         format_be_bignum_decimal(s, neg, out);
-        let fsp = match sp {
-            Some((o, _)) => FactSpan::source((o + raw.len() - s.len()) as u64, s.len() as u32),
-            None => self
-                .facts
-                .push_arena(s)
-                .ok_or(CborError::LimitExceeded(pos as u64))?,
+        let fsp = if !TRACK_FACTS {
+            FactSpan::EMPTY
+        } else {
+            match sp {
+                Some((o, _)) => FactSpan::source((o + raw.len() - s.len()) as u64, s.len() as u32),
+                None => self
+                    .facts
+                    .push_arena(s)
+                    .ok_or(CborError::LimitExceeded(pos as u64))?,
+            }
         };
         Ok((end, fsp))
     }
@@ -708,11 +744,11 @@ impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS>
             max_depth: self.opts.max_depth - cur_depth - 1,
             ..self.opts
         };
-        let mut dec = Decoder::<crate::model::ValidateSink, false>::with_sink(
+        let mut dec = Decoder::<ValidateSink, false>::with_sink(
             sub,
             sub_opts,
             self.embed_depth + 1,
-            crate::model::ValidateSink,
+            ValidateSink,
         );
         let sub_end = dec.decode_one(0, &mut Vec::new()).map_err(|e| match e {
             CborError::DepthExceeded(_)
@@ -724,5 +760,97 @@ impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS>
         need(sub_end == sub.len(), bad())?;
         self.emit_span(sp, NodeKind::Bytes, role, false, pos)?;
         Ok(end)
+    }
+
+    fn decode_tag37(&mut self, pos: usize, role: NodeRole) -> Result<usize, CborError> {
+        let (mt, ai, arg, hlen) = read_head(self.src, pos)?;
+        need(mt == 2, bad_tag(pos, "tag 37 requires bytes"))?;
+        let (end, sp, _) = self.read_str(pos, mt, ai, arg, hlen)?;
+        let raw = sp.map_or(self.scratch.as_slice(), |(s, l)| &self.src[s..s + l]);
+        let bytes: &[u8; 16] = raw
+            .try_into()
+            .map_err(|_| bad_tag(pos, "tag 37 requires 16-byte UUID"))?;
+        let uuid = format_uuid16(bytes);
+        let r = self.sink.on_scalar_bytes(
+            self.regs,
+            &uuid,
+            NodeKind::String,
+            role,
+            node_flags::PURE_ASCII,
+        );
+        self.step(r, pos, true)?;
+        Ok(end)
+    }
+}
+
+#[inline]
+fn format_uuid16(bytes: &[u8; 16]) -> [u8; 36] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [b'-'; 36];
+    let mut di = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            di += 1;
+        }
+        out[di] = HEX[(b >> 4) as usize];
+        out[di + 1] = HEX[(b & 0x0F) as usize];
+        di += 2;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn cbor_tag37_uuid_decode_and_validation() {
+        // Tag 37 (0xD8, 0x25) wrapping 16-byte bstr (0x50 + 16 bytes)
+        let mut raw = vec![0xD8, 37, 0x50];
+        raw.extend_from_slice(&[
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ]);
+        validate(&raw).unwrap();
+        validate_stream(&raw).unwrap();
+        let doc = parse(&raw).unwrap();
+        let root = doc.tape.nodes()[0];
+        assert_eq!(root.kind(), Some(NodeKind::String));
+        assert_eq!(
+            doc.tape.raw_bytes(root),
+            Some(b"550e8400-e29b-41d4-a716-446655440000".as_slice())
+        );
+        assert!(
+            doc.facts
+                .facts_for(0)
+                .iter()
+                .any(|e| matches!(e.kind, FactKind::CborTag(37)))
+        );
+
+        // Wrong length (15 bytes) and wrong major type (text) must fail validation and parse.
+        let mut short = vec![0xD8, 37, 0x4F];
+        short.extend_from_slice(&[0u8; 15]);
+        assert!(matches!(
+            validate(&short),
+            Err(CborError::InvalidTagContent(_, _))
+        ));
+        assert!(matches!(
+            parse(&short),
+            Err(CborError::InvalidTagContent(_, _))
+        ));
+
+        let text = [0xD8, 37, 0x61, b'a'];
+        assert!(matches!(
+            validate(&text),
+            Err(CborError::InvalidTagContent(_, _))
+        ));
+
+        // Multi-doc stream validation
+        let mut seq = raw.clone();
+        seq.extend_from_slice(&raw);
+        assert!(matches!(validate(&seq), Err(CborError::TrailingBytes(_))));
+        validate_stream(&seq).unwrap();
+        validate_stream(&[]).unwrap();
     }
 }

@@ -6,7 +6,6 @@
 use alloc::boxed::Box;
 #[cfg(any(feature = "fmt-html", feature = "cst", feature = "fmt-json"))]
 use alloc::format;
-#[cfg(feature = "__columnar")]
 use alloc::string::String;
 #[cfg(any(feature = "fmt-parquet", feature = "fmt-arrow", feature = "fmt-sty"))]
 use alloc::sync::Arc;
@@ -27,10 +26,10 @@ use crate::model::write::{FormatWriter, WriteError, WriteOptions};
 use crate::model::{SourceError, SourceErrorKind as K, TreeTape};
 
 /// Format-agnostic options passed to dispatch readers and validators.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadOptions {
     /// Preserve semantic facts (`TreeFacts`) when `true`; allow direct zero-CST fast paths
-    /// (e.g. `toml::parse_toml_tape`) when `false`.
+    /// (e.g. `toml::parse_toml_tape`, zero-CST YAML) when `false`.
     pub preserve_facts: bool,
     /// Optional delimited field separator override (`None` uses `,` for CSV and `\t` for TSV).
     pub delimiter: Option<u8>,
@@ -38,6 +37,12 @@ pub struct ReadOptions {
     pub max_depth: Option<usize>,
     /// Optional maximum tree tape node count (`None` imposes no explicit node-count cap).
     pub max_nodes: Option<usize>,
+    /// Optional worksheet name or zero-based index for spreadsheet formats (`Xlsx`, `Ods`).
+    pub sheet: Option<String>,
+    /// Re-evaluate spreadsheet formulas through the DAG instead of trusting cached values.
+    pub eval_formulas: bool,
+    /// Expand `$VAR` / `${VAR}` references in Dotenv values (`Dotenv`).
+    pub dotenv_expand: bool,
 }
 
 /// Columnar tabular scan output returned by [`read_table_batches`].
@@ -88,6 +93,82 @@ fn chk_w(fmt: F, cap: C, opts: &WriteOptions, msg: &'static str) -> Result<(), W
     Ok(())
 }
 
+/// Formats a non-empty [`FactMask`](crate::model::facts::FactMask) as a comma-separated list of
+/// human-readable semantic fact names.
+pub(crate) fn format_fact_mask(mask: crate::model::facts::FactMask) -> String {
+    use crate::model::facts::FactMask as FM;
+    const NAMES: &[(FM, &str)] = &[
+        (FM::XML_ATTR, "xml-attr"),
+        (FM::XML_NAMESPACE, "xml-namespace"),
+        (FM::XML_PI, "xml-pi"),
+        (FM::XML_DOCTYPE, "xml-doctype"),
+        (FM::XML_CDATA, "xml-cdata"),
+        (FM::YAML_TAG, "yaml-tag"),
+        (FM::YAML_ANCHOR, "yaml-anchor"),
+        (FM::YAML_ALIAS, "yaml-alias"),
+        (FM::STYLE, "style"),
+        (FM::COMMENT, "comment"),
+        (FM::CBOR_TAG, "cbor-tag"),
+        (FM::MSGPACK_EXT, "msgpack-ext"),
+        (FM::RAW_NUMERIC, "raw-numeric"),
+        (FM::TEMPLATE_EXPR, "template-expr"),
+    ];
+    let mut out = String::new();
+    for &(bit, name) in NAMES {
+        if mask.contains(bit) {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(name);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("none");
+    }
+    out
+}
+
+fn refuse_facts_msg(dropped: crate::model::facts::FactMask) -> &'static str {
+    use crate::model::facts::FactMask as FM;
+    const XML_ALL: FM = FM::XML_ATTR
+        .union(FM::XML_NAMESPACE)
+        .union(FM::XML_PI)
+        .union(FM::XML_DOCTYPE)
+        .union(FM::XML_CDATA)
+        .union(FM::COMMENT);
+    const YAML_ALL: FM = FM::YAML_TAG
+        .union(FM::YAML_ANCHOR)
+        .union(FM::YAML_ALIAS)
+        .union(FM::STYLE)
+        .union(FM::COMMENT);
+    match dropped {
+        FM::XML_ATTR => "conversion would drop semantic facts: xml-attr",
+        FM::XML_NAMESPACE => "conversion would drop semantic facts: xml-namespace",
+        FM::XML_PI => "conversion would drop semantic facts: xml-pi",
+        FM::XML_DOCTYPE => "conversion would drop semantic facts: xml-doctype",
+        FM::XML_CDATA => "conversion would drop semantic facts: xml-cdata",
+        FM::YAML_TAG => "conversion would drop semantic facts: yaml-tag",
+        FM::YAML_ANCHOR => "conversion would drop semantic facts: yaml-anchor",
+        FM::YAML_ALIAS => "conversion would drop semantic facts: yaml-alias",
+        FM::STYLE => "conversion would drop semantic facts: style",
+        FM::COMMENT => "conversion would drop semantic facts: comment",
+        FM::CBOR_TAG => "conversion would drop semantic facts: cbor-tag",
+        FM::MSGPACK_EXT => "conversion would drop semantic facts: msgpack-ext",
+        FM::RAW_NUMERIC => "conversion would drop semantic facts: raw-numeric",
+        FM::TEMPLATE_EXPR => "conversion would drop semantic facts: template-expr",
+        m if m == (FM::STYLE | FM::COMMENT) => {
+            "conversion would drop semantic facts: style, comment"
+        }
+        m if (m - XML_ALL).is_empty() => {
+            "conversion would drop semantic facts: xml markup/comments"
+        }
+        m if (m - YAML_ALL).is_empty() => {
+            "conversion would drop semantic facts: yaml tags/anchors/style/comments"
+        }
+        _ => "conversion would drop semantic facts: multiple fact kinds",
+    }
+}
+
 struct RefuseFactsWriter {
     inner: Box<dyn FormatWriter>,
     native_facts: crate::model::facts::FactMask,
@@ -106,15 +187,13 @@ impl FormatWriter for RefuseFactsWriter {
     ) -> Result<crate::model::write::WriteReport, WriteError> {
         let unsupported = crate::model::write::present_facts(tape, facts) - self.native_facts;
         if !unsupported.is_empty() {
-            return Err(WriteError::UnsupportedValue(
-                "conversion would drop semantic facts",
-            ));
+            return Err(WriteError::UnsupportedValue(refuse_facts_msg(unsupported)));
         }
         let rep = self.inner.write_tree(tape, facts, out)?;
         if !rep.dropped_facts.is_empty() {
-            return Err(WriteError::UnsupportedValue(
-                "conversion would drop semantic facts",
-            ));
+            return Err(WriteError::UnsupportedValue(refuse_facts_msg(
+                rep.dropped_facts,
+            )));
         }
         Ok(rep)
     }
@@ -126,9 +205,9 @@ impl FormatWriter for RefuseFactsWriter {
     ) -> Result<crate::model::write::WriteReport, WriteError> {
         let rep = self.inner.write_scalar(value, out)?;
         if !rep.dropped_facts.is_empty() {
-            return Err(WriteError::UnsupportedValue(
-                "conversion would drop semantic facts",
-            ));
+            return Err(WriteError::UnsupportedValue(refuse_facts_msg(
+                rep.dropped_facts,
+            )));
         }
         Ok(rep)
     }
@@ -138,9 +217,9 @@ impl FormatWriter for RefuseFactsWriter {
     ) -> Result<crate::model::write::WriteReport, WriteError> {
         let rep = self.inner.finish(out)?;
         if !rep.dropped_facts.is_empty() {
-            return Err(WriteError::UnsupportedValue(
-                "conversion would drop semantic facts",
-            ));
+            return Err(WriteError::UnsupportedValue(refuse_facts_msg(
+                rep.dropped_facts,
+            )));
         }
         Ok(rep)
     }
@@ -261,6 +340,32 @@ fn open_sheet(bytes: &[u8], fmt: F) -> Result<super::sheet::SheetReader<'_>, Sou
     Ok(r)
 }
 
+#[cfg(feature = "fmt-sheet")]
+fn sheet_read_options(
+    reader: &super::sheet::SheetReader<'_>,
+    opts: &ReadOptions,
+) -> super::sheet::SheetReadOptions {
+    use super::sheet::{SheetReadOptions, SheetSelector};
+    let sheet = match opts.sheet.as_deref() {
+        None => SheetSelector::First,
+        Some(name) => {
+            let by_name = SheetSelector::Name(String::from(name));
+            if reader.resolve_sheet(&by_name).is_ok() {
+                by_name
+            } else if let Ok(idx) = name.parse::<usize>() {
+                SheetSelector::Index(idx)
+            } else {
+                by_name
+            }
+        }
+    };
+    SheetReadOptions {
+        sheet,
+        evaluate_formulas: opts.eval_formulas,
+        ..SheetReadOptions::default()
+    }
+}
+
 fn tape_max_depth(tape: &TreeTape<'_>) -> usize {
     let nodes = tape.nodes();
     let mut ends: Vec<usize> = Vec::new();
@@ -321,15 +426,22 @@ fn with_doc_tape_dyn(
     match fmt {
         #[cfg(feature = "fmt-json")]
         F::Json | F::Ndjson | F::Rfc7464 => {
-            let b = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+            let (bom_len, b) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
+                Some(rest) => (3usize, rest),
+                None => (0usize, bytes),
+            };
             let body = if fmt == F::Rfc7464 {
                 let ws = b
                     .iter()
                     .position(|&c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
                     .unwrap_or(b.len());
-                b[ws..]
-                    .strip_prefix(b"\x1E")
-                    .ok_or_else(|| se(fmt, K::Corrupt, "RFC 7464 must start with 0x1E"))?
+                b[ws..].strip_prefix(b"\x1E").ok_or_else(|| {
+                    se(
+                        fmt,
+                        K::Corrupt,
+                        &format!("RFC 7464 must start with 0x1E at byte {}", bom_len + ws),
+                    )
+                })?
             } else {
                 bytes
             };
@@ -345,8 +457,21 @@ fn with_doc_tape_dyn(
         }
         #[cfg(feature = "fmt-xml")]
         F::Xml => {
-            let (t, fa) = fmts::xml::parse_xml_to_tape(bytes).map_err(|e| ed(fmt, e))?;
+            let md = opts.max_depth.unwrap_or(fmts::xml::cst::MAX_XML_DEPTH);
+            let (t, fa) =
+                fmts::xml::parse_xml_to_tape_with_depth(bytes, md).map_err(|e| ed(fmt, e))?;
             invoke(&t, fa.as_ref())
+        }
+        #[cfg(feature = "fmt-yaml")]
+        F::Yaml if !opts.preserve_facts => {
+            let md = opts.max_depth.unwrap_or(128);
+            let t = fmts::yaml::cst::parse_yaml_to_tape_with_depth(
+                bytes,
+                md,
+                fmts::yaml::cst::DuplicateKeyPolicy::Last,
+            )
+            .map_err(|e| ed(fmt, e))?;
+            invoke(&t, None)
         }
         #[cfg(feature = "fmt-html")]
         F::Html => {
@@ -358,6 +483,21 @@ fn with_doc_tape_dyn(
         F::Toml if !opts.preserve_facts => {
             let t = fmts::toml::parse_toml_tape(bytes).map_err(|e| ed(fmt, e))?;
             invoke(&t, None)
+        }
+        #[cfg(all(feature = "fmt-config", feature = "cst"))]
+        F::Dotenv if opts.dotenv_expand => {
+            let sb =
+                SourceBuf::from_utf8(bytes.to_vec()).map_err(|e| ed(fmt, EditError::Limit(e)))?;
+            let do_opts = fmts::dotenv::DotenvOptions {
+                expand: true,
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            let tree =
+                fmts::dotenv::parse_dotenv_cst_with_options(sb, do_opts).map_err(|e| ed(fmt, e))?;
+            let (t, fa, _) = fmts::dotenv::project_dotenv_tape_with_options(&tree, do_opts)
+                .map_err(|e| ed(fmt, e))?;
+            invoke(&t, fa.as_ref())
         }
         #[cfg(feature = "fmt-binary")]
         F::Cbor => {
@@ -371,12 +511,12 @@ fn with_doc_tape_dyn(
         }
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
-            let t = open_sheet(bytes, fmt)?
-                .to_tree_tape(&Default::default())
-                .map_err(|e| {
-                    let s = SourceError::from(e);
-                    se(fmt, s.kind, &s.message)
-                })?;
+            let r = open_sheet(bytes, fmt)?;
+            let so = sheet_read_options(&r, opts);
+            let t = r.to_tree_tape(&so).map_err(|e| {
+                let s = SourceError::from(e);
+                se(fmt, s.kind, &s.message)
+            })?;
             invoke(&t, None)
         }
         _ => {
@@ -479,7 +619,11 @@ fn for_each_doc_tape_dyn(
             let base_off = bom_len + lead_ws;
             let body = &raw_body[lead_ws..];
             if rs && !body.is_empty() && body[0] != 0x1E {
-                return Err(se(fmt, K::Corrupt, "RFC 7464 must start with 0x1E"));
+                return Err(se(
+                    fmt,
+                    K::Corrupt,
+                    &format!("RFC 7464 must start with 0x1E at byte {base_off}"),
+                ));
             }
             let (delim, mut pos) = (if rs { 0x1E } else { b'\n' }, 0usize);
             let po = fmts::json::ParseOptions {
@@ -539,14 +683,40 @@ fn for_each_doc_tape_dyn(
             fmts::msgpack::parse_stream_each
         ),
         #[cfg(feature = "fmt-yaml")]
+        F::Yaml if !opts.preserve_facts => {
+            use fmts::yaml::cst::{self as yc, DuplicateKeyPolicy as D};
+            enum Ye {
+                Edit(EditError),
+                Lim(SourceError),
+                Stop,
+            }
+            impl From<EditError> for Ye {
+                fn from(e: EditError) -> Self {
+                    Self::Edit(e)
+                }
+            }
+            let md = opts.max_depth.unwrap_or(128);
+            match yc::for_each_yaml_doc_tape(bytes, md, D::Last, |t| {
+                if let Err(le) = check_tape_limits(fmt, opts, t) {
+                    return Err(Ye::Lim(le));
+                }
+                if cb(t, None) { Ok(()) } else { Err(Ye::Stop) }
+            }) {
+                Ok(()) | Err(Ye::Stop) => Ok(()),
+                Err(Ye::Lim(le)) => Err(le),
+                Err(Ye::Edit(e)) => Err(ed(fmt, e)),
+            }
+        }
+        #[cfg(feature = "fmt-yaml")]
         F::Yaml => {
             use fmts::yaml::cst::{self as yc, DuplicateKeyPolicy as D};
             let sb =
                 SourceBuf::from_utf8(bytes.to_vec()).map_err(|e| ed(fmt, EditError::Limit(e)))?;
-            let tree = yc::parse_yaml_cst(sb).map_err(|e| ed(fmt, e))?;
+            let md = opts.max_depth.unwrap_or(128);
+            let tree = yc::parse_yaml_cst_with_depth(sb, md).map_err(|e| ed(fmt, e))?;
             for i in 0..yc::document_nodes(&tree).len() {
                 let (t, fa, _) =
-                    yc::project_yaml_document_tape(&tree, i, D::Refuse).map_err(|e| ed(fmt, e))?;
+                    yc::project_yaml_document_tape(&tree, i, D::Last).map_err(|e| ed(fmt, e))?;
                 check_tape_limits(fmt, opts, &t)?;
                 if !cb(&t, fa.as_ref()) {
                     return Ok(());
@@ -632,20 +802,50 @@ pub fn validate_bytes(
         F::Toml if opts.max_depth.is_none() && !has_node_cap => {
             fmts::toml::validate(bytes).map_err(|e| ed(fmt, e))
         }
+        #[cfg(feature = "fmt-config")]
+        F::Hcl if opts.max_depth.is_none() && !has_node_cap => {
+            fmts::hcl::validate(bytes).map_err(|e| ed(fmt, e))
+        }
+        #[cfg(feature = "fmt-xml")]
+        F::Xml if !has_node_cap => {
+            let md = opts.max_depth.unwrap_or(fmts::xml::cst::MAX_XML_DEPTH);
+            fmts::xml::validate_xml_with_depth(bytes, md).map_err(|e| ed(fmt, e))
+        }
+        #[cfg(feature = "fmt-yaml")]
+        F::Yaml if !has_node_cap => {
+            let md = opts.max_depth.unwrap_or(128);
+            fmts::yaml::cst::validate_yaml_with_depth(bytes, md).map_err(|e| ed(fmt, e))
+        }
         #[cfg(feature = "fmt-yaml")]
         F::Yaml => for_each_doc_tape_dyn(bytes, F::Yaml, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-binary")]
+        F::Cbor if !has_node_cap => {
+            let mut co = fmts::cbor::CborOptions::default();
+            if let Some(md) = opts.max_depth {
+                co.max_depth = md;
+            }
+            fmts::cbor::validate_stream_with_options(bytes, co).map_err(SourceError::from)
+        }
+        #[cfg(feature = "fmt-binary")]
         F::Cbor => for_each_doc_tape_dyn(bytes, F::Cbor, opts, &mut |_, _| true),
+        #[cfg(feature = "fmt-binary")]
+        F::MsgPack if !has_node_cap => {
+            let mut mo = fmts::msgpack::MsgPackOptions::default();
+            if let Some(md) = opts.max_depth {
+                mo.max_depth = md;
+            }
+            fmts::msgpack::validate_stream_with_options(bytes, mo).map_err(SourceError::from)
+        }
         #[cfg(feature = "fmt-binary")]
         F::MsgPack => for_each_doc_tape_dyn(bytes, F::MsgPack, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
-            open_sheet(bytes, fmt)?
-                .read_workbook(&Default::default())
-                .map_err(|e| {
-                    let s = SourceError::from(e);
-                    se(fmt, s.kind, &s.message)
-                })?;
+            let r = open_sheet(bytes, fmt)?;
+            let so = sheet_read_options(&r, opts);
+            r.read_workbook(&so).map_err(|e| {
+                let s = SourceError::from(e);
+                se(fmt, s.kind, &s.message)
+            })?;
             Ok(())
         }
         #[cfg(feature = "fmt-sty")]
@@ -753,12 +953,12 @@ pub(crate) fn read_table_batches(
         }
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
-            let (sh, bs) = open_sheet(bytes, fmt)?
-                .read_batches(&Default::default())
-                .map_err(|e| {
-                    let s = SourceError::from(e);
-                    se(fmt, s.kind, &s.message)
-                })?;
+            let r = open_sheet(bytes, fmt)?;
+            let so = sheet_read_options(&r, opts);
+            let (sh, bs) = r.read_batches(&so).map_err(|e| {
+                let s = SourceError::from(e);
+                se(fmt, s.kind, &s.message)
+            })?;
             let (n, s) = sh
                 .columns
                 .into_iter()
@@ -1117,6 +1317,100 @@ mod tests {
         )
         .unwrap();
         assert!(!no_f && with_f);
+    }
+
+    #[test]
+    fn yaml_preserve_facts_selects_zero_cst_vs_cst_and_unifies_last_dup_policy() {
+        let src = b"# comment\na: 1\na: 2\n";
+        let (no_f, val) = with_doc_tape::<(bool, Vec<u8>), SourceError>(
+            src,
+            F::Yaml,
+            &ReadOptions::default(),
+            |t, f| {
+                let v = t.raw_bytes(t.nodes()[2]).unwrap_or(&[]).to_vec();
+                Ok((f.is_some(), v))
+            },
+        )
+        .unwrap();
+        assert!(!no_f && val == b"2");
+        let with_f = with_doc_tape::<bool, SourceError>(
+            src,
+            F::Yaml,
+            &ReadOptions {
+                preserve_facts: true,
+                ..ReadOptions::default()
+            },
+            |_, f| Ok(f.is_some()),
+        )
+        .unwrap();
+        assert!(with_f);
+        // Multi-doc stream also unifies DuplicateKeyPolicy::Last on both zero-CST and CST paths.
+        let multi = b"---\na: 1\na: 2\n---\nb: 3\nb: 4\n";
+        let mut docs = 0usize;
+        for_each_doc_tape::<SourceError>(multi, F::Yaml, &ReadOptions::default(), |_, _| {
+            docs += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(docs, 2);
+        let mut cst_docs = 0usize;
+        for_each_doc_tape::<SourceError>(
+            multi,
+            F::Yaml,
+            &ReadOptions {
+                preserve_facts: true,
+                ..ReadOptions::default()
+            },
+            |_, _| {
+                cst_docs += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(cst_docs, 2);
+    }
+
+    #[test]
+    fn sheet_read_options_selects_worksheet_and_evaluates_formulas() {
+        use super::super::sheet::{CellData, CellValue, SheetData, SheetFormat, WorkbookData};
+        let mut s1 = SheetData::new("First");
+        s1.set(0, 0, CellData::value(CellValue::Str("k".into())));
+        s1.set(1, 0, CellData::value(CellValue::Int(10)));
+        let mut s2 = SheetData::new("Second");
+        s2.set(0, 0, CellData::value(CellValue::Str("v".into())));
+        s2.set(1, 0, CellData::formula("2+3", CellValue::Int(999)));
+        let wb = WorkbookData {
+            format: SheetFormat::Xlsx,
+            sheets: vec![s1, s2],
+            date_1904: false,
+        };
+        let xlsx = super::super::sheet::write_xlsx_workbook(&wb).unwrap();
+
+        let ro_cached = ReadOptions {
+            sheet: Some(String::from("Second")),
+            eval_formulas: false,
+            ..Default::default()
+        };
+        let t_cached =
+            read_table_batches(&xlsx, F::Xlsx, &ro_cached, &InlineExecutor, &NeverCancel).unwrap();
+        assert_eq!(t_cached.names, vec!["v"]);
+        assert_eq!(
+            t_cached.batches[0].columns[0].slice_row_typed_scalar(0),
+            crate::model::columnar::ScalarValue::Int64(999)
+        );
+
+        let ro_eval = ReadOptions {
+            sheet: Some(String::from("1")),
+            eval_formulas: true,
+            ..Default::default()
+        };
+        let t_eval =
+            read_table_batches(&xlsx, F::Xlsx, &ro_eval, &InlineExecutor, &NeverCancel).unwrap();
+        assert_eq!(t_eval.names, vec!["v"]);
+        assert_eq!(
+            t_eval.batches[0].columns[0].slice_row_typed_scalar(0),
+            crate::model::columnar::ScalarValue::Int64(5)
+        );
     }
 
     #[test]

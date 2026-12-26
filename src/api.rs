@@ -11,7 +11,9 @@ use core::fmt;
 
 #[cfg(feature = "cst")]
 use crate::formats::dispatch;
-use crate::formats::dispatch::{for_each_doc_tape, make_tree_writer, validate_bytes};
+use crate::formats::dispatch::{
+    for_each_doc_tape, format_fact_mask, make_tree_writer, validate_bytes,
+};
 #[cfg(feature = "__columnar")]
 use crate::formats::dispatch::{make_batch_writer, read_table_batches};
 use crate::host::{InlineExecutor, IoError, NeverCancel};
@@ -19,6 +21,8 @@ use crate::model::{SourceError, SourceErrorKind as SK, write::WriteError};
 
 pub use crate::formats::detect::{CompressionKind, SniffConfidence, SniffResult, TextEncoding};
 pub use crate::formats::dispatch::ReadOptions;
+#[cfg(feature = "__columnar")]
+pub use crate::model::columnar::ScalarValue;
 pub use crate::model::format::{CapFlags, Duplicates, FormatCaps, FormatId, RecordFraming};
 pub use crate::model::write::{FactsPolicy, WriteOptions, WriteReport};
 #[cfg(feature = "cst")]
@@ -31,7 +35,7 @@ pub use crate::ops::edit::{
     CommitResult, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position, ValueSpec,
 };
 #[cfg(feature = "query-core")]
-pub use crate::ops::query::QueryEngine;
+pub use crate::ops::query::{QueryEngine, TableSource};
 
 /// Coarse error classification returned by top-level [`crate`] facade functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,6 +82,18 @@ impl Error {
             format,
             offset: None,
             message: Cow::Borrowed(message),
+            source: None,
+        }
+    }
+    fn dropped_facts(format: FormatId, dropped: crate::model::facts::FactMask) -> Self {
+        Self {
+            kind: ErrorKind::TypeMismatch,
+            format: Some(format),
+            offset: None,
+            message: Cow::Owned(alloc::format!(
+                "conversion would drop semantic facts: {}",
+                format_fact_mask(dropped)
+            )),
             source: None,
         }
     }
@@ -259,8 +275,21 @@ pub fn sniff(bytes: &[u8]) -> SniffResult {
 
 /// Strictly validates `bytes` as `format` using default options on the calling thread.
 pub fn validate(bytes: &[u8], format: FormatId) -> Result<(), Error> {
-    let ro = ReadOptions::default();
-    validate_bytes(bytes, format, &ro, &InlineExecutor, &NeverCancel).map_err(Error::from)
+    validate_with_options(bytes, format, &ReadOptions::default())
+}
+
+/// Strictly validates `bytes` as `format` using explicit [`ReadOptions`] on the calling thread.
+pub fn validate_with_options(
+    bytes: &[u8],
+    format: FormatId,
+    opts: &ReadOptions,
+) -> Result<(), Error> {
+    validate_bytes(bytes, format, opts, &InlineExecutor, &NeverCancel).map_err(Error::from)
+}
+
+/// Formats or pretty-prints `bytes` in `format` according to `opts`.
+pub fn format(bytes: &[u8], format: FormatId, opts: &WriteOptions) -> Result<Vec<u8>, Error> {
+    convert(bytes, format, format, opts)
 }
 
 #[cfg(feature = "__columnar")]
@@ -394,8 +423,8 @@ pub fn convert(
     convert_with_read_options(bytes, from, to, &ro, opts)
 }
 
-/// Internal conversion entrypoint accepting explicit [`ReadOptions`] (depth/node/facts controls).
-#[doc(hidden)]
+/// Converts `bytes` from `from` into `to` with explicit [`ReadOptions`] (depth/node caps,
+/// semantic-fact preservation, spreadsheet sheet/formula options, and Dotenv expansion).
 pub fn convert_with_read_options(
     bytes: &[u8],
     from: FormatId,
@@ -419,14 +448,16 @@ pub fn convert_with_read_options(
             let mut docs = Vec::new();
             for_each_doc_tape::<Error>(bytes, from, ro, |t, fa| {
                 let eff_fa = ro.preserve_facts.then_some(fa).flatten();
+                if opts.facts_policy == FactsPolicy::Refuse {
+                    let dropped = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
+                    if !dropped.is_empty() {
+                        return Err(Error::dropped_facts(to, dropped));
+                    }
+                }
                 let mut doc_buf = Vec::new();
                 let rep = w.write_tree(t, eff_fa, &mut doc_buf).map_err(werr)?;
                 if opts.facts_policy == FactsPolicy::Refuse && !rep.dropped_facts.is_empty() {
-                    return Err(Error::msg(
-                        ErrorKind::TypeMismatch,
-                        Some(to),
-                        "conversion would drop semantic facts",
-                    ));
+                    return Err(Error::dropped_facts(to, rep.dropped_facts));
                 }
                 docs.push(doc_buf);
                 Ok(())
@@ -447,13 +478,15 @@ pub fn convert_with_read_options(
                     "target format does not support multiple documents",
                 ));
             }
+            if opts.facts_policy == FactsPolicy::Refuse {
+                let dropped = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
+                if !dropped.is_empty() {
+                    return Err(Error::dropped_facts(to, dropped));
+                }
+            }
             let rep = w.write_tree(t, eff_fa, &mut out).map_err(werr)?;
             if opts.facts_policy == FactsPolicy::Refuse && !rep.dropped_facts.is_empty() {
-                return Err(Error::msg(
-                    ErrorKind::TypeMismatch,
-                    Some(to),
-                    "conversion would drop semantic facts",
-                ));
+                return Err(Error::dropped_facts(to, rep.dropped_facts));
             }
             Ok(())
         })?;
@@ -516,14 +549,11 @@ pub fn convert_with_read_options(
         use crate::ops::query::{BatchTableSource, QueryError, TableSource};
         let mut sources = Vec::new();
         for_each_doc_tape::<Error>(bytes, from, ro, |tape, fa| {
-            if opts.facts_policy == FactsPolicy::Refuse
-                && !(crate::model::write::present_facts(tape, fa) - tc.native_facts).is_empty()
-            {
-                return Err(Error::msg(
-                    ErrorKind::TypeMismatch,
-                    Some(to),
-                    "conversion would drop semantic facts",
-                ));
+            if opts.facts_policy == FactsPolicy::Refuse {
+                let dropped = crate::model::write::present_facts(tape, fa) - tc.native_facts;
+                if !dropped.is_empty() {
+                    return Err(Error::dropped_facts(to, dropped));
+                }
             }
             sources.push(BatchTableSource::from_tree_tape(tape).map_err(QueryError::Engine)?);
             Ok(())
@@ -666,7 +696,8 @@ pub fn convert_with_read_options(
     Err(Error::msg(k, Some(to), "conversion not supported"))
 }
 
-/// Opens a lossless byte-preserving [`EditSession`] for `bytes` in `format`.
+/// Opens a lossless byte-preserving [`EditSession`] for `bytes` in `format`, automatically
+/// handling UTF-8, UTF-8 BOM, and UTF-16 LE/BE inputs.
 #[cfg(feature = "cst")]
 pub fn edit(bytes: &[u8], format: FormatId) -> Result<EditSession, Error> {
     use ErrorKind as E;
@@ -676,7 +707,7 @@ pub fn edit(bytes: &[u8], format: FormatId) -> Result<EditSession, Error> {
     if dispatch::cst_driver(format).is_none() {
         return Err(Error::msg(E::UnsupportedFeature, Some(format), "CST off"));
     }
-    EditSession::parse(bytes, format).map_err(|e| Error::from(e).tag(format))
+    EditSession::parse_encoded(bytes, None, format).map_err(|e| Error::from(e).tag(format))
 }
 
 #[cfg(feature = "cst")]
@@ -1147,15 +1178,79 @@ mod tests {
         validate(&jc_fmt, FormatId::Jsonc).unwrap();
 
         let json5 = b"// cfg\n{a: 'hi', b: 0x10,}\n";
-        let j5_fmt = convert(
-            json5,
-            FormatId::Json5,
-            FormatId::Json5,
-            &WriteOptions::default(),
-        )
-        .unwrap();
+        let j5_fmt = format(json5, FormatId::Json5, &WriteOptions::default()).unwrap();
         let j5_s = core::str::from_utf8(&j5_fmt).unwrap();
         assert!(j5_s.contains("// cfg") && j5_s.contains("'hi'"), "{j5_s}");
         validate(&j5_fmt, FormatId::Json5).unwrap();
+    }
+
+    #[test]
+    fn facade_symmetry_validate_options_edit_encoded_strict_facts_and_dotenv_expand() {
+        // validate_with_options enforces max_depth
+        let deep_yaml = b"a:\n  b:\n    c: 1\n";
+        let ro_ok = ReadOptions {
+            max_depth: Some(3),
+            ..Default::default()
+        };
+        let ro_bad = ReadOptions {
+            max_depth: Some(2),
+            ..Default::default()
+        };
+        validate_with_options(deep_yaml, FormatId::Yaml, &ro_ok).unwrap();
+        assert!(validate_with_options(deep_yaml, FormatId::Yaml, &ro_bad).is_err());
+
+        // stury::edit handles UTF-8 BOM and UTF-16 LE BOM cleanly
+        let utf8_bom = b"\xEF\xBB\xBF{\"a\": 1}";
+        let mut s_bom = edit(utf8_bom, FormatId::Json).unwrap();
+        s_bom
+            .set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(2))
+            .unwrap();
+        let res_bom = s_bom.commit(EditOptions::default()).unwrap();
+        assert_eq!(res_bom.bytes, b"{\"a\": 2}");
+        assert_eq!(
+            res_bom.render_original_encoding(),
+            b"\xEF\xBB\xBF{\"a\": 2}"
+        );
+
+        let enc = crate::model::cst::source::SourceEncoding::Utf16Le { has_bom: true };
+        let utf16 = crate::model::cst::source::SourceBuf::encode_from_utf8(b"a: 1\n", enc).unwrap();
+        let mut s16 = edit(&utf16, FormatId::Yaml).unwrap();
+        s16.set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(7))
+            .unwrap();
+        let res16 = s16.commit(EditOptions::default()).unwrap();
+        assert_eq!(res16.bytes, b"a: 7\n");
+        assert!(res16.render_original_encoding().starts_with(&[0xFF, 0xFE]));
+
+        // Strict facts error preserves dropped FactMask details
+        let refuse = WriteOptions {
+            facts_policy: FactsPolicy::Refuse,
+            ..Default::default()
+        };
+        let err = convert(b"# hello\na: 1\n", FormatId::Yaml, FormatId::Json, &refuse).unwrap_err();
+        assert!(err.message().contains("comment"), "{}", err.message());
+
+        // convert_with_read_options supports dotenv_expand
+        let env_ro = ReadOptions {
+            dotenv_expand: true,
+            ..Default::default()
+        };
+        let compact = WriteOptions {
+            compact: true,
+            ..Default::default()
+        };
+        let env_json = convert_with_read_options(
+            b"BASE=/opt\nDIR=$BASE/bin\n",
+            FormatId::Dotenv,
+            FormatId::Json,
+            &env_ro,
+            &compact,
+        )
+        .unwrap();
+        assert_eq!(env_json, b"{\"BASE\":\"/opt\",\"DIR\":\"/opt/bin\"}\n");
+
+        // Re-exports ScalarValue and TableSource are accessible at crate root/api
+        let _sv: ScalarValue = ScalarValue::Int64(1);
+        fn _assert_table_source<T: TableSource + ?Sized>() {}
+        _assert_table_source::<dyn TableSource>();
     }
 }

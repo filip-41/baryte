@@ -311,6 +311,7 @@ fn format_one(
             delimiter: o.delimiter,
             max_depth: o.max_depth,
             max_nodes: o.max_nodes,
+            ..Default::default()
         };
         let out = stury::convert_with_read_options(&raw, in_f, out_f, &ro, &wo).map_err(|e| {
             if o.facts_policy == FP::Strict && e.message().contains("semantic facts") {
