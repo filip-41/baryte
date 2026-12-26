@@ -155,6 +155,7 @@ pub(crate) const STDLIB_TABLE: [BuiltinEntry; BuiltinId::COUNT] = [
     e!(NullIf, 2, 2, eval_nullif),                  e!(IfNull, 2, 2, eval_coalesce_vec),
     e!(TypeOf, 1, 1, eval_typeof),                  e!(Greatest, 1, 255, eval_greatest),
     e!(Least, 1, 255, eval_least),                  e!(ConcatStrict, 0, 255, string::eval_concat_strict),
+    e!(Search, 2, 2, string::eval_search),
 ];
 
 /// Dispatches `builtin` over evaluated `args` through [`STDLIB_TABLE`].

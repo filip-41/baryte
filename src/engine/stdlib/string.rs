@@ -776,6 +776,79 @@ pub(super) fn eval_similar_to(
     })
 }
 
+const MAX_SEARCH_TOKEN_BYTES: usize = 128;
+
+fn for_each_search_token(s: &str, buf: &mut String, mut on_tok: impl FnMut(&str) -> bool) -> bool {
+    buf.clear();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            buf.extend(ch.to_lowercase());
+        } else if !buf.is_empty() {
+            let stop = buf.len() <= MAX_SEARCH_TOKEN_BYTES && on_tok(buf.as_str());
+            buf.clear();
+            if stop {
+                return true;
+            }
+        }
+    }
+    !buf.is_empty() && buf.len() <= MAX_SEARCH_TOKEN_BYTES && on_tok(buf.as_str())
+}
+
+fn match_search(hay: &str, q_toks: &[String], hit: &mut Vec<bool>, buf: &mut String) -> bool {
+    if q_toks.is_empty() {
+        return false;
+    }
+    hit.clear();
+    hit.resize(q_toks.len(), false);
+    let mut rem = q_toks.len();
+    for_each_search_token(hay, buf, |t| {
+        if let Ok(i) = q_toks.binary_search_by(|q| q.as_str().cmp(t))
+            && !hit[i]
+        {
+            hit[i] = true;
+            rem -= 1;
+        }
+        rem == 0
+    })
+}
+
+pub(super) fn eval_search(
+    a: &[ColumnVector<'_>],
+    c: &EvalContext<'_>,
+    p: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let (mut q_toks, mut hit, mut buf) = (Vec::new(), Vec::new(), String::new());
+    let tok_q = |q: &str, buf: &mut String, out: &mut Vec<String>| {
+        out.clear();
+        for_each_search_token(q, buf, |t| {
+            out.push(String::from(t));
+            false
+        });
+        out.sort();
+        out.dedup();
+    };
+    if let ColumnData::Constant {
+        value: crate::model::columnar::ScalarValue::Utf8(q),
+        ..
+    } = &a[1].data
+    {
+        tok_q(q, &mut buf, &mut q_toks);
+        return eval_bool_rows(a, c, p, |r| {
+            Ok(match_search(
+                req_str(&a[0], r)?,
+                &q_toks,
+                &mut hit,
+                &mut buf,
+            ))
+        });
+    }
+    eval_bool_rows(a, c, p, |r| {
+        let (hay, q) = (req_str(&a[0], r)?, req_str(&a[1], r)?);
+        tok_q(q, &mut buf, &mut q_toks);
+        Ok(match_search(hay, &q_toks, &mut hit, &mut buf))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,5 +966,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(row_str(&sp_neg, 0), Some(""));
+    }
+
+    #[test]
+    fn eval_search_unicode_case_fold_and_null_propagation() {
+        let docs = ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[
+                ScalarValue::Utf8(String::from("Rust-2026: Über fast engine")),
+                ScalarValue::Utf8(String::from("rust only")),
+                ScalarValue::Null,
+            ],
+        )
+        .unwrap();
+        let query = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::Constant {
+                value: ScalarValue::Utf8(String::from("RUST über 2026")),
+                len: 3,
+            },
+        );
+        let ctx = EvalContext {
+            dialect: EvalDialect::Sql3vl,
+            row_count: 3,
+            arg_errors: &[],
+            intervals: &[],
+        };
+        let mut pol = ErrorPolicy::FailFast;
+        let out = eval_search(&[docs.clone(), query], &ctx, &mut pol).unwrap();
+        assert_eq!(out.slice_row_typed_scalar(0), ScalarValue::Bool(true));
+        assert_eq!(out.slice_row_typed_scalar(1), ScalarValue::Bool(false));
+        assert_eq!(out.slice_row_typed_scalar(2), ScalarValue::Null);
+
+        let empty_q = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::Constant {
+                value: ScalarValue::Utf8(String::from("!!!")),
+                len: 3,
+            },
+        );
+        let out_empty = eval_search(&[docs, empty_q], &ctx, &mut pol).unwrap();
+        assert_eq!(
+            out_empty.slice_row_typed_scalar(0),
+            ScalarValue::Bool(false)
+        );
+        assert_eq!(
+            out_empty.slice_row_typed_scalar(1),
+            ScalarValue::Bool(false)
+        );
+        assert_eq!(out_empty.slice_row_typed_scalar(2), ScalarValue::Null);
     }
 }

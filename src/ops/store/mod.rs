@@ -11,6 +11,7 @@ pub mod db;
 pub(crate) mod manifest;
 #[cfg(feature = "query-core")]
 pub mod query;
+pub(crate) mod sidx;
 pub(crate) mod vlog;
 pub(crate) mod wal;
 pub(crate) mod wire;

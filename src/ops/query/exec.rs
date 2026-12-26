@@ -23,8 +23,8 @@ use crate::engine::{
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, SyncLock};
 use crate::ir::{
-    AggOp, AggregateSpec, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind, JoinSpec,
-    JqProgram, Op, PlanArena, PlanId, PlanOp, SetOpKind, UnaryOp,
+    AggOp, AggregateSpec, BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode,
+    JoinKind, JoinSpec, JqProgram, Op, PlanArena, PlanId, PlanOp, SetOpKind, UnaryOp,
 };
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, CmpOp, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType,
@@ -32,7 +32,9 @@ use crate::model::columnar::{
 };
 use crate::model::{SourceError, SourceErrorKind};
 
-use super::sources::{OwnedBatchMorselSource, ScanHint, wrap_extra_dynamic_filters};
+use super::sources::{
+    OwnedBatchMorselSource, ScanHint, TextSearchHint, wrap_extra_dynamic_filters,
+};
 use super::{
     QueryEngine, QueryError, QueryPlan, QueryResult, QueryStreamResult, col_name, make_batch,
     make_collect_sink, rows_to_batch, single_col_batch,
@@ -298,6 +300,63 @@ struct ExecState<'a> {
     profile_ops: Vec<OperatorProfile>,
     force_grace_join: bool,
     embed_depth: usize,
+}
+
+fn extract_text_hints(
+    arena: &ExprArena,
+    pred: ExprId,
+    proj: Option<&[usize]>,
+    out: &mut Vec<(usize, TextSearchHint)>,
+) {
+    let col_str = |a: ExprId, b: ExprId| -> Option<(usize, &str)> {
+        let (ExprNode::Col(c), ExprNode::Lit(li)) = (arena.node(a)?, arena.node(b)?) else {
+            return None;
+        };
+        let ScalarValue::Utf8(s) = arena.lit(li)? else {
+            return None;
+        };
+        let i = c.0 as usize;
+        Some((proj.map_or(Some(i), |p| p.get(i).copied())?, s.as_str()))
+    };
+    let mut stack = vec![pred];
+    while let Some(id) = stack.pop() {
+        match arena.node(id) {
+            Some(ExprNode::Binary(BinaryOp::And, l, r)) => stack.extend([r, l]),
+            Some(ExprNode::Binary(BinaryOp::RegexMatch, l, r)) => {
+                if let Some((col, spec)) = col_str(l, r)
+                    && let Some((fl, pat)) = BinaryOp::decode_regex_spec(spec)
+                {
+                    let re = if (fl & BinaryOp::REGEX_FLAG_CI) != 0 {
+                        alloc::format!("(?i){pat}")
+                    } else {
+                        String::from(pat)
+                    };
+                    out.push((col, TextSearchHint::Regex(re)));
+                }
+            }
+            Some(ExprNode::Call(bi, s, 2)) => {
+                let args = arena.args(s, 2);
+                if let Some((col, pat)) = col_str(args[0], args[1]) {
+                    let p = String::from(pat);
+                    let h = match bi {
+                        BuiltinId::Like => TextSearchHint::Like {
+                            pattern: p,
+                            case_insensitive: false,
+                        },
+                        BuiltinId::ILike => TextSearchHint::Like {
+                            pattern: p,
+                            case_insensitive: true,
+                        },
+                        BuiltinId::Contains => TextSearchHint::Contains(p),
+                        BuiltinId::Search => TextSearchHint::FullText(p),
+                        _ => continue,
+                    };
+                    out.push((col, h));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn execute_plan_into_sink(
@@ -1837,6 +1896,112 @@ impl ExecState<'_> {
         ))
     }
 
+    fn lower_scan_node(
+        &mut self,
+        plan: &PlanArena,
+        id: PlanId,
+        dag: &mut DagBuilder,
+        pending_dfs: Vec<PendingDynFilter>,
+        zero_col_scan: bool,
+        text_hints: Vec<(usize, TextSearchHint)>,
+    ) -> Result<Lowered, QueryError> {
+        check_cancel(self.cancel)?;
+        let node = plan
+            .node(id)
+            .ok_or_else(|| invalid_plan("PlanId out of bounds"))?;
+        let dialect = node.dialect;
+        let PlanOp::Scan {
+            source,
+            projection,
+            pushed_predicates,
+            limit,
+        } = &node.op
+        else {
+            return Err(invalid_plan("expected PlanOp::Scan"));
+        };
+        let src = self
+            .engine
+            .resolve_source(source)
+            .ok_or_else(|| invalid_plan("scan source not registered"))?;
+        let active_dfs: Vec<PendingDynFilter> = if limit.is_none() {
+            pending_dfs
+                .into_iter()
+                .filter(|pdf| pdf.probe_col < node.output_schema.len())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let eff_proj: Option<&[usize]> = if zero_col_scan
+            && pushed_predicates.is_empty()
+            && active_dfs.is_empty()
+            && text_hints.is_empty()
+        {
+            Some(&[])
+        } else {
+            projection.as_deref()
+        };
+        let mut deps = Vec::with_capacity(active_dfs.len());
+        let mut slots = Vec::with_capacity(active_dfs.len());
+        for pdf in active_dfs {
+            if !deps.contains(&pdf.build_sid) {
+                deps.push(pdf.build_sid);
+            }
+            slots.push(pdf.slot);
+        }
+        let mut slot_iter = slots.into_iter();
+        let first_slot = slot_iter.next();
+        let extra_slots: Vec<Arc<DynamicFilterSlot>> = slot_iter.collect();
+        let point_lookup = pushed_predicates.iter().find_map(|sp| match &sp.op {
+            PredicateOp::Cmp(CmpOp::Eq, val) if !val.is_null_or_absent() => {
+                let orig_col = eff_proj.map_or(Some(sp.col), |p| p.get(sp.col).copied())?;
+                Some((orig_col, val.clone()))
+            }
+            _ => None,
+        });
+        let hint = ScanHint {
+            limit: *limit,
+            point_lookup,
+            text_hints: if limit.is_none() {
+                text_hints
+            } else {
+                Vec::new()
+            },
+        };
+        let morsel_src = src.open_source_with_hint(
+            eff_proj,
+            pushed_predicates,
+            first_slot,
+            Some(Arc::clone(&self.budget) as Arc<dyn BudgetAccount>),
+            &hint,
+            self.exec,
+            self.cancel,
+        )?;
+        let morsel_src = wrap_extra_dynamic_filters(morsel_src, extra_slots);
+        let schema = if eff_proj == Some(&[]) {
+            Vec::new()
+        } else {
+            node.output_schema.clone()
+        };
+        let src_idx = dag.push_source(morsel_src);
+        let open = OpenStage::new(
+            OpenInput::External(src_idx),
+            deps,
+            dialect,
+            node.output_names.clone(),
+            schema.clone(),
+        );
+        if let Some(lim) = *limit {
+            let id = dag.commit_open(open, Sink::Custom(Arc::new(LimitSink::new(lim))));
+            Ok(Lowered::Stage {
+                id,
+                names: node.output_names.clone(),
+                schema,
+            })
+        } else {
+            Ok(Lowered::Open(open))
+        }
+    }
+
     fn lower_dag_node(
         &mut self,
         plan: &PlanArena,
@@ -1985,90 +2150,30 @@ impl ExecState<'_> {
                     out_schema,
                 )))
             }
-            PlanOp::Scan {
-                source,
-                projection,
-                pushed_predicates,
-                limit,
-            } => {
-                let src = self
-                    .engine
-                    .resolve_source(source)
-                    .ok_or_else(|| invalid_plan("scan source not registered"))?;
-                let active_dfs: Vec<PendingDynFilter> = if limit.is_none() {
-                    pending_dfs
-                        .into_iter()
-                        .filter(|pdf| pdf.probe_col < node.output_schema.len())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let eff_proj: Option<&[usize]> =
-                    if zero_col_scan && pushed_predicates.is_empty() && active_dfs.is_empty() {
-                        Some(&[])
-                    } else {
-                        projection.as_deref()
-                    };
-                let mut deps = Vec::with_capacity(active_dfs.len());
-                let mut slots = Vec::with_capacity(active_dfs.len());
-                for pdf in active_dfs {
-                    if !deps.contains(&pdf.build_sid) {
-                        deps.push(pdf.build_sid);
-                    }
-                    slots.push(pdf.slot);
-                }
-                let mut slot_iter = slots.into_iter();
-                let first_slot = slot_iter.next();
-                let extra_slots: Vec<Arc<DynamicFilterSlot>> = slot_iter.collect();
-                let point_lookup = pushed_predicates.iter().find_map(|sp| match &sp.op {
-                    PredicateOp::Cmp(CmpOp::Eq, val) if !val.is_null_or_absent() => {
-                        let orig_col = eff_proj.map_or(Some(sp.col), |p| p.get(sp.col).copied())?;
-                        Some((orig_col, val.clone()))
-                    }
-                    _ => None,
-                });
-                let hint = ScanHint {
-                    limit: *limit,
-                    point_lookup,
-                };
-                let morsel_src = src.open_source_with_hint(
-                    eff_proj,
-                    pushed_predicates,
-                    first_slot,
-                    Some(Arc::clone(&self.budget) as Arc<dyn BudgetAccount>),
-                    &hint,
-                    self.exec,
-                    self.cancel,
-                )?;
-                let morsel_src = wrap_extra_dynamic_filters(morsel_src, extra_slots);
-                let schema = if eff_proj == Some(&[]) {
-                    Vec::new()
-                } else {
-                    node.output_schema.clone()
-                };
-                let src_idx = dag.push_source(morsel_src);
-                let open = OpenStage::new(
-                    OpenInput::External(src_idx),
-                    deps,
-                    dialect,
-                    node.output_names.clone(),
-                    schema.clone(),
-                );
-                if let Some(lim) = *limit {
-                    let id = dag.commit_open(open, Sink::Custom(Arc::new(LimitSink::new(lim))));
-                    Ok(Lowered::Stage {
-                        id,
-                        names: node.output_names.clone(),
-                        schema,
-                    })
-                } else {
-                    Ok(Lowered::Open(open))
-                }
+            PlanOp::Scan { .. } => {
+                self.lower_scan_node(plan, id, dag, pending_dfs, zero_col_scan, Vec::new())
             }
             PlanOp::Filter { input, predicate } => {
-                let mut st = self
-                    .lower_dag_node(plan, *input, dag, pending_dfs, false)?
-                    .into_open(dialect);
+                let mut st = if let Some(in_node) = plan.node(*input)
+                    && let PlanOp::Scan {
+                        projection,
+                        limit: None,
+                        ..
+                    } = &in_node.op
+                {
+                    let mut text_hints = Vec::new();
+                    extract_text_hints(
+                        plan.exprs(),
+                        *predicate,
+                        projection.as_deref(),
+                        &mut text_hints,
+                    );
+                    self.lower_scan_node(plan, *input, dag, pending_dfs, false, text_hints)?
+                        .into_open(dialect)
+                } else {
+                    self.lower_dag_node(plan, *input, dag, pending_dfs, false)?
+                        .into_open(dialect)
+                };
                 if st.filter.is_none()
                     && st.project.is_none()
                     && st.ops.is_empty()
@@ -3819,6 +3924,215 @@ mod tests {
         assert_eq!(
             out_b.columns[0].slice_row_typed_scalar(2),
             ScalarValue::Int64(42)
+        );
+    }
+
+    #[test]
+    fn sql_search_builtin_and_scan_hint_text_pushdown() {
+        use super::super::sources::{BatchTableSource, TableSource};
+        use crate::lang::sql::TableSchema;
+        use crate::model::columnar::ScanPredicate;
+
+        struct HintCaptureSource {
+            inner: BatchTableSource,
+            captured: Arc<SyncLock<Vec<ScanHint>>>,
+        }
+        impl TableSource for HintCaptureSource {
+            fn table_schema(&self) -> TableSchema {
+                self.inner.table_schema()
+            }
+            fn open_source(
+                &self,
+                projection: Option<&[usize]>,
+                predicates: &[ScanPredicate],
+                dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+                budget: Option<Arc<dyn BudgetAccount>>,
+                exec: &dyn Executor,
+                cancel: &dyn CancelToken,
+            ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+                self.inner
+                    .open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
+            }
+            fn open_source_with_hint(
+                &self,
+                projection: Option<&[usize]>,
+                predicates: &[ScanPredicate],
+                dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+                budget: Option<Arc<dyn BudgetAccount>>,
+                hint: &ScanHint,
+                exec: &dyn Executor,
+                cancel: &dyn CancelToken,
+            ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+                self.captured.with(|v| v.push(hint.clone()));
+                self.open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
+            }
+        }
+
+        let schema =
+            TableSchema::from_pairs([("id", LogicalType::Int64), ("body", LogicalType::Utf8)]);
+        let inner = BatchTableSource::from_rows(
+            schema,
+            &[
+                vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Utf8(String::from("Rust fast storage engine")),
+                ],
+                vec![
+                    ScalarValue::Int64(2),
+                    ScalarValue::Utf8(String::from("Python slow script")),
+                ],
+                vec![
+                    ScalarValue::Int64(3),
+                    ScalarValue::Utf8(String::from("RUST engine: Über-fast!")),
+                ],
+                vec![ScalarValue::Int64(4), ScalarValue::Null],
+            ],
+        )
+        .unwrap();
+        let captured = Arc::new(SyncLock::new(Vec::new()));
+        let eng = QueryEngine::new().with_table(
+            "docs",
+            Arc::new(HintCaptureSource {
+                inner,
+                captured: Arc::clone(&captured),
+            }),
+        );
+
+        let run_ids = |sql: &str| -> Vec<i64> {
+            captured.with(Vec::clear);
+            let plan = eng.compile_sql(sql).unwrap();
+            let res = eng
+                .execute(
+                    &plan,
+                    &InlineExecutor,
+                    &crate::host::NeverCancel,
+                    &crate::host::NoopClock,
+                )
+                .unwrap();
+            res.rows()
+                .into_iter()
+                .map(|r| match r[0] {
+                    ScalarValue::Int64(v) => v,
+                    _ => panic!("expected i64"),
+                })
+                .collect()
+        };
+
+        // 1. SQL `search(body, 'rust engine')` matches rows 1 & 3 (case-folded AND-match; NULL -> NULL).
+        assert_eq!(
+            run_ids("SELECT id FROM docs WHERE search(body, 'rust engine') ORDER BY id"),
+            vec![1, 3]
+        );
+        let hints = captured.with(|v| v.clone());
+        assert_eq!(hints.len(), 1);
+        assert_eq!(
+            hints[0].text_hints,
+            vec![(1, TextSearchHint::FullText(String::from("rust engine")))]
+        );
+
+        // 2. Empty query returns 0 rows.
+        assert_eq!(
+            run_ids("SELECT id FROM docs WHERE search(body, '   ')"),
+            Vec::<i64>::new()
+        );
+
+        // 3. Compound LIKE + ILIKE + contains pushdown maps original col index 1.
+        assert_eq!(
+            run_ids(
+                "SELECT id FROM docs WHERE body LIKE '%storage%' AND body ILIKE '%rust%' AND contains(body, 'fast')"
+            ),
+            vec![1]
+        );
+        let hints = captured.with(|v| v.clone());
+        assert_eq!(hints.len(), 1);
+        assert_eq!(
+            hints[0].text_hints,
+            vec![
+                (
+                    1,
+                    TextSearchHint::Like {
+                        pattern: String::from("%storage%"),
+                        case_insensitive: false,
+                    }
+                ),
+                (
+                    1,
+                    TextSearchHint::Like {
+                        pattern: String::from("%rust%"),
+                        case_insensitive: true,
+                    }
+                ),
+                (1, TextSearchHint::Contains(String::from("fast"))),
+            ]
+        );
+
+        // 4. `BinaryOp::RegexMatch` (both case-sensitive and `REGEX_FLAG_CI`) extracts `TextSearchHint::Regex`.
+        captured.with(Vec::clear);
+        let mut plan = PlanArena::new();
+        let sc = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: crate::ir::ScanSourceId::Named(String::from("docs")),
+                projection: Some(vec![0, 1]),
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64, LogicalType::Utf8],
+            vec![String::from("id"), String::from("body")],
+        );
+        let c1 = plan.exprs_mut().col(ColId(1));
+        let re_cs = plan
+            .exprs_mut()
+            .lit_expr(ScalarValue::Utf8(BinaryOp::encode_regex_spec(
+                BinaryOp::REGEX_FLAG_UNICODE,
+                "stor.*eng",
+            )));
+        let re_ci = plan
+            .exprs_mut()
+            .lit_expr(ScalarValue::Utf8(BinaryOp::encode_regex_spec(
+                BinaryOp::REGEX_FLAG_UNICODE | BinaryOp::REGEX_FLAG_CI,
+                "rust",
+            )));
+        let p1 = plan.exprs_mut().binary(BinaryOp::RegexMatch, c1, re_cs);
+        let p2 = plan.exprs_mut().binary(BinaryOp::RegexMatch, c1, re_ci);
+        let both = plan.exprs_mut().binary(BinaryOp::And, p1, p2);
+        let filt = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Filter {
+                input: sc,
+                predicate: both,
+            },
+            vec![LogicalType::Int64, LogicalType::Utf8],
+            vec![String::from("id"), String::from("body")],
+        );
+        plan.set_root(filt);
+        let qp = QueryPlan {
+            logical_plan: plan.clone(),
+            optimized: crate::engine::opt::OptimizedPlan {
+                plan,
+                stats: Default::default(),
+            },
+            output_names: vec![String::from("id"), String::from("body")],
+            output_schema: vec![LogicalType::Int64, LogicalType::Utf8],
+            param_names: Vec::new(),
+        };
+        let out = execute_plan(
+            &eng,
+            &qp,
+            &InlineExecutor,
+            &crate::host::NeverCancel,
+            &crate::host::NoopClock,
+        )
+        .unwrap();
+        assert_eq!(out.row_count(), 1);
+        assert_eq!(out.rows()[0][0], ScalarValue::Int64(1));
+        let hints = captured.with(|v| v.clone());
+        assert_eq!(
+            hints[0].text_hints,
+            vec![
+                (1, TextSearchHint::Regex(String::from("stor.*eng"))),
+                (1, TextSearchHint::Regex(String::from("(?i)rust"))),
+            ]
         );
     }
 }
