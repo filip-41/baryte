@@ -6,14 +6,18 @@
 
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)] // Frozen M4.2a W2/W3 seams (btree, db, query) live in sibling worktrees.
+pub(crate) mod btree;
+pub mod db;
+#[allow(dead_code)] // Re-exports/helpers used by W3 query seam & tests.
 pub(crate) mod manifest;
-#[allow(dead_code)] // Frozen M4.2a W2/W3 seams (btree, db, query) live in sibling worktrees.
+#[allow(dead_code)]
 pub(crate) mod vlog;
-#[allow(dead_code)] // Frozen M4.2a W2/W3 seams (btree, db, query) live in sibling worktrees.
+#[allow(dead_code)]
 pub(crate) mod wal;
-#[allow(dead_code)] // Frozen M4.2a W2/W3 seams (btree, db, query) live in sibling worktrees.
+#[allow(dead_code)]
 pub(crate) mod wire;
+
+pub use db::{DbEngine, MaintenanceStepper, OptimisticTx, ReadTx, RowIter, WriteTx};
 
 use alloc::format;
 use alloc::string::String;
