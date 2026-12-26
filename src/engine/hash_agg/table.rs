@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use crate::ir::{AggOp, AggregateSpec, CmpMode, SortKey};
 use crate::model::columnar::hash::{
     f64_to_sortable_u64, hash_bytes, hash_bytes_long, hash_col_row, hash_i64, hash_inline_words,
-    hash_null_key, hash_numeric_decimal128, sortable_u64_to_f64,
+    hash_null_key, hash_numeric_decimal128, mix64, sortable_u64_to_f64,
 };
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
@@ -434,6 +434,91 @@ impl Int64AggTable {
             group_ids.push(g);
         }
         self.aggs.update_batch(batch, group_ids)
+    }
+
+    fn update_fused_cs_vals(&mut self, vals: &[f64], null_vals: &[u16], group_ids: &[u32]) {
+        const CS_HAS_BIT: u64 = 1u64 << 63;
+        let dst = self
+            .aggs
+            .fused_cs
+            .as_mut()
+            .expect("compact path requires fused CountSumF64");
+        let n = vals.len();
+        if null_vals.is_empty() {
+            if dst.len() > 4096 {
+                const PREFETCH_DIST: usize = 32;
+                let lim = dst.len();
+                let main_n = n.saturating_sub(PREFETCH_DIST);
+                for i in 0..main_n {
+                    let pg = group_ids[i + PREFETCH_DIST] as usize;
+                    if pg < lim {
+                        prefetch_write(&dst[pg]);
+                    }
+                    let e = &mut dst[group_ids[i] as usize];
+                    e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                    e.sum += vals[i];
+                }
+                for i in main_n..n {
+                    let e = &mut dst[group_ids[i] as usize];
+                    e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                    e.sum += vals[i];
+                }
+            } else {
+                for i in 0..n {
+                    let e = &mut dst[group_ids[i] as usize];
+                    e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                    e.sum += vals[i];
+                }
+            }
+            return;
+        }
+        let mut nv = 0usize;
+        for i in 0..n {
+            let e = &mut dst[group_ids[i] as usize];
+            if nv < null_vals.len() && null_vals[nv] as usize == i {
+                e.count_and_has += 1;
+                nv += 1;
+            } else {
+                e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                e.sum += vals[i];
+            }
+        }
+    }
+
+    pub(super) fn consume_compact_int_f64<T: Copy>(
+        &mut self,
+        keys: &[T],
+        vals: &[f64],
+        null_vals: &[u16],
+        group_ids: &mut Vec<u32>,
+        to_i64: impl Fn(T) -> i64 + Copy,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        group_ids.clear();
+        group_ids.reserve(keys.len());
+        self.consume_flat_i64_slice(keys, group_ids, to_i64);
+        self.update_fused_cs_vals(vals, null_vals, group_ids);
+    }
+
+    pub(super) fn consume_compact_null_keys_f64(&mut self, count: u64, sum: f64, has_sum: bool) {
+        const CS_HAS_BIT: u64 = 1u64 << 63;
+        if count == 0 {
+            return;
+        }
+        let g = self.get_or_insert_null() as usize;
+        let dst = self
+            .aggs
+            .fused_cs
+            .as_mut()
+            .expect("compact path requires fused CountSumF64");
+        let e = &mut dst[g];
+        e.count_and_has = e.count_and_has.wrapping_add(count);
+        if has_sum {
+            e.count_and_has |= CS_HAS_BIT;
+            e.sum += sum;
+        }
     }
 
     fn build_key_col(&mut self) -> ColumnVector<'static> {
@@ -931,6 +1016,77 @@ impl GeneralAggTable {
         }
     }
 
+    #[inline]
+    fn is_plain_i64_key_type(ty: &LogicalType) -> bool {
+        matches!(
+            ty,
+            LogicalType::Int64
+                | LogicalType::Int32
+                | LogicalType::Date32
+                | LogicalType::Decimal { scale: 0, .. }
+        )
+    }
+
+    fn consume_flat_two_int_keys<T0: Copy, T1: Copy>(
+        &mut self,
+        a: &[T0],
+        b: &[T1],
+        to0: impl Fn(T0) -> i64 + Copy,
+        to1: impl Fn(T1) -> i64 + Copy,
+        group_ids: &mut Vec<u32>,
+    ) {
+        let seed = self.seed;
+        for (&raw0, &raw1) in a.iter().zip(b) {
+            let k0 = to0(raw0);
+            let k1 = to1(raw1);
+            let h0 = hash_i64(k0, seed);
+            let h1 = hash_i64(k1, seed);
+            let h = mix64(
+                mix64(seed ^ h0.wrapping_add(0x9e37_79b9_7f4a_7c15))
+                    ^ h1.wrapping_add(0x9e37_79b9_7f4a_7c15),
+            );
+            if self.hashes.len() + 1 >= (self.dir.len() >> 2) * 3 {
+                self.grow();
+            }
+            let salt = (h >> 48) & 0x7fff;
+            let mut slot = (h as usize) & self.mask;
+            let gid = loop {
+                let entry = self.dir[slot];
+                if entry == EMPTY_DIR_U64 {
+                    let new_g = self.hashes.len() as u32;
+                    let [ka0, ka1] = self.key_arena.as_mut_slice() else {
+                        unreachable!()
+                    };
+                    if let (KeyArenaCol::I64(v0, n0), KeyArenaCol::I64(v1, n1)) = (ka0, ka1) {
+                        v0.push(k0);
+                        n0.push(0);
+                        v1.push(k1);
+                        n1.push(0);
+                    }
+                    self.dir[slot] = make_dir_entry(h, new_g);
+                    self.hashes.push(h);
+                    self.aggs.push_empty_group();
+                    break new_g;
+                }
+                if (entry >> 48) == salt {
+                    let g = (entry & 0xffff_ffff) as usize;
+                    if self.hashes[g] == h
+                        && let [KeyArenaCol::I64(v0, n0), KeyArenaCol::I64(v1, n1)] =
+                            self.key_arena.as_slice()
+                        && n0[g] == 0
+                        && n1[g] == 0
+                        && v0[g] == k0
+                        && v1[g] == k1
+                    {
+                        break g as u32;
+                    }
+                }
+                slot = (slot + 1) & self.mask;
+            };
+            group_ids.push(gid);
+        }
+    }
+
     #[inline(never)]
     pub(super) fn consume_batch_with_hashes(
         &mut self,
@@ -945,6 +1101,59 @@ impl GeneralAggTable {
         group_ids.clear();
         group_ids.reserve(n);
         let sel = batch.sel.as_deref();
+
+        if pre_hashes.is_none()
+            && sel.is_none()
+            && self.key_cols_idx.len() == 2
+            && Self::is_plain_i64_key_type(&self.key_types[0])
+            && Self::is_plain_i64_key_type(&self.key_types[1])
+            && matches!(
+                self.key_arena.as_slice(),
+                [KeyArenaCol::I64(..), KeyArenaCol::I64(..)]
+            )
+        {
+            let c0 = &batch.columns[self.key_cols_idx[0]];
+            let c1 = &batch.columns[self.key_cols_idx[1]];
+            if c0.is_fast_all_valid() && c1.is_fast_all_valid() {
+                match (&c0.data, &c1.data) {
+                    (ColumnData::FlatI64(a), ColumnData::FlatI64(b)) => {
+                        self.consume_flat_two_int_keys(&a[..n], &b[..n], |x| x, |x| x, group_ids);
+                        return self.aggs.update_batch(batch, group_ids);
+                    }
+                    (ColumnData::FlatI32(a), ColumnData::FlatI32(b)) => {
+                        self.consume_flat_two_int_keys(
+                            &a[..n],
+                            &b[..n],
+                            i64::from,
+                            i64::from,
+                            group_ids,
+                        );
+                        return self.aggs.update_batch(batch, group_ids);
+                    }
+                    (ColumnData::FlatI64(a), ColumnData::FlatI32(b)) => {
+                        self.consume_flat_two_int_keys(
+                            &a[..n],
+                            &b[..n],
+                            |x| x,
+                            i64::from,
+                            group_ids,
+                        );
+                        return self.aggs.update_batch(batch, group_ids);
+                    }
+                    (ColumnData::FlatI32(a), ColumnData::FlatI64(b)) => {
+                        self.consume_flat_two_int_keys(
+                            &a[..n],
+                            &b[..n],
+                            i64::from,
+                            |x| x,
+                            group_ids,
+                        );
+                        return self.aggs.update_batch(batch, group_ids);
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         if pre_hashes.is_none()
             && self.key_cols_idx.len() == 1
@@ -1611,6 +1820,237 @@ impl StringAggTable {
             .merge_partial_columns(&batch.columns[2..], sel, group_ids)
     }
 
+    /// Consumes a compact single-buffer packed string + `f64` slab directly into this hash table
+    /// using a `CHUNK = 64` 3-stage software-pipelined MLP probe.
+    ///
+    /// Record wire format:
+    /// - `tag` bit 7 (`0x80`): `1` = NULL `f64` value (no 8-byte payload), `0` = non-null `f64`
+    ///   (8 little-endian bytes follow `tag`).
+    /// - `tag & 0x7f`: `0..=125` = non-null string of that length, `126` = `u32` LE length follows,
+    ///   `127` = NULL key.
+    #[inline(never)]
+    pub(super) fn consume_compact_str_f64(
+        &mut self,
+        data: &[u8],
+        rows: usize,
+    ) -> Result<(), EngineError> {
+        const CHUNK: usize = 64;
+        const CS_HAS_BIT: u64 = 1u64 << 63;
+        const TAG_LONG: u8 = 126;
+        const TAG_NULL: u8 = 127;
+
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut cur = 0usize;
+        let mut pos = 0usize;
+        let mut c_off = [0usize; CHUNK];
+        let mut c_len = [0usize; CHUNK];
+        let mut c_null_key = [false; CHUNK];
+        let mut c_null_val = [false; CHUNK];
+        let mut c_val = [0.0f64; CHUNK];
+        let mut c_inline = [StringView::EMPTY; CHUNK];
+        let mut c_head = [0u64; CHUNK];
+        let mut c_hash = [0u64; CHUNK];
+        let mut c_slot = [0usize; CHUNK];
+        let mut c_entry = [StrSlot::EMPTY; CHUNK];
+        let mut out_g = [0u32; CHUNK];
+        let mut outline_chk = [(0usize, 0u32, 0usize); CHUNK];
+        let mut retry = [0usize; CHUNK];
+
+        while pos < rows {
+            let clen = (rows - pos).min(CHUNK);
+            let mut any_null_key = false;
+            let mut any_null_val = false;
+            for j in 0..clen {
+                let tag = data[cur];
+                cur += 1;
+                let v_null = (tag & 0x80) != 0;
+                if v_null {
+                    any_null_val = true;
+                    c_null_val[j] = true;
+                    c_val[j] = 0.0;
+                } else {
+                    c_null_val[j] = false;
+                    c_val[j] = f64::from_le_bytes(data[cur..cur + 8].try_into().unwrap());
+                    cur += 8;
+                }
+                let ktag = tag & 0x7f;
+                if ktag == TAG_NULL {
+                    any_null_key = true;
+                    c_null_key[j] = true;
+                    c_off[j] = 0;
+                    c_len[j] = 0;
+                } else {
+                    c_null_key[j] = false;
+                    let len = if ktag == TAG_LONG {
+                        let l = u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4;
+                        l
+                    } else {
+                        ktag as usize
+                    };
+                    c_off[j] = cur;
+                    c_len[j] = len;
+                    cur += len;
+                }
+            }
+
+            if self.slots.len() < 4096 {
+                for j in 0..clen {
+                    out_g[j] = if any_null_key && c_null_key[j] {
+                        self.get_or_insert_null()
+                    } else {
+                        let s = &data[c_off[j]..c_off[j] + c_len[j]];
+                        if let Some(inl) = StringView::try_new_inline(s) {
+                            let (lo, hi) = inl.words_u64();
+                            self.get_or_insert_inline(inl, hash_inline_words(lo, hi, self.seed))
+                        } else {
+                            let p = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                            let head = (s.len() as u64) | ((p as u64) << 32);
+                            self.get_or_insert_outline(head, s, hash_bytes_long(s, self.seed))?
+                        }
+                    };
+                }
+            } else {
+                let (mask, seed) = (self.mask, self.seed);
+                let slots = self.slots.as_slice();
+                for j in 0..clen {
+                    if any_null_key && c_null_key[j] {
+                        c_hash[j] = 0;
+                        c_slot[j] = 0;
+                        continue;
+                    }
+                    let s = &data[c_off[j]..c_off[j] + c_len[j]];
+                    let h = if let Some(inl) = StringView::try_new_inline(s) {
+                        c_inline[j] = inl;
+                        let (lo, hi) = inl.words_u64();
+                        hash_inline_words(lo, hi, seed)
+                    } else {
+                        let p = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                        c_head[j] = (s.len() as u64) | ((p as u64) << 32);
+                        hash_bytes_long(s, seed)
+                    };
+                    let sl = (h as usize) & mask;
+                    c_hash[j] = h;
+                    c_slot[j] = sl;
+                    if let Some(p) = slots.get(sl) {
+                        prefetch_read(p);
+                    }
+                }
+                let keys = self.keys.as_slice();
+                for j in 0..clen {
+                    if any_null_key && c_null_key[j] {
+                        c_entry[j] = StrSlot::EMPTY;
+                        continue;
+                    }
+                    let want_hi = (c_hash[j] >> 32) as u32;
+                    let mut sl = c_slot[j];
+                    let mut entry = slots[sl];
+                    while entry.gid != EMPTY_GROUP_U32 && entry.hash_hi != want_hi {
+                        sl = (sl + 1) & mask;
+                        entry = slots[sl];
+                    }
+                    c_entry[j] = entry;
+                    if entry.gid != EMPTY_GROUP_U32
+                        && let Some(p) = keys.get(entry.gid as usize)
+                    {
+                        prefetch_read(p);
+                    }
+                }
+                let str_arena = self.str_arena.as_slice();
+                let mut n_outline = 0usize;
+                let mut n_retry = 0usize;
+                for j in 0..clen {
+                    if any_null_key && c_null_key[j] {
+                        retry[n_retry] = j;
+                        n_retry += 1;
+                        continue;
+                    }
+                    let entry = c_entry[j];
+                    if entry.gid != EMPTY_GROUP_U32 {
+                        let stored = keys[entry.gid as usize];
+                        if c_len[j] <= 12 {
+                            if stored.words_u64() == c_inline[j].words_u64() {
+                                out_g[j] = entry.gid;
+                                continue;
+                            }
+                        } else if stored.head_u64() == c_head[j] {
+                            let off = stored.offset().unwrap_or(0) as usize;
+                            if let Some(p) = str_arena.get(off) {
+                                prefetch_read(p);
+                            }
+                            outline_chk[n_outline] = (j, entry.gid, off);
+                            n_outline += 1;
+                            continue;
+                        }
+                    }
+                    retry[n_retry] = j;
+                    n_retry += 1;
+                }
+                for &(j, gid, off) in &outline_chk[..n_outline] {
+                    let s = &data[c_off[j]..c_off[j] + c_len[j]];
+                    if eq_outline_arena(str_arena, off, s) {
+                        out_g[j] = gid;
+                    } else {
+                        retry[n_retry] = j;
+                        n_retry += 1;
+                    }
+                }
+                for &j in &retry[..n_retry] {
+                    out_g[j] = if any_null_key && c_null_key[j] {
+                        self.get_or_insert_null()
+                    } else if c_len[j] <= 12 {
+                        self.get_or_insert_inline(c_inline[j], c_hash[j])
+                    } else {
+                        let s = &data[c_off[j]..c_off[j] + c_len[j]];
+                        self.get_or_insert_outline(c_head[j], s, c_hash[j])?
+                    };
+                }
+            }
+
+            let dst = self
+                .aggs
+                .fused_cs
+                .as_mut()
+                .expect("compact path requires fused CountSumF64");
+            if !any_null_val {
+                if dst.len() > 4096 {
+                    const PD: usize = 16;
+                    let lim = dst.len();
+                    for j in 0..clen {
+                        if let Some(&pg) = out_g[..clen].get(j + PD)
+                            && (pg as usize) < lim
+                        {
+                            prefetch_write(&dst[pg as usize]);
+                        }
+                        let e = &mut dst[out_g[j] as usize];
+                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                        e.sum += c_val[j];
+                    }
+                } else {
+                    for j in 0..clen {
+                        let e = &mut dst[out_g[j] as usize];
+                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                        e.sum += c_val[j];
+                    }
+                }
+            } else {
+                for j in 0..clen {
+                    let e = &mut dst[out_g[j] as usize];
+                    if c_null_val[j] {
+                        e.count_and_has += 1;
+                    } else {
+                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                        e.sum += c_val[j];
+                    }
+                }
+            }
+            pos += clen;
+        }
+        Ok(())
+    }
+
     fn build_key_col(&mut self) -> ColumnVector<'static> {
         let keys = core::mem::take(&mut self.keys);
         let str_arena = core::mem::take(&mut self.str_arena);
@@ -1773,6 +2213,38 @@ impl LocalTable {
 
     pub(super) fn into_batches(self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
         delegate_local!(self, |t| t.into_batches(out_schema))
+    }
+
+    pub(super) fn consume_compact_int_f64<T: Copy>(
+        &mut self,
+        keys: &[T],
+        vals: &[f64],
+        null_vals: &[u16],
+        group_ids: &mut Vec<u32>,
+        to_i64: impl Fn(T) -> i64 + Copy,
+    ) {
+        let Self::Int64(t) = self else {
+            unreachable!("compact int slab requires Int64AggTable");
+        };
+        t.consume_compact_int_f64(keys, vals, null_vals, group_ids, to_i64);
+    }
+
+    pub(super) fn consume_compact_null_keys_f64(&mut self, count: u64, sum: f64, has_sum: bool) {
+        let Self::Int64(t) = self else {
+            unreachable!("compact int slab requires Int64AggTable");
+        };
+        t.consume_compact_null_keys_f64(count, sum, has_sum);
+    }
+
+    pub(super) fn consume_compact_str_f64(
+        &mut self,
+        data: &[u8],
+        rows: usize,
+    ) -> Result<(), EngineError> {
+        let Self::String(t) = self else {
+            unreachable!("compact str slab requires StringAggTable");
+        };
+        t.consume_compact_str_f64(data, rows)
     }
 }
 
@@ -2014,5 +2486,38 @@ mod tests {
         assert_eq!(t_null_a.num_groups(), t_null_b.num_groups());
         assert!(t_null_a.null_group.is_some());
         assert!(null_rows > 0);
+    }
+
+    #[test]
+    fn general_agg_table_two_int_key_fast_path_matches_partial_merge_hashes() {
+        let schema = [LogicalType::Int64, LogicalType::Int32, LogicalType::Float64];
+        let ops = [AggOp::Sum(2)];
+        let n = if cfg!(miri) { 64usize } else { 512usize };
+        let k0: Vec<i64> = (0..n).map(|i| (i % 7) as i64).collect();
+        let k1: Vec<i32> = (0..n).map(|i| (i % 11) as i32).collect();
+        let vals: Vec<f64> = (0..n).map(|i| (i % 5) as f64 + 1.0).collect();
+        let batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(k0)),
+                ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(k1)),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
+            ],
+            n,
+            0,
+        );
+        let mut t1 = GeneralAggTable::with_capacity(&[0, 1], &schema, &ops, 37, 256).unwrap();
+        let mut t2 = GeneralAggTable::with_capacity(&[0, 1], &schema, &ops, 37, 256).unwrap();
+        let mut gids = Vec::new();
+        t1.consume_batch_with_hashes(&batch, None, &mut gids)
+            .unwrap();
+        // Force generic path on t2 via selection vector so hashes & groups are compared against fast path.
+        let mut sel_batch = batch.clone();
+        sel_batch.sel = Some((0..n as u32).collect());
+        t2.consume_batch_with_hashes(&sel_batch, None, &mut gids)
+            .unwrap();
+        assert_eq!(t1.num_groups(), t2.num_groups());
+        let p1 = t1.into_partial_batch().unwrap();
+        t2.merge_partial_batch(&p1, &mut gids).unwrap();
+        assert_eq!(t2.num_groups(), 77);
     }
 }

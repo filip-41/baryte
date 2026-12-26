@@ -2106,6 +2106,44 @@ fn gather_case_num<'src, T: Copy + Default>(
     read_leaf: impl Fn(&ColumnVector<'_>, usize) -> Option<T>,
 ) -> ColumnVector<'src> {
     let len = branch_idx.len();
+    // Ultra-fast 1-arm PIVOT / CASE WHEN c THEN a END (implicit NULL else) path.
+    if arms.len() == 1 && !allow_two_arm_fast {
+        fn build_one<'src, T: Copy + Default>(
+            out_ty: LogicalType,
+            branch_idx: &[u8],
+            wrap: fn(Vec<T>) -> ColumnData<'src>,
+            mut get: impl FnMut(usize) -> T,
+        ) -> ColumnVector<'src> {
+            let len = branch_idx.len();
+            let (mut out, mut bm, mut valid) = (
+                Vec::with_capacity(len),
+                ValidityBitmap::all_null(len),
+                0usize,
+            );
+            for (row, &tag) in branch_idx.iter().enumerate() {
+                if tag == 0 {
+                    out.push(get(row));
+                    bm.set_valid(row);
+                    valid += 1;
+                } else {
+                    out.push(T::default());
+                }
+            }
+            ColumnVector::with_validity(out_ty, wrap(out), (valid < len).then_some(bm))
+        }
+        match &arms[0] {
+            CaseNumArm::Flat {
+                vals: a,
+                all_valid: true,
+                ..
+            } => return build_one(out_ty, branch_idx, wrap, |r| a[r]),
+            CaseNumArm::ConstValid(a) => {
+                let a = *a;
+                return build_one(out_ty, branch_idx, wrap, |_| a);
+            }
+            _ => {}
+        }
+    }
     // Ultra-fast branchless 2-arm PIVOT / CASE WHEN c THEN a ELSE b END path.
     if allow_two_arm_fast && arms.len() == 2 {
         match (&arms[0], &arms[1]) {
@@ -4097,5 +4135,29 @@ mod tests {
         assert!(cap_mask.code_at(0).is_some());
         // Row 1 has c0 == 1 -> 10/1 == 10 != 1 -> ELSE 20.
         assert_eq!(out_cap.slice_row_typed_scalar(1), ScalarValue::Int64(20));
+
+        // 7. 1-arm CASE WHEN cond THEN expr END (implicit NULL else) for flat and const arms.
+        let one_flat = arena.case_expr(&[(cond1, c1)], None);
+        let out_1f = eval_expr_arena(&batch, &arena, one_flat, EvalDialect::Sql3vl).unwrap();
+        let one_const = arena.case_expr(&[(cond1, ten)], None);
+        let out_1c = eval_expr_arena(&batch, &arena, one_const, EvalDialect::Sql3vl).unwrap();
+        for (r, &v) in vals_f64.iter().enumerate() {
+            assert_eq!(
+                out_1f.slice_row_typed_scalar(r),
+                if r % 4 == 1 {
+                    ScalarValue::Float64(v)
+                } else {
+                    ScalarValue::Null
+                }
+            );
+            assert_eq!(
+                out_1c.slice_row_typed_scalar(r),
+                if r % 4 == 1 {
+                    ScalarValue::Int64(10)
+                } else {
+                    ScalarValue::Null
+                }
+            );
+        }
     }
 }
