@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use stury::formats::json;
 use stury::model::columnar::{
-    BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView, VectorBatch,
+    BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, VectorBatch,
 };
 use stury::ops::schema::codegen::{self, CodegenOptions, CodegenTarget, PythonStyle};
 use stury::ops::schema::{
@@ -77,6 +77,56 @@ fn stderr_s(o: &Output) -> String {
 }
 fn code(o: &Output) -> i32 {
     o.status.code().unwrap_or(-1)
+}
+
+fn parse_json(raw: &[u8]) -> ScalarValue {
+    let tape = json::build(raw).unwrap_or_else(|e| {
+        panic!(
+            "expected valid JSON, got parse error {e} for:\n{}",
+            String::from_utf8_lossy(raw)
+        )
+    });
+    tape.to_scalar(0)
+}
+
+fn jget<'a>(v: &'a ScalarValue, key: &str) -> &'a ScalarValue {
+    let ScalarValue::Struct(fields) = v else {
+        panic!("expected JSON object, got {v:?}");
+    };
+    fields
+        .iter()
+        .find(|(k, _)| k.as_ref() == key)
+        .map(|(_, val)| val)
+        .unwrap_or_else(|| panic!("missing JSON key '{key}' in {v:?}"))
+}
+
+fn jstr<'a>(v: &'a ScalarValue, key: &str) -> &'a str {
+    let ScalarValue::Utf8(s) = jget(v, key) else {
+        panic!("expected string for '{key}', got {:?}", jget(v, key));
+    };
+    s.as_str()
+}
+
+fn jbool(v: &ScalarValue, key: &str) -> bool {
+    let ScalarValue::Bool(b) = jget(v, key) else {
+        panic!("expected bool for '{key}', got {:?}", jget(v, key));
+    };
+    *b
+}
+
+fn ju64(v: &ScalarValue, key: &str) -> u64 {
+    match jget(v, key) {
+        ScalarValue::Int64(n) => u64::try_from(*n).expect("non-negative int"),
+        ScalarValue::UInt64(n) => *n,
+        other => panic!("expected integer for '{key}', got {other:?}"),
+    }
+}
+
+fn jlist<'a>(v: &'a ScalarValue, key: &str) -> &'a [ScalarValue] {
+    let ScalarValue::List(xs) = jget(v, key) else {
+        panic!("expected array for '{key}', got {:?}", jget(v, key));
+    };
+    xs.as_slice()
 }
 
 fn load_js(src: &[u8]) -> SchemaDoc {
@@ -521,7 +571,9 @@ fn impact_analysis_and_phased_migration_planning() {
             .migration
             .safe_ddl
             .iter()
-            .any(|s| s.contains("ADD COLUMN nickname"))
+            .any(|s| s.contains("ADD COLUMN \"nickname\"") || s.contains("ADD COLUMN nickname")),
+        "safe_ddl={:?}",
+        rep_ok.migration.safe_ddl
     );
 
     let rep_brk = analyze_json_schema_impact(
@@ -808,11 +860,12 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
         None,
     );
     assert_eq!(code(&fail_js), 1);
-    assert!(
-        stdout_s(&fail_js).contains("\"valid\":false"),
-        "{}",
-        stdout_s(&fail_js)
-    );
+    let fail_val = parse_json(&fail_js.stdout);
+    assert!(!jbool(&fail_val, "valid"));
+    assert_eq!(ju64(&fail_val, "files_checked"), 1);
+    assert!(ju64(&fail_val, "error_count") >= 1);
+    let fail_errs = jlist(&fail_val, "errors");
+    assert_eq!(ju64(&fail_errs[0], "record"), 2);
 
     // broken schema -> exit 2
     assert_eq!(
@@ -903,11 +956,11 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
         None,
     );
     assert_eq!(code(&imp_brk), 1);
-    assert!(
-        stdout_s(&imp_brk).contains("\"verdict\":\"breaking\""),
-        "{}",
-        stdout_s(&imp_brk)
-    );
+    let imp_val = parse_json(&imp_brk.stdout);
+    assert_eq!(jstr(&imp_val, "mode"), "backward");
+    assert_eq!(jstr(&imp_val, "verdict"), "breaking");
+    assert!(jbool(&imp_val, "requires_data_scan"));
+    assert!(!jlist(&imp_val, "findings").is_empty());
 
     // schema migrate (--table + --format text|json)
     let mig = run_cli(
@@ -937,10 +990,15 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
         None,
     );
     assert_eq!(code(&mig_js), 0);
+    let mig_val = parse_json(&mig_js.stdout);
+    assert_eq!(jstr(&mig_val, "verdict"), "compatible");
+    assert!(!jbool(&mig_val, "requires_data_scan"));
+    let safe_ddl = jlist(&mig_val, "safe_ddl");
     assert!(
-        stdout_s(&mig_js).contains("ALTER TABLE users ADD COLUMN nick"),
-        "{}",
-        stdout_s(&mig_js)
+        safe_ddl.iter().any(|v| {
+            matches!(v, ScalarValue::Utf8(s) if s.contains("ADD COLUMN \"nick\"") || s.contains("ADD COLUMN nick"))
+        }),
+        "safe_ddl={safe_ddl:?}"
     );
 
     // schema codegen (all 5 targets)
@@ -987,5 +1045,718 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
 
     let cg_js = run_cli(&["schema", "codegen", sp, "--target", "json-schema"], None);
     assert_eq!(code(&cg_js), 0);
-    assert!(stdout_s(&cg_js).contains("\"$schema\""));
+    let cg_val = parse_json(&cg_js.stdout);
+    assert!(jstr(&cg_val, "$schema").contains("json-schema.org"));
+}
+
+#[test]
+fn cli_fs_resolver_external_ref_and_security_guards() {
+    let root = TempDir::new("fsres");
+    let schemas_dir = root.path("schemas");
+    let sub_dir = schemas_dir.join("sub");
+    fs::create_dir_all(&sub_dir).expect("mkdir sub");
+
+    let outside = root.write("outside.json", br#"{"type":"string"}"#);
+    fs::write(
+        schemas_dir.join("common.json"),
+        br#"{"type":"integer","minimum":10}"#,
+    )
+    .unwrap();
+    fs::write(
+        sub_dir.join("leaf.json"),
+        br#"{"type":"string","minLength":3}"#,
+    )
+    .unwrap();
+    let valid_ref_schema = schemas_dir.join("main.schema.json");
+    fs::write(
+        &valid_ref_schema,
+        br#"{
+            "type": "object",
+            "properties": {
+                "n": { "$ref": "common.json" },
+                "s": { "$ref": "sub/leaf.json" }
+            },
+            "required": ["n", "s"]
+        }"#,
+    )
+    .unwrap();
+
+    let good = root.write("good.json", br#"{"n":15,"s":"abc"}"#);
+    let bad = root.write("bad.json", br#"{"n":5,"s":"ab"}"#);
+
+    assert_eq!(
+        code(&run_cli(
+            &[
+                "check",
+                "--schema",
+                valid_ref_schema.to_str().unwrap(),
+                good.to_str().unwrap()
+            ],
+            None
+        )),
+        0
+    );
+    let bad_out = run_cli(
+        &[
+            "check",
+            "--schema",
+            valid_ref_schema.to_str().unwrap(),
+            "--format",
+            "json",
+            bad.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&bad_out), 1);
+    let bad_val = parse_json(&bad_out.stdout);
+    assert!(!jbool(&bad_val, "valid"));
+    assert_eq!(ju64(&bad_val, "error_count"), 2);
+
+    // Reject file:// URI
+    let file_uri = schemas_dir.join("file_uri.schema.json");
+    fs::write(&file_uri, br#"{"$ref":"file:///etc/passwd"}"#).unwrap();
+    assert_eq!(
+        code(&run_cli(
+            &[
+                "check",
+                "--schema",
+                file_uri.to_str().unwrap(),
+                good.to_str().unwrap()
+            ],
+            None
+        )),
+        2
+    );
+
+    // Reject ../ parent directory traversal even when target exists
+    let trav = schemas_dir.join("trav.schema.json");
+    fs::write(&trav, br#"{"$ref":"../outside.json"}"#).unwrap();
+    assert_eq!(
+        code(&run_cli(
+            &[
+                "check",
+                "--schema",
+                trav.to_str().unwrap(),
+                good.to_str().unwrap()
+            ],
+            None
+        )),
+        2
+    );
+
+    // Reject absolute path $ref
+    let abs_schema = schemas_dir.join("abs.schema.json");
+    let abs_ref = format!(r#"{{"$ref":"{}"}}"#, outside.to_str().unwrap());
+    fs::write(&abs_schema, abs_ref.as_bytes()).unwrap();
+    assert_eq!(
+        code(&run_cli(
+            &[
+                "check",
+                "--schema",
+                abs_schema.to_str().unwrap(),
+                good.to_str().unwrap()
+            ],
+            None
+        )),
+        2
+    );
+
+    // Reject symlink escaping schema directory
+    #[cfg(unix)]
+    {
+        let escape_link = schemas_dir.join("escape.json");
+        std::os::unix::fs::symlink(&outside, &escape_link).expect("create symlink");
+        let sym_schema = schemas_dir.join("sym.schema.json");
+        fs::write(&sym_schema, br#"{"$ref":"escape.json"}"#).unwrap();
+        assert_eq!(
+            code(&run_cli(
+                &[
+                    "check",
+                    "--schema",
+                    sym_schema.to_str().unwrap(),
+                    good.to_str().unwrap()
+                ],
+                None
+            )),
+            2
+        );
+    }
+
+    // Cumulative resolved bytes capped by --max-memory across multiple $refs
+    let pad = " ".repeat(200);
+    let p1 = format!(r#"{{"type":"integer","description":"{pad}"}}"#);
+    let p2 = format!(r#"{{"type":"string","description":"{pad}"}}"#);
+    fs::write(schemas_dir.join("big1.json"), p1.as_bytes()).unwrap();
+    fs::write(schemas_dir.join("big2.json"), p2.as_bytes()).unwrap();
+    let multi_ref = schemas_dir.join("multi_ref.schema.json");
+    fs::write(
+        &multi_ref,
+        br#"{"type":"object","properties":{"a":{"$ref":"big1.json"},"b":{"$ref":"big2.json"}}}"#,
+    )
+    .unwrap();
+    // Each ref file is ~235 bytes; cap of 350 allows schema + first ref, rejects cumulative second ref.
+    let capped = run_cli(
+        &[
+            "check",
+            "--schema",
+            multi_ref.to_str().unwrap(),
+            "--max-memory",
+            "350",
+            good.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&capped), 2, "stderr={}", stderr_s(&capped));
+}
+
+#[test]
+fn cli_schema_load_bounds_and_dialect_detection() {
+    let dir = TempDir::new("bounds");
+    let js = dir.write(
+        "s.schema.json",
+        br#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a","b"]}"#,
+    );
+    let ddl = dir.write(
+        "t.sql",
+        b"CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL, score INT NOT NULL);",
+    );
+    let good = dir.write(
+        "good.json",
+        br#"{"a":1,"b":"ok","id":1,"name":"x","score":2}"#,
+    );
+
+    // Bounded schema file read enforces --max-memory
+    let oom = run_cli(
+        &[
+            "check",
+            "--schema",
+            js.to_str().unwrap(),
+            "--max-memory",
+            "16",
+            good.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&oom), 5, "stderr={}", stderr_s(&oom));
+
+    // --max-nodes wired to both JSON Schema and SQL DDL loaders
+    let js_nodes = run_cli(
+        &[
+            "check",
+            "--schema",
+            js.to_str().unwrap(),
+            "--max-nodes",
+            "1",
+            good.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&js_nodes), 2, "stderr={}", stderr_s(&js_nodes));
+    let ddl_nodes = run_cli(
+        &[
+            "check",
+            "--schema",
+            ddl.to_str().unwrap(),
+            "--max-nodes",
+            "1",
+            good.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&ddl_nodes), 2, "stderr={}", stderr_s(&ddl_nodes));
+
+    // detect_dialect: multi-byte UTF-8 straddling byte 16 + tab/newline whitespace on extensionless DDL
+    let utf8_ddl = dir.write(
+        "ddl_noext_comment",
+        "-- hello world ééé\nCREATE\tTABLE items (id BIGINT NOT NULL);\n".as_bytes(),
+    );
+    let nl_ddl = dir.write(
+        "ddl_noext_nl",
+        b"CREATE\nTABLE items (id BIGINT NOT NULL);\n",
+    );
+    let item = dir.write("item.json", br#"{"id":42}"#);
+    let r1 = run_cli(
+        &[
+            "check",
+            "--schema",
+            utf8_ddl.to_str().unwrap(),
+            item.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&r1), 0, "stderr={}", stderr_s(&r1));
+    let r2 = run_cli(
+        &[
+            "check",
+            "--schema",
+            nl_ddl.to_str().unwrap(),
+            item.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&r2), 0, "stderr={}", stderr_s(&r2));
+}
+
+#[test]
+fn cli_check_schema_piped_stdin_multifile_syntax_and_precedence() {
+    let dir = TempDir::new("check_ext");
+    let schema = dir.write(
+        "s.schema.json",
+        br#"{
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer", "minimum": 1 },
+                "name": { "type": "string" }
+            },
+            "required": ["id", "name"]
+        }"#,
+    );
+    let sp = schema.to_str().unwrap();
+    let good = dir.write("good.json", br#"{"id":1,"name":"ada"}"#);
+    let bad = dir.write("bad.json", br#"{"id":0,"name":"ada"}"#);
+
+    // Piped stdin: valid and invalid
+    let stdin_ok = run_cli(
+        &["check", "--schema", sp],
+        Some(br#"{"id":2,"name":"grace"}"#),
+    );
+    assert_eq!(code(&stdin_ok), 0, "stderr={}", stderr_s(&stdin_ok));
+    let stdin_bad = run_cli(
+        &["check", "--schema", sp, "--format", "json"],
+        Some(br#"{"id":-1,"name":"grace"}"#),
+    );
+    assert_eq!(code(&stdin_bad), 1);
+    let sb_val = parse_json(&stdin_bad.stdout);
+    assert!(!jbool(&sb_val, "valid"));
+    assert_eq!(jstr(&jlist(&sb_val, "errors")[0], "file"), "<stdin>");
+
+    // Multi-file check --schema
+    let multi = run_cli(
+        &[
+            "check",
+            "--schema",
+            sp,
+            "--format",
+            "json",
+            good.to_str().unwrap(),
+            bad.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&multi), 1);
+    let mv = parse_json(&multi.stdout);
+    assert!(!jbool(&mv, "valid"));
+    assert_eq!(ju64(&mv, "files_checked"), 2);
+    assert_eq!(ju64(&mv, "error_count"), 1);
+    assert!(jstr(&jlist(&mv, "errors")[0], "file").ends_with("bad.json"));
+
+    // Corrupt YAML, TOML, and CSV normalize to exit 1 + valid JSON syntax finding
+    let bad_yaml = dir.write("bad.yaml", b"id: [unclosed\n");
+    let bad_toml = dir.write("bad.toml", b"id = [unclosed\n");
+    let bad_csv = dir.write("bad.csv", b"id,name\n\"unclosed,val\n");
+    for corrupt in [&bad_yaml, &bad_toml, &bad_csv] {
+        let out = run_cli(
+            &[
+                "check",
+                "--schema",
+                sp,
+                "--format",
+                "json",
+                corrupt.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(
+            code(&out),
+            1,
+            "file={corrupt:?} stdout={} stderr={}",
+            stdout_s(&out),
+            stderr_s(&out)
+        );
+        let v = parse_json(&out.stdout);
+        assert!(!jbool(&v, "valid"));
+        let errs = jlist(&v, "errors");
+        assert!(!errs.is_empty());
+        assert_eq!(jstr(&errs[0], "rule"), "syntax");
+    }
+
+    // --to json --format text respects explicit --format text
+    let prec = run_cli(
+        &[
+            "check",
+            "--schema",
+            sp,
+            "--to",
+            "json",
+            "--format",
+            "text",
+            bad.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&prec), 1);
+    assert!(stdout_s(&prec).is_empty(), "stdout={}", stdout_s(&prec));
+    assert!(!stderr_s(&prec).is_empty());
+
+    // -n / --null-input rejected cleanly with exit 2 (never hangs)
+    assert_eq!(code(&run_cli(&["check", "--schema", sp, "-n"], None)), 2);
+    assert_eq!(
+        code(&run_cli(&["check", "--schema", sp, "--null-input"], None)),
+        2
+    );
+}
+
+#[test]
+fn cli_schema_infer_two_pass_bounds_stdin_and_formats() {
+    let dir = TempDir::new("infer_ext");
+
+    // Piped stdin with --two-pass
+    let stdin_inf = run_cli(
+        &["schema", "infer", "--two-pass"],
+        Some(br#"{"id":1,"tag":"ok"}"#),
+    );
+    assert_eq!(code(&stdin_inf), 0, "stderr={}", stderr_s(&stdin_inf));
+    let stdin_schema_val = parse_json(&stdin_inf.stdout);
+    assert!(jstr(&stdin_schema_val, "$schema").contains("json-schema.org"));
+
+    // Non-JSON --two-pass (YAML and CSV)
+    let yaml_f = dir.write("data.yaml", b"id: 1\nname: ada\n");
+    let csv_f = dir.write("data.csv", b"id,name\n1,ada\n2,bob\n");
+    let yaml_schema = dir.path("yaml.schema.json");
+    let csv_schema = dir.path("csv.schema.json");
+    let y_out = run_cli(
+        &[
+            "schema",
+            "infer",
+            "--two-pass",
+            "--max-depth",
+            "32",
+            "--max-steps",
+            "50000",
+            "--out",
+            yaml_schema.to_str().unwrap(),
+            yaml_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&y_out), 0, "stderr={}", stderr_s(&y_out));
+    assert_eq!(
+        code(&run_cli(
+            &[
+                "check",
+                "--schema",
+                yaml_schema.to_str().unwrap(),
+                yaml_f.to_str().unwrap()
+            ],
+            None
+        )),
+        0
+    );
+
+    let c_out = run_cli(
+        &[
+            "schema",
+            "infer",
+            "--two-pass",
+            "--out",
+            csv_schema.to_str().unwrap(),
+            csv_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&c_out), 0, "stderr={}", stderr_s(&c_out));
+    assert_eq!(
+        code(&run_cli(
+            &[
+                "check",
+                "--schema",
+                csv_schema.to_str().unwrap(),
+                csv_f.to_str().unwrap()
+            ],
+            None
+        )),
+        0
+    );
+
+    // Corrupt YAML fails instead of silently swallowing errors
+    let bad_yaml = dir.write("corrupt.yaml", b"id: [unclosed\n");
+    let bad_y_out = run_cli(
+        &["schema", "infer", "--two-pass", bad_yaml.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code(&bad_y_out), 5, "stderr={}", stderr_s(&bad_y_out));
+
+    // Cumulative --max-memory enforced across NDJSON lines in --two-pass mode
+    let mut nd = String::new();
+    for i in 0..20 {
+        nd.push_str(&format!(r#"{{"id":{i},"payload":"0123456789abcdef"}}"#));
+        nd.push('\n');
+    }
+    let nd_f = dir.write("many.ndjson", nd.as_bytes());
+    // Each line is ~40 bytes, total ~800 bytes -> cap 150 must fail cumulatively.
+    let oom_inf = run_cli(
+        &[
+            "schema",
+            "infer",
+            "--two-pass",
+            "--max-memory",
+            "150",
+            nd_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&oom_inf), 5, "stderr={}", stderr_s(&oom_inf));
+}
+
+#[test]
+fn cli_schema_impact_cross_dir_refs_modes_and_migrate() {
+    let dir = TempDir::new("impact_ext");
+    let v1 = dir.path("v1");
+    let v2_ok = dir.path("v2_ok");
+    let v2_brk = dir.path("v2_brk");
+    fs::create_dir_all(&v1).unwrap();
+    fs::create_dir_all(&v2_ok).unwrap();
+    fs::create_dir_all(&v2_brk).unwrap();
+
+    let main_ref =
+        br#"{"type":"object","properties":{"n":{"$ref":"common.json"}},"required":["n"]}"#;
+    fs::write(v1.join("a.json"), main_ref).unwrap();
+    fs::write(
+        v1.join("common.json"),
+        br#"{"type":"integer","minimum":10}"#,
+    )
+    .unwrap();
+
+    fs::write(v2_ok.join("a.json"), main_ref).unwrap();
+    fs::write(
+        v2_ok.join("common.json"),
+        br#"{"type":"integer","minimum":1}"#,
+    )
+    .unwrap();
+
+    fs::write(v2_brk.join("a.json"), main_ref).unwrap();
+    fs::write(
+        v2_brk.join("common.json"),
+        br#"{"type":"integer","minimum":100}"#,
+    )
+    .unwrap();
+
+    // Cross-directory relative $ref: v1 -> v2_ok is backward compatible
+    let ok_out = run_cli(
+        &[
+            "schema",
+            "impact",
+            v1.join("a.json").to_str().unwrap(),
+            v2_ok.join("a.json").to_str().unwrap(),
+            "--mode",
+            "backward",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(code(&ok_out), 0, "stderr={}", stderr_s(&ok_out));
+    let ok_val = parse_json(&ok_out.stdout);
+    assert_eq!(jstr(&ok_val, "verdict"), "compatible");
+
+    // Cross-directory relative $ref: v1 -> v2_brk is breaking (would wrongly pass if resolved against v1)
+    let brk_out = run_cli(
+        &[
+            "schema",
+            "impact",
+            v1.join("a.json").to_str().unwrap(),
+            v2_brk.join("a.json").to_str().unwrap(),
+            "--mode",
+            "backward",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(
+        code(&brk_out),
+        1,
+        "out={} err={}",
+        stdout_s(&brk_out),
+        stderr_s(&brk_out)
+    );
+    let brk_val = parse_json(&brk_out.stdout);
+    assert_eq!(jstr(&brk_val, "verdict"), "breaking");
+    assert!(!jlist(&brk_val, "findings").is_empty());
+
+    // --mode forward (v1 -> v2_brk is forward-compatible because L(v2_brk) ⊆ L(v1); v1 -> v2_ok is breaking)
+    let fwd_ok = run_cli(
+        &[
+            "schema",
+            "impact",
+            v1.join("a.json").to_str().unwrap(),
+            v2_brk.join("a.json").to_str().unwrap(),
+            "--mode",
+            "forward",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(code(&fwd_ok), 0, "out={}", stdout_s(&fwd_ok));
+    let fwd_ok_v = parse_json(&fwd_ok.stdout);
+    assert_eq!(jstr(&fwd_ok_v, "mode"), "forward");
+    assert_eq!(jstr(&fwd_ok_v, "verdict"), "compatible");
+
+    let fwd_brk = run_cli(
+        &[
+            "schema",
+            "impact",
+            v1.join("a.json").to_str().unwrap(),
+            v2_ok.join("a.json").to_str().unwrap(),
+            "--mode",
+            "forward",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(code(&fwd_brk), 1);
+    assert_eq!(jstr(&parse_json(&fwd_brk.stdout), "verdict"), "breaking");
+
+    // --mode full (both directions checked)
+    let full_brk = run_cli(
+        &[
+            "schema",
+            "impact",
+            v1.join("a.json").to_str().unwrap(),
+            v2_ok.join("a.json").to_str().unwrap(),
+            "--mode",
+            "full",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(code(&full_brk), 1);
+    let full_v = parse_json(&full_brk.stdout);
+    assert_eq!(jstr(&full_v, "mode"), "full");
+    assert_eq!(jstr(&full_v, "verdict"), "breaking");
+
+    // --to json --format text precedence on impact
+    let imp_txt = run_cli(
+        &[
+            "schema",
+            "impact",
+            v1.join("a.json").to_str().unwrap(),
+            v2_ok.join("a.json").to_str().unwrap(),
+            "--to",
+            "json",
+            "--format",
+            "text",
+        ],
+        None,
+    );
+    assert_eq!(code(&imp_txt), 0);
+    assert!(stdout_s(&imp_txt).starts_with("mode: backward\n"));
+
+    // migrate breaking JSON phases & no-op text output
+    let old_m = dir.write(
+        "old_m.json",
+        br#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    );
+    let new_m = dir.write(
+        "new_m.json",
+        br#"{"type":"object","properties":{"id":{"type":"integer"},"org":{"type":"integer"}},"required":["id","org"]}"#,
+    );
+    let mig_brk = run_cli(
+        &[
+            "schema",
+            "migrate",
+            old_m.to_str().unwrap(),
+            new_m.to_str().unwrap(),
+            "--table",
+            "items",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(code(&mig_brk), 0);
+    let mv = parse_json(&mig_brk.stdout);
+    assert_eq!(jstr(&mv, "verdict"), "breaking");
+    assert!(jbool(&mv, "requires_data_scan"));
+    let phases = jlist(&mv, "phases");
+    assert!(!phases.is_empty());
+    assert_eq!(ju64(&phases[0], "phase"), 1);
+    assert!(!jlist(&phases[0], "sql").is_empty());
+
+    let mig_noop = run_cli(
+        &[
+            "schema",
+            "migrate",
+            old_m.to_str().unwrap(),
+            old_m.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code(&mig_noop), 0);
+    assert_eq!(
+        stdout_s(&mig_noop),
+        "-- No migration statements required.\n"
+    );
+}
+
+#[test]
+fn cli_schema_invalid_flags_arity_and_help() {
+    let dir = TempDir::new("flags");
+    let s = dir.write("s.json", br#"{"type":"object"}"#);
+    let sp = s.to_str().unwrap();
+
+    // Per-subcommand invalid flags and arity errors all exit 2
+    for args in [
+        &["schema", "migrate", sp, sp, "--mode", "forward"][..],
+        &["schema", "infer", sp, "--mode", "backward"][..],
+        &["schema", "infer", sp, "--target", "rust"][..],
+        &["schema", "infer", sp, "--serde"][..],
+        &["schema", "infer", sp, "--format", "json"][..],
+        &["schema", "impact", sp, sp, "--two-pass"][..],
+        &["schema", "impact", sp, sp, "--dialect", "sql-ddl"][..],
+        &["schema", "impact", sp, sp, "--table", "t"][..],
+        &["schema", "impact", sp, sp, "--name", "N"][..],
+        &["schema", "impact", sp, sp, "--serde"][..],
+        &[
+            "schema", "codegen", sp, "--target", "rust", "--format", "json",
+        ][..],
+        &[
+            "schema", "codegen", sp, "--target", "rust", "--mode", "backward",
+        ][..],
+        &["schema", "codegen", sp, "--target", "rust", "--two-pass"][..],
+        &["schema", "impact", sp][..],
+        &["schema", "migrate", sp][..],
+        &["schema", "codegen"][..],
+        &["schema", "codegen", sp, sp, "--target", "rust"][..],
+        &["schema", "codegen", sp][..],
+    ] {
+        let out = run_cli(args, None);
+        assert_eq!(
+            code(&out),
+            2,
+            "expected exit 2 for {args:?}, got {} stderr={}",
+            code(&out),
+            stderr_s(&out)
+        );
+    }
+
+    // Help text accuracy
+    let hs = stdout_s(&run_cli(&["help", "schema"], None));
+    for needle in [
+        "--no-serde",
+        "--out",
+        "--table",
+        "--max-nodes",
+        "migrate",
+        "5",
+    ] {
+        assert!(hs.contains(needle), "help schema missing '{needle}':\n{hs}");
+    }
+    let hc = stdout_s(&run_cli(&["help", "check"], None));
+    for needle in ["--max-nodes", "--schema", "EXIT CODES"] {
+        assert!(hc.contains(needle), "help check missing '{needle}':\n{hc}");
+    }
 }

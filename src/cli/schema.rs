@@ -3,57 +3,125 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
+use stury::engine::EngineError;
 use stury::formats::dispatch::for_each_doc_tape;
-use stury::host::{ByteWrite, NeverCancel};
-use stury::model::columnar::{OwnedBatch, ScalarValue as SV};
+use stury::host::{ByteWrite, NeverCancel, StdRead};
+use stury::model::columnar::{ColumnVector, OwnedBatch, ScalarValue as SV};
 use stury::model::format::FormatId as F;
+use stury::model::{SourceError, SourceErrorKind};
 use stury::ops::schema::codegen::{self, CodegenOptions, CodegenTarget, PythonStyle};
 use stury::ops::schema::{
     CompatMode, CompatVerdict, InferOptions, SchemaDialect, SchemaDoc, SchemaError, SchemaInferrer,
     SchemaLoadOptions, SchemaResolver, SubsumptionOptions, SubsumptionVerdict, ValidateOptions,
-    ValidateScratch, ValidationReport, analyze_impact, analyze_json_schema_impact, load_ddl_schema,
-    load_json_schema, load_xsd_schema, validate_batch_named, validate_json_bytes, validate_tape,
-    validate_xml_bytes,
+    ValidateScratch, ValidationReport, analyze_impact, analyze_json_schema_impact,
+    load_json_schema, load_xsd_schema, parse_ddl_schema_with_options, validate_batch_named,
+    validate_json_bytes, validate_tape, validate_xml_bytes,
 };
 
 use super::RunExit;
 use super::args::{CliOptions, OutputFormat, SchemaSubcmd};
-use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK};
+use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, EXIT_RUNTIME};
 use super::input::{
     Res, for_each_line, input_files, into_br, map_write_err, read_opts_from_cli, sf, ss, su,
     table_source_from_input,
 };
-use super::io::{InputSource, LazyExecutor, open_input_bounded};
+use super::io::{InputSource, LazyExecutor, open_input_bounded, read_stream_bounded};
 use super::out::{OutWriter, compact_json_scalar};
 
 const MAX_RESOLVED_BYTES: u64 = 16 * 1024 * 1024;
-type FailRow = (String, Option<u64>, String, String, String, String);
+const FS_BASE_URI: &str = "stury-fs://local/root/";
 
-struct FsResolver(PathBuf);
+struct FailRow {
+    file: String,
+    record: Option<u64>,
+    rule: String,
+    instance_path: String,
+    schema_path: String,
+    message: String,
+}
+
+struct FsResolver {
+    base: Option<PathBuf>,
+    cap: u64,
+    used: Cell<u64>,
+}
+
+impl FsResolver {
+    fn new(dir: &Path, max_memory: Option<usize>) -> Self {
+        let cap = max_memory.map_or(MAX_RESOLVED_BYTES, |m| MAX_RESOLVED_BYTES.min(m as u64));
+        Self {
+            base: fs::canonicalize(dir).ok(),
+            cap,
+            used: Cell::new(0),
+        }
+    }
+}
+
 impl SchemaResolver for FsResolver {
     fn resolve(&self, uri: &str) -> Option<Cow<'_, [u8]>> {
+        let base = self.base.as_ref()?;
         let t = uri.trim();
-        let low = t.to_ascii_lowercase();
-        if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("ftp://") {
+        let rel = if let Some(rest) = t.strip_prefix(FS_BASE_URI) {
+            rest
+        } else {
+            let has_scheme = t.find(':').is_some_and(|i| {
+                i > 0
+                    && t.as_bytes()[0].is_ascii_alphabetic()
+                    && t.as_bytes()[1..i]
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            });
+            if has_scheme {
+                return None;
+            }
+            t
+        };
+        if rel.is_empty() {
             return None;
         }
-        let p = Path::new(t.strip_prefix("file://").unwrap_or(t));
-        let full = if p.is_absolute() {
-            p.into()
-        } else {
-            self.0.join(p)
-        };
-        let m = fs::metadata(&full).ok()?;
-        (m.is_file() && m.len() <= MAX_RESOLVED_BYTES)
-            .then(|| fs::read(full).ok().map(Cow::Owned))
-            .flatten()
+        let p = Path::new(rel);
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return None;
+        }
+        let canon = fs::canonicalize(base.join(p)).ok()?;
+        if !canon.starts_with(base) {
+            return None;
+        }
+        let used = self.used.get();
+        let rem = self.cap.checked_sub(used)?;
+        let f = File::open(&canon).ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() || meta.len() > rem {
+            return None;
+        }
+        let mut buf = Vec::new();
+        f.take(rem.saturating_add(1)).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > rem {
+            return None;
+        }
+        self.used.set(used.saturating_add(buf.len() as u64));
+        Some(Cow::Owned(buf))
     }
+}
+
+fn starts_with_kw(bytes: &[u8], kw: &[u8]) -> bool {
+    bytes.len() > kw.len()
+        && bytes[..kw.len()].eq_ignore_ascii_case(kw)
+        && bytes[kw.len()].is_ascii_whitespace()
 }
 
 fn detect_dialect(path: &str, bytes: &[u8]) -> SchemaDialect {
@@ -74,12 +142,11 @@ fn detect_dialect(path: &str, bytes: &[u8]) -> SchemaDialect {
     if t.starts_with(b"<") {
         return SchemaDialect::Xsd10;
     }
-    let up = core::str::from_utf8(&t[..t.len().min(16)])
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if ["CREATE ", "ALTER ", "--", "/*"]
-        .iter()
-        .any(|p| up.starts_with(p))
+    if t.starts_with(b"--")
+        || t.starts_with(b"/*")
+        || [b"CREATE".as_slice(), b"ALTER", b"DROP", b"WITH"]
+            .into_iter()
+            .any(|kw| starts_with_kw(t, kw))
     {
         SchemaDialect::SqlDdl
     } else {
@@ -87,46 +154,101 @@ fn detect_dialect(path: &str, bytes: &[u8]) -> SchemaDialect {
     }
 }
 
-struct Loaded {
-    doc: SchemaDoc,
-    raw: Vec<u8>,
-    resolver: FsResolver,
-    opts: SchemaLoadOptions,
+fn read_schema_bytes(path: &str, max_memory: Option<usize>) -> Result<Vec<u8>, E> {
+    let cap = max_memory.unwrap_or(usize::MAX);
+    let f = File::open(path).map_err(|e| E::usage(format!("stury: {path}: {e}")))?;
+    if let Ok(m) = f.metadata()
+        && m.is_file()
+        && !usize::try_from(m.len()).is_ok_and(|n| n <= cap)
+    {
+        return Err(E::runtime(format!(
+            "stury: {path}: exceeds --max-memory ({cap} bytes)"
+        )));
+    }
+    read_stream_bounded(&mut StdRead::new(f), path, cap)
 }
 
-fn load_schema(path: &str, o: &CliOptions) -> Result<Loaded, E> {
-    let raw = fs::read(path).map_err(|e| E::usage(format!("stury: {path}: {e}")))?;
-    if o.max_memory.is_some_and(|cap| raw.len() > cap) {
-        return Err(E::usage(format!("stury: {path}: exceeds --max-memory")));
-    }
-    let dir = Path::new(path)
+fn schema_dir(path: &str) -> &Path {
+    Path::new(path)
         .parent()
-        .filter(|d| !d.as_os_str().is_empty());
-    let resolver = FsResolver(dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf));
-    let mut opts = SchemaLoadOptions::default();
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn schema_load_opts(o: &CliOptions) -> SchemaLoadOptions {
+    let mut opts = SchemaLoadOptions {
+        base_uri: Some(String::from(FS_BASE_URI)),
+        ..SchemaLoadOptions::default()
+    };
     if let Some(d) = o.max_depth {
         opts.max_depth = d;
     }
+    if let Some(n) = o.max_nodes {
+        opts.max_nodes = n;
+    }
+    opts
+}
+
+fn parse_schema(
+    path: &str,
+    raw: &[u8],
+    opts: &SchemaLoadOptions,
+    resolver: &FsResolver,
+) -> Result<SchemaDoc, E> {
     let me = |e: SchemaError| E::usage(format!("stury: {path}: {e}"));
-    let doc = match detect_dialect(path, &raw) {
-        SchemaDialect::Xsd10 => load_xsd_schema(&raw, &opts, &resolver).map_err(me)?,
-        SchemaDialect::SqlDdl => load_ddl_schema(
-            core::str::from_utf8(&raw)
+    match detect_dialect(path, raw) {
+        SchemaDialect::Xsd10 => load_xsd_schema(raw, opts, resolver).map_err(me),
+        SchemaDialect::SqlDdl => parse_ddl_schema_with_options(
+            core::str::from_utf8(raw)
                 .map_err(|_| E::usage(format!("stury: {path}: non-UTF-8 DDL")))?,
+            opts,
         )
-        .map_err(me)?,
-        _ => load_json_schema(&raw, &opts, &resolver).map_err(me)?,
-    };
-    Ok(Loaded {
+        .map_err(me),
+        _ => load_json_schema(raw, opts, resolver).map_err(me),
+    }
+}
+
+fn load_schema_doc(path: &str, o: &CliOptions) -> Result<SchemaDoc, E> {
+    let raw = read_schema_bytes(path, o.max_memory)?;
+    let resolver = FsResolver::new(schema_dir(path), o.max_memory);
+    let opts = schema_load_opts(o);
+    parse_schema(path, &raw, &opts, &resolver)
+}
+
+struct LoadedRaw {
+    doc: SchemaDoc,
+    raw: Vec<u8>,
+    base_dir: Option<PathBuf>,
+    opts: SchemaLoadOptions,
+}
+
+fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
+    let raw = read_schema_bytes(path, o.max_memory)?;
+    let resolver = FsResolver::new(schema_dir(path), o.max_memory);
+    let opts = schema_load_opts(o);
+    let doc = parse_schema(path, &raw, &opts, &resolver)?;
+    Ok(LoadedRaw {
         doc,
         raw,
-        resolver,
+        base_dir: resolver.base,
         opts,
     })
 }
 
+fn validate_opts(o: &CliOptions) -> ValidateOptions {
+    let mut vo = ValidateOptions::default();
+    if let Some(d) = o.max_depth {
+        vo.max_depth = d;
+    }
+    if let Some(s) = o.max_steps {
+        vo.max_steps = usize::try_from(s).unwrap_or(usize::MAX);
+    }
+    vo
+}
+
 fn json_mode(o: &CliOptions) -> bool {
-    o.schema_json == Some(true) || matches!(o.to, Some(OutputFormat::Format(F::Json)))
+    o.schema_json
+        .unwrap_or(matches!(o.to, Some(OutputFormat::Format(F::Json))))
 }
 fn is_col(f: F) -> bool {
     matches!(
@@ -171,48 +293,96 @@ fn emit_cg(o: &CliOptions, doc: &SchemaDoc, target: CodegenTarget) -> Res {
     }
     write_out(o, &s)
 }
-fn scan_col(
+enum ScanColOutcome {
+    Rows(Vec<String>, Vec<OwnedBatch>),
+    Syntax(String),
+}
+
+fn is_syntax_source_err(e: &SourceError) -> bool {
+    matches!(
+        e.kind,
+        SourceErrorKind::Corrupt | SourceErrorKind::TypeMismatch
+    )
+}
+
+fn scan_col_checked(
     src: InputSource,
     f: F,
     nm: &str,
     len: Option<u64>,
     o: &CliOptions,
     pool: &LazyExecutor,
-) -> Result<(Vec<String>, Vec<OwnedBatch>), E> {
-    let tbl = table_source_from_input(src, f, o)?;
+    syntax_as_finding: bool,
+) -> Result<ScanColOutcome, E> {
+    let tbl = match table_source_from_input(src, f, o) {
+        Ok(t) => t,
+        Err(e)
+            if syntax_as_finding
+                && e.exit_code == EXIT_RUNTIME
+                && e.message.contains("source error:")
+                && !e.message.contains("memory") =>
+        {
+            let prefix = format!("stury: {nm}: ");
+            let msg = e.message.strip_prefix(&prefix).unwrap_or(&e.message);
+            return Ok(ScanColOutcome::Syntax(msg.to_owned()));
+        }
+        Err(e) => return Err(e),
+    };
     let names = tbl
         .table_schema()
         .columns
         .into_iter()
         .map(|c| c.name)
         .collect();
-    let bs = tbl.scan(None, &[], pool.select(len), &NeverCancel);
-    Ok((names, bs.map_err(|e| E::rt_at(nm, e))?))
+    match tbl.scan(None, &[], pool.select(len), &NeverCancel) {
+        Ok(bs) => Ok(ScanColOutcome::Rows(names, bs)),
+        Err(EngineError::Source(se)) if syntax_as_finding && is_syntax_source_err(&se) => {
+            Ok(ScanColOutcome::Syntax(se.to_string()))
+        }
+        Err(e) => Err(E::rt_at(nm, e)),
+    }
 }
+
+fn push_syntax(file: &str, message: String, out: &mut Vec<FailRow>) {
+    out.push(FailRow {
+        file: file.into(),
+        record: None,
+        rule: "syntax".into(),
+        instance_path: String::new(),
+        schema_path: "#".into(),
+        message,
+    });
+}
+
 fn push_fails(file: &str, rec: Option<u64>, rep: &ValidationReport, out: &mut Vec<FailRow>) {
     if rep.valid {
         return;
     }
     if rep.details.is_empty() {
-        let e = String::new();
-        out.push((
-            file.into(),
-            rec,
-            "validation".into(),
-            e.clone(),
-            e,
-            "validation failed".into(),
-        ));
+        out.push(FailRow {
+            file: file.into(),
+            record: rec,
+            rule: "validation".into(),
+            instance_path: String::new(),
+            schema_path: String::new(),
+            message: "validation failed".into(),
+        });
         return;
     }
     for (i, d) in rep.details.iter().enumerate() {
-        let msg = rep
+        let message = rep
             .result
             .findings
             .get(i)
             .map_or_else(|| d.rule_id.into(), |f| f.message.clone());
-        let (ip, sp) = (d.instance_path.clone(), d.schema_path.clone());
-        out.push((file.into(), rec, d.rule_id.into(), ip, sp, msg));
+        out.push(FailRow {
+            file: file.into(),
+            record: rec,
+            rule: d.rule_id.into(),
+            instance_path: d.instance_path.clone(),
+            schema_path: d.schema_path.clone(),
+            message,
+        });
     }
 }
 
@@ -221,19 +391,13 @@ pub(crate) fn run_check_schema(o: &CliOptions) -> Res {
         .schema_path
         .as_deref()
         .ok_or_else(|| E::usage("stury: --schema requires a path"))?;
-    if !o.null_input && o.files.is_empty() && io::stdin().is_terminal() {
+    if o.files.is_empty() && io::stdin().is_terminal() {
         return Err(E::usage(
             "stury: check --schema requires input file(s) or piped stdin",
         ));
     }
-    let loaded = load_schema(sp, o)?;
-    let mut vo = ValidateOptions::default();
-    if let Some(d) = o.max_depth {
-        vo.max_depth = d;
-    }
-    if let Some(s) = o.max_steps {
-        vo.max_steps = usize::try_from(s).unwrap_or(usize::MAX);
-    }
+    let doc = load_schema_doc(sp, o)?;
+    let vo = validate_opts(o);
     let (pool, ro, mut sc) = (
         LazyExecutor::new(o.threads),
         read_opts_from_cli(o),
@@ -252,36 +416,43 @@ pub(crate) fn run_check_schema(o: &CliOptions) -> Res {
             F::Json | F::Xml => {
                 let raw = src.read_all_bounded(o.max_memory)?;
                 let r = if fmt == F::Json {
-                    validate_json_bytes(&loaded.doc, &raw, &vo, &mut sc)
+                    validate_json_bytes(&doc, &raw, &vo, &mut sc)
                 } else {
-                    validate_xml_bytes(&loaded.doc, &raw, &vo, &mut sc)
+                    validate_xml_bytes(&doc, &raw, &vo, &mut sc)
                 };
                 push_fails(&nm, None, &r, &mut fails);
             }
             F::Ndjson => {
                 for_each_line(&mut *into_br(src), &nm, true, o.max_memory, |ln, line| {
-                    let r = validate_json_bytes(&loaded.doc, line, &vo, &mut sc);
+                    let r = validate_json_bytes(&doc, line, &vo, &mut sc);
                     push_fails(&nm, Some(ln as u64), &r, &mut fails);
                     Ok(None)
                 })?;
             }
-            f if is_col(f) => {
-                let (names, bs) = scan_col(src, f, &nm, len, o, &pool)?;
-                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                for (bi, b) in bs.iter().enumerate() {
-                    let r = validate_batch_named(&loaded.doc, b, &refs, &vo, &mut sc);
-                    push_fails(&nm, Some((bi + 1) as u64), &r, &mut fails);
+            f if is_col(f) => match scan_col_checked(src, f, &nm, len, o, &pool, true)? {
+                ScanColOutcome::Rows(names, bs) => {
+                    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                    for (bi, b) in bs.iter().enumerate() {
+                        let r = validate_batch_named(&doc, b, &refs, &vo, &mut sc);
+                        push_fails(&nm, Some((bi + 1) as u64), &r, &mut fails);
+                    }
                 }
-            }
+                ScanColOutcome::Syntax(msg) => push_syntax(&nm, msg, &mut fails),
+            },
             other => {
                 let (raw, mut idx) = (src.read_all_bounded(o.max_memory)?, 0u64);
-                for_each_doc_tape::<stury::model::SourceError>(&raw, other, &ro, |t, _| {
+                if let Err(e) = for_each_doc_tape::<SourceError>(&raw, other, &ro, |t, _| {
                     idx += 1;
-                    let r = validate_tape(&loaded.doc, t, &vo, &mut sc);
+                    let r = validate_tape(&doc, t, &vo, &mut sc);
                     push_fails(&nm, (idx > 1).then_some(idx), &r, &mut fails);
                     Ok(())
-                })
-                .map_err(|e| E::rt_at(&nm, e))?;
+                }) {
+                    if is_syntax_source_err(&e) {
+                        push_syntax(&nm, e.to_string(), &mut fails);
+                    } else {
+                        return Err(E::rt_at(&nm, e));
+                    }
+                }
             }
         }
     }
@@ -289,16 +460,16 @@ pub(crate) fn run_check_schema(o: &CliOptions) -> Res {
     if json_mode(o) {
         let errs = fails
             .iter()
-            .map(|(file, rec, rule, ip, spath, msg)| {
+            .map(|r| {
                 let mut fs = vec![
-                    ss("file", file),
-                    ss("rule", rule),
-                    ss("instance_path", ip),
-                    ss("schema_path", spath),
-                    ss("message", msg),
+                    ss("file", &r.file),
+                    ss("rule", &r.rule),
+                    ss("instance_path", &r.instance_path),
+                    ss("schema_path", &r.schema_path),
+                    ss("message", &r.message),
                 ];
-                if let Some(r) = *rec {
-                    fs.push(su("record", r));
+                if let Some(rec) = r.record {
+                    fs.push(su("record", rec));
                 }
                 SV::Struct(fs)
             })
@@ -306,7 +477,7 @@ pub(crate) fn run_check_schema(o: &CliOptions) -> Res {
         let rep = SV::Struct(vec![
             sf("valid", SV::Bool(valid)),
             ss("schema", sp),
-            ss("dialect", loaded.doc.dialect.as_str()),
+            ss("dialect", doc.dialect.as_str()),
             su("files_checked", nfiles),
             su("error_count", fails.len() as u64),
             sf("errors", SV::List(errs)),
@@ -316,11 +487,15 @@ pub(crate) fn run_check_schema(o: &CliOptions) -> Res {
         }
     } else if !valid {
         let mut se = io::stderr().lock();
-        for (file, rec, rule, ip, _, msg) in &fails {
-            let loc = if ip.is_empty() { "<root>" } else { ip };
-            let _ = match rec {
-                Some(r) => writeln!(se, "{file}:{r}: {loc}: [{rule}] {msg}"),
-                None => writeln!(se, "{file}: {loc}: [{rule}] {msg}"),
+        for r in &fails {
+            let loc = if r.instance_path.is_empty() {
+                "<root>"
+            } else {
+                &r.instance_path
+            };
+            let _ = match r.record {
+                Some(rec) => writeln!(se, "{}:{rec}: {loc}: [{}] {}", r.file, r.rule, r.message),
+                None => writeln!(se, "{}: {loc}: [{}] {}", r.file, r.rule, r.message),
             };
         }
     }
@@ -347,6 +522,29 @@ fn add_fail_paths(r: &ValidationReport, fails: &mut BTreeSet<String>) {
     }
 }
 
+enum InferTapeErr {
+    Source(SourceError),
+    Schema(SchemaError),
+}
+impl From<SourceError> for InferTapeErr {
+    fn from(e: SourceError) -> Self {
+        Self::Source(e)
+    }
+}
+
+fn charge_two_pass(used: &mut usize, add: usize, cap: Option<usize>, nm: &str) -> Result<(), E> {
+    *used = used.saturating_add(add);
+    if let Some(lim) = cap
+        && *used > lim
+    {
+        return Err(E::rt_at(
+            nm,
+            format!("two-pass buffer exceeds --max-memory ({lim} bytes)"),
+        ));
+    }
+    Ok(())
+}
+
 fn run_infer(o: &CliOptions) -> Res {
     if o.files.is_empty() && io::stdin().is_terminal() {
         return Err(E::usage(
@@ -369,6 +567,7 @@ fn run_infer(o: &CliOptions) -> Res {
         read_opts_from_cli(o),
     );
     let (mut js, mut bs, mut ts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut buf_bytes = 0usize;
     for fp in input_files(o) {
         let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
         let (nm, len, fmt) = (
@@ -380,45 +579,61 @@ fn run_infer(o: &CliOptions) -> Res {
             let raw = src.read_all_bounded(o.max_memory)?;
             inf.observe_json(&raw).map_err(|e| E::rt_at(&nm, e))?;
             if o.schema_two_pass {
+                charge_two_pass(&mut buf_bytes, raw.len(), o.max_memory, &nm)?;
                 js.push(raw);
             }
         } else if fmt == F::Ndjson {
             for_each_line(&mut *into_br(src), &nm, true, o.max_memory, |_, line| {
                 inf.observe_json(line).map_err(|e| E::rt_at(&nm, e))?;
                 if o.schema_two_pass {
+                    charge_two_pass(&mut buf_bytes, line.len(), o.max_memory, &nm)?;
                     js.push(line.to_vec());
                 }
                 Ok(None)
             })?;
         } else if is_col(fmt) {
-            let (names, batches) = scan_col(src, fmt, &nm, len, o, &pool)?;
+            let ScanColOutcome::Rows(names, batches) =
+                scan_col_checked(src, fmt, &nm, len, o, &pool, false)?
+            else {
+                unreachable!()
+            };
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             for b in &batches {
                 inf.observe_batch(b, &refs).map_err(|e| E::rt_at(&nm, e))?;
             }
             if o.schema_two_pass {
+                let col_bytes = batches
+                    .iter()
+                    .flat_map(|b| b.columns.iter())
+                    .map(ColumnVector::estimated_bytes)
+                    .fold(0usize, usize::saturating_add)
+                    .saturating_add(names.iter().map(String::len).sum());
+                charge_two_pass(&mut buf_bytes, col_bytes, o.max_memory, &nm)?;
                 bs.push((names, batches));
             }
         } else {
             let raw = src.read_all_bounded(o.max_memory)?;
-            for_each_doc_tape::<stury::model::SourceError>(&raw, fmt, &ro, |t, _| {
-                let _ = inf.observe_tape(t);
-                Ok(())
+            for_each_doc_tape::<InferTapeErr>(&raw, fmt, &ro, |t, _| {
+                inf.observe_tape(t).map_err(InferTapeErr::Schema)
             })
-            .map_err(|e| E::rt_at(&nm, e))?;
+            .map_err(|e| match e {
+                InferTapeErr::Source(se) => E::rt_at(&nm, se),
+                InferTapeErr::Schema(se) => E::rt_at(&nm, se),
+            })?;
             if o.schema_two_pass {
+                charge_two_pass(&mut buf_bytes, raw.len(), o.max_memory, &nm)?;
                 ts.push((fmt, raw));
             }
         }
     }
+    let vo = validate_opts(o);
     let doc = if !o.schema_two_pass {
         inf.finish().map_err(E::rt)?
     } else if bs.is_empty() && ts.is_empty() {
         let refs: Vec<&[u8]> = js.iter().map(Vec::as_slice).collect();
-        inf.finish_two_pass_json(&refs, &ValidateOptions::default())
-            .map_err(E::rt)?
+        inf.finish_two_pass_json(&refs, &vo).map_err(E::rt)?
     } else {
-        let (vo, mut sc) = (ValidateOptions::default(), ValidateScratch::new());
+        let mut sc = ValidateScratch::new();
         inf.finish_two_pass_with(|d| -> Result<Vec<String>, SchemaError> {
             let mut f = BTreeSet::new();
             for r in &js {
@@ -431,10 +646,14 @@ fn run_infer(o: &CliOptions) -> Res {
                 }
             }
             for (fmt, raw) in &ts {
-                let _ = for_each_doc_tape::<stury::model::SourceError>(raw, *fmt, &ro, |t, _| {
+                for_each_doc_tape::<SourceError>(raw, *fmt, &ro, |t, _| {
                     add_fail_paths(&validate_tape(d, t, &vo, &mut sc), &mut f);
                     Ok(())
-                });
+                })
+                .map_err(|e| SchemaError::InvalidSchema {
+                    path: String::new(),
+                    message: e.to_string(),
+                })?;
             }
             Ok(f.into_iter().collect())
         })
@@ -461,18 +680,17 @@ fn run_impact(o: &CliOptions) -> Res {
         Some("full") => (CompatMode::Full, "full"),
         Some(x) => return Err(E::usage(format!("stury: --mode: invalid '{x}'"))),
     };
-    let (old_s, new_s) = (load_schema(old_p, o)?, load_schema(new_p, o)?);
+    let (old_s, new_s) = (load_schema_raw(old_p, o)?, load_schema_raw(new_p, o)?);
     let sub = SubsumptionOptions::default();
-    let rep = if old_s.doc.dialect.is_json() && new_s.doc.dialect.is_json() {
-        analyze_json_schema_impact(
-            &old_s.raw,
-            &new_s.raw,
-            mode,
-            &old_s.opts,
-            &old_s.resolver,
-            &sub,
-        )
-        .map_err(|e| E::usage(format!("stury: schema impact: {e}")))?
+    let rep = if let (Some(dir), true) = (
+        old_s.base_dir.as_deref(),
+        old_s.base_dir == new_s.base_dir
+            && old_s.doc.dialect.is_json()
+            && new_s.doc.dialect.is_json(),
+    ) {
+        let resolver = FsResolver::new(dir, o.max_memory);
+        analyze_json_schema_impact(&old_s.raw, &new_s.raw, mode, &old_s.opts, &resolver, &sub)
+            .map_err(|e| E::usage(format!("stury: schema impact: {e}")))?
     } else {
         analyze_impact(&old_s.doc, &new_s.doc, mode, &sub)
     };
@@ -533,13 +751,13 @@ fn run_impact(o: &CliOptions) -> Res {
 
 fn run_migrate(o: &CliOptions) -> Res {
     let (old_p, new_p) = require_two(o, "migrate")?;
-    let (old_s, mut new_s) = (load_schema(old_p, o)?, load_schema(new_p, o)?);
+    let (old_doc, mut new_doc) = (load_schema_doc(old_p, o)?, load_schema_doc(new_p, o)?);
     if let Some(ref tbl) = o.schema_table {
-        let sym = new_s.doc.symbols.intern(tbl);
-        new_s.doc.meta.entry(new_s.doc.root).or_default().name_hint = Some(sym);
+        let sym = new_doc.symbols.intern(tbl);
+        new_doc.meta.entry(new_doc.root).or_default().name_hint = Some(sym);
     }
     let sub = SubsumptionOptions::default();
-    let rep = analyze_impact(&old_s.doc, &new_s.doc, CompatMode::Backward, &sub);
+    let rep = analyze_impact(&old_doc, &new_doc, CompatMode::Backward, &sub);
     let plan = &rep.migration;
     if json_mode(o) {
         let phases = plan
@@ -604,5 +822,5 @@ fn run_codegen(o: &CliOptions) -> Res {
         "json-schema" | "json" | "jsonschema" => CodegenTarget::JsonSchema202012,
         x => return Err(E::usage(format!("stury: --target: unknown '{x}'"))),
     };
-    emit_cg(o, &load_schema(&o.files[0], o)?.doc, target)
+    emit_cg(o, &load_schema_doc(&o.files[0], o)?, target)
 }
