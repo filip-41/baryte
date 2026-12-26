@@ -8,7 +8,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::io::compress::{BlockDecompressor, compress_block};
-use crate::model::columnar::encoding::{bit_width, bit_width_u32};
+use crate::model::columnar::encoding::{bit_width, bit_width_u32, pack32_u32, pack32_u64};
+use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
     LogicalType, MAX_VARIANT_DEPTH, ScalarValue, StringView, VARIANT_EMPTY_METADATA,
@@ -26,21 +27,24 @@ use super::wire::{
     BlockCodec, LeCursor, MAX_PAGE_UNCOMPRESSED_BYTES, PAGE_HEADER_LEN, PageKind, Stage0Codec,
     StyPageFrameHeader, align_up_usize, check_all_zero, checked_subslice, compute_cascade_depth,
     compute_masked_crc, decode_le_vec, decode_varbytes_table, decompress_checked,
-    encode_varbytes_table, pack_u32_groups, pack_u64_groups, pad_to_align, page_flags, push_le,
-    read_u32_le, time_unit_from_u8, try_alloc_vec, try_alloc_zeroed, try_bitmap_filled,
-    try_reserve_bytes, try_vec, unpack_u32_groups, unpack_u64_groups, verify_masked_crc,
-    wire_len_to_usize, xxh64_seed0,
+    encode_varbytes_table, pack_u32_groups, pad_to_align, page_flags, push_le, read_u32_le,
+    time_unit_from_u8, try_alloc_vec, try_alloc_zeroed, try_bitmap_filled, try_reserve_bytes,
+    try_vec, unpack_u32_groups, unpack_u64_groups, verify_masked_crc, wire_len_to_usize,
 };
 
 const MAX_DICT_CARDINALITY: usize = 1_048_576;
 const MAX_CONTAINER_DEPTH: usize = 64;
 const SHRED_MAGIC: [u8; 4] = *b"SVS1";
 const MAX_SHRED_OBJECT_FIELDS: usize = 4_096;
+const DICT_HASH_SEED: u64 = 0x5354_5944_4943_5431;
 
-#[derive(Debug, Clone)]
-pub(crate) struct EncodedPage {
-    pub(crate) header: StyPageFrameHeader,
-    pub(crate) payload: Vec<u8>,
+#[derive(Default)]
+pub(crate) struct EncodeScratch {
+    pub(crate) logical: Vec<u8>,
+    pub(crate) comp: Vec<u8>,
+    pub(crate) alp_buf: Vec<u8>,
+    pub(crate) dict_slots: Vec<u32>,
+    pub(crate) dict_codes: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,11 +54,14 @@ pub(crate) struct ShredPathInfo {
     pub(crate) residual_all_null: bool,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct EncodedChunkPages {
-    pub(crate) dict_page: Option<EncodedPage>,
-    pub(crate) data_pages: Vec<EncodedPage>,
+pub(crate) type EncodedPageFrame = (u64, u32, StyPageFrameHeader);
+
+pub(crate) struct EncodedChunkInto<'a> {
+    pub(crate) dict_page: Option<EncodedPageFrame>,
+    pub(crate) data_pages: Vec<EncodedPageFrame>,
     pub(crate) variant_shred_paths: Vec<ShredPathInfo>,
+    pub(crate) dict_vals: Option<Vec<&'a [u8]>>,
+    pub(crate) dense_step1: bool,
 }
 
 /// Escapes `\` and `.` in a VARIANT shred path segment so literal keys like `"a.b"` never collide
@@ -209,7 +216,7 @@ struct PageEncCtx {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_page(
+fn finalize_page_into(
     ctx: PageEncCtx,
     kind: PageKind,
     s0: Stage0Codec,
@@ -220,65 +227,89 @@ fn finalize_page(
     val_len: u32,
     aux_off: u32,
     flags: u32,
-    logical_buf: Vec<u8>,
-) -> Result<EncodedPage, StyError> {
+    logical_buf: &[u8],
+    comp_buf: &mut Vec<u8>,
+    align: usize,
+    out: &mut Vec<u8>,
+) -> Result<(u64, u32, StyPageFrameHeader), StyError> {
     let logical_stage_len =
         u32::try_from(logical_buf.len()).map_err(|_| StyError::CorruptFormat("page len"))?;
-    let (stage1_codec, payload) = if ctx.s1 != BlockCodec::None && logical_buf.len() >= 64 {
-        let mut comp = Vec::new();
-        compress_block(ctx.s1.to_io_codec(), &logical_buf, &mut comp)?;
-        if comp.len().saturating_add(comp.len() >> 4) < logical_buf.len() {
-            (ctx.s1, comp)
+    let (stage1_codec, payload): (BlockCodec, &[u8]) =
+        if ctx.s1 != BlockCodec::None && logical_buf.len() >= 64 {
+            comp_buf.clear();
+            compress_block(ctx.s1.to_io_codec(), logical_buf, comp_buf)?;
+            if comp_buf.len().saturating_add(comp_buf.len() >> 4) < logical_buf.len() {
+                (ctx.s1, comp_buf.as_slice())
+            } else {
+                (BlockCodec::None, logical_buf)
+            }
         } else {
             (BlockCodec::None, logical_buf)
-        }
-    } else {
-        (BlockCodec::None, logical_buf)
-    };
+        };
     let stored_payload_len =
         u32::try_from(payload.len()).map_err(|_| StyError::CorruptFormat("stored len"))?;
-    let payload_crc32c_masked = compute_masked_crc(&payload);
-    Ok(EncodedPage {
-        header: StyPageFrameHeader {
-            page_kind: kind,
-            cascade_depth: compute_cascade_depth(s0, stage1_codec),
-            stage0_codec: s0,
-            stage1_codec,
-            stripe_ordinal: ctx.stripe,
-            physical_col_id: ctx.col,
-            first_row_in_stripe: first_row,
-            row_count: rows,
-            null_count: nulls,
-            stored_payload_len,
-            logical_stage_len,
-            uncompressed_logical_len: uncomp_len,
-            validity_byte_len: val_len,
-            aux_buffer_offset: aux_off,
-            page_flags: flags,
-            _reserved: 0,
-            payload_crc32c_masked,
-        },
-        payload,
-    })
+    let payload_crc32c_masked = compute_masked_crc(payload);
+    let hdr = StyPageFrameHeader {
+        page_kind: kind,
+        cascade_depth: compute_cascade_depth(s0, stage1_codec),
+        stage0_codec: s0,
+        stage1_codec,
+        stripe_ordinal: ctx.stripe,
+        physical_col_id: ctx.col,
+        first_row_in_stripe: first_row,
+        row_count: rows,
+        null_count: nulls,
+        stored_payload_len,
+        logical_stage_len,
+        uncompressed_logical_len: uncomp_len,
+        validity_byte_len: val_len,
+        aux_buffer_offset: aux_off,
+        page_flags: flags,
+        _reserved: 0,
+        payload_crc32c_masked,
+    };
+    pad_to_align(out, align)?;
+    let off = out.len() as u64;
+    try_reserve_bytes(out, PAGE_HEADER_LEN + payload.len())?;
+    out.extend_from_slice(&hdr.encode());
+    out.extend_from_slice(payload);
+    pad_to_align(out, align)?;
+    Ok((off, (out.len() as u64 - off) as u32, hdr))
 }
 
 // ============================================================================
 // Column Chunk Encoder (Dict + Data Pages, MAX_CASCADE = 2)
 // ============================================================================
 
-pub(crate) fn encode_column_chunk(
-    col: &ColumnVector<'_>,
+#[inline]
+fn boundary_step_matches(col: &ColumnVector<'_>, idx: usize, step: i8) -> bool {
+    match &col.data {
+        ColumnData::FlatI32(v) => i64::from(v[idx]) - i64::from(v[idx - 1]) == i64::from(step),
+        ColumnData::FlatI64(v) => i128::from(v[idx]) - i128::from(v[idx - 1]) == i128::from(step),
+        ColumnData::FlatU64(v) => i128::from(v[idx]) - i128::from(v[idx - 1]) == i128::from(step),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_column_chunk_into<'a>(
+    col: &'a ColumnVector<'_>,
     stripe_ordinal: u32,
     physical_col_id: u32,
     page_target_bytes: usize,
     desired_stage1: BlockCodec,
-) -> Result<EncodedChunkPages, StyError> {
+    align: usize,
+    scratch: &mut EncodeScratch,
+    out: &mut Vec<u8>,
+) -> Result<EncodedChunkInto<'a>, StyError> {
     let total_rows = col.len();
     if total_rows == 0 {
-        return Ok(EncodedChunkPages {
+        return Ok(EncodedChunkInto {
             dict_page: None,
             data_pages: Vec::new(),
             variant_shred_paths: Vec::new(),
+            dict_vals: None,
+            dense_step1: false,
         });
     }
     let ctx = PageEncCtx {
@@ -287,7 +318,9 @@ pub(crate) fn encode_column_chunk(
         s1: desired_stage1,
         depth: 0,
     };
-    if let Some(cp) = try_encode_chunk_dictionary(col, ctx, page_target_bytes)? {
+    if let Some(cp) =
+        try_encode_chunk_dictionary_into(col, ctx, page_target_bytes, align, scratch, out)?
+    {
         return Ok(cp);
     }
     let row_b = match PhysicalType::from_logical(&col.logical_type) {
@@ -295,16 +328,63 @@ pub(crate) fn encode_column_chunk(
         PhysicalType::Int32 | PhysicalType::Float32 => 4,
         PhysicalType::Int64 | PhysicalType::UInt64 | PhysicalType::Float64 => 8,
         PhysicalType::Int128 => 16,
-        PhysicalType::Utf8 | PhysicalType::Binary => 32,
+        PhysicalType::Utf8 | PhysicalType::Binary => 16,
         _ => 64,
     };
     let rpp =
         (page_target_bytes.clamp(4096, MAX_PAGE_UNCOMPRESSED_BYTES / 2) / row_b).clamp(256, 65_536);
     let (mut data_pages, mut shred_accum, mut start) = (Vec::new(), BTreeMap::new(), 0usize);
+    let mut chunk_step: Option<i8> = None;
+    let mut step_valid = col.is_fast_all_valid() && total_rows >= 2;
+    let mut skip_s1 = false;
+    let mut page_idx = 0usize;
     while start < total_rows {
         let end = (start + rpp).min(total_rows);
         let mut psh = Vec::new();
-        data_pages.push(encode_data_page(col, start, end, ctx, &mut psh)?);
+        let page_ctx = if skip_s1 && (page_idx & 7) != 0 {
+            PageEncCtx {
+                s1: BlockCodec::None,
+                ..ctx
+            }
+        } else {
+            ctx
+        };
+        let (frame, pstep) = encode_data_page_into(
+            col,
+            start,
+            end,
+            start as u32,
+            page_ctx,
+            align,
+            scratch,
+            &mut psh,
+            out,
+        )?;
+        if matches!(
+            frame.2.stage0_codec,
+            Stage0Codec::BitPackFoR | Stage0Codec::DeltaBitPackFoR
+        ) && frame.2.logical_stage_len >= 4096
+        {
+            skip_s1 = frame.2.stage1_codec == BlockCodec::None;
+        }
+        if step_valid {
+            match (chunk_step, pstep) {
+                (_, None) => step_valid = false,
+                (None, Some(s)) if s == 1 || s == -1 => chunk_step = Some(s),
+                (None, Some(_)) => step_valid = false,
+                (Some(cs), Some(0)) => {
+                    if !boundary_step_matches(col, start, cs) {
+                        step_valid = false;
+                    }
+                }
+                (Some(cs), Some(ps)) => {
+                    if cs != ps || !boundary_step_matches(col, start, cs) {
+                        step_valid = false;
+                    }
+                }
+            }
+        }
+        data_pages.push(frame);
         for info in psh {
             let e =
                 shred_accum
@@ -314,6 +394,7 @@ pub(crate) fn encode_column_chunk(
             e.2 += 1;
         }
         start = end;
+        page_idx += 1;
     }
     let pc = data_pages.len();
     let variant_shred_paths = shred_accum
@@ -324,57 +405,91 @@ pub(crate) fn encode_column_chunk(
             residual_all_null: all_null && hits == pc,
         })
         .collect();
-    Ok(EncodedChunkPages {
+    Ok(EncodedChunkInto {
         dict_page: None,
         data_pages,
         variant_shred_paths,
+        dict_vals: None,
+        dense_step1: step_valid && chunk_step.is_some(),
     })
 }
 
-struct DictTable<'a> {
-    slots: Vec<u32>,
+struct DictTable<'a, 's> {
+    slots: &'s mut Vec<u32>,
     mask: usize,
     vals: Vec<&'a [u8]>,
     max: usize,
 }
 
-impl<'a> DictTable<'a> {
-    fn new(max: usize) -> Result<Self, StyError> {
-        let cap = (max.saturating_mul(2)).next_power_of_two().max(64);
+impl<'a, 's> DictTable<'a, 's> {
+    fn new(slots: &'s mut Vec<u32>, max: usize) -> Result<Self, StyError> {
+        let cap = (max.saturating_mul(2)).next_power_of_two().clamp(64, 512);
+        slots.clear();
+        if slots.capacity() < cap {
+            slots.try_reserve(cap).map_err(|_| StyError::OutOfMemory)?;
+        }
+        slots.resize(cap, u32::MAX);
         Ok(Self {
-            slots: try_alloc_vec(cap, u32::MAX)?,
+            slots,
             mask: cap - 1,
             vals: Vec::new(),
             max,
         })
     }
+    fn grow(&mut self) -> Result<(), StyError> {
+        let new_cap = self.slots.len().saturating_mul(2);
+        let new_mask = new_cap - 1;
+        self.slots.clear();
+        if self.slots.capacity() < new_cap {
+            self.slots
+                .try_reserve(new_cap)
+                .map_err(|_| StyError::OutOfMemory)?;
+        }
+        self.slots.resize(new_cap, u32::MAX);
+        self.mask = new_mask;
+        for (code, &b) in self.vals.iter().enumerate() {
+            let mut idx = (hash_bytes(b, DICT_HASH_SEED) as usize) & new_mask;
+            while self.slots[idx] != u32::MAX {
+                idx = (idx + 1) & new_mask;
+            }
+            self.slots[idx] = code as u32;
+        }
+        Ok(())
+    }
     #[inline]
-    fn intern(&mut self, b: &'a [u8]) -> Option<u32> {
-        let mut idx = (xxh64_seed0(b) as usize) & self.mask;
+    fn intern(&mut self, b: &'a [u8]) -> Result<Option<u32>, StyError> {
+        let mut idx = (hash_bytes(b, DICT_HASH_SEED) as usize) & self.mask;
         loop {
             let e = self.slots[idx];
             if e == u32::MAX {
                 if self.vals.len() >= self.max {
-                    return None;
+                    return Ok(None);
+                }
+                if self.vals.len().saturating_mul(2) >= self.slots.len() {
+                    self.grow()?;
+                    return self.intern(b);
                 }
                 let code = self.vals.len() as u32;
                 self.slots[idx] = code;
                 self.vals.push(b);
-                return Some(code);
+                return Ok(Some(code));
             }
             if self.vals[e as usize] == b {
-                return Some(e);
+                return Ok(Some(e));
             }
             idx = (idx + 1) & self.mask;
         }
     }
 }
 
-fn try_encode_chunk_dictionary(
-    col: &ColumnVector<'_>,
+fn try_encode_chunk_dictionary_into<'a>(
+    col: &'a ColumnVector<'_>,
     ctx: PageEncCtx,
     page_target_bytes: usize,
-) -> Result<Option<EncodedChunkPages>, StyError> {
+    align: usize,
+    scratch: &mut EncodeScratch,
+    out: &mut Vec<u8>,
+) -> Result<Option<EncodedChunkInto<'a>>, StyError> {
     let n = col.len();
     if n < 32
         || !matches!(
@@ -384,17 +499,33 @@ fn try_encode_chunk_dictionary(
     {
         return Ok(None);
     }
-    let mut table = DictTable::new((n / 2).clamp(1, 65_535))?;
-    let mut codes = try_vec(n)?;
+    let max_card = (n / 2).clamp(1, 65_535);
+    let mut table = DictTable::new(&mut scratch.dict_slots, max_card)?;
+    scratch.dict_codes.clear();
+    if scratch.dict_codes.capacity() < n {
+        scratch
+            .dict_codes
+            .try_reserve(n - scratch.dict_codes.capacity())
+            .map_err(|_| StyError::OutOfMemory)?;
+    }
+    let all_valid = col.is_fast_all_valid();
+    let bail = |seen: usize, uniq: usize| {
+        (seen == 256 && n >= 2048 && uniq > 224) || (seen == 2048 && n >= 8192 && uniq > 1536)
+    };
     match &col.data {
         ColumnData::StringView { views, buffers } => {
             let bufs = buffers.as_slice();
+            let mut seen = 0usize;
             for (r, sv) in views.iter().enumerate() {
-                if col.is_valid(r) {
-                    let Some(c) = table.intern(sv.as_bytes(bufs)) else {
+                if all_valid || col.is_valid(r) {
+                    let Some(c) = table.intern(sv.as_bytes(bufs))? else {
                         return Ok(None);
                     };
-                    codes.push(c);
+                    scratch.dict_codes.push(c);
+                    seen += 1;
+                    if bail(seen, table.vals.len()) {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -403,24 +534,37 @@ fn try_encode_chunk_dictionary(
                 return Ok(None);
             };
             let bufs = buffers.as_slice();
+            let mut remap = try_alloc_vec(views.len(), u32::MAX)?;
+            let mut seen = 0usize;
             for r in 0..n {
-                if col.is_valid(r) {
-                    let Some(c) = table.intern(views[keys.get(r)].as_bytes(bufs)) else {
+                if all_valid || col.is_valid(r) {
+                    let k = keys.get(r);
+                    let mut c = remap[k];
+                    if c == u32::MAX {
+                        let Some(nc) = table.intern(views[k].as_bytes(bufs))? else {
+                            return Ok(None);
+                        };
+                        remap[k] = nc;
+                        c = nc;
+                    }
+                    scratch.dict_codes.push(c);
+                    seen += 1;
+                    if bail(seen, table.vals.len()) {
                         return Ok(None);
-                    };
-                    codes.push(c);
+                    }
                 }
             }
         }
         _ => return Ok(None),
     }
-    if table.vals.len() <= 1 {
+    let dict_vals = table.vals;
+    if dict_vals.len() <= 1 {
         return Ok(None);
     }
-    let mut dict_buf = Vec::new();
-    let (dict_aux, dict_raw) = encode_varbytes_table(&table.vals, true, &mut dict_buf)?;
-    let dcard = table.vals.len() as u32;
-    let dict_page = finalize_page(
+    scratch.logical.clear();
+    let (dict_aux, dict_raw) = encode_varbytes_table(&dict_vals, true, &mut scratch.logical)?;
+    let dcard = dict_vals.len() as u32;
+    let dict_page = finalize_page_into(
         ctx,
         PageKind::Dict,
         Stage0Codec::Plain,
@@ -431,31 +575,36 @@ fn try_encode_chunk_dictionary(
         0,
         dict_aux,
         page_flags::NO_NULLS,
-        dict_buf,
+        &scratch.logical,
+        &mut scratch.comp,
+        align,
+        out,
     )?;
     let ibw = bit_width_u32(dcard - 1);
     let rpp = (page_target_bytes / 4).clamp(1024, 65_536);
     let (mut data_pages, mut start, mut cur) = (Vec::new(), 0usize, 0usize);
     while start < n {
         let end = (start + rpp).min(n);
-        let mut logical = Vec::new();
-        let (flags, val_len, nulls) = init_page_bitmaps(col, start, end, &mut logical)?;
+        scratch.logical.clear();
+        let (flags, val_len, nulls) = init_page_bitmaps(col, start, end, &mut scratch.logical)?;
         let vn = (end - start) - nulls;
-        let pcodes = &codes[cur..cur + vn];
+        let pcodes = &scratch.dict_codes[cur..cur + vn];
         cur += vn;
         let (s0, ulen) = if vn == 0 {
-            (Stage0Codec::Plain, logical.len() as u32)
+            (Stage0Codec::Plain, scratch.logical.len() as u32)
         } else {
-            push_le!(logical, vn as u32, dcard);
-            logical.extend_from_slice(&[ibw, 0, 0, 0, 0, 0, 0, 0]);
-            pack_u32_groups(pcodes, ibw, &mut logical)?;
-            pad_to_align(&mut logical, 8)?;
+            push_le!(scratch.logical, vn as u32, dcard);
+            scratch
+                .logical
+                .extend_from_slice(&[ibw, 0, 0, 0, 0, 0, 0, 0]);
+            pack_u32_groups(pcodes, ibw, &mut scratch.logical)?;
+            pad_to_align(&mut scratch.logical, 8)?;
             (
                 Stage0Codec::Dictionary,
-                u32::try_from(logical.len().max((end - start) * 4)).unwrap_or(u32::MAX),
+                u32::try_from(scratch.logical.len().max((end - start) * 4)).unwrap_or(u32::MAX),
             )
         };
-        data_pages.push(finalize_page(
+        data_pages.push(finalize_page_into(
             ctx,
             PageKind::Data,
             s0,
@@ -466,259 +615,433 @@ fn try_encode_chunk_dictionary(
             val_len,
             0,
             flags,
-            logical,
+            &scratch.logical,
+            &mut scratch.comp,
+            align,
+            out,
         )?);
         start = end;
     }
-    Ok(Some(EncodedChunkPages {
+    Ok(Some(EncodedChunkInto {
         dict_page: Some(dict_page),
         data_pages,
         variant_shred_paths: Vec::new(),
+        dict_vals: Some(dict_vals),
+        dense_step1: false,
     }))
 }
 
-/// Unified integer Stage-0 planner (RunEnd / DeltaBitPackFoR / BitPackFoR / Plain) for `i32` & `u64`/`i64`.
+/// Unified single-pass integer Stage-0 planner (RunEnd / DeltaBitPackFoR / BitPackFoR / Plain)
+/// with zero-allocation stack-chunk packing for `i32`, `i64`, and `u64`.
 macro_rules! encode_int_stage0 {
     ($slice:expr, $col:expr, $start:expr, $all_valid:expr, $out:expr, $signed:expr,
-     $u:ty, $s:ty, $w:expr, $ftag:expr, $dtag:expr, $bw:ident, $pack:ident) => {{
+     $src_ty:ty, $u:ty, $s:ty, $w:expr, $ftag:expr, $dtag:expr, $bw:ident, $p32:ident, $blen:expr) => {{
         let (n, plain_b) = ($slice.len(), $slice.len() * $w);
-        if $all_valid && n >= 16 {
-            let runs = 1 + $slice.windows(2).filter(|w| w[0] != w[1]).count();
-            let ew = if n <= u16::MAX as usize { 2 } else { 4 };
-            if (16 + runs * (ew + $w)).saturating_mul(2) <= plain_b {
-                encode_run_end_slice($slice, |v, o| push_le!(o, v), $out)?;
-                Stage0Codec::RunEnd
-            } else {
-                encode_int_stage0!(@pack $slice, $col, $start, $out, $signed, $u, $s, $w, $ftag, $dtag, $bw, $pack)
-            }
+        let owned_dense: Vec<$src_ty>;
+        let vals: &[$src_ty] = if $all_valid {
+            $slice
         } else {
-            encode_int_stage0!(@pack $slice, $col, $start, $out, $signed, $u, $s, $w, $ftag, $dtag, $bw, $pack)
-        }
-    }};
-    (@pack $slice:expr, $col:expr, $start:expr, $out:expr, $signed:expr,
-     $u:ty, $s:ty, $w:expr, $ftag:expr, $dtag:expr, $bw:ident, $pack:ident) => {{
-        let (n, plain_b) = ($slice.len(), $slice.len() * $w);
-        let anchor = (0..n).find(|&i| $col.is_valid($start + i)).map_or(0 as $u, |i| $slice[i] as $u);
-        let mut dense = try_vec::<$u>(n)?;
-        for (i, &v) in $slice.iter().enumerate() {
-            dense.push(if $col.is_valid($start + i) { v as $u } else { anchor });
+            let anchor = (0..n)
+                .find(|&i| $col.is_valid($start + i))
+                .map_or(0 as $src_ty, |i| $slice[i]);
+            let mut d = try_vec::<$src_ty>(n)?;
+            for (i, &v) in $slice.iter().enumerate() {
+                d.push(if $col.is_valid($start + i) { v } else { anchor });
+            }
+            owned_dense = d;
+            &owned_dense
+        };
+        let mut runs = 1usize;
+        let mut prev = vals[0];
+        let (mut lo_s, mut hi_s) = (prev as $s, prev as $s);
+        let (mut lo_u, mut hi_u) = (prev as $u, prev as $u);
+        let (mut d_lo_s, mut d_hi_s) = (<$s>::MAX, <$s>::MIN);
+        for &cur in &vals[1..] {
+            if cur != prev {
+                runs += 1;
+            }
+            if $signed {
+                let cs = cur as $s;
+                lo_s = lo_s.min(cs);
+                hi_s = hi_s.max(cs);
+            } else {
+                let cu = cur as $u;
+                lo_u = lo_u.min(cu);
+                hi_u = hi_u.max(cu);
+            }
+            let d = (cur as $s).wrapping_sub(prev as $s);
+            d_lo_s = d_lo_s.min(d);
+            d_hi_s = d_hi_s.max(d);
+            prev = cur;
         }
         let (f_base, f_bw) = if $signed {
-            let (lo, hi) = dense.iter().fold((<$s>::MAX, <$s>::MIN), |(a, b), &v| (a.min(v as $s), b.max(v as $s)));
-            (lo as $u, $bw((hi as $u).wrapping_sub(lo as $u)))
+            (lo_s as $u, $bw((hi_s as $u).wrapping_sub(lo_s as $u)))
         } else {
-            let (lo, hi) = dense.iter().fold((<$u>::MAX, 0 as $u), |(a, b), &v| (a.min(v), b.max(v)));
-            (lo, $bw(hi - lo))
+            (lo_u, $bw(hi_u - lo_u))
         };
         let f_b = 24 + n.div_ceil(32) * usize::from(f_bw) * 4;
         let (d_lo, d_bw) = if n <= 1 {
             (0 as $u, 0u8)
         } else {
-            let (lo, hi) = dense.windows(2).fold((<$s>::MAX, <$s>::MIN), |(a, b), w| {
-                let d = (w[1] as $s).wrapping_sub(w[0] as $s);
-                (a.min(d), b.max(d))
-            });
-            (lo as $u, $bw((hi as $u).wrapping_sub(lo as $u)))
+            (d_lo_s as $u, $bw((d_hi_s as $u).wrapping_sub(d_lo_s as $u)))
         };
-        let d_b = if n <= 1 { 24 } else { 24 + (n - 1).div_ceil(32) * usize::from(d_bw) * 4 };
-        if d_b < f_b && d_b < plain_b {
+        let d_b = if n <= 1 {
+            24
+        } else {
+            24 + (n - 1).div_ceil(32) * usize::from(d_bw) * 4
+        };
+        let page_step: Option<i8> = if !$all_valid {
+            None
+        } else if n == 1 {
+            Some(0)
+        } else if d_bw == 0 && (d_lo_s == 1 || d_lo_s == -1) {
+            let step = i128::from(d_lo_s as i8);
+            let span = i128::from(vals[n - 1]) - i128::from(vals[0]);
+            (span == ((n - 1) as i128) * step).then_some(d_lo_s as i8)
+        } else {
+            None
+        };
+        macro_rules! pack_stream {
+            ($cnt:expr, $bw_val:expr, |$idx:ident| $expr:expr) => {
+                if $cnt > 0 && $bw_val > 0 {
+                    let gb = usize::from($bw_val) * 4;
+                    try_reserve_bytes($out, $cnt.div_ceil(32).saturating_mul(gb))?;
+                    let (mut tin, mut tout) = ([0 as $u; 32], [0u8; $blen]);
+                    let mut pos = 0usize;
+                    while pos < $cnt {
+                        let take = ($cnt - pos).min(32);
+                        for k in 0..take {
+                            let $idx = pos + k;
+                            tin[k] = $expr;
+                        }
+                        for slot in &mut tin[take..32] {
+                            *slot = 0 as $u;
+                        }
+                        $p32(&tin, $bw_val, &mut tout[..gb]);
+                        $out.extend_from_slice(&tout[..gb]);
+                        pos += take;
+                    }
+                }
+            };
+        }
+        let ew = if n <= u16::MAX as usize { 2 } else { 4 };
+        let codec = if $all_valid && n >= 16 && (16 + runs * (ew + $w)).saturating_mul(2) <= plain_b
+        {
+            encode_run_end_slice(vals, |v, o| push_le!(o, v), $out)?;
+            Stage0Codec::RunEnd
+        } else if d_b < f_b && d_b < plain_b {
             $out.extend_from_slice(&[$dtag, d_bw, $w as u8, 0]);
-            push_le!($out, n as u32, u64::from(d_lo), u64::from(dense[0]));
-            if n > 1 {
-                let mut deltas = try_vec::<$u>(n - 1)?;
-                dense.windows(2).for_each(|w| deltas.push(w[1].wrapping_sub(w[0]).wrapping_sub(d_lo)));
-                $pack(&deltas, d_bw, $out)?;
-            }
+            push_le!($out, n as u32, u64::from(d_lo), u64::from(vals[0] as $u));
+            pack_stream!(n.saturating_sub(1), d_bw, |i| {
+                (vals[i + 1] as $u)
+                    .wrapping_sub(vals[i] as $u)
+                    .wrapping_sub(d_lo)
+            });
             Stage0Codec::DeltaBitPackFoR
         } else if f_b < plain_b {
             $out.extend_from_slice(&[$ftag, f_bw, $w as u8, 0]);
             push_le!($out, n as u32, u64::from(f_base), 0u64);
-            let mut shifted = try_vec::<$u>(n)?;
-            dense.iter().for_each(|&v| shifted.push(v.wrapping_sub(f_base)));
-            $pack(&shifted, f_bw, $out)?;
+            pack_stream!(n, f_bw, |i| (vals[i] as $u).wrapping_sub(f_base));
             Stage0Codec::BitPackFoR
         } else {
-            enc_le(&dense, <$u>::to_le_bytes, $out)?;
+            enc_le(vals, <$src_ty>::to_le_bytes, $out)?;
             Stage0Codec::Plain
-        }
+        };
+        (codec, page_step)
     }};
 }
 
-fn encode_data_page(
+fn encode_string_views_direct(
+    views: &[StringView],
+    bufs: &[BufferBacking<'_>],
+    out: &mut Vec<u8>,
+) -> Result<(u32, u32), StyError> {
+    let off_b = views
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(StyError::AddressSpaceOverflow)?;
+    let data_off = align_up_usize(off_b, 8)?;
+    let pay_len = views
+        .iter()
+        .try_fold(0usize, |a, sv| a.checked_add(sv.len()))
+        .ok_or(StyError::AddressSpaceOverflow)?;
+    let total = data_off
+        .checked_add(pay_len)
+        .ok_or(StyError::AddressSpaceOverflow)?;
+    let start = out.len();
+    try_reserve_bytes(out, total)?;
+    let mut cur = 0u32;
+    push_le!(out, 0u32);
+    for sv in views {
+        cur = cur
+            .checked_add(sv.len() as u32)
+            .ok_or(StyError::CorruptFormat("varbytes off"))?;
+        push_le!(out, cur);
+    }
+    out.resize(start + data_off, 0);
+    for sv in views {
+        out.extend_from_slice(sv.as_bytes(bufs));
+    }
+    Ok((
+        u32::try_from(data_off).map_err(|_| StyError::CorruptFormat("aux_off"))?,
+        u32::try_from(total).map_err(|_| StyError::CorruptFormat("varbytes total"))?,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_data_page_into(
     col: &ColumnVector<'_>,
     start: usize,
     end: usize,
+    first_row: u32,
     ctx: PageEncCtx,
+    align: usize,
+    scratch: &mut EncodeScratch,
     shred_paths_out: &mut Vec<ShredPathInfo>,
-) -> Result<EncodedPage, StyError> {
+    out: &mut Vec<u8>,
+) -> Result<(EncodedPageFrame, Option<i8>), StyError> {
     let depth = ctx.depth;
     if depth > MAX_CONTAINER_DEPTH {
         return Err(StyError::CorruptFormat("container depth exceeded"));
     }
     let n = end - start;
     let row_count = u32::try_from(n).map_err(|_| StyError::CorruptFormat("row_count"))?;
-    let mut logical = Vec::new();
-    let (mut flags, val_len, nulls) = init_page_bitmaps(col, start, end, &mut logical)?;
+    scratch.logical.clear();
+    let (mut flags, val_len, nulls) = init_page_bitmaps(col, start, end, &mut scratch.logical)?;
     if nulls == n {
-        let ulen = logical.len() as u32;
-        return finalize_page(
+        let ulen = scratch.logical.len() as u32;
+        let f = finalize_page_into(
             PageEncCtx {
                 s1: BlockCodec::None,
                 ..ctx
             },
             PageKind::Data,
             Stage0Codec::Plain,
-            start as u32,
+            first_row,
             row_count,
             row_count,
             ulen,
             0,
             0,
             flags,
-            logical,
-        );
+            &scratch.logical,
+            &mut scratch.comp,
+            align,
+            out,
+        )?;
+        return Ok((f, None));
     }
     let mut aux_off = 0u32;
+    let mut page_step: Option<i8> = None;
     let child_s1 = BlockCodec::None;
     let (s0, uncomp_len) = match &col.data {
         ColumnData::FlatBool(v) => {
             flags |= page_flags::DENSE_NULL_SLOTS;
             let _ = encode_bitmap_fn(
                 n,
-                |i| col.is_valid(start + i) && v[start + i] != 0,
-                &mut logical,
+                |i| (nulls == 0 || col.is_valid(start + i)) && v[start + i] != 0,
+                &mut scratch.logical,
             )?;
-            (Stage0Codec::Plain, logical.len().max(n) as u32)
+            (Stage0Codec::Plain, scratch.logical.len().max(n) as u32)
         }
         ColumnData::FlatI32(v) => {
             flags |= page_flags::DENSE_NULL_SLOTS;
-            let s0 = encode_int_stage0!(
+            let (s0, st) = encode_int_stage0!(
                 &v[start..end],
                 col,
                 start,
                 nulls == 0,
-                &mut logical,
+                &mut scratch.logical,
                 true,
+                i32,
                 u32,
                 i32,
                 4,
                 2,
                 3,
                 bit_width_u32,
-                pack_u32_groups
+                pack32_u32,
+                128
             );
-            (s0, n.saturating_mul(4).max(logical.len()) as u32)
+            page_step = st;
+            (s0, n.saturating_mul(4).max(scratch.logical.len()) as u32)
         }
         ColumnData::FlatI64(v) => {
             flags |= page_flags::DENSE_NULL_SLOTS;
-            let s0 = encode_int_stage0!(
+            let (s0, st) = encode_int_stage0!(
                 &v[start..end],
                 col,
                 start,
                 nulls == 0,
-                &mut logical,
+                &mut scratch.logical,
                 true,
+                i64,
                 u64,
                 i64,
                 8,
                 0,
                 1,
                 bit_width,
-                pack_u64_groups
+                pack32_u64,
+                256
             );
-            (s0, n.saturating_mul(8).max(logical.len()) as u32)
+            page_step = st;
+            (s0, n.saturating_mul(8).max(scratch.logical.len()) as u32)
         }
         ColumnData::FlatU64(v) => {
             flags |= page_flags::DENSE_NULL_SLOTS;
-            let s0 = encode_int_stage0!(
+            let (s0, st) = encode_int_stage0!(
                 &v[start..end],
                 col,
                 start,
                 nulls == 0,
-                &mut logical,
+                &mut scratch.logical,
                 false,
+                u64,
                 u64,
                 i64,
                 8,
                 0,
                 1,
                 bit_width,
-                pack_u64_groups
+                pack32_u64,
+                256
             );
-            (s0, n.saturating_mul(8).max(logical.len()) as u32)
+            page_step = st;
+            (s0, n.saturating_mul(8).max(scratch.logical.len()) as u32)
         }
         ColumnData::FlatI128(v) => {
             flags |= page_flags::DENSE_NULL_SLOTS;
-            try_reserve_bytes(&mut logical, n.saturating_mul(16))?;
+            try_reserve_bytes(&mut scratch.logical, n.saturating_mul(16))?;
             for (i, &val) in v[start..end].iter().enumerate() {
-                push_le!(logical, if col.is_valid(start + i) { val } else { 0i128 });
+                push_le!(
+                    scratch.logical,
+                    if nulls == 0 || col.is_valid(start + i) {
+                        val
+                    } else {
+                        0i128
+                    }
+                );
             }
-            (Stage0Codec::Plain, logical.len() as u32)
+            (Stage0Codec::Plain, scratch.logical.len() as u32)
         }
         ColumnData::FlatF64(v) => {
             flags |= page_flags::DENSE_NULL_SLOTS;
-            let anchor = v[start..end]
-                .iter()
-                .enumerate()
-                .find(|&(i, &x)| {
-                    col.is_valid(start + i) && x.is_finite() && x.to_bits() != (-0.0f64).to_bits()
-                })
-                .map_or(0.0, |(_, &x)| x);
-            let dense: Vec<f64> = v[start..end]
-                .iter()
-                .enumerate()
-                .map(|(i, &val)| if col.is_valid(start + i) { val } else { anchor })
-                .collect();
-            let mut alp_buf = Vec::new();
+            let owned_dense: Vec<f64>;
+            let dense: &[f64] = if nulls == 0 {
+                &v[start..end]
+            } else {
+                let anchor = v[start..end]
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, &x)| {
+                        col.is_valid(start + i)
+                            && x.is_finite()
+                            && x.to_bits() != (-0.0f64).to_bits()
+                    })
+                    .map_or(0.0, |(_, &x)| x);
+                owned_dense = v[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &val)| if col.is_valid(start + i) { val } else { anchor })
+                    .collect();
+                &owned_dense
+            };
             if n >= 8
-                && let Ok(sc) = alp::encode_auto_f64(&dense, &mut alp_buf)
-                && alp_buf.len() < n * 8
+                && let Ok(sc) = alp::encode_auto_f64(dense, &mut scratch.alp_buf)
+                && scratch.alp_buf.len() < n * 8
             {
-                logical.extend_from_slice(&alp_buf);
+                scratch.logical.extend_from_slice(&scratch.alp_buf);
                 let s0 = if sc == alp::AlpScheme::Alp {
                     Stage0Codec::Alp
                 } else {
                     Stage0Codec::AlpRd
                 };
-                (s0, (n * 8).max(logical.len()) as u32)
+                (s0, (n * 8).max(scratch.logical.len()) as u32)
             } else {
-                enc_le(&dense, f64::to_le_bytes, &mut logical)?;
-                (Stage0Codec::Plain, logical.len() as u32)
+                enc_le(dense, f64::to_le_bytes, &mut scratch.logical)?;
+                (Stage0Codec::Plain, scratch.logical.len() as u32)
             }
         }
         ColumnData::StringView { views, buffers } => {
             let bufs = buffers.as_slice();
-            let mut slices = try_vec(n - nulls)?;
-            for (i, sv) in views[start..end].iter().enumerate() {
-                if col.is_valid(start + i) {
-                    slices.push(sv.as_bytes(bufs));
+            let sub = &views[start..end];
+            if nulls == 0 {
+                let try_re = n >= 16 && {
+                    let mut r = 1usize;
+                    let mut p = sub[0].as_bytes(bufs);
+                    for sv in &sub[1..16] {
+                        let c = sv.as_bytes(bufs);
+                        if c != p {
+                            r += 1;
+                            p = c;
+                        }
+                    }
+                    r <= 4
+                };
+                let mut re_codec = None;
+                if try_re {
+                    let mut slices = try_vec(n)?;
+                    for sv in sub {
+                        slices.push(sv.as_bytes(bufs));
+                    }
+                    re_codec = try_encode_run_end_bytes(&slices, &mut scratch.logical)?;
                 }
-            }
-            if let Some(c) = try_encode_run_end_bytes(&slices, &mut logical)? {
-                (c, logical.len() as u32)
+                if let Some(c) = re_codec {
+                    (c, scratch.logical.len() as u32)
+                } else {
+                    let pfx = scratch.logical.len();
+                    let (rel_aux, raw_len) =
+                        encode_string_views_direct(sub, bufs, &mut scratch.logical)?;
+                    aux_off = u32::try_from(pfx + rel_aux as usize)
+                        .map_err(|_| StyError::CorruptFormat("aux_off"))?;
+                    (
+                        Stage0Codec::Plain,
+                        raw_len.max(scratch.logical.len() as u32),
+                    )
+                }
             } else {
-                let pfx = logical.len();
-                let (rel_aux, raw_len) = encode_varbytes_table(&slices, true, &mut logical)?;
-                aux_off = u32::try_from(pfx + rel_aux as usize)
-                    .map_err(|_| StyError::CorruptFormat("aux_off"))?;
-                (Stage0Codec::Plain, raw_len.max(logical.len() as u32))
+                let mut slices = try_vec(n - nulls)?;
+                for (i, sv) in sub.iter().enumerate() {
+                    if col.is_valid(start + i) {
+                        slices.push(sv.as_bytes(bufs));
+                    }
+                }
+                if let Some(c) = try_encode_run_end_bytes(&slices, &mut scratch.logical)? {
+                    (c, scratch.logical.len() as u32)
+                } else {
+                    let pfx = scratch.logical.len();
+                    let (rel_aux, raw_len) =
+                        encode_varbytes_table(&slices, true, &mut scratch.logical)?;
+                    aux_off = u32::try_from(pfx + rel_aux as usize)
+                        .map_err(|_| StyError::CorruptFormat("aux_off"))?;
+                    (
+                        Stage0Codec::Plain,
+                        raw_len.max(scratch.logical.len() as u32),
+                    )
+                }
             }
         }
         ColumnData::Constant { value, .. } => {
-            encode_constant_scalar(value, &mut logical)?;
-            (Stage0Codec::Constant, logical.len() as u32)
+            encode_constant_scalar(value, &mut scratch.logical)?;
+            (Stage0Codec::Constant, scratch.logical.len() as u32)
         }
         ColumnData::Dictionary { .. } => {
             let flat = flatten_dict_slice(col, start, end)?;
-            return encode_data_page(
+            return encode_data_page_into(
                 &flat,
                 0,
                 flat.len(),
+                first_row,
                 PageEncCtx {
                     depth: depth + 1,
                     ..ctx
                 },
+                align,
+                scratch,
                 shred_paths_out,
+                out,
             );
         }
         ColumnData::List { offsets, values } => {
@@ -730,13 +1053,13 @@ fn encode_data_page(
                 end,
                 child_s1,
                 depth,
-                &mut logical,
+                &mut scratch.logical,
             )?;
-            (Stage0Codec::Plain, logical.len() as u32)
+            (Stage0Codec::Plain, scratch.logical.len() as u32)
         }
         ColumnData::Struct { fields, .. } => {
-            encode_struct_body(fields, start, end, child_s1, depth, &mut logical)?;
-            (Stage0Codec::Plain, logical.len() as u32)
+            encode_struct_body(fields, start, end, child_s1, depth, &mut scratch.logical)?;
+            (Stage0Codec::Plain, scratch.logical.len() as u32)
         }
         ColumnData::Variant(vc) => {
             if let Some(s0) = try_encode_shredded_variant_body(
@@ -746,31 +1069,35 @@ fn encode_data_page(
                 end,
                 n - nulls,
                 depth == 0,
-                &mut logical,
+                &mut scratch.logical,
                 shred_paths_out,
             )? {
-                (s0, logical.len() as u32)
+                (s0, scratch.logical.len() as u32)
             } else {
-                encode_variant_body(vc, col, start, end, &mut logical)?;
-                (Stage0Codec::Plain, logical.len() as u32)
+                encode_variant_body(vc, col, start, end, &mut scratch.logical)?;
+                (Stage0Codec::Plain, scratch.logical.len() as u32)
             }
         }
     };
-    pad_to_align(&mut logical, 8)?;
-    let ulen = uncomp_len.max(logical.len() as u32);
-    finalize_page(
+    pad_to_align(&mut scratch.logical, 8)?;
+    let ulen = uncomp_len.max(scratch.logical.len() as u32);
+    let f = finalize_page_into(
         ctx,
         PageKind::Data,
         s0,
-        start as u32,
+        first_row,
         row_count,
         nulls as u32,
         ulen,
         val_len,
         aux_off,
         flags,
-        logical,
-    )
+        &scratch.logical,
+        &mut scratch.comp,
+        align,
+        out,
+    )?;
+    Ok((f, page_step))
 }
 
 pub(crate) fn flatten_dict_slice(
@@ -1014,23 +1341,26 @@ fn encode_embedded_page(
     depth: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), StyError> {
-    let mut dummy = Vec::new();
-    let cp = encode_data_page(
+    let (mut dummy, mut scratch, mut frame) = (Vec::new(), EncodeScratch::default(), Vec::new());
+    let ((_, _, hdr), _) = encode_data_page_into(
         col,
         start,
         end,
+        start as u32,
         PageEncCtx {
             stripe: 0,
             col: 0,
             s1,
             depth: depth + 1,
         },
+        1,
+        &mut scratch,
         &mut dummy,
+        &mut frame,
     )?;
-    let hdr = cp.header.encode();
-    push_le!(out, (hdr.len() + cp.payload.len()) as u32, 0u32);
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(&cp.payload);
+    let used = PAGE_HEADER_LEN + hdr.stored_payload_len as usize;
+    push_le!(out, used as u32, 0u32);
+    out.extend_from_slice(&frame[..used]);
     Ok(())
 }
 

@@ -418,6 +418,42 @@ impl ZoneMapAccum {
         }
     }
 
+    #[inline(always)]
+    fn observe_bytes_slice<'a>(
+        &mut self,
+        is_utf8: bool,
+        mut feed: impl FnMut(&mut Self, &mut Option<&'a [u8]>, &mut Option<&'a [u8]>),
+    ) {
+        let (mut lo, mut hi): (Option<&'a [u8]>, Option<&'a [u8]>) = (None, None);
+        feed(self, &mut lo, &mut hi);
+        if let Some(s) = lo {
+            self.upd_bytes(s, is_utf8);
+        }
+        if let Some(s) = hi {
+            self.upd_bytes(s, is_utf8);
+        }
+    }
+
+    #[inline(always)]
+    fn observe_one_bytes<'a>(
+        &mut self,
+        b: &'a [u8],
+        is_utf8: bool,
+        lo: &mut Option<&'a [u8]>,
+        hi: &mut Option<&'a [u8]>,
+    ) {
+        if b.len() <= MAX_BOUND_PREFIX {
+            if lo.is_none_or(|c| b < c) {
+                *lo = Some(b);
+            }
+            if hi.is_none_or(|c| b > c) {
+                *hi = Some(b);
+            }
+        } else {
+            self.upd_bytes(b, is_utf8);
+        }
+    }
+
     pub(crate) fn observe_column(&mut self, col: &ColumnVector<'_>, start: usize, end: usize) {
         let end = end.min(col.len());
         if start >= end {
@@ -425,38 +461,154 @@ impl ZoneMapAccum {
         }
         self.value_count += (end - start) as u64;
         let is_utf8 = matches!(self.logical_type.unwrap_dict(), LogicalType::Utf8);
-        macro_rules! scan {
-            ($sl:expr, |$x:ident| $b:expr) => {
-                for (i, &$x) in $sl[start..end].iter().enumerate() {
-                    if !col.is_valid(start + i) {
-                        self.null_count += 1;
-                    } else {
-                        $b;
+        let all_valid = col.is_fast_all_valid();
+        macro_rules! scan_ord {
+            ($sl:expr, $init_lo:expr, $init_hi:expr, $conv:expr, $upd:ident) => {{
+                let (mut lo, mut hi, mut any) = ($init_lo, $init_hi, false);
+                if all_valid {
+                    for &x in &$sl[start..end] {
+                        let v = ($conv)(x);
+                        (lo, hi) = (lo.min(v), hi.max(v));
+                    }
+                    any = true;
+                } else {
+                    for (i, &x) in $sl[start..end].iter().enumerate() {
+                        if !col.is_valid(start + i) {
+                            self.null_count += 1;
+                        } else {
+                            let v = ($conv)(x);
+                            (lo, hi, any) = (lo.min(v), hi.max(v), true);
+                        }
                     }
                 }
-            };
+                if any {
+                    self.$upd(lo);
+                    self.$upd(hi);
+                }
+            }};
         }
         match &col.data {
-            ColumnData::FlatBool(v) => scan!(v, |x| self.upd_u64(u64::from(x != 0))),
-            ColumnData::FlatI32(v) => scan!(v, |x| self.upd_i64(i64::from(x))),
-            ColumnData::FlatI64(v) => scan!(v, |x| self.upd_i64(x)),
-            ColumnData::FlatU64(v) => scan!(v, |x| self.upd_u64(x)),
-            ColumnData::FlatI128(v) => scan!(v, |x| self.upd_i128(x)),
-            ColumnData::FlatF64(v) => scan!(v, |x| self.upd_f64(x)),
+            ColumnData::FlatBool(v) => {
+                scan_ord!(v, u64::MAX, 0u64, |x: u8| u64::from(x != 0), upd_u64)
+            }
+            ColumnData::FlatI32(v) => scan_ord!(v, i64::MAX, i64::MIN, i64::from, upd_i64),
+            ColumnData::FlatI64(v) => scan_ord!(v, i64::MAX, i64::MIN, |x: i64| x, upd_i64),
+            ColumnData::FlatU64(v) => scan_ord!(v, u64::MAX, 0u64, |x: u64| x, upd_u64),
+            ColumnData::FlatI128(v) => scan_ord!(v, i128::MAX, i128::MIN, |x: i128| x, upd_i128),
+            ColumnData::FlatF64(v) => {
+                let (mut lo, mut hi, mut any, mut nans) = (0.0f64, 0.0f64, false, 0u64);
+                let mut fold = |x: f64| {
+                    if x.is_nan() {
+                        nans += 1;
+                    } else if !any {
+                        (lo, hi, any) = (x, x, true);
+                    } else {
+                        if cmp_f64_signed_zero(x, lo) == Ordering::Less {
+                            lo = x;
+                        }
+                        if cmp_f64_signed_zero(x, hi) == Ordering::Greater {
+                            hi = x;
+                        }
+                    }
+                };
+                if all_valid {
+                    v[start..end].iter().copied().for_each(&mut fold);
+                } else {
+                    for (i, &x) in v[start..end].iter().enumerate() {
+                        if !col.is_valid(start + i) {
+                            self.null_count += 1;
+                        } else {
+                            fold(x);
+                        }
+                    }
+                }
+                self.nan_count += nans;
+                if any {
+                    self.upd_f64(lo);
+                    self.upd_f64(hi);
+                }
+            }
             ColumnData::StringView { views, buffers } => {
                 let bufs = buffers.as_slice();
-                scan!(views, |sv| self.upd_bytes(sv.as_bytes(bufs), is_utf8));
+                self.observe_bytes_slice(is_utf8, |s, lo, hi| {
+                    if all_valid {
+                        for sv in &views[start..end] {
+                            s.observe_one_bytes(sv.as_bytes(bufs), is_utf8, lo, hi);
+                        }
+                    } else {
+                        for (i, sv) in views[start..end].iter().enumerate() {
+                            if !col.is_valid(start + i) {
+                                s.null_count += 1;
+                            } else {
+                                s.observe_one_bytes(sv.as_bytes(bufs), is_utf8, lo, hi);
+                            }
+                        }
+                    }
+                });
             }
             ColumnData::Dictionary { keys, values } => {
-                for r in start..end {
-                    if !col.is_valid(r) {
-                        self.null_count += 1;
+                let vlen = values.len();
+                if vlen <= SMALL_INT_DOMAIN_MAX {
+                    let mut seen = [0u64; SMALL_INT_DOMAIN_MAX / 64];
+                    for r in start..end {
+                        if !all_valid && !col.is_valid(r) {
+                            self.null_count += 1;
+                        } else {
+                            let k = keys.get(r);
+                            if k < vlen {
+                                seen[(k >> 6) & 63] |= 1u64 << (k & 63);
+                            }
+                        }
+                    }
+                    if let ColumnData::StringView { views, buffers } = &values.data {
+                        let bufs = buffers.as_slice();
+                        self.observe_bytes_slice(is_utf8, |s, lo, hi| {
+                            for (wi, &word_init) in seen.iter().enumerate() {
+                                let mut w = word_init;
+                                while w != 0 {
+                                    let k = (wi << 6) + w.trailing_zeros() as usize;
+                                    s.observe_one_bytes(views[k].as_bytes(bufs), is_utf8, lo, hi);
+                                    w &= w - 1;
+                                }
+                            }
+                        });
                     } else {
-                        self.observe_scalar(
-                            &values.slice_row_typed_scalar(keys.get(r)),
-                            is_utf8,
-                            1,
-                        );
+                        for (wi, &word_init) in seen.iter().enumerate() {
+                            let mut w = word_init;
+                            while w != 0 {
+                                let k = (wi << 6) + w.trailing_zeros() as usize;
+                                self.observe_scalar(&values.slice_row_typed_scalar(k), is_utf8, 1);
+                                w &= w - 1;
+                            }
+                        }
+                    }
+                } else if let ColumnData::StringView { views, buffers } = &values.data {
+                    let bufs = buffers.as_slice();
+                    self.observe_bytes_slice(is_utf8, |s, lo, hi| {
+                        for r in start..end {
+                            if !all_valid && !col.is_valid(r) {
+                                s.null_count += 1;
+                            } else {
+                                s.observe_one_bytes(
+                                    views[keys.get(r)].as_bytes(bufs),
+                                    is_utf8,
+                                    lo,
+                                    hi,
+                                );
+                            }
+                        }
+                    });
+                } else {
+                    for r in start..end {
+                        if !all_valid && !col.is_valid(r) {
+                            self.null_count += 1;
+                        } else {
+                            self.observe_scalar(
+                                &values.slice_row_typed_scalar(keys.get(r)),
+                                is_utf8,
+                                1,
+                            );
+                        }
                     }
                 }
             }
@@ -474,8 +626,26 @@ impl ZoneMapAccum {
                 }
             }
             ColumnData::Variant(_) | ColumnData::Struct { .. } | ColumnData::List { .. } => {
-                self.null_count += (start..end).filter(|&r| !col.is_valid(r)).count() as u64;
+                if !all_valid {
+                    self.null_count += (start..end).filter(|&r| !col.is_valid(r)).count() as u64;
+                }
             }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn int_bounds_i64(&self) -> Option<(i64, i64)> {
+        match self.bounds {
+            BoundAccum::I64(lo, hi) => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn int_bounds_u64(&self) -> Option<(u64, u64)> {
+        match self.bounds {
+            BoundAccum::U64(lo, hi) => Some((lo, hi)),
+            _ => None,
         }
     }
 
@@ -597,12 +767,90 @@ impl ZoneMapAccum {
 // SBBF (Parquet `Sbbf256`), UltraLogLog Adapter & Sound Pruning Gates
 // ============================================================================
 
+const XXH64_P1: u64 = 0x9E37_79B1_85EB_CA87;
+const XXH64_P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const XXH64_P3: u64 = 0x1656_67B1_9E37_79F9;
+const XXH64_P4: u64 = 0x85EB_CA77_C2B2_AE63;
+const XXH64_P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+#[inline(always)]
+const fn xxh64_avalanche(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(XXH64_P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(XXH64_P3);
+    h ^ (h >> 32)
+}
+
+#[inline(always)]
+const fn xxh64_step8(mut h: u64, lane: u64) -> u64 {
+    h ^= lane
+        .wrapping_mul(XXH64_P2)
+        .rotate_left(31)
+        .wrapping_mul(XXH64_P1);
+    h.rotate_left(27)
+        .wrapping_mul(XXH64_P1)
+        .wrapping_add(XXH64_P4)
+}
+
+#[inline(always)]
+const fn xxh64_u8_seed0(v: u8) -> u64 {
+    let h = XXH64_P5.wrapping_add(1) ^ (v as u64).wrapping_mul(XXH64_P5);
+    xxh64_avalanche(h.rotate_left(11).wrapping_mul(XXH64_P1))
+}
+
+#[inline(always)]
+const fn xxh64_u32_seed0(v: u32) -> u64 {
+    let h = XXH64_P5.wrapping_add(4) ^ (v as u64).wrapping_mul(XXH64_P1);
+    xxh64_avalanche(
+        h.rotate_left(23)
+            .wrapping_mul(XXH64_P2)
+            .wrapping_add(XXH64_P3),
+    )
+}
+
+#[inline(always)]
+const fn xxh64_u64_seed0(v: u64) -> u64 {
+    xxh64_avalanche(xxh64_step8(XXH64_P5.wrapping_add(8), v))
+}
+
+#[inline(always)]
+const fn xxh64_u128_seed0(v: u128) -> u64 {
+    let h = xxh64_step8(XXH64_P5.wrapping_add(16), v as u64);
+    xxh64_avalanche(xxh64_step8(h, (v >> 64) as u64))
+}
+
+#[inline(always)]
+fn xxh64_fast_seed0(data: &[u8]) -> u64 {
+    if data.len() >= 32 {
+        return xxh64_seed0(data);
+    }
+    let mut h = XXH64_P5.wrapping_add(data.len() as u64);
+    let (u64s, rem) = data.as_chunks::<8>();
+    for &c in u64s {
+        h = xxh64_step8(h, u64::from_le_bytes(c));
+    }
+    let (u32s, rem) = rem.as_chunks::<4>();
+    for &c in u32s {
+        h ^= u64::from(u32::from_le_bytes(c)).wrapping_mul(XXH64_P1);
+        h = h
+            .rotate_left(23)
+            .wrapping_mul(XXH64_P2)
+            .wrapping_add(XXH64_P3);
+    }
+    for &b in rem {
+        h ^= u64::from(b).wrapping_mul(XXH64_P5);
+        h = h.rotate_left(11).wrapping_mul(XXH64_P1);
+    }
+    xxh64_avalanche(h)
+}
+
 #[must_use]
 pub(crate) fn hash_scalar_xxh64(val: &ScalarValue, ty: &LogicalType) -> Option<u64> {
-    let h32 = |v: i32| Some(xxh64_seed0(&v.to_le_bytes()));
-    let h64 = |v: u64| Some(xxh64_seed0(&v.to_le_bytes()));
+    let h32 = |v: i32| Some(xxh64_u32_seed0(v as u32));
+    let h64 = |v: u64| Some(xxh64_u64_seed0(v));
     match (ty.unwrap_dict(), val) {
-        (LogicalType::Bool, ScalarValue::Bool(b)) => Some(xxh64_seed0(&[u8::from(*b)])),
+        (LogicalType::Bool, ScalarValue::Bool(b)) => Some(xxh64_u8_seed0(u8::from(*b))),
         (LogicalType::Int32, ScalarValue::Int32(x))
         | (LogicalType::Date32, ScalarValue::Date32(x)) => h32(*x),
         (LogicalType::Int32, ScalarValue::Int64(x)) => i32::try_from(*x).ok().and_then(h32),
@@ -628,11 +876,155 @@ pub(crate) fn hash_scalar_xxh64(val: &ScalarValue, ty: &LogicalType) -> Option<u
         ) if ss == scale => match *precision {
             0..=9 => i32::try_from(*value).ok().and_then(h32),
             10..=18 => i64::try_from(*value).ok().and_then(|v| h64(v as u64)),
-            _ => Some(xxh64_seed0(&value.to_le_bytes())),
+            _ => Some(xxh64_u128_seed0(*value as u128)),
         },
-        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(xxh64_seed0(s.as_bytes())),
-        (LogicalType::Binary, ScalarValue::Binary(b)) => Some(xxh64_seed0(b.as_slice())),
+        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(xxh64_fast_seed0(s.as_bytes())),
+        (LogicalType::Binary, ScalarValue::Binary(b)) => Some(xxh64_fast_seed0(b.as_slice())),
         _ => None,
+    }
+}
+
+pub(crate) const SMALL_INT_DOMAIN_MAX: usize = 4096;
+
+/// Hashes deduplicated dictionary byte slices into `ull` and an exact-sized `sbbf` (100% identical
+/// to hashing every row because both `UltraLogLog` and `Sbbf256` are idempotent sets).
+pub(crate) fn hash_dict_slices_into(
+    vals: &[&[u8]],
+    mut ull: Option<&mut UltraLogLog>,
+    mut sbbf: Option<&mut Sbbf256>,
+) -> usize {
+    for &b in vals {
+        let h = xxh64_fast_seed0(b);
+        if let Some(u) = ull.as_deref_mut() {
+            u.insert_hash(h);
+        }
+        if let Some(f) = sbbf.as_deref_mut() {
+            f.insert_hash(h);
+        }
+    }
+    vals.len()
+}
+
+/// Deduplicates a flat integer column whose value span `hi - lo < SMALL_INT_DOMAIN_MAX` via a
+/// 512 B L1 stack bitset, hashing only the distinct observed values into `ull` and an exact-sized
+/// `Sbbf256`. Returns `Some((distinct_count, sbbf))` when eligible, or `None` otherwise.
+pub(crate) fn try_hash_small_int_domain(
+    col: &ColumnVector<'_>,
+    zone: &ZoneMapAccum,
+    ull: Option<&mut UltraLogLog>,
+    want_sbbf: bool,
+) -> Option<(usize, Option<Sbbf256>)> {
+    let all_valid = col.is_fast_all_valid();
+    let mut bits = [0u64; SMALL_INT_DOMAIN_MAX / 64];
+    macro_rules! fill_bits {
+        ($v:expr, |$x:ident| $idx:expr) => {
+            if all_valid {
+                for &$x in $v {
+                    let i = $idx;
+                    bits[(i >> 6) & 63] |= 1u64 << (i & 63);
+                }
+            } else {
+                for (r, &$x) in $v.iter().enumerate() {
+                    if col.is_valid(r) {
+                        let i = $idx;
+                        bits[(i >> 6) & 63] |= 1u64 << (i & 63);
+                    }
+                }
+            }
+        };
+    }
+    let kind_base: (u8, i64, u64) = match &col.data {
+        ColumnData::FlatI32(v) => {
+            let (lo, hi) = zone.int_bounds_i64()?;
+            if (hi as i128 - lo as i128) as u128 >= SMALL_INT_DOMAIN_MAX as u128 {
+                return None;
+            }
+            fill_bits!(v, |x| (i64::from(x) - lo) as usize);
+            (0, lo, 0)
+        }
+        ColumnData::FlatI64(v) => {
+            let (lo, hi) = zone.int_bounds_i64()?;
+            if (hi as i128 - lo as i128) as u128 >= SMALL_INT_DOMAIN_MAX as u128 {
+                return None;
+            }
+            fill_bits!(v, |x| x.wrapping_sub(lo) as usize);
+            (1, lo, 0)
+        }
+        ColumnData::FlatU64(v) => {
+            let (lo, hi) = zone.int_bounds_u64()?;
+            if (hi - lo) >= SMALL_INT_DOMAIN_MAX as u64 {
+                return None;
+            }
+            fill_bits!(v, |x| (x - lo) as usize);
+            (2, 0, lo)
+        }
+        _ => return None,
+    };
+    let ndv: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+    if ndv == 0 {
+        return Some((0, None));
+    }
+    let mut sbbf = want_sbbf.then(|| build_sbbf_parquet(ndv));
+    let mut ull = ull;
+    for (wi, &word_init) in bits.iter().enumerate() {
+        let mut w = word_init;
+        while w != 0 {
+            let off = (wi << 6) + w.trailing_zeros() as usize;
+            let h = match kind_base.0 {
+                0 => xxh64_u32_seed0((kind_base.1 + off as i64) as i32 as u32),
+                1 => xxh64_u64_seed0(kind_base.1.wrapping_add(off as i64) as u64),
+                _ => xxh64_u64_seed0(kind_base.2 + off as u64),
+            };
+            if let Some(u) = ull.as_deref_mut() {
+                u.insert_hash(h);
+            }
+            if let Some(f) = sbbf.as_mut() {
+                f.insert_hash(h);
+            }
+            w &= w - 1;
+        }
+    }
+    Some((ndv, sbbf))
+}
+
+#[inline(always)]
+fn hash_slice_loop<T, F: Fn(&T) -> u64>(
+    slice: &[T],
+    col: &ColumnVector<'_>,
+    all_valid: bool,
+    hash_fn: F,
+    ull: Option<&mut UltraLogLog>,
+    sbbf: Option<&mut Sbbf256>,
+) -> usize {
+    macro_rules! run {
+        (|$h:ident| $emit:expr) => {{
+            if all_valid {
+                for x in slice {
+                    let $h = hash_fn(x);
+                    $emit;
+                }
+                slice.len()
+            } else {
+                let mut n = 0usize;
+                for (r, x) in slice.iter().enumerate() {
+                    if col.is_valid(r) {
+                        n += 1;
+                        let $h = hash_fn(x);
+                        $emit;
+                    }
+                }
+                n
+            }
+        }};
+    }
+    match (ull, sbbf) {
+        (Some(u), Some(f)) => run!(|h| {
+            u.insert_hash(h);
+            f.insert_hash(h);
+        }),
+        (Some(u), None) => run!(|h| u.insert_hash(h)),
+        (None, Some(f)) => run!(|h| f.insert_hash(h)),
+        (None, None) => 0,
     }
 }
 
@@ -641,43 +1033,59 @@ pub(crate) fn hash_column_into(
     mut ull: Option<&mut UltraLogLog>,
     mut sbbf: Option<&mut Sbbf256>,
 ) -> usize {
-    let mut hashed = 0usize;
-    let mut emit = |h: u64| {
-        hashed += 1;
-        if let Some(u) = ull.as_deref_mut() {
-            u.insert_hash(h);
-        }
-        if let Some(f) = sbbf.as_deref_mut() {
-            f.insert_hash(h);
-        }
-    };
-    macro_rules! flat_h {
-        ($sl:expr, |$x:ident| $h:expr) => {
-            for (r, &$x) in $sl.iter().enumerate() {
-                if col.is_valid(r) {
-                    emit($h);
-                }
-            }
-        };
-    }
+    let all_valid = col.is_fast_all_valid();
     match &col.data {
-        ColumnData::FlatBool(v) => flat_h!(v, |x| xxh64_seed0(&[u8::from(x != 0)])),
-        ColumnData::FlatI32(v) => flat_h!(v, |x| xxh64_seed0(&x.to_le_bytes())),
-        ColumnData::FlatI64(v) => flat_h!(v, |x| xxh64_seed0(&x.to_le_bytes())),
-        ColumnData::FlatU64(v) => flat_h!(v, |x| xxh64_seed0(&x.to_le_bytes())),
-        ColumnData::FlatI128(v) => flat_h!(v, |x| xxh64_seed0(&x.to_le_bytes())),
+        ColumnData::FlatBool(v) => hash_slice_loop(
+            v,
+            col,
+            all_valid,
+            |&x| xxh64_u8_seed0(u8::from(x != 0)),
+            ull,
+            sbbf,
+        ),
+        ColumnData::FlatI32(v) => {
+            hash_slice_loop(v, col, all_valid, |&x| xxh64_u32_seed0(x as u32), ull, sbbf)
+        }
+        ColumnData::FlatI64(v) => {
+            hash_slice_loop(v, col, all_valid, |&x| xxh64_u64_seed0(x as u64), ull, sbbf)
+        }
+        ColumnData::FlatU64(v) => {
+            hash_slice_loop(v, col, all_valid, |&x| xxh64_u64_seed0(x), ull, sbbf)
+        }
+        ColumnData::FlatI128(v) => hash_slice_loop(
+            v,
+            col,
+            all_valid,
+            |&x| xxh64_u128_seed0(x as u128),
+            ull,
+            sbbf,
+        ),
         ColumnData::FlatF64(v) => {
+            let mut hashed = 0usize;
             for (r, &x) in v.iter().enumerate() {
-                if col.is_valid(r) && !x.is_nan() {
-                    emit(xxh64_seed0(
-                        &(if x == 0.0 { 0.0f64 } else { x }).to_bits().to_le_bytes(),
-                    ));
+                if (all_valid || col.is_valid(r)) && !x.is_nan() {
+                    hashed += 1;
+                    let h = xxh64_u64_seed0((if x == 0.0 { 0.0f64 } else { x }).to_bits());
+                    if let Some(u) = ull.as_deref_mut() {
+                        u.insert_hash(h);
+                    }
+                    if let Some(f) = sbbf.as_deref_mut() {
+                        f.insert_hash(h);
+                    }
                 }
             }
+            hashed
         }
         ColumnData::StringView { views, buffers } => {
             let bufs = buffers.as_slice();
-            flat_h!(views, |sv| xxh64_seed0(sv.as_bytes(bufs)));
+            hash_slice_loop(
+                views,
+                col,
+                all_valid,
+                |sv| xxh64_fast_seed0(sv.as_bytes(bufs)),
+                ull,
+                sbbf,
+            )
         }
         ColumnData::Dictionary { keys, values } => {
             let vh: Vec<Option<u64>> = (0..values.len())
@@ -693,26 +1101,44 @@ pub(crate) fn hash_column_into(
                         .flatten()
                 })
                 .collect();
+            let mut hashed = 0usize;
             for r in 0..col.len() {
-                if col.is_valid(r)
+                if (all_valid || col.is_valid(r))
                     && let Some(h) = vh.get(keys.get(r)).copied().flatten()
                 {
-                    emit(h);
-                }
-            }
-        }
-        ColumnData::Constant { value, len } => {
-            if let Some(h) = hash_scalar_xxh64(value, &col.logical_type) {
-                for r in 0..*len {
-                    if col.is_valid(r) {
-                        emit(h);
+                    hashed += 1;
+                    if let Some(u) = ull.as_deref_mut() {
+                        u.insert_hash(h);
+                    }
+                    if let Some(f) = sbbf.as_deref_mut() {
+                        f.insert_hash(h);
                     }
                 }
             }
+            hashed
         }
-        _ => {}
+        ColumnData::Constant { value, len } => {
+            let mut hashed = 0usize;
+            if let Some(h) = hash_scalar_xxh64(value, &col.logical_type) {
+                let valid = if all_valid {
+                    *len
+                } else {
+                    (0..*len).filter(|&r| col.is_valid(r)).count()
+                };
+                if valid > 0 {
+                    hashed = valid;
+                    if let Some(u) = ull {
+                        u.insert_hash(h);
+                    }
+                    if let Some(f) = sbbf {
+                        f.insert_hash(h);
+                    }
+                }
+            }
+            hashed
+        }
+        _ => 0,
     }
-    hashed
 }
 
 #[must_use]
@@ -873,4 +1299,34 @@ pub(crate) fn variant_shred_may_match(
             .saturating_add(outer_null_count),
     );
     !can_skip_shredded_unit(&meta, &stats, outer_row_count, pred)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_xxh64_helpers_match_reference_bit_exact() {
+        for v in [0u8, 1, 42, 0x7F, 0xFF] {
+            assert_eq!(xxh64_u8_seed0(v), xxh64_seed0(&[v]));
+        }
+        for v in [0u32, 1, 42, 0xDEAD_BEEF, u32::MAX] {
+            assert_eq!(xxh64_u32_seed0(v), xxh64_seed0(&v.to_le_bytes()));
+        }
+        for v in [0u64, 1, 435_761, 0x0123_4567_89AB_CDEF, u64::MAX] {
+            assert_eq!(xxh64_u64_seed0(v), xxh64_seed0(&v.to_le_bytes()));
+        }
+        for v in [
+            0u128,
+            1,
+            0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210,
+            u128::MAX,
+        ] {
+            assert_eq!(xxh64_u128_seed0(v), xxh64_seed0(&v.to_le_bytes()));
+        }
+        let buf: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(13));
+        for len in 0..=buf.len() {
+            assert_eq!(xxh64_fast_seed0(&buf[..len]), xxh64_seed0(&buf[..len]));
+        }
+    }
 }

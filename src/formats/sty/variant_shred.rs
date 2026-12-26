@@ -568,6 +568,55 @@ fn build_unified_metadata(
     Ok(mb.finish().0)
 }
 
+#[derive(Default)]
+struct ShredScratch {
+    arenas: Vec<Vec<u8>>,
+    entries: Vec<Vec<(u32, usize, usize)>>,
+    spans: Vec<Vec<(usize, usize)>>,
+}
+
+impl ShredScratch {
+    fn with_entries<R>(
+        &mut self,
+        depth: usize,
+        f: impl FnOnce(&mut Self, &mut Vec<u8>, &mut Vec<(u32, usize, usize)>) -> Result<R, StyError>,
+    ) -> Result<R, StyError> {
+        if self.arenas.len() <= depth {
+            self.arenas.resize_with(depth + 1, Vec::new);
+            self.entries.resize_with(depth + 1, Vec::new);
+            self.spans.resize_with(depth + 1, Vec::new);
+        }
+        let mut arena = core::mem::take(&mut self.arenas[depth]);
+        let mut entries = core::mem::take(&mut self.entries[depth]);
+        arena.clear();
+        entries.clear();
+        let r = f(self, &mut arena, &mut entries);
+        self.arenas[depth] = arena;
+        self.entries[depth] = entries;
+        r
+    }
+
+    fn with_spans<R>(
+        &mut self,
+        depth: usize,
+        f: impl FnOnce(&mut Self, &mut Vec<u8>, &mut Vec<(usize, usize)>) -> Result<R, StyError>,
+    ) -> Result<R, StyError> {
+        if self.arenas.len() <= depth {
+            self.arenas.resize_with(depth + 1, Vec::new);
+            self.entries.resize_with(depth + 1, Vec::new);
+            self.spans.resize_with(depth + 1, Vec::new);
+        }
+        let mut arena = core::mem::take(&mut self.arenas[depth]);
+        let mut spans = core::mem::take(&mut self.spans[depth]);
+        arena.clear();
+        spans.clear();
+        let r = f(self, &mut arena, &mut spans);
+        self.arenas[depth] = arena;
+        self.spans[depth] = spans;
+        r
+    }
+}
+
 fn encode_sorted_object_spans(
     arena: &[u8],
     entries: &mut [(u32, usize, usize)],
@@ -599,7 +648,7 @@ fn encode_array_spans(
 fn reencode_variant_ref(
     vref: VariantRef<'_>,
     unified: &VariantMetadata<'_>,
-    arena: &mut Vec<u8>,
+    scratch: &mut ShredScratch,
     out: &mut Vec<u8>,
     depth: usize,
 ) -> Result<(), StyError> {
@@ -626,34 +675,34 @@ fn reencode_variant_ref(
         VariantRef::Str(s) => variant_enc::encode_str(out, s),
         VariantRef::Binary(b) => variant_enc::encode_binary(out, b),
         VariantRef::Array(arr) => {
-            let (base, mut spans, mut sub) = (arena.len(), try_vec(arr.len())?, Vec::new());
-            for i in 0..arr.len() {
-                let s = arena.len();
-                reencode_variant_ref(
-                    arr.get(i).ok_or(StyError::CorruptFormat("arr"))?,
-                    unified,
-                    &mut sub,
-                    arena,
-                    depth + 1,
-                )?;
-                spans.push((s, arena.len()));
-            }
-            encode_array_spans(arena, &spans, out)?;
-            arena.truncate(base);
+            scratch.with_spans(depth, |sc, arena, spans| {
+                for i in 0..arr.len() {
+                    let s = arena.len();
+                    reencode_variant_ref(
+                        arr.get(i).ok_or(StyError::CorruptFormat("arr"))?,
+                        unified,
+                        sc,
+                        arena,
+                        depth + 1,
+                    )?;
+                    spans.push((s, arena.len()));
+                }
+                encode_array_spans(arena, spans, out)
+            })?;
         }
         VariantRef::Object(obj) => {
-            let (base, mut entries, mut sub) = (arena.len(), try_vec(obj.len())?, Vec::new());
-            for i in 0..obj.len() {
-                let (k, val) = obj.get_at(i).ok_or(StyError::CorruptFormat("obj"))?;
-                let fid = unified
-                    .find_key(k)
-                    .ok_or(StyError::CorruptFormat("missing key"))?;
-                let s = arena.len();
-                reencode_variant_ref(val, unified, &mut sub, arena, depth + 1)?;
-                entries.push((fid, s, arena.len()));
-            }
-            encode_sorted_object_spans(arena, &mut entries, out)?;
-            arena.truncate(base);
+            scratch.with_entries(depth, |sc, arena, entries| {
+                for i in 0..obj.len() {
+                    let (k, val) = obj.get_at(i).ok_or(StyError::CorruptFormat("obj"))?;
+                    let fid = unified
+                        .find_key(k)
+                        .ok_or(StyError::CorruptFormat("missing key"))?;
+                    let s = arena.len();
+                    reencode_variant_ref(val, unified, sc, arena, depth + 1)?;
+                    entries.push((fid, s, arena.len()));
+                }
+                encode_sorted_object_spans(arena, entries, out)
+            })?;
         }
     }
     Ok(())
@@ -728,7 +777,7 @@ impl ShreddedNode {
         vref: VariantRef<'_>,
         unified: &VariantMetadata<'_>,
         sc: &mut Vec<u8>,
-        ar: &mut Vec<u8>,
+        scratch: &mut ShredScratch,
         depth: usize,
     ) -> Result<(), StyError> {
         if depth > MAX_VARIANT_DEPTH {
@@ -740,20 +789,20 @@ impl ShreddedNode {
             .ok_or(StyError::CorruptFormat("no residual"))?;
         let fb = |res: &mut ResidualColumn,
                   sc: &mut Vec<u8>,
-                  ar: &mut Vec<u8>|
+                  scratch: &mut ShredScratch|
          -> Result<(), StyError> {
             sc.clear();
-            reencode_variant_ref(vref, unified, ar, sc, depth)?;
+            reencode_variant_ref(vref, unified, scratch, sc, depth)?;
             res.push_bytes(sc)
         };
         match &mut self.typed_value {
-            None => fb(res, sc, ar)?,
+            None => fb(res, sc, scratch)?,
             Some(ShredTypedData::Primitive { validity, values }) => {
                 if values.try_push_variant(vref)? {
                     res.push_null();
                     validity.push(true);
                 } else {
-                    fb(res, sc, ar)?;
+                    fb(res, sc, scratch)?;
                     validity.push(false);
                     values.push_placeholder();
                 }
@@ -763,36 +812,37 @@ impl ShreddedNode {
                     validity.push(true);
                     for (fnm, ch) in fields.iter_mut() {
                         if let Some(fv) = obj.get(fnm.as_bytes()) {
-                            ch.push_value(fv, unified, sc, ar, depth + 1)?;
+                            ch.push_value(fv, unified, sc, scratch, depth + 1)?;
                         } else {
                             ch.push_absent(depth + 1)?;
                         }
                     }
-                    let (base, mut rem, mut sub) = (ar.len(), Vec::new(), Vec::new());
-                    for i in 0..obj.len() {
-                        let (k, fv) = obj.get_at(i).ok_or(StyError::CorruptFormat("obj"))?;
-                        if fields
-                            .binary_search_by(|(n, _)| n.as_bytes().cmp(k))
-                            .is_err()
-                        {
-                            let fid = unified
-                                .find_key(k)
-                                .ok_or(StyError::CorruptFormat("missing key"))?;
-                            let s = ar.len();
-                            reencode_variant_ref(fv, unified, &mut sub, ar, depth + 1)?;
-                            rem.push((fid, s, ar.len()));
+                    scratch.with_entries(depth, |sub_sc, arena, rem| {
+                        for i in 0..obj.len() {
+                            let (k, fv) = obj.get_at(i).ok_or(StyError::CorruptFormat("obj"))?;
+                            if fields
+                                .binary_search_by(|(n, _)| n.as_bytes().cmp(k))
+                                .is_err()
+                            {
+                                let fid = unified
+                                    .find_key(k)
+                                    .ok_or(StyError::CorruptFormat("missing key"))?;
+                                let s = arena.len();
+                                reencode_variant_ref(fv, unified, sub_sc, arena, depth + 1)?;
+                                rem.push((fid, s, arena.len()));
+                            }
                         }
-                    }
-                    if rem.is_empty() {
-                        res.push_null();
-                    } else {
-                        sc.clear();
-                        encode_sorted_object_spans(ar, &mut rem, sc)?;
-                        res.push_bytes(sc)?;
-                    }
-                    ar.truncate(base);
+                        if rem.is_empty() {
+                            res.push_null();
+                        } else {
+                            sc.clear();
+                            encode_sorted_object_spans(arena, rem, sc)?;
+                            res.push_bytes(sc)?;
+                        }
+                        Ok(())
+                    })?;
                 } else {
-                    fb(res, sc, ar)?;
+                    fb(res, sc, scratch)?;
                     validity.push(false);
                     for (_, ch) in fields.iter_mut() {
                         ch.push_absent(depth + 1)?;
@@ -812,12 +862,12 @@ impl ShreddedNode {
                             arr.get(i).ok_or(StyError::CorruptFormat("arr"))?,
                             unified,
                             sc,
-                            ar,
+                            scratch,
                             depth + 1,
                         )?;
                     }
                 } else {
-                    fb(res, sc, ar)?;
+                    fb(res, sc, scratch)?;
                     validity.push(false);
                 }
                 offsets.push(u32::try_from(elements.row_count).map_err(|_| StyError::OutOfMemory)?);
@@ -876,10 +926,10 @@ pub(crate) fn shred_variant_column(
     let metadata = build_unified_metadata(col, &norm)?;
     let unified =
         VariantMetadata::parse(&metadata).ok_or(StyError::CorruptFormat("unified meta"))?;
-    let (mut root, mut sc, mut ar) = (
+    let (mut root, mut sc, mut scratch) = (
         ShreddedNode::new_for_schema(&norm, col.len()),
         Vec::new(),
-        Vec::new(),
+        ShredScratch::default(),
     );
     for row in 0..col.len() {
         root.push_value(
@@ -887,7 +937,7 @@ pub(crate) fn shred_variant_column(
                 .ok_or(StyError::CorruptFormat("Variant row"))?,
             &unified,
             &mut sc,
-            &mut ar,
+            &mut scratch,
             0,
         )?;
     }
@@ -962,7 +1012,7 @@ fn reconstruct_row(
     node: &ShreddedNode,
     row: usize,
     req: bool,
-    ar: &mut Vec<u8>,
+    scratch: &mut ShredScratch,
     out: &mut Vec<u8>,
     depth: usize,
 ) -> Result<bool, StyError> {
@@ -982,22 +1032,22 @@ fn reconstruct_row(
         ) => validity.is_valid(row),
     };
     let finish_obj = |fields: &[(Box<str>, ShreddedNode)],
-                      mut entries: Vec<(u32, usize, usize)>,
-                      ar: &mut Vec<u8>,
+                      arena: &mut Vec<u8>,
+                      entries: &mut Vec<(u32, usize, usize)>,
+                      scratch: &mut ShredScratch,
                       out: &mut Vec<u8>|
      -> Result<(), StyError> {
-        let mut sub = Vec::new();
         for (name, ch) in fields {
-            let s = ar.len();
-            if reconstruct_row(ctx, ch, row, false, &mut sub, ar, depth + 1)? {
+            let s = arena.len();
+            if reconstruct_row(ctx, ch, row, false, scratch, arena, depth + 1)? {
                 let fid = ctx
                     .meta
                     .find_key(name.as_bytes())
                     .ok_or(StyError::CorruptFormat("missing key"))?;
-                entries.push((fid, s, ar.len()));
+                entries.push((fid, s, arena.len()));
             }
         }
-        encode_sorted_object_spans(ar, &mut entries, out)
+        encode_sorted_object_spans(arena, entries, out)
     };
     match (residual, typed_valid) {
         (None, false) => {
@@ -1021,24 +1071,23 @@ fn reconstruct_row(
             {
                 ShredTypedData::Primitive { values, .. } => values.encode_row_variant(row, out)?,
                 ShredTypedData::Object { fields, .. } => {
-                    let base = ar.len();
-                    let r = finish_obj(fields, try_vec(fields.len())?, ar, out);
-                    ar.truncate(base);
-                    r?;
+                    scratch.with_entries(depth, |sc, arena, entries| {
+                        finish_obj(fields, arena, entries, sc, out)
+                    })?;
                 }
                 ShredTypedData::Array {
                     offsets, elements, ..
                 } => {
                     let (s, e) = (offsets[row] as usize, offsets[row + 1] as usize);
-                    let cnt = e.checked_sub(s).ok_or(StyError::CorruptFormat("arr off"))?;
-                    let (base, mut spans, mut sub) = (ar.len(), try_vec(cnt)?, Vec::new());
-                    for er in s..e {
-                        let st = ar.len();
-                        let _ = reconstruct_row(ctx, elements, er, true, &mut sub, ar, depth + 1)?;
-                        spans.push((st, ar.len()));
-                    }
-                    encode_array_spans(ar, &spans, out)?;
-                    ar.truncate(base);
+                    let _ = e.checked_sub(s).ok_or(StyError::CorruptFormat("arr off"))?;
+                    scratch.with_spans(depth, |sc, arena, spans| {
+                        for er in s..e {
+                            let st = arena.len();
+                            let _ = reconstruct_row(ctx, elements, er, true, sc, arena, depth + 1)?;
+                            spans.push((st, arena.len()));
+                        }
+                        encode_array_spans(arena, spans, out)
+                    })?;
                 }
             }
             Ok(true)
@@ -1050,28 +1099,26 @@ fn reconstruct_row(
             let Some(VariantRef::Object(robj)) = VariantRef::decode(ctx.meta_bytes, res) else {
                 return Err(StyError::CorruptFormat("State 4 residual not Object"));
             };
-            let (base, mut entries) = (ar.len(), try_vec(fields.len().saturating_add(robj.len()))?);
-            for i in 0..robj.len() {
-                let (fid, rval) = robj
-                    .get_raw_at(i)
-                    .ok_or(StyError::CorruptFormat("res field"))?;
-                let key = ctx
-                    .meta
-                    .get_key(fid)
-                    .ok_or(StyError::CorruptFormat("res fid"))?;
-                if fields.iter().any(|(n, _)| n.as_bytes() == key)
-                    || VariantRef::decode(ctx.meta_bytes, rval).is_none()
-                {
-                    ar.truncate(base);
-                    return Err(StyError::CorruptFormat("dup/corrupt res field"));
+            scratch.with_entries(depth, |sc, arena, entries| {
+                for i in 0..robj.len() {
+                    let (fid, rval) = robj
+                        .get_raw_at(i)
+                        .ok_or(StyError::CorruptFormat("res field"))?;
+                    let key = ctx
+                        .meta
+                        .get_key(fid)
+                        .ok_or(StyError::CorruptFormat("res fid"))?;
+                    if fields.iter().any(|(n, _)| n.as_bytes() == key)
+                        || VariantRef::decode(ctx.meta_bytes, rval).is_none()
+                    {
+                        return Err(StyError::CorruptFormat("dup/corrupt res field"));
+                    }
+                    let st = arena.len();
+                    arena.extend_from_slice(rval);
+                    entries.push((fid, st, arena.len()));
                 }
-                let st = ar.len();
-                ar.extend_from_slice(rval);
-                entries.push((fid, st, ar.len()));
-            }
-            let r = finish_obj(fields, entries, ar, out);
-            ar.truncate(base);
-            r?;
+                finish_obj(fields, arena, entries, sc, out)
+            })?;
             Ok(true)
         }
     }
@@ -1091,17 +1138,16 @@ pub(crate) fn reconstruct_variant_column(
         meta: VariantMetadata::parse(mb).ok_or(StyError::CorruptFormat("VariantMeta"))?,
     };
     validate_geometry(&shredded.root, 0)?;
-    let (mut rows, mut pack, mut bufs, mut rbuf, mut arena) = (
+    let (mut rows, mut pack, mut bufs, mut rbuf, mut scratch) = (
         try_vec(shredded.root.row_count)?,
         Vec::new(),
         BufferBackingList::Empty,
         Vec::new(),
-        Vec::new(),
+        ShredScratch::default(),
     );
     for row in 0..shredded.root.row_count {
         rbuf.clear();
-        arena.clear();
-        let _ = reconstruct_row(&ctx, &shredded.root, row, true, &mut arena, &mut rbuf, 0)?;
+        let _ = reconstruct_row(&ctx, &shredded.root, row, true, &mut scratch, &mut rbuf, 0)?;
         rows.push(
             pack_variant_view(&rbuf, &mut pack, &mut bufs, budget).ok_or(StyError::OutOfMemory)?,
         );

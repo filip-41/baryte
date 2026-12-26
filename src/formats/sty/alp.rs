@@ -171,6 +171,7 @@ fn encode_alp_with_cands(
 ) -> Result<(), StyError> {
     let total_u32 = u32::try_from(values.len()).map_err(|_| StyError::OutOfMemory)?;
     out.clear();
+    out.reserve(16 + values.len().saturating_mul(4));
     write_page_header(out, ALP_SCHEME_DECIMAL, total_u32);
     let (mut ints, mut shifted) = ([0i64; ALP_VECTOR_SIZE], [0u64; ALP_VECTOR_SIZE]);
     let (mut exc_vals, mut exc_pos) = (Vec::<f64>::new(), Vec::<u16>::new());
@@ -268,6 +269,7 @@ fn find_alprd_params(sample_bits: &[u64]) -> (u8, u8, u8, [u16; RD_MAX_DICT]) {
 pub(crate) fn encode_alprd_f64(values: &[f64], out: &mut Vec<u8>) -> Result<(), StyError> {
     let total_u32 = u32::try_from(values.len()).map_err(|_| StyError::OutOfMemory)?;
     out.clear();
+    out.reserve(40 + values.len().saturating_mul(6));
     write_page_header(out, ALP_SCHEME_RD, total_u32);
     let mut sample_f = [0.0f64; VEC_SAMPLE_SIZE];
     let slen = fill_sample(values, &mut sample_f);
