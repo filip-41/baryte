@@ -5,14 +5,20 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use stury::engine::EngineError;
-use stury::engine::vm::{JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle, VmStore};
+use stury::engine::auto::{CompiledRegex, RegexOptions, RegexScratch};
+use stury::engine::vm::{
+    JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle, VmConstWatermark, VmStore,
+};
 use stury::formats::{json as fjson, make_tree_writer};
-use stury::host::{InlineExecutor, MonotonicClock, NeverCancel};
+use stury::host::{ByteRead, ByteWrite, InlineExecutor, IoError, MonotonicClock, NeverCancel};
+use stury::ir::BinaryOp;
 use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
+use stury::model::TreeTape;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::FormatId as F;
 use stury::model::write::WriteError;
@@ -82,11 +88,9 @@ impl StreamSink {
                 }
                 Err(e) => map_write_err(e).map(Some),
             },
-            Self::Jq(r) => {
-                let mut st = VmStore::new(b"");
-                let h = st.from_scalar(sc);
-                r.run_one(h, &mut st, None, Vec::new(), out).map(|(e, _)| e)
-            }
+            Self::Jq(r) => r
+                .run_one_owned(|st| (st.from_scalar(sc), Vec::new()), None, out)
+                .map(|(e, _)| e),
         }
     }
     fn emit_cb(&mut self, sc: &ScalarValue, out: &mut OutWriter, stop: &mut Option<Res>) -> bool {
@@ -341,6 +345,9 @@ fn map_jq_out(o: &stury::ops::query::JqStreamOutcome, out: &mut OutWriter) -> Op
 struct JqRunner {
     eng: QueryEngine,
     c: CompiledJq,
+    sess: JqSession<'static>,
+    store: Option<VmStore<'static>>,
+    wm: Option<VmConstWatermark>,
     vars: BTreeMap<String, ScalarValue>,
     paths: Vec<String>,
     env_map: BTreeMap<String, String>,
@@ -376,9 +383,13 @@ impl JqRunner {
         )
         .map_err(E::use_err)?;
         let chunk = if o.unbuffered { 1 } else { 64 };
+        let sess = JqSession::from_owned(Arc::new(c.program.clone()));
         Ok(Self {
             eng,
             c,
+            sess,
+            store: Some(VmStore::new(b"")),
+            wm: None,
             vars,
             paths,
             env_map,
@@ -391,7 +402,18 @@ impl JqRunner {
             doc_idx: 0,
         })
     }
-    fn run_one(
+
+    fn prepare_store(&mut self) -> &mut VmStore<'static> {
+        let st = self.store.as_mut().expect("JqRunner store missing");
+        let wm = match self.wm {
+            Some(wm) if st.reset_row_keeping_consts(wm) => wm,
+            _ => self.sess.prepare(st),
+        };
+        self.wm = Some(wm);
+        st
+    }
+
+    fn eval_in_store(
         &mut self,
         h: ValueHandle,
         st: &mut VmStore<'_>,
@@ -409,7 +431,6 @@ impl JqRunner {
             };
             stury::lang::jq::inspect_module_meta(n, &opts).map_err(|e| format!("{e}"))
         };
-        let mut sess = JqSession::new(&self.c.program);
         let vars = self
             .vars
             .iter()
@@ -430,7 +451,7 @@ impl JqRunner {
             ..Default::default()
         };
         let o = self.eng.eval_jq_stream(
-            &mut sess,
+            &mut self.sess,
             h,
             st,
             self.cfg,
@@ -449,8 +470,47 @@ impl JqRunner {
         if o.last_truthy.is_some() {
             self.last_truthy = o.last_truthy;
         }
-        Ok((map_jq_out(&o, out)?, sess.inputs_consumed()))
+        Ok((map_jq_out(&o, out)?, self.sess.inputs_consumed()))
     }
+
+    fn run_one_owned(
+        &mut self,
+        build: impl FnOnce(&mut VmStore<'static>) -> (ValueHandle, Vec<ValueHandle>),
+        ctx: Option<DocCtx<'_>>,
+        out: &mut OutWriter,
+    ) -> Result<(Option<RunExit>, usize), E> {
+        let _ = self.prepare_store();
+        let mut st = self.store.take().expect("JqRunner store missing");
+        let (h, extra) = build(&mut st);
+        let res = self.eval_in_store(h, &mut st, ctx, extra, out);
+        self.store = Some(st);
+        res
+    }
+
+    fn run_one_tape(
+        &mut self,
+        src: &[u8],
+        tape: &TreeTape<'_>,
+        ctx: Option<DocCtx<'_>>,
+        out: &mut OutWriter,
+    ) -> OptExit {
+        let _ = self.prepare_store();
+        let st_owned = self.store.take().expect("JqRunner store missing");
+        let mut st = st_owned.detach_and_rebind_with_visitor(src, |v| {
+            self.sess.visit_cached_roots(v);
+        });
+        let h = ValueHandle::from_tree_node(st.attach_tape(tape), 0);
+        let res = self.eval_in_store(h, &mut st, ctx, Vec::new(), out);
+        let kept = self.wm.is_some_and(|wm| st.reset_row_keeping_consts(wm));
+        if !kept {
+            self.wm = None;
+        }
+        self.store = Some(st.detach_and_rebind_with_visitor(b"", |v| {
+            self.sess.visit_cached_roots(v);
+        }));
+        res.map(|(e, _)| e)
+    }
+
     fn run_with_inputs(
         &mut self,
         o: &CliOptions,
@@ -460,26 +520,377 @@ impl JqRunner {
         let first = o.files.first().map_or("<stdin>", String::as_str);
         let mut cur = 0usize;
         loop {
-            let mut st = VmStore::new(b"");
-            let (fh, rest, ln) = if o.null_input {
-                (ValueHandle::NULL, vals, 1i64)
-            } else if cur < vals.len() {
-                (
-                    st.from_scalar(&vals[cur]),
-                    &vals[cur + 1..],
-                    (cur + 1) as i64,
-                )
-            } else {
+            if !o.null_input && cur >= vals.len() {
                 return Ok(None);
-            };
-            let extra = rest.iter().map(|v| st.from_scalar(v)).collect();
-            let (ex, used) = self.run_one(fh, &mut st, Some(DocCtx(first, 0, ln)), extra, out)?;
+            }
+            let ln = if o.null_input { 1i64 } else { (cur + 1) as i64 };
+            let (ex, used) = self.run_one_owned(
+                |st| {
+                    if o.null_input {
+                        let extra = vals.iter().map(|v| st.from_scalar(v)).collect();
+                        (ValueHandle::NULL, extra)
+                    } else {
+                        let fh = st.from_scalar(&vals[cur]);
+                        let extra = vals[cur + 1..].iter().map(|v| st.from_scalar(v)).collect();
+                        (fh, extra)
+                    }
+                },
+                Some(DocCtx(first, 0, ln)),
+                out,
+            )?;
             if ex.is_some() || o.null_input {
                 return Ok(ex);
             }
             cur = cur.saturating_add(1 + used);
         }
     }
+}
+
+fn parse_raw_select_test(flt: &str) -> Option<(String, String)> {
+    let mut s = flt.trim();
+    if let Some(rest) = s.strip_prefix('.') {
+        let rt = rest.trim_start();
+        if let Some(after_pipe) = rt.strip_prefix('|') {
+            s = after_pipe.trim_start();
+        }
+    }
+    let sel_inner = s
+        .strip_prefix("select")?
+        .trim_start()
+        .strip_prefix('(')?
+        .strip_suffix(')')?
+        .trim();
+    let args_str = sel_inner
+        .strip_prefix("test")?
+        .trim_start()
+        .strip_prefix('(')?
+        .strip_suffix(')')?
+        .trim();
+    if args_str.is_empty() {
+        return None;
+    }
+    let mut split_at = None;
+    let (mut in_str, mut esc, mut depth) = (false, false, 0usize);
+    for (i, &b) in args_str.as_bytes().iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b';' if depth == 0 => {
+                    if split_at.is_some() {
+                        return None;
+                    }
+                    split_at = Some(i);
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_str || depth != 0 {
+        return None;
+    }
+    let (pat_raw, flags_raw) = match split_at {
+        Some(i) => (args_str[..i].trim(), Some(args_str[i + 1..].trim())),
+        None => (args_str, None),
+    };
+    if !pat_raw.starts_with('"') || !pat_raw.ends_with('"') {
+        return None;
+    }
+    let ScalarValue::Utf8(pat) = fjson::build(pat_raw.as_bytes()).ok()?.to_scalar(0) else {
+        return None;
+    };
+    let flags = match flags_raw {
+        None | Some("null") => String::new(),
+        Some(fr) if fr.starts_with('"') && fr.ends_with('"') => {
+            let ScalarValue::Utf8(f) = fjson::build(fr.as_bytes()).ok()?.to_scalar(0) else {
+                return None;
+            };
+            f
+        }
+        Some(_) => return None,
+    };
+    Some((pat, flags))
+}
+
+fn try_compile_raw_select_test(flt: &str) -> Option<Arc<CompiledRegex>> {
+    let (pat, flags) = parse_raw_select_test(flt)?;
+    let (_, ignore_empty, ci, dot_all, extended) = BinaryOp::parse_jq_regex_flags(&flags)?;
+    if ignore_empty {
+        return None;
+    }
+    let translated = BinaryOp::translate_onig_pattern(&pat, extended);
+    let opts = RegexOptions {
+        unicode: true,
+        case_insensitive: ci,
+        multi_line: false,
+        dot_matches_new_line: dot_all,
+        ..RegexOptions::default()
+    };
+    CompiledRegex::compile(translated.as_ref(), &opts)
+        .ok()
+        .map(Arc::new)
+}
+
+fn scan_raw_chunk_lines<E2>(
+    re: &CompiledRegex,
+    slice: &[u8],
+    sc: &mut RegexScratch,
+    mut emit: impl FnMut(&[u8]) -> Result<(), E2>,
+) -> Result<(), E2> {
+    if memchr::memchr(b'\r', slice).is_none() && core::str::from_utf8(slice).is_ok() {
+        return re.for_each_matching_line(slice, sc, emit);
+    }
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        let nl = memchr::memchr(b'\n', &slice[pos..]).map_or(slice.len(), |r| pos + r);
+        let raw_line = &slice[pos..nl];
+        let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let line = String::from_utf8_lossy(trimmed);
+        if re.is_match(line.as_bytes(), sc) {
+            emit(line.as_bytes())?;
+        }
+        if nl == slice.len() {
+            break;
+        }
+        pos = nl + 1;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_run_jq_raw_regex_fast(
+    o: &CliOptions,
+    flt: &str,
+    out_f: F,
+    wopts: &stury::model::write::WriteOptions,
+    ex: &LazyExecutor,
+    out: &mut OutWriter,
+    t0: Instant,
+) -> OptExit {
+    if !o.raw_input
+        || o.slurp
+        || o.null_input
+        || o.stream
+        || o.stream_errors
+        || !o.with_tables.is_empty()
+        || o.max_steps.is_some()
+        || o.max_memory.is_some()
+        || is_table_output(o)
+        || !matches!(out_f, F::Json | F::Ndjson)
+        || !wopts.raw_output
+        || wopts.color
+        || wopts.ascii
+    {
+        return Ok(None);
+    }
+    let Some(re) = try_compile_raw_select_test(flt) else {
+        return Ok(None);
+    };
+    let term: &[u8] = if wopts.nul_terminated {
+        b"\0"
+    } else if wopts.join_output {
+        b""
+    } else {
+        b"\n"
+    };
+    let mut emitted = 0u64;
+    let chunk_bytes = CompiledRegex::READ_AT_CHUNK_BYTES as u64;
+    let max_keep_cap =
+        (CompiledRegex::READ_AT_CHUNK_BYTES + CompiledRegex::READ_AT_OVERLAP_BYTES + 1) * 4;
+
+    for fp in input_files(o) {
+        let src = open_input_bounded(fp, o.max_memory, o.from)?;
+        match src {
+            InputSource::Random {
+                reader, name, len, ..
+            } => {
+                if len == 0 {
+                    continue;
+                }
+                let exec = ex.select(Some(len));
+                if exec.parallelism() > 1 && len > chunk_bytes.saturating_mul(2) && !o.unbuffered {
+                    let num_chunks =
+                        usize::try_from(len.div_ceil(chunk_bytes)).unwrap_or(usize::MAX);
+                    let workers = exec.parallelism().min(num_chunks.max(1));
+                    let mut wave_slots: Vec<Mutex<(Vec<u8>, u64)>> =
+                        (0..workers).map(|_| Mutex::new((Vec::new(), 0))).collect();
+                    let read_bufs: Vec<Mutex<Vec<u8>>> =
+                        (0..workers).map(|_| Mutex::new(Vec::new())).collect();
+                    let mut wave_base = 0usize;
+                    while wave_base < num_chunks {
+                        let wave_len = (num_chunks - wave_base).min(workers);
+                        let first_err: Mutex<Option<IoError>> = Mutex::new(None);
+                        let stop = AtomicBool::new(false);
+                        exec.run_parallel(wave_len, &|wid, active| {
+                            let mut sc = re.new_scratch();
+                            let mut read_buf = read_bufs[wid].lock().unwrap();
+                            let mut k = wid;
+                            while k < wave_len && !stop.load(Ordering::Relaxed) {
+                                let idx = wave_base + k;
+                                let start = (idx as u64).saturating_mul(chunk_bytes);
+                                let end = start.saturating_add(chunk_bytes).min(len);
+                                let mut slot = wave_slots[k].lock().unwrap();
+                                slot.0.clear();
+                                slot.1 = 0;
+                                match CompiledRegex::read_at_line_chunk(
+                                    reader.as_ref(),
+                                    start,
+                                    end,
+                                    &mut read_buf,
+                                ) {
+                                    Ok(Some(slice)) => {
+                                        let (ref mut obuf, ref mut cnt) = *slot;
+                                        let _ = scan_raw_chunk_lines::<core::convert::Infallible>(
+                                            &re,
+                                            slice,
+                                            &mut sc,
+                                            |line| {
+                                                obuf.extend_from_slice(line);
+                                                obuf.extend_from_slice(term);
+                                                *cnt += 1;
+                                                Ok(())
+                                            },
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        let mut g = first_err.lock().unwrap();
+                                        if g.is_none() {
+                                            *g = Some(e);
+                                        }
+                                        stop.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                drop(slot);
+                                if read_buf.capacity() > max_keep_cap {
+                                    *read_buf = Vec::new();
+                                }
+                                k += active;
+                            }
+                        });
+                        if let Some(err) = first_err.into_inner().unwrap() {
+                            return Err(E::rt_at(&name, err));
+                        }
+                        for slot in wave_slots.iter_mut().take(wave_len) {
+                            let (buf, cnt) = slot.get_mut().unwrap();
+                            if !buf.is_empty() {
+                                if let Err(e) = out.write_all(buf) {
+                                    return map_write_err(WriteError::Io(e)).map(Some);
+                                }
+                                emitted += *cnt;
+                                if buf.capacity() > max_keep_cap {
+                                    *buf = Vec::new();
+                                } else {
+                                    buf.clear();
+                                }
+                            }
+                            *cnt = 0;
+                        }
+                        wave_base += wave_len;
+                    }
+                } else {
+                    let mut sc = re.new_scratch();
+                    let mut buf = Vec::new();
+                    let mut start = 0u64;
+                    while start < len {
+                        let end = start.saturating_add(chunk_bytes).min(len);
+                        match CompiledRegex::read_at_line_chunk(
+                            reader.as_ref(),
+                            start,
+                            end,
+                            &mut buf,
+                        ) {
+                            Ok(Some(slice)) => {
+                                if let Err(e) = scan_raw_chunk_lines(&re, slice, &mut sc, |line| {
+                                    out.write_all(line)?;
+                                    out.write_all(term)?;
+                                    out.maybe_flush()?;
+                                    emitted += 1;
+                                    Ok(())
+                                }) {
+                                    return map_write_err(WriteError::Io(e)).map(Some);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => return Err(E::rt_at(&name, e)),
+                        }
+                        if buf.capacity() > max_keep_cap {
+                            buf = Vec::new();
+                        }
+                        start = end;
+                    }
+                }
+            }
+            InputSource::Stream {
+                mut reader, name, ..
+            } => {
+                let mut sc = re.new_scratch();
+                let mut buf = vec![0u8; CompiledRegex::READ_AT_CHUNK_BYTES];
+                let mut filled = 0usize;
+                loop {
+                    if filled == buf.len() {
+                        let new_len = buf.len().saturating_mul(2);
+                        buf.resize(new_len, 0);
+                    }
+                    let n = reader
+                        .read(&mut buf[filled..])
+                        .map_err(|e| E::rt_at(&name, e))?;
+                    if n == 0 {
+                        if filled > 0
+                            && let Err(e) =
+                                scan_raw_chunk_lines(&re, &buf[..filled], &mut sc, |line| {
+                                    out.write_all(line)?;
+                                    out.write_all(term)?;
+                                    out.maybe_flush()?;
+                                    emitted += 1;
+                                    Ok(())
+                                })
+                        {
+                            return map_write_err(WriteError::Io(e)).map(Some);
+                        }
+                        break;
+                    }
+                    filled += n;
+                    if let Some(last_nl) = memchr::memrchr(b'\n', &buf[..filled]) {
+                        let cut = last_nl + 1;
+                        if let Err(e) = scan_raw_chunk_lines(&re, &buf[..cut], &mut sc, |line| {
+                            out.write_all(line)?;
+                            out.write_all(term)?;
+                            out.maybe_flush()?;
+                            emitted += 1;
+                            Ok(())
+                        }) {
+                            return map_write_err(WriteError::Io(e)).map(Some);
+                        }
+                        buf.copy_within(cut..filled, 0);
+                        filled -= cut;
+                        if buf.len() > max_keep_cap && filled <= CompiledRegex::READ_AT_CHUNK_BYTES
+                        {
+                            buf.truncate(CompiledRegex::READ_AT_CHUNK_BYTES);
+                            buf.shrink_to_fit();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let last_truthy = (emitted > 0).then_some(true);
+    emit_analyze(
+        o,
+        "jq",
+        &format!("route=regex-raw-stream outputs={emitted}"),
+        t0,
+    );
+    finish_out(out, o.exit_status, emitted, last_truthy).map(Some)
 }
 
 fn build_jq_bindings(o: &CliOptions) -> Result<(BTreeMap<String, ScalarValue>, Vec<String>), E> {
@@ -613,8 +1024,29 @@ fn explain_jq(o: &CliOptions, c: &CompiledJq, hybrid_elig: Result<bool, &'static
 
 pub(crate) fn run_jq(o: &CliOptions) -> Res {
     let (flt, lbl) = resolve_filter(o)?;
+    let (out_f, wopts) = build_write_options(o);
+    let ex = LazyExecutor::new(o.threads);
+    if !o.explain
+        && !o.explain_analyze
+        && o.with_tables.is_empty()
+        && o.bindings.is_empty()
+        && o.positional_jsonargs.is_empty()
+        && o.lib_paths.is_empty()
+        && o.raw_input
+        && !o.slurp
+        && !o.null_input
+        && !o.stream
+        && !o.stream_errors
+    {
+        let t0 = Instant::now();
+        let mut out = OutWriter::for_options(o)?;
+        if let Some(ex_code) = try_run_jq_raw_regex_fast(o, &flt, out_f, &wopts, &ex, &mut out, t0)?
+        {
+            return Ok(ex_code);
+        }
+    }
     let (mut vars, mut names) = build_jq_bindings(o)?;
-    let (mut eng, ex) = (make_engine(o), LazyExecutor::new(o.threads));
+    let mut eng = make_engine(o);
     for w in &o.with_tables {
         let tbl = load_table(&w.path, w.format, o)?;
         eng = eng.with_table(&w.name, Arc::clone(&tbl));
@@ -632,7 +1064,6 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
     }
     let sp = resolve_library_paths(&o.lib_paths);
     let c = compile_jq_cli(o, &flt, &lbl, &names, &sp, true)?;
-    let (out_f, wopts) = build_write_options(o);
     let hybrid_elig = jq_hybrid_eligibility(o, &c, &vars, out_f, &wopts);
     if explain_jq(o, &c, hybrid_elig) {
         return Ok(RunExit::Code(EXIT_OK));
@@ -644,6 +1075,9 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
         MonotonicClock::new(),
         Instant::now(),
     );
+    if let Some(ex) = try_run_jq_raw_regex_fast(o, &flt, out_f, &wopts, &ex, &mut out, t0)? {
+        return Ok(ex);
+    }
     let mut route = "jq-vm";
     let fast_json = fast_json_skip_reason(out_f, &wopts, o).is_none();
     if hybrid_elig == Ok(false) {
@@ -707,8 +1141,9 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
     let uses_in = jq_uses_inputs(&c.program);
     let mut r = JqRunner::new(o, eng, c, vars, sp, out_f, wopts)?;
     if o.null_input && !uses_in {
-        let mut st = VmStore::new(b"");
-        if let (Some(ex), _) = r.run_one(ValueHandle::NULL, &mut st, None, Vec::new(), &mut out)? {
+        if let (Some(ex), _) =
+            r.run_one_owned(|_| (ValueHandle::NULL, Vec::new()), None, &mut out)?
+        {
             return Ok(ex);
         }
     } else if uses_in {
@@ -717,12 +1152,7 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
             return Ok(ex);
         }
     } else if let Some(ex) = drive_inputs(o, &ex, None, false, |it, ctx| match it {
-        Item::Json(s, t) => {
-            let mut st = VmStore::new(s);
-            let h = ValueHandle::from_tree_node(st.attach_tape(t), 0);
-            r.run_one(h, &mut st, Some(ctx), Vec::new(), &mut out)
-                .map(|(e, _)| e)
-        }
+        Item::Json(s, t) => r.run_one_tape(s, t, Some(ctx), &mut out),
         Item::Table(tbl) => {
             if hybrid_elig == Ok(true)
                 || (r.c.hybrid.is_none()
@@ -755,13 +1185,9 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
             let mut rows = Vec::new();
             scan_table_to_scalar_rows(tbl.as_ref(), ex.select(None), ctx.0, &mut rows)?;
             for (ri, row) in rows.iter().enumerate() {
-                let mut st = VmStore::new(b"");
-                let h = st.from_scalar(row);
-                if let (Some(ex), _) = r.run_one(
-                    h,
-                    &mut st,
+                if let (Some(ex), _) = r.run_one_owned(
+                    |st| (st.from_scalar(row), Vec::new()),
                     Some(DocCtx(ctx.0, ctx.1, ri as i64 + 1)),
-                    Vec::new(),
                     &mut out,
                 )? {
                     return Ok(Some(ex));
@@ -778,40 +1204,32 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
                     t.nodes().first().and_then(|n| n.kind()),
                     Some(stury::model::NodeKind::Document | stury::model::NodeKind::Element)
                 ) {
-                    let mut st = VmStore::new(b"");
-                    let h = st.from_scalar(&t.to_scalar(0));
+                    let sc = t.to_scalar(0);
                     return r
-                        .run_one(
-                            h,
-                            &mut st,
+                        .run_one_owned(
+                            |st| (st.from_scalar(&sc), Vec::new()),
                             Some(DocCtx(ctx.0, ctx.1, idx)),
-                            Vec::new(),
                             &mut out,
                         )
                         .map(|(e, _)| e);
                 }
-                let mut st = VmStore::new(t.src());
-                let h = ValueHandle::from_tree_node(st.attach_tape(t), 0);
-                r.run_one(
-                    h,
-                    &mut st,
-                    Some(DocCtx(ctx.0, ctx.1, idx)),
-                    Vec::new(),
-                    &mut out,
-                )
-                .map(|(e, _)| e)
+                r.run_one_tape(t.src(), t, Some(DocCtx(ctx.0, ctx.1, idx)), &mut out)
             })
         }
-        other => {
-            let mut st = VmStore::new(b"");
-            let h = match other {
-                Item::Raw(s) => st.alloc_owned_str(s.as_bytes()),
-                Item::Scalar(sc) => st.from_scalar(&sc),
-                _ => unreachable!(),
-            };
-            r.run_one(h, &mut st, Some(ctx), Vec::new(), &mut out)
-                .map(|(e, _)| e)
-        }
+        other => r
+            .run_one_owned(
+                |st| {
+                    let h = match other {
+                        Item::Raw(s) => st.alloc_owned_str(s.as_bytes()),
+                        Item::Scalar(sc) => st.from_scalar(&sc),
+                        _ => unreachable!(),
+                    };
+                    (h, Vec::new())
+                },
+                Some(ctx),
+                &mut out,
+            )
+            .map(|(e, _)| e),
     })? {
         return Ok(ex);
     }
@@ -825,4 +1243,72 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
         t0,
     );
     finish_out(&mut out, o.exit_status, r.emitted, r.last_truthy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_select_test_parser_and_flags() {
+        assert_eq!(
+            parse_raw_select_test(r#"select(test("foo"))"#),
+            Some(("foo".into(), String::new()))
+        );
+        assert_eq!(
+            parse_raw_select_test(r#". | select(test("foo"; "i"))"#),
+            Some(("foo".into(), "i".into()))
+        );
+        assert_eq!(
+            parse_raw_select_test(r#"select(test("a;b"; null))"#),
+            Some(("a;b".into(), String::new()))
+        );
+        // Must decline unsupported flags, invalid regex, interpolation, and non-matching filters.
+        assert!(try_compile_raw_select_test(r#"select(test("foo"; "n"))"#).is_none());
+        assert!(try_compile_raw_select_test(r#"select(test("foo"; "z"))"#).is_none());
+        assert!(try_compile_raw_select_test(r#"select(test("[unclosed"))"#).is_none());
+        assert!(try_compile_raw_select_test(r#"select(test("\(.x)"))"#).is_none());
+        assert!(try_compile_raw_select_test(r#"select(test("foo")) | length"#).is_none());
+    }
+
+    #[test]
+    fn scan_raw_chunk_lines_crlf_empty_and_utf8_parity() {
+        let re_end = try_compile_raw_select_test(r#"select(test("foo$"))"#).unwrap();
+        let mut sc = re_end.new_scratch();
+        let mut out = Vec::new();
+        scan_raw_chunk_lines::<core::convert::Infallible>(
+            &re_end,
+            b"foo\r\nbar\r\nfoo\n",
+            &mut sc,
+            |l| {
+                out.push(l.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, vec![b"foo".to_vec(), b"foo".to_vec()]);
+
+        let re_empty = try_compile_raw_select_test(r#"select(test("^$"))"#).unwrap();
+        out.clear();
+        scan_raw_chunk_lines::<core::convert::Infallible>(&re_empty, b"\n\r\na\n", &mut sc, |l| {
+            out.push(l.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, vec![b"".to_vec(), b"".to_vec()]);
+
+        let re_rep = try_compile_raw_select_test(r#"select(test("\uFFFD"))"#).unwrap();
+        out.clear();
+        scan_raw_chunk_lines::<core::convert::Infallible>(
+            &re_rep,
+            b"ok\nbad\xFFline\n",
+            &mut sc,
+            |l| {
+                out.push(l.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, vec!["bad\u{FFFD}line".as_bytes().to_vec()]);
+    }
 }

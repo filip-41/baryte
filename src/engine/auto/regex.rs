@@ -8,6 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use regex_automata::dfa::{Automaton, dense, onepass};
 use regex_automata::hybrid;
@@ -18,6 +19,7 @@ use regex_automata::nfa::thompson::{
 use regex_automata::util::{captures::Captures, prefilter::Prefilter, syntax};
 use regex_automata::{Anchored, Input, MatchKind, PatternID, Span};
 
+use crate::host::{Executor, IoError, ReadAt, SyncLock};
 use crate::ir::auto::{
     DEFAULT_GROK_MAX_DEPTH, DEFAULT_GROK_MAX_OUTPUT_BYTES, ExpandedGrok, GrokCapture, GrokError,
     RegexSpec, expand_grok_pattern,
@@ -532,22 +534,15 @@ impl CompiledRegex {
         })
     }
 
-    /// Allocates a [`RegexScratch`] pre-sized for this regex's active backend.
+    /// Default chunk size (`64 KiB`) for streaming [`ReadAt`] line scans.
+    pub const READ_AT_CHUNK_BYTES: usize = 64 * 1024;
+    /// Default tail overlap (`4 KiB`) for snapped [`ReadAt`] chunk scans.
+    pub const READ_AT_OVERLAP_BYTES: usize = 4 * 1024;
+
+    /// Creates a lazy [`RegexScratch`] whose per-engine caches allocate only on first use.
     #[must_use]
     pub fn new_scratch(&self) -> RegexScratch {
-        let mk = |t: &Option<DfaTier>| match t {
-            Some(DfaTier::Hybrid(h)) => (Some(h.create_cache()), self.owner),
-            _ => (None, 0),
-        };
-        RegexScratch {
-            fwd_hybrid: mk(&self.fwd),
-            rev_hybrid: mk(&self.rev),
-            onepass: self
-                .onepass
-                .as_ref()
-                .map_or((None, 0), |op| (Some(op.create_cache()), self.owner)),
-            ..RegexScratch::new()
-        }
+        RegexScratch::new()
     }
 
     /// Returns which forward automaton tier was compiled for this regex.
@@ -717,6 +712,253 @@ impl CompiledRegex {
         count
     }
 
+    /// Reads and line-snaps the chunk owning every line starting in `[start, end)` from `reader`
+    /// using a `4 KiB` initial overhang and unbounded doubling growth for arbitrarily long lines.
+    ///
+    /// Returns `Ok(None)` when a single line started before `start` spans all of `[start, end)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IoError`] on `ReadAt` failure or allocation OOM.
+    pub fn read_at_line_chunk<'a>(
+        reader: &'a dyn ReadAt,
+        start: u64,
+        end: u64,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<Option<&'a [u8]>, IoError> {
+        let file_len = reader.len();
+        if start >= end || start >= file_len {
+            return Ok(None);
+        }
+        let end = end.min(file_len);
+        if let Some(full) = reader.as_slice() {
+            let s = usize::try_from(start).map_err(|_| IoError::OutOfMemory)?;
+            let e = usize::try_from(end).map_err(|_| IoError::OutOfMemory)?;
+            let owned_start = if s == 0 || full[s - 1] == b'\n' {
+                s
+            } else {
+                match memchr::memchr(b'\n', &full[s..e]) {
+                    Some(rel) if s + rel + 1 < e => s + rel + 1,
+                    _ => return Ok(None),
+                }
+            };
+            let owned_end = if e >= full.len() {
+                full.len()
+            } else {
+                memchr::memchr(b'\n', &full[e - 1..]).map_or(full.len(), |rel| e + rel)
+            };
+            return Ok((owned_start < owned_end).then_some(&full[owned_start..owned_end]));
+        }
+        let read_start = start.saturating_sub(1);
+        let init_end = end
+            .saturating_add(Self::READ_AT_OVERLAP_BYTES as u64)
+            .min(file_len);
+        let need = usize::try_from(init_end - read_start).map_err(|_| IoError::OutOfMemory)?;
+        if buf.len() < need {
+            buf.try_reserve(need - buf.len())
+                .map_err(|_| IoError::OutOfMemory)?;
+            buf.resize(need, 0);
+        }
+        let mut got = read_all_at(reader, read_start, &mut buf[..need])?;
+        let span_end = usize::try_from(end - read_start).unwrap_or(got).min(got);
+        let owned_start = if start == 0 {
+            0usize
+        } else if got > 0 && buf[0] == b'\n' {
+            1usize
+        } else {
+            match memchr::memchr(b'\n', &buf[1..span_end]) {
+                Some(rel) => 1 + rel + 1,
+                None => return Ok(None),
+            }
+        };
+        if read_start.saturating_add(owned_start as u64) >= end {
+            return Ok(None);
+        }
+        let owned_end = if end >= file_len {
+            got
+        } else {
+            let mut search_from = usize::try_from((end - 1) - read_start).unwrap_or(got);
+            let mut step = Self::READ_AT_OVERLAP_BYTES;
+            loop {
+                if search_from < got
+                    && let Some(rel) = memchr::memchr(b'\n', &buf[search_from..got])
+                {
+                    break search_from + rel + 1;
+                }
+                if read_start.saturating_add(got as u64) >= file_len {
+                    break got;
+                }
+                let rem =
+                    usize::try_from(file_len - (read_start + got as u64)).unwrap_or(usize::MAX);
+                let extra = step.min(rem);
+                step = step.saturating_mul(2).min(1024 * 1024);
+                let new_len = got.checked_add(extra).ok_or(IoError::OutOfMemory)?;
+                if buf.len() < new_len {
+                    buf.try_reserve(new_len - buf.len())
+                        .map_err(|_| IoError::OutOfMemory)?;
+                    buf.resize(new_len, 0);
+                }
+                let n = read_all_at(reader, read_start + got as u64, &mut buf[got..new_len])?;
+                if n == 0 {
+                    break got;
+                }
+                search_from = got;
+                got += n;
+            }
+        };
+        Ok((owned_start < owned_end).then_some(&buf[owned_start..owned_end]))
+    }
+
+    /// Streams `\n`-delimited lines from `reader` in bounded `64 KiB` chunks (growing only for
+    /// lines exceeding `64 KiB`) and invokes `f` on every matching line with exact parity against
+    /// [`Self::for_each_matching_line`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(IoError)` on `ReadAt` failure/OOM, or `Ok(Err(e))` if `f` returns `Err(e)`.
+    pub fn for_each_matching_line_read_at<E>(
+        &self,
+        reader: &dyn ReadAt,
+        scratch: &mut RegexScratch,
+        mut f: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, IoError> {
+        if let Some(full) = reader.as_slice() {
+            return Ok(self.for_each_matching_line(full, scratch, f));
+        }
+        let file_len = reader.len();
+        if file_len == 0 {
+            return Ok(Ok(()));
+        }
+        let init_cap = usize::try_from(file_len)
+            .unwrap_or(Self::READ_AT_CHUNK_BYTES)
+            .clamp(1, Self::READ_AT_CHUNK_BYTES);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(init_cap)
+            .map_err(|_| IoError::OutOfMemory)?;
+        buf.resize(init_cap, 0);
+        let (mut offset, mut filled) = (0u64, 0usize);
+        while offset < file_len {
+            if filled == buf.len() {
+                let extra = buf.len().max(Self::READ_AT_OVERLAP_BYTES);
+                let new_len = buf.len().checked_add(extra).ok_or(IoError::OutOfMemory)?;
+                buf.try_reserve(new_len - buf.len())
+                    .map_err(|_| IoError::OutOfMemory)?;
+                buf.resize(new_len, 0);
+            }
+            let want =
+                (buf.len() - filled).min(usize::try_from(file_len - offset).unwrap_or(usize::MAX));
+            let n = reader.read_at(offset, &mut buf[filled..filled + want])?;
+            if n == 0 {
+                break;
+            }
+            offset += n as u64;
+            filled += n;
+            if let Some(last_nl) = memchr::memrchr(b'\n', &buf[..filled]) {
+                let cut = last_nl + 1;
+                if let Err(e) = self.for_each_matching_line(&buf[..cut], scratch, &mut f) {
+                    return Ok(Err(e));
+                }
+                buf.copy_within(cut..filled, 0);
+                filled -= cut;
+                if buf.len() > Self::READ_AT_CHUNK_BYTES * 4 && filled <= Self::READ_AT_CHUNK_BYTES
+                {
+                    buf.truncate(Self::READ_AT_CHUNK_BYTES);
+                    buf.shrink_to_fit();
+                }
+            }
+        }
+        if filled > 0
+            && let Err(e) = self.for_each_matching_line(&buf[..filled], scratch, &mut f)
+        {
+            return Ok(Err(e));
+        }
+        Ok(Ok(()))
+    }
+
+    /// Counts matching `\n`-delimited lines in `reader` using bounded `64 KiB` streaming reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IoError`] on `ReadAt` failure or allocation OOM.
+    pub fn count_matching_lines_read_at(
+        &self,
+        reader: &dyn ReadAt,
+        scratch: &mut RegexScratch,
+    ) -> Result<usize, IoError> {
+        let mut count = 0usize;
+        let _ = self.for_each_matching_line_read_at::<core::convert::Infallible>(
+            reader,
+            scratch,
+            |_| {
+                count += 1;
+                Ok(())
+            },
+        )?;
+        Ok(count)
+    }
+
+    /// Counts matching `\n`-delimited lines in `reader` in parallel across `exec` using `64 KiB`
+    /// line-snapped chunks with `4 KiB` tail overlap (`<= 68 KiB` working buffer per worker).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IoError`] on `ReadAt` failure or allocation OOM.
+    pub fn count_matching_lines_read_at_parallel(
+        &self,
+        reader: &dyn ReadAt,
+        exec: &dyn Executor,
+    ) -> Result<usize, IoError> {
+        let file_len = reader.len();
+        if file_len == 0 {
+            return Ok(0);
+        }
+        let chunk_bytes = Self::READ_AT_CHUNK_BYTES as u64;
+        if exec.parallelism() <= 1 || file_len <= chunk_bytes {
+            let mut sc = self.new_scratch();
+            return self.count_matching_lines_read_at(reader, &mut sc);
+        }
+        let num_chunks = usize::try_from(file_len.div_ceil(chunk_bytes)).unwrap_or(usize::MAX);
+        let workers = exec.parallelism().min(num_chunks.max(1));
+        let next_chunk = AtomicUsize::new(0);
+        let total = AtomicUsize::new(0);
+        let first_err: SyncLock<Option<IoError>> = SyncLock::new(None);
+        let max_keep_cap = (Self::READ_AT_CHUNK_BYTES + Self::READ_AT_OVERLAP_BYTES + 1) * 4;
+        exec.run_parallel(workers, &|_, _| {
+            let mut sc = self.new_scratch();
+            let mut buf = Vec::new();
+            let mut local = 0usize;
+            loop {
+                let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if idx >= num_chunks {
+                    break;
+                }
+                let start = (idx as u64).saturating_mul(chunk_bytes);
+                let end = start.saturating_add(chunk_bytes).min(file_len);
+                match Self::read_at_line_chunk(reader, start, end, &mut buf) {
+                    Ok(Some(slice)) => local += self.count_matching_lines(slice, &mut sc),
+                    Ok(None) => {}
+                    Err(e) => {
+                        first_err.with(|slot| {
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                        });
+                        next_chunk.store(num_chunks, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                if buf.capacity() > max_keep_cap {
+                    buf = Vec::new();
+                }
+            }
+            total.fetch_add(local, Ordering::Relaxed);
+        });
+        if let Some(err) = first_err.into_inner() {
+            return Err(err);
+        }
+        Ok(total.load(Ordering::Relaxed))
+    }
+
     /// Returns `true` if the pattern matches the entire `hay` (`0..hay.len()`).
     pub fn is_full_match(&self, hay: &[u8], sc: &mut RegexScratch) -> bool {
         match self.match_anchored_end(hay, 0, sc) {
@@ -811,6 +1053,20 @@ impl CompiledRegex {
         sc.caps.0 = Some(caps);
         hit
     }
+}
+
+fn read_all_at(reader: &dyn ReadAt, mut offset: u64, mut dst: &mut [u8]) -> Result<usize, IoError> {
+    let mut total = 0usize;
+    while !dst.is_empty() {
+        let n = reader.read_at(offset, dst)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        offset += n as u64;
+        dst = &mut dst[n..];
+    }
+    Ok(total)
 }
 
 /// Linear-time anchored full-match (`0..hay.len()`) directly on a compiled Thompson NFA.
@@ -1225,5 +1481,132 @@ mod tests {
 
         let syntax_err = RegexError::Syntax(String::from("unclosed group"));
         assert!(core::error::Error::source(&syntax_err).is_none());
+    }
+
+    struct NonSliceReadAt {
+        data: Vec<u8>,
+        max_step: usize,
+    }
+
+    impl ReadAt for NonSliceReadAt {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
+            let off = usize::try_from(offset).unwrap_or(self.data.len());
+            if off >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - off).min(buf.len()).min(self.max_step);
+            buf[..n].copy_from_slice(&self.data[off..off + n]);
+            Ok(n)
+        }
+        fn read_exact_at(&self, offset: u64, mut buf: &mut [u8]) -> Result<(), IoError> {
+            let mut off = offset;
+            while !buf.is_empty() {
+                let n = self.read_at(off, buf)?;
+                if n == 0 {
+                    return Err(IoError::UnexpectedEof);
+                }
+                off += n as u64;
+                buf = &mut buf[n..];
+            }
+            Ok(())
+        }
+    }
+
+    struct SimParallelExec(usize);
+    impl Executor for SimParallelExec {
+        fn parallelism(&self) -> usize {
+            self.0
+        }
+        fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+            let active = workers.clamp(1, self.0);
+            for wid in 0..active {
+                task(wid, active);
+            }
+        }
+    }
+
+    #[test]
+    fn new_scratch_is_lazy_on_line_scan() {
+        let opts = RegexOptions {
+            dense_dfa_limit: 64,
+            ..RegexOptions::default()
+        };
+        let re = CompiledRegex::compile(r"([a-z]+)-([0-9]{2,4})-(foo|bar)", &opts).unwrap();
+        let mut sc = re.new_scratch();
+        assert!(sc.fwd_hybrid.0.is_none());
+        assert!(sc.rev_hybrid.0.is_none());
+        assert!(sc.onepass.0.is_none());
+        assert!(sc.pikevm.0.is_none());
+        assert_eq!(re.count_matching_lines(b"abc-123-foo\nzzz\n", &mut sc), 1);
+        assert!(sc.rev_hybrid.0.is_none());
+        assert!(sc.onepass.0.is_none());
+    }
+
+    #[test]
+    fn read_at_line_scan_and_parallel_boundary_long_line_crlf_parity() {
+        let mut corpus = Vec::new();
+        // Leading empty lines + CRLF lines + boundary lines around 64 KiB + 150 KiB mega-line.
+        corpus.extend_from_slice(b"\n\r\nmatch-0\r\nplain\n");
+        while corpus.len() < CompiledRegex::READ_AT_CHUNK_BYTES - 10 {
+            corpus.extend_from_slice(b"filler-line-without-hit\n");
+        }
+        corpus.extend_from_slice(b"boundary-match-1\n");
+        corpus.extend_from_slice(b"boundary-match-2\r\n");
+        // Mega line > 2 * 64 KiB with hit near the end (spans multiple 64 KiB chunks).
+        corpus.resize(
+            corpus.len() + CompiledRegex::READ_AT_CHUNK_BYTES * 2 + 5000,
+            b'x',
+        );
+        corpus.extend_from_slice(b"mega-match-3\n");
+        // Another hit immediately after the mega line, plus trailing line without '\n'.
+        corpus.extend_from_slice(b"after-mega-match-4\ntail-match-5");
+
+        let reader = NonSliceReadAt {
+            data: corpus.clone(),
+            max_step: 4093,
+        };
+        let exec = SimParallelExec(4);
+        for pat in [r"match-[0-9]", r"^$", r"a*", r"match-[0-9]\r?$"] {
+            let re = CompiledRegex::compile(pat, &RegexOptions::default()).unwrap();
+            let mut sc_mem = re.new_scratch();
+            let mut sc_ra = re.new_scratch();
+            let mut want = Vec::new();
+            re.for_each_matching_line::<core::convert::Infallible>(&corpus, &mut sc_mem, |l| {
+                want.push(l.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            let mut got = Vec::new();
+            re.for_each_matching_line_read_at::<core::convert::Infallible>(
+                &reader,
+                &mut sc_ra,
+                |l| {
+                    got.push(l.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                got, want,
+                "for_each_matching_line_read_at mismatch for {pat}"
+            );
+            assert_eq!(
+                re.count_matching_lines_read_at(&reader, &mut sc_ra)
+                    .unwrap(),
+                want.len(),
+                "count_matching_lines_read_at mismatch for {pat}"
+            );
+            assert_eq!(
+                re.count_matching_lines_read_at_parallel(&reader, &exec)
+                    .unwrap(),
+                want.len(),
+                "count_matching_lines_read_at_parallel mismatch for {pat}"
+            );
+        }
     }
 }
