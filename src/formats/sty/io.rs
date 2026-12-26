@@ -3,6 +3,7 @@
 //! (`StyFileSource`, `read_sty_batches`) (`#![forbid(unsafe_code)]`, `no_std + alloc`).
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -26,18 +27,21 @@ use crate::model::write::{
 
 use super::StyError;
 use super::cascade::{
-    EncodedChunkPages, decode_data_page, decode_dict_page, encode_column_chunk, flatten_dict_slice,
+    EncodedChunkPages, ShredPathInfo, decode_data_page, decode_dict_page,
+    decode_shredded_variant_page, encode_column_chunk, flatten_dict_slice,
 };
+use super::cst_slab;
 use super::footer::{
     DecodedSchema, FooterPageDesc, NONE_IDX, StringPool, StringPoolBuilder, StyAuxSlabEntry,
     StyColumnChunkDesc, StyColumnDesc, StyFooter, StyFooterHeader, StyStripeDesc,
-    encode_schema_cols,
+    StyVariantShredNode, encode_schema_cols,
 };
 use super::stats::{
     SBBF_ALG_PARQUET_256B, SBBF_HASH_XXH64_SEED0, SketchKind, StySbbfBuilder, StySbbfDirEntry,
     StySbbfFilter, StySketchEntry, StyZoneMapEntry, UllWireBuilder, ZoneMapAccum,
-    hash_col_row_xxh64, sbbf_may_match, zone_map_may_match,
+    hash_col_row_xxh64, sbbf_may_match, variant_shred_may_match, zone_map_may_match,
 };
+use super::variant_shred::{SHRED_COL_NONE, SHRED_FLAG_RESIDUAL_ALL_NULL, ShredKind};
 use super::wire::{
     BlockCodec, DEFAULT_PAGE_ALIGN_EXP, ENDIAN_TAG_LE, HEADER_LEN, MAJOR_VERSION, MAX_CASCADE,
     MAX_FOOTER_UNCOMPRESSED_BYTES, MAX_PAGE_ALIGN_EXP, MAX_PAGE_UNCOMPRESSED_BYTES, META_ALIGN_EXP,
@@ -283,6 +287,28 @@ impl StyFileMeta {
             .iter()
             .any(|a| self.footer.string_pool.get_str(a.key_str_id).ok() == Some(key))
     }
+    /// Returns `true` if Footer Section 2 contains shredded VARIANT descriptors.
+    #[inline]
+    #[must_use]
+    pub fn has_shredded_variant(&self) -> bool {
+        !self.footer.variant_shred.is_empty()
+    }
+    /// Returns `(field_path, residual_all_null)` pairs recorded in Footer Section 2 for `col_idx`.
+    #[must_use]
+    pub fn variant_shred_paths(&self, col_idx: usize) -> Vec<(String, bool)> {
+        let Some(&root_id) = self.schema.top_col_ids.get(col_idx) else {
+            return Vec::new();
+        };
+        self.footer
+            .variant_shred
+            .iter()
+            .filter(|n| n.root_variant_col_id == root_id)
+            .filter_map(|n| {
+                let p = self.footer.string_pool.get_str(n.field_path_str_id).ok()?;
+                Some((String::from(p), n.is_residual_all_null()))
+            })
+            .collect()
+    }
     #[allow(dead_code)]
     #[must_use]
     pub(crate) fn column_zone_map(&self, col_idx: usize) -> Option<&StyZoneMapEntry> {
@@ -330,6 +356,7 @@ struct EncodedChunkRel {
     chunk_zone: ZoneMapAccum,
     sbbf_blob: Option<(Vec<u8>, u32, u32, u32)>,
     ull: Option<UllWireBuilder>,
+    variant_shred_paths: Vec<ShredPathInfo>,
 }
 
 struct EncodedStripe {
@@ -396,6 +423,7 @@ fn encode_stripe_from_batch(
         let EncodedChunkPages {
             dict_page,
             data_pages,
+            variant_shred_paths,
         } = encode_column_chunk(col, 0, phys_id, opts.page_target_bytes, opts.block_codec)?;
         let (mut uncomp_sum, mut null_sum) = (0u64, 0u32);
 
@@ -446,6 +474,7 @@ fn encode_stripe_from_batch(
             chunk_zone,
             sbbf_blob,
             ull,
+            variant_shred_paths,
         });
     }
     pad_to_align(&mut stripe_bytes, align)?;
@@ -527,6 +556,7 @@ pub struct StyWriter {
     sketches: Vec<(StySketchEntry, Vec<u8>)>,
     pending_sbbfs: Vec<(Vec<u8>, u32, u32, u32)>,
     pending_aux_slabs: Vec<(String, u16, u16, Vec<u8>)>,
+    variant_shred_accum: BTreeMap<(u32, String), (ShredKind, bool, usize)>,
     accum: StripeAccum,
     total_rows: u64,
     total_raw_bytes: u64,
@@ -554,6 +584,29 @@ impl StyWriter {
     #[allow(dead_code)]
     pub(crate) fn add_aux_slab(&mut self, key: String, kind: u16, flags: u16, bytes: Vec<u8>) {
         self.pending_aux_slabs.push((key, kind, flags, bytes));
+    }
+
+    /// Attaches a lossless [`crate::model::cst::CstTree`] as an ancillary `"sty.cst"` slab
+    /// (must be called before [`FormatBatchWriter::begin`]).
+    #[cfg(feature = "cst")]
+    pub fn attach_cst_tree(&mut self, tree: &crate::model::cst::CstTree) -> Result<(), StyError> {
+        if self.begun {
+            return Err(StyError::InvalidArgument("attach_cst_tree before begin"));
+        }
+        let codec = match self.opts.block_codec {
+            BlockCodec::None => cst_slab::CstSlabCodec::None,
+            BlockCodec::Zstd => cst_slab::CstSlabCodec::Zstd,
+            _ => cst_slab::CstSlabCodec::Lz4Raw,
+        };
+        let mut blob = Vec::new();
+        cst_slab::encode_ancillary_cst_tree(tree, codec, &mut blob)?;
+        self.pending_aux_slabs.push((
+            String::from("sty.cst"),
+            PageKind::CstSlab as u16,
+            cst_slab::CST_SLAB_FLAG_ANCILLARY,
+            blob,
+        ));
+        Ok(())
     }
 
     fn write_all_counted(&mut self, out: &mut dyn ByteWrite, data: &[u8]) -> Result<(), StyError> {
@@ -641,6 +694,14 @@ impl StyWriter {
         self.write_all_counted(out, &stripe.stripe_bytes)?;
 
         for (ci, ch) in stripe.chunks.into_iter().enumerate() {
+            for info in ch.variant_shred_paths {
+                let entry = self
+                    .variant_shred_accum
+                    .entry((ch.physical_col_id, info.path))
+                    .or_insert((info.kind, info.residual_all_null, 0));
+                entry.1 &= info.residual_all_null;
+                entry.2 += 1;
+            }
             self.file_zones[ci].merge(&ch.chunk_zone);
             if let (Some(dst), Some(src)) = (&mut self.file_ulls[ci], &ch.ull) {
                 dst.merge(src);
@@ -755,6 +816,12 @@ impl StyWriter {
             c.encode(&mut raw_schema);
         }
         let mut cflags = 0u64;
+        if schema_has(schema, |t| matches!(t, LogicalType::Float64)) {
+            cflags |= cap_flags::HAS_ALP_FLOAT;
+        }
+        if schema_has(schema, |t| matches!(t, LogicalType::Variant)) {
+            cflags |= cap_flags::HAS_SHREDDED_VARIANT;
+        }
         if self.opts.footer_codec() != BlockCodec::None {
             cflags |= cap_flags::HAS_COMPRESSED_FOOTER;
         }
@@ -850,6 +917,27 @@ impl StyWriter {
                 sk_cur += 1;
             }
         }
+        let (n_str, accum) = (
+            self.stripes.len(),
+            core::mem::take(&mut self.variant_shred_accum),
+        );
+        let mut variant_shred = try_vec(accum.len())?;
+        for ((root_id, path), (kind, all_null, hits)) in accum {
+            let pure = all_null && hits == n_str && n_str > 0;
+            variant_shred.push(StyVariantShredNode {
+                root_variant_col_id: root_id,
+                metadata_col_id: root_id,
+                residual_value_col_id: if pure { SHRED_COL_NONE } else { root_id },
+                typed_value_col_id: root_id,
+                field_path_str_id: self.pool.intern_str(&path)?,
+                shred_kind: kind,
+                shred_flags: if pure {
+                    SHRED_FLAG_RESIDUAL_ALL_NULL
+                } else {
+                    0
+                },
+            });
+        }
         self.write_pad(out, 8)?;
         let footer_offset = self.bytes_written;
         let footer = StyFooter {
@@ -863,7 +951,7 @@ impl StyWriter {
             },
             string_pool: core::mem::take(&mut self.pool).finish(),
             schema_cols: core::mem::take(&mut self.schema_cols),
-            variant_shred: Vec::new(),
+            variant_shred,
             stripes: core::mem::take(&mut self.stripes),
             col_chunks: core::mem::take(&mut self.col_chunks),
             pages: core::mem::take(&mut self.pages),
@@ -1238,6 +1326,67 @@ impl StyReader {
         )?))
     }
 
+    /// Reads, verifies, and decodes the ancillary `"sty.cst"` [`crate::model::cst::CstTree`].
+    #[cfg(feature = "cst")]
+    pub fn read_cst_tree(&self) -> Result<Option<crate::model::cst::CstTree>, StyError> {
+        self.read_aux_slab("sty.cst")?
+            .map(|b| Ok(cst_slab::decode_ancillary_cst_tree(&b)?))
+            .transpose()
+    }
+
+    /// Evaluates the sound 4-state VARIANT predicate-skip gate for `field_path` on `stripe_idx`.
+    pub fn variant_field_may_match(
+        &self,
+        col_idx: usize,
+        stripe_idx: usize,
+        field_path: &[&str],
+        pred: &PredicateOp,
+    ) -> Result<bool, StyError> {
+        let f = &self.meta.footer;
+        let &root_id = self
+            .meta
+            .schema
+            .top_col_ids
+            .get(col_idx)
+            .ok_or(StyError::InvalidArgument("col_idx out of bounds"))?;
+        let stripe = f
+            .stripes
+            .get(stripe_idx)
+            .ok_or(StyError::InvalidArgument("stripe_idx out of bounds"))?;
+        let joined = field_path.join(".");
+        let Some(node) = f.variant_shred.iter().find(|n| {
+            n.root_variant_col_id == root_id
+                && f.string_pool.get_str(n.field_path_str_id).ok() == Some(joined.as_str())
+        }) else {
+            return Ok(true);
+        };
+        if !node.is_residual_all_null() {
+            return Ok(true);
+        }
+        let ch = &f.col_chunks[(stripe.chunk_start_idx as usize) + col_idx];
+        let ps = ch.first_data_page_idx as usize;
+        let (mut decomp, mut buf) = (BlockDecompressor::new(), Vec::new());
+        for pd in &f.pages[ps..ps + ch.data_page_count as usize] {
+            let (hdr, plen) = read_page_frame_raw(
+                &self.reader,
+                pd,
+                self.meta.header.max_cascade,
+                self.max_page_bytes,
+                &mut buf,
+            )?;
+            let pay = &buf[PAGE_HEADER_LEN..PAGE_HEADER_LEN + plen];
+            let Some(sh) =
+                decode_shredded_variant_page(&hdr, pay, &mut decomp, self.max_page_bytes, true)?
+            else {
+                return Ok(true);
+            };
+            if variant_shred_may_match(node, &sh, field_path, pred) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Creates a [`StyFileSource`] streaming projected batches with pruning and late
     /// materialization.
     pub fn into_source(self, opts: StyReadOptions) -> Result<StyFileSource, StyError> {
@@ -1273,12 +1422,28 @@ impl StyReader {
             if cancel.is_cancelled() {
                 return Err(StyError::Cancelled);
             }
-            let _ = self.read_checked_blob(
+            let blob = self.read_checked_blob(
                 a.file_offset,
                 a.stored_byte_len,
                 a.slab_crc32c_masked,
                 "aux slab",
             )?;
+            let is_cst = a.slab_kind == PageKind::CstSlab as u16
+                || self.meta.footer.string_pool.get_str(a.key_str_id).ok() == Some("sty.cst");
+            if is_cst {
+                #[cfg(feature = "cst")]
+                {
+                    let _ = cst_slab::decode_cst_slab(&blob)?;
+                }
+                #[cfg(not(feature = "cst"))]
+                {
+                    let chdr = cst_slab::CstSlabHeader::parse_and_verify(&blob)?;
+                    let pay = blob
+                        .get(cst_slab::CST_SLAB_HEADER_LEN..)
+                        .ok_or(StyError::CorruptFormat("truncated CST slab payload"))?;
+                    verify_masked_crc(pay, chdr.payload_crc32c_masked, "CST slab payload")?;
+                }
+            }
         }
         let _ = self.read_all_batches(
             StyReadOptions {
@@ -1406,6 +1571,17 @@ impl StyFileSource {
         self.surviving_stripes.len()
     }
 
+    /// Reads, verifies, and decodes the ancillary `"sty.cst"` [`crate::model::cst::CstTree`].
+    #[cfg(feature = "cst")]
+    pub fn read_cst_tree(&self) -> Result<Option<crate::model::cst::CstTree>, StyError> {
+        let reader = StyReader {
+            reader: Arc::clone(&self.reader),
+            meta: Arc::clone(&self.meta),
+            max_page_bytes: self.max_page_bytes,
+        };
+        reader.read_cst_tree()
+    }
+
     fn read_column_chunk(
         &self,
         stripe_idx: usize,
@@ -1472,21 +1648,12 @@ impl StyFileSource {
         max_cascade: u8,
         state: &mut StyWorkerState,
     ) -> Result<(StyPageFrameHeader, usize), StyError> {
-        let pay_len = wire_len_to_usize(u64::from(pdesc.stored_payload_len))?;
-        let frame_read = PAGE_HEADER_LEN
-            .checked_add(pay_len)
-            .ok_or(StyError::AddressSpaceOverflow)?;
-        if state.io_buf.len() < frame_read {
-            state.io_buf.clear();
-            try_reserve_bytes(&mut state.io_buf, frame_read)?;
-            state.io_buf.resize(frame_read, 0);
-        }
-        self.reader
-            .read_exact_at(pdesc.frame_offset, &mut state.io_buf[..frame_read])?;
-        let hdr = StyPageFrameHeader::decode(
-            &state.io_buf[..PAGE_HEADER_LEN],
+        let (hdr, pay_len) = read_page_frame_raw(
+            &self.reader,
+            pdesc,
             max_cascade,
             self.max_page_bytes,
+            &mut state.io_buf,
         )?;
         if hdr.stripe_ordinal as usize != expected_stripe
             || hdr.physical_col_id != expected_phys_col
@@ -1708,6 +1875,27 @@ impl MorselSource<'static> for StyFileSource {
     }
 }
 
+fn read_page_frame_raw(
+    reader: &Arc<dyn ReadAt>,
+    pdesc: &FooterPageDesc,
+    max_cascade: u8,
+    max_page_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> Result<(StyPageFrameHeader, usize), StyError> {
+    let pay_len = wire_len_to_usize(u64::from(pdesc.stored_payload_len))?;
+    let frame_read = PAGE_HEADER_LEN
+        .checked_add(pay_len)
+        .ok_or(StyError::AddressSpaceOverflow)?;
+    if buf.len() < frame_read {
+        buf.clear();
+        try_reserve_bytes(buf, frame_read)?;
+        buf.resize(frame_read, 0);
+    }
+    reader.read_exact_at(pdesc.frame_offset, &mut buf[..frame_read])?;
+    let hdr = StyPageFrameHeader::decode(&buf[..PAGE_HEADER_LEN], max_cascade, max_page_bytes)?;
+    Ok((hdr, pay_len))
+}
+
 fn stripe_may_match(
     reader: &Arc<dyn ReadAt>,
     meta: &StyFileMeta,
@@ -1845,6 +2033,17 @@ pub fn validate_sty(
     let r = StyReader::open(reader, &StyReadOptions::default())?;
     r.validate(exec, cancel)?;
     Ok(r.meta().clone())
+}
+
+fn schema_has(schema: &[LogicalType], pred: fn(&LogicalType) -> bool) -> bool {
+    schema.iter().any(|ty| match ty.unwrap_dict() {
+        t if pred(t) => true,
+        LogicalType::List(e) => schema_has(core::slice::from_ref(e), pred),
+        LogicalType::Struct(fs) => fs
+            .iter()
+            .any(|(_, t)| schema_has(core::slice::from_ref(t), pred)),
+        _ => false,
+    })
 }
 
 fn compact_and_own(batch: &VectorBatch<'_>) -> OwnedBatch {

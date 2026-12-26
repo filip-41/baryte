@@ -14,10 +14,16 @@ use crate::model::columnar::encoding::{
 };
 use crate::model::columnar::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
-    LogicalType, ScalarValue, StringView, TimeUnit, ValidityBitmap, VariantColumn, VariantMeta,
+    LogicalType, MAX_VARIANT_DEPTH, ScalarValue, StringView, TimeUnit, ValidityBitmap,
+    VariantColumn, VariantMeta,
 };
 
 use super::StyError;
+use super::alp;
+use super::variant_shred::{
+    self, ResidualColumn, ShredConfig, ShredKind, ShredPrimType, ShredSchema, ShredTypedData,
+    ShreddedNode, ShreddedVariant, TypedPrimBuf, TypedPrimValues,
+};
 use super::wire::{
     BlockCodec, MAX_PAGE_UNCOMPRESSED_BYTES, PageKind, Stage0Codec, StyPageFrameHeader,
     align_up_usize, check_decompression_budget, checked_subslice, compute_cascade_depth,
@@ -36,9 +42,17 @@ pub(crate) struct EncodedPage {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ShredPathInfo {
+    pub(crate) path: String,
+    pub(crate) kind: ShredKind,
+    pub(crate) residual_all_null: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct EncodedChunkPages {
     pub(crate) dict_page: Option<EncodedPage>,
     pub(crate) data_pages: Vec<EncodedPage>,
+    pub(crate) variant_shred_paths: Vec<ShredPathInfo>,
 }
 
 // ============================================================================
@@ -181,6 +195,7 @@ pub(crate) fn encode_column_chunk(
         return Ok(EncodedChunkPages {
             dict_page: None,
             data_pages: Vec::new(),
+            variant_shred_paths: Vec::new(),
         });
     }
     if let Some(cp) = try_encode_chunk_dictionary(
@@ -193,10 +208,10 @@ pub(crate) fn encode_column_chunk(
         return Ok(cp);
     }
     let rows_per_page = estimate_rows_per_page(&col.logical_type, page_target_bytes).max(1);
-    let mut data_pages = Vec::new();
-    let mut start = 0usize;
+    let (mut data_pages, mut shred_accum, mut start) = (Vec::new(), BTreeMap::new(), 0usize);
     while start < total_rows {
         let end = (start + rows_per_page).min(total_rows);
+        let mut page_shred = Vec::new();
         data_pages.push(encode_data_page(
             col,
             start,
@@ -205,12 +220,31 @@ pub(crate) fn encode_column_chunk(
             physical_col_id,
             desired_stage1,
             0,
+            &mut page_shred,
         )?);
+        for info in page_shred {
+            let e =
+                shred_accum
+                    .entry(info.path)
+                    .or_insert((info.kind, info.residual_all_null, 0usize));
+            e.1 &= info.residual_all_null;
+            e.2 += 1;
+        }
         start = end;
     }
+    let pc = data_pages.len();
+    let variant_shred_paths = shred_accum
+        .into_iter()
+        .map(|(path, (kind, all_null, hits))| ShredPathInfo {
+            path,
+            kind,
+            residual_all_null: all_null && hits == pc,
+        })
+        .collect();
     Ok(EncodedChunkPages {
         dict_page: None,
         data_pages,
+        variant_shred_paths,
     })
 }
 
@@ -417,6 +451,7 @@ fn try_encode_chunk_dictionary(
     Ok(Some(EncodedChunkPages {
         dict_page: Some(dict_page),
         data_pages,
+        variant_shred_paths: Vec::new(),
     }))
 }
 
@@ -429,6 +464,7 @@ fn encode_data_page(
     physical_col_id: u32,
     desired_stage1: BlockCodec,
     depth: usize,
+    shred_paths_out: &mut Vec<ShredPathInfo>,
 ) -> Result<EncodedPage, StyError> {
     if depth > MAX_CONTAINER_DEPTH {
         return Err(StyError::CorruptFormat("container nesting depth exceeded"));
@@ -498,11 +534,35 @@ fn encode_data_page(
         }
         ColumnData::FlatF64(v) => {
             flags |= page_flags::DENSE_NULL_SLOTS;
-            try_reserve_bytes(&mut logical, n.saturating_mul(8))?;
-            for (i, &val) in v[start..end].iter().enumerate() {
-                push_le!(logical, if valid_bits[i] { val } else { 0.0f64 });
+            let anchor = v[start..end]
+                .iter()
+                .enumerate()
+                .find(|&(i, &x)| {
+                    valid_bits[i] && x.is_finite() && x.to_bits() != (-0.0f64).to_bits()
+                })
+                .map_or(0.0, |(_, &x)| x);
+            let dense: Vec<f64> = v[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, &val)| if valid_bits[i] { val } else { anchor })
+                .collect();
+            let plain_bytes = n.saturating_mul(8);
+            let mut alp_buf = Vec::new();
+            if n >= 8
+                && let Ok(scheme) = alp::encode_auto_f64(&dense, &mut alp_buf)
+                && alp_buf.len() < plain_bytes
+            {
+                logical.extend_from_slice(&alp_buf);
+                let s0 = if scheme == alp::AlpScheme::Alp {
+                    Stage0Codec::Alp
+                } else {
+                    Stage0Codec::AlpRd
+                };
+                (s0, plain_bytes.max(logical.len()) as u32)
+            } else {
+                enc_le(&dense, f64::to_le_bytes, &mut logical)?;
+                (Stage0Codec::Plain, logical.len() as u32)
             }
-            (Stage0Codec::Plain, logical.len() as u32)
         }
         ColumnData::StringView { views, buffers } => {
             let mut slices = try_vec(n - nulls)?;
@@ -536,6 +596,7 @@ fn encode_data_page(
                 physical_col_id,
                 desired_stage1,
                 depth + 1,
+                shred_paths_out,
             );
         }
         ColumnData::List { offsets, values } => {
@@ -556,8 +617,21 @@ fn encode_data_page(
             (Stage0Codec::Plain, logical.len() as u32)
         }
         ColumnData::Variant(vc) => {
-            encode_variant_body(vc, start, end, &valid_bits, &mut logical)?;
-            (Stage0Codec::Plain, logical.len() as u32)
+            if let Some(s0) = try_encode_shredded_variant_body(
+                col,
+                vc,
+                start,
+                end,
+                &valid_bits,
+                depth == 0,
+                &mut logical,
+                shred_paths_out,
+            )? {
+                (s0, logical.len() as u32)
+            } else {
+                encode_variant_body(vc, start, end, &valid_bits, &mut logical)?;
+                (Stage0Codec::Plain, logical.len() as u32)
+            }
         }
     };
     pad_to_align(&mut logical, 8)?;
@@ -1063,6 +1137,7 @@ fn encode_list_body(
     }
     pad_to_align(out, 8)?;
     if elem_start < elem_end && cur > 0 {
+        let mut child_shred = Vec::new();
         let cp = if (cur as usize) == (elem_end - elem_start) {
             encode_data_page(
                 values,
@@ -1072,6 +1147,7 @@ fn encode_list_body(
                 0,
                 desired_stage1,
                 depth + 1,
+                &mut child_shred,
             )?
         } else {
             let mut sel = try_vec(cur as usize)?;
@@ -1090,6 +1166,7 @@ fn encode_list_body(
                 0,
                 desired_stage1,
                 depth + 1,
+                &mut child_shred,
             )?
         };
         let hdr = cp.header.encode();
@@ -1111,8 +1188,19 @@ fn encode_struct_body(
     out: &mut Vec<u8>,
 ) -> Result<(), StyError> {
     push_le!(out, fields.len() as u32, 0u32);
+    let mut field_shred = Vec::new();
     for (_, fcol) in fields {
-        let fp = encode_data_page(fcol, start, end, 0, 0, desired_stage1, depth + 1)?;
+        field_shred.clear();
+        let fp = encode_data_page(
+            fcol,
+            start,
+            end,
+            0,
+            0,
+            desired_stage1,
+            depth + 1,
+            &mut field_shred,
+        )?;
         let hdr = fp.header.encode();
         push_le!(out, (hdr.len() + fp.payload.len()) as u32, 0u32);
         out.extend_from_slice(&hdr);
@@ -1236,16 +1324,13 @@ pub(crate) fn decode_data_page(
     decode_data_page_depth(hdr, payload, logical_type, dict_values, &mut ctx)
 }
 
-fn decode_data_page_depth(
+fn decode_page_frame_header_and_bitmaps(
     hdr: &StyPageFrameHeader,
     payload: &[u8],
-    logical_type: &LogicalType,
-    dict_values: Option<&Arc<ColumnVector<'static>>>,
-    ctx: &mut DecodeCtx<'_>,
-) -> Result<ColumnVector<'static>, StyError> {
-    if ctx.depth > MAX_CONTAINER_DEPTH {
-        return Err(StyError::CorruptFormat("container decode depth exceeded"));
-    }
+    decompressor: &mut BlockDecompressor,
+    max_page_bytes: usize,
+    verify_crc: bool,
+) -> Result<(Vec<u8>, usize, PageRows), StyError> {
     if hdr.page_kind != PageKind::Data
         || payload.len() != wire_len_to_usize(u64::from(hdr.stored_payload_len))?
     {
@@ -1253,10 +1338,10 @@ fn decode_data_page_depth(
             "invalid Data page kind or payload len",
         ));
     }
-    if ctx.verify_crc {
+    if verify_crc {
         verify_masked_crc(payload, hdr.payload_crc32c_masked, "page payload")?;
     }
-    let logical = decompress_page_stage1(hdr, payload, ctx.decompressor, ctx.max_page_bytes)?;
+    let logical = decompress_page_stage1(hdr, payload, decompressor, max_page_bytes)?;
     let (row_count, null_count) = (
         wire_len_to_usize(u64::from(hdr.row_count))?,
         wire_len_to_usize(u64::from(hdr.null_count))?,
@@ -1264,7 +1349,6 @@ fn decode_data_page_depth(
     let valid_count = row_count
         .checked_sub(null_count)
         .ok_or(StyError::CorruptFormat("nulls > rows"))?;
-
     let mut pos = 0usize;
     let validity = if null_count == 0 {
         None
@@ -1300,46 +1384,105 @@ fn decode_data_page_depth(
     } else {
         None
     };
+    Ok((
+        logical,
+        pos,
+        PageRows {
+            row_count,
+            valid_count,
+            validity,
+            absent,
+        },
+    ))
+}
 
-    if null_count == row_count {
+fn decode_data_page_depth(
+    hdr: &StyPageFrameHeader,
+    payload: &[u8],
+    logical_type: &LogicalType,
+    dict_values: Option<&Arc<ColumnVector<'static>>>,
+    ctx: &mut DecodeCtx<'_>,
+) -> Result<ColumnVector<'static>, StyError> {
+    if ctx.depth > MAX_CONTAINER_DEPTH {
+        return Err(StyError::CorruptFormat("container decode depth exceeded"));
+    }
+    let (logical, pos, rows) = decode_page_frame_header_and_bitmaps(
+        hdr,
+        payload,
+        ctx.decompressor,
+        ctx.max_page_bytes,
+        ctx.verify_crc,
+    )?;
+    if rows.valid_count == 0 {
         if let Some(dict) = dict_values {
             return Ok(ColumnVector::with_validity_and_absent(
                 logical_type.clone(),
                 ColumnData::Dictionary {
                     keys: if dict.len() <= u16::MAX as usize {
-                        DictKeys::U16(vec![0; row_count])
+                        DictKeys::U16(vec![0; rows.row_count])
                     } else {
-                        DictKeys::U32(vec![0; row_count])
+                        DictKeys::U32(vec![0; rows.row_count])
                     },
                     values: Arc::clone(dict),
                 },
-                validity,
-                absent,
+                rows.validity,
+                rows.absent,
             ));
         }
         return Ok(make_all_null_column(
             logical_type,
-            row_count,
-            validity,
-            absent,
+            rows.row_count,
+            rows.validity,
+            rows.absent,
         ));
     }
-    let rows = PageRows {
-        row_count,
-        valid_count,
-        validity,
-        absent,
-    };
     let body = logical
         .get(pos..)
         .ok_or(StyError::CorruptFormat("page body offset OOB"))?;
     match hdr.stage0_codec {
-        Stage0Codec::Alp | Stage0Codec::AlpRd => Err(StyError::UnsupportedCapability(
-            "ALP/ALPrd requires alp module",
-        )),
-        Stage0Codec::VariantShredded => Err(StyError::UnsupportedCapability(
-            "shredded variant requires variant_shred module",
-        )),
+        Stage0Codec::Alp | Stage0Codec::AlpRd => {
+            let exp = if hdr.stage0_codec == Stage0Codec::Alp {
+                alp::ALP_SCHEME_DECIMAL
+            } else {
+                alp::ALP_SCHEME_RD
+            };
+            if !matches!(logical_type.unwrap_dict(), LogicalType::Float64)
+                || body.first().copied() != Some(exp)
+            {
+                return Err(StyError::CorruptFormat(
+                    "ALP column type or scheme mismatch",
+                ));
+            }
+            let mut vals = Vec::new();
+            alp::decode_alp_page_f64(body, rows.row_count, &mut vals)?;
+            if vals.len() != rows.row_count {
+                return Err(StyError::CorruptFormat("ALP decoded row_count mismatch"));
+            }
+            Ok(ColumnVector::with_validity_and_absent(
+                logical_type.clone(),
+                ColumnData::FlatF64(vals),
+                rows.validity,
+                rows.absent,
+            ))
+        }
+        Stage0Codec::VariantShredded => {
+            if !matches!(logical_type.unwrap_dict(), LogicalType::Variant) {
+                return Err(StyError::CorruptFormat("VariantShredded on non-Variant"));
+            }
+            let mut vc = variant_shred::reconstruct_variant_column(&decode_shredded_variant(
+                body,
+                rows.valid_count,
+            )?)?;
+            if rows.validity.is_some() {
+                vc.values = scatter_views(vc.values, rows.row_count, rows.validity.as_ref())?;
+            }
+            Ok(ColumnVector::with_validity_and_absent(
+                LogicalType::Variant,
+                ColumnData::Variant(Box::new(vc)),
+                rows.validity,
+                rows.absent,
+            ))
+        }
         Stage0Codec::Constant => Ok(ColumnVector::with_validity_and_absent(
             logical_type.clone(),
             ColumnData::Constant {
@@ -1998,4 +2141,430 @@ fn decode_variant_body(
         rows.validity,
         rows.absent,
     ))
+}
+
+// ============================================================================
+// Stage0Codec::VariantShredded Wire Codec (`SVS1`)
+// ============================================================================
+
+const SHRED_MAGIC: [u8; 4] = *b"SVS1";
+const MAX_SHRED_OBJECT_FIELDS: usize = 4_096;
+
+#[allow(clippy::too_many_arguments)]
+fn try_encode_shredded_variant_body(
+    col: &ColumnVector<'_>,
+    vc: &VariantColumn<'_>,
+    start: usize,
+    end: usize,
+    valid_bits: &[bool],
+    collect: bool,
+    out: &mut Vec<u8>,
+    paths: &mut Vec<ShredPathInfo>,
+) -> Result<Option<Stage0Codec>, StyError> {
+    let valid_count = valid_bits.iter().filter(|&&b| b).count();
+    if valid_count == 0 {
+        return Ok(None);
+    }
+    let compacted;
+    let sub_vc = if start == 0 && end == vc.len() && valid_count == vc.len() {
+        vc
+    } else {
+        let sel: Vec<u32> = (start..end)
+            .enumerate()
+            .filter_map(|(i, r)| valid_bits[i].then_some(r as u32))
+            .collect();
+        let mut c = col.clone();
+        c.compact_by_sel(&sel);
+        compacted = c;
+        let ColumnData::Variant(sub) = &compacted.data else {
+            return Ok(None);
+        };
+        sub.as_ref()
+    };
+    let (schema, sh) = variant_shred::auto_shred_variant_column(sub_vc, &ShredConfig::default())?;
+    if matches!(schema, ShredSchema::Unshredded) {
+        return Ok(None);
+    }
+    out.extend_from_slice(&SHRED_MAGIC);
+    push_le!(out, sh.root.row_count as u32, sh.metadata.len() as u32);
+    out.extend_from_slice(&sh.metadata);
+    encode_shredded_node(&sh.root, 0, out)?;
+    if collect {
+        collect_shred_paths(&sh.root, "", true, true, paths);
+    }
+    Ok(Some(Stage0Codec::VariantShredded))
+}
+
+fn collect_shred_paths(
+    node: &ShreddedNode,
+    pfx: &str,
+    root: bool,
+    ok: bool,
+    out: &mut Vec<ShredPathInfo>,
+) {
+    let kind = match (root, &node.typed_value) {
+        (true, _) => ShredKind::Root,
+        (_, Some(ShredTypedData::Object { .. })) => ShredKind::ObjectGroup,
+        (_, Some(ShredTypedData::Array { .. })) => ShredKind::Array3Level,
+        _ => ShredKind::PrimitiveLeaf,
+    };
+    out.push(ShredPathInfo {
+        path: String::from(pfx),
+        kind,
+        residual_all_null: ok && node.is_residual_all_null(),
+    });
+    match &node.typed_value {
+        Some(ShredTypedData::Object { validity, fields }) => {
+            let next = ok && validity.all_are_valid();
+            for (nm, ch) in fields {
+                let p = if pfx.is_empty() {
+                    String::from(nm.as_ref())
+                } else {
+                    alloc::format!("{pfx}.{nm}")
+                };
+                collect_shred_paths(ch, &p, false, next, out);
+            }
+        }
+        Some(ShredTypedData::Array {
+            validity, elements, ..
+        }) => collect_shred_paths(
+            elements,
+            &alloc::format!("{pfx}[]"),
+            false,
+            ok && validity.all_are_valid(),
+            out,
+        ),
+        _ => {}
+    }
+}
+
+fn enc_le<T: Copy, const N: usize>(
+    vals: &[T],
+    f: fn(T) -> [u8; N],
+    out: &mut Vec<u8>,
+) -> Result<(), StyError> {
+    try_reserve_bytes(out, vals.len().saturating_mul(N))?;
+    vals.iter().for_each(|&v| out.extend_from_slice(&f(v)));
+    Ok(())
+}
+
+fn enc_bm(bm: &ValidityBitmap, out: &mut Vec<u8>) -> Result<(), StyError> {
+    match bm.count_nulls() {
+        0 => out.push(0),
+        n if n == bm.len() => out.push(1),
+        _ => {
+            out.push(2);
+            let _ = encode_bitmap_aligned(
+                &(0..bm.len()).map(|i| bm.is_valid(i)).collect::<Vec<_>>(),
+                out,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+struct ShredCur<'a>(&'a [u8]);
+
+impl<'a> ShredCur<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], StyError> {
+        let (h, t) = self
+            .0
+            .split_at_checked(n)
+            .ok_or(StyError::CorruptFormat("truncated SVS1 payload"))?;
+        self.0 = t;
+        Ok(h)
+    }
+    fn u32(&mut self) -> Result<usize, StyError> {
+        wire_len_to_usize(u64::from(u32::from_le_bytes(
+            self.take(4)?.try_into().unwrap(),
+        )))
+    }
+    fn le<T, const N: usize>(&mut self, n: usize, f: fn([u8; N]) -> T) -> Result<Vec<T>, StyError> {
+        decode_le_vec(
+            self.take(n.checked_mul(N).ok_or(StyError::AddressSpaceOverflow)?)?,
+            f,
+        )
+    }
+    fn bm(&mut self, n: usize) -> Result<ValidityBitmap, StyError> {
+        match self.take(1)?[0] {
+            0 => Ok(ValidityBitmap::all_valid(n)),
+            1 => Ok(ValidityBitmap::all_null(n)),
+            2 => decode_bitmap_strict(
+                self.take(align_up_usize(n.div_ceil(8), 8)?)?,
+                n,
+                None,
+                "shred bm",
+            ),
+            _ => Err(StyError::CorruptFormat("unknown shred bm mode")),
+        }
+    }
+    fn var(&mut self, n: usize, utf8: bool) -> Result<(Vec<u32>, Vec<u8>), StyError> {
+        let offs = self.le(
+            n.checked_add(1).ok_or(StyError::AddressSpaceOverflow)?,
+            u32::from_le_bytes,
+        )?;
+        if offs.first().copied() != Some(0) || offs.windows(2).any(|w| w[1] < w[0]) {
+            return Err(StyError::CorruptFormat("invalid shred offsets"));
+        }
+        let raw = self.take(wire_len_to_usize(u64::from(*offs.last().unwrap_or(&0)))?)?;
+        if utf8 {
+            let s = core::str::from_utf8(raw)
+                .map_err(|_| StyError::CorruptFormat("bad shred UTF-8"))?;
+            if offs.iter().any(|&o| !s.is_char_boundary(o as usize)) {
+                return Err(StyError::CorruptFormat("shred UTF-8 split"));
+            }
+        }
+        let mut data = try_vec(raw.len())?;
+        data.extend_from_slice(raw);
+        Ok((offs, data))
+    }
+}
+
+const SIMPLE_SHRED_PRIMS: [ShredPrimType; 10] = {
+    use ShredPrimType as P;
+    [
+        P::Bool,
+        P::Int8,
+        P::Int16,
+        P::Int32,
+        P::Int64,
+        P::Float32,
+        P::Float64,
+        P::Date32,
+        P::Utf8,
+        P::Binary,
+    ]
+};
+
+fn encode_shredded_node(
+    node: &ShreddedNode,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), StyError> {
+    use {ShredPrimType as P, ShredTypedData as T, TypedPrimBuf as B};
+    if depth > MAX_VARIANT_DEPTH {
+        return Err(StyError::CorruptFormat("shred depth exceeded"));
+    }
+    let tag: u8 = match &node.typed_value {
+        None => 0,
+        Some(T::Primitive { .. }) => 1,
+        Some(T::Object { .. }) => 2,
+        Some(T::Array { .. }) => 3,
+    };
+    out.push(u8::from(node.residual_value.is_some()) | (tag << 1));
+    if let Some(res) = &node.residual_value {
+        enc_bm(&res.validity, out)?;
+        enc_le(&res.offsets, u32::to_le_bytes, out)?;
+        out.extend_from_slice(&res.data);
+    }
+    match &node.typed_value {
+        None => {}
+        Some(T::Primitive { validity, values }) => {
+            let tb = match values.prim_type {
+                P::Decimal4 { scale } => [10, scale as u8, 0, 0],
+                P::Decimal8 { scale } => [11, scale as u8, 0, 0],
+                P::Decimal16 { scale } => [12, scale as u8, 0, 0],
+                P::Timestamp64 { tz_id, unit } => {
+                    let [lo, hi] = tz_id.to_le_bytes();
+                    [13, unit as u8, lo, hi]
+                }
+                p => [
+                    SIMPLE_SHRED_PRIMS.iter().position(|&q| q == p).unwrap() as u8,
+                    0,
+                    0,
+                    0,
+                ],
+            };
+            out.extend_from_slice(&tb);
+            enc_bm(validity, out)?;
+            match &values.buf {
+                B::Bool(v) => {
+                    let _ =
+                        encode_bitmap_aligned(&v.iter().map(|&b| b != 0).collect::<Vec<_>>(), out)?;
+                }
+                B::I32(v) => enc_le(v, i32::to_le_bytes, out)?,
+                B::I64(v) => enc_le(v, i64::to_le_bytes, out)?,
+                B::I128(v) => enc_le(v, i128::to_le_bytes, out)?,
+                B::F32(v) => enc_le(v, f32::to_le_bytes, out)?,
+                B::F64(v) => enc_le(v, f64::to_le_bytes, out)?,
+                B::Var { offsets, data } => {
+                    enc_le(offsets, u32::to_le_bytes, out)?;
+                    out.extend_from_slice(data);
+                }
+            }
+        }
+        Some(T::Object { validity, fields }) => {
+            push_le!(out, fields.len() as u32);
+            enc_bm(validity, out)?;
+            for (nm, ch) in fields {
+                push_le!(out, nm.len() as u32);
+                out.extend_from_slice(nm.as_bytes());
+                encode_shredded_node(ch, depth + 1, out)?;
+            }
+        }
+        Some(T::Array {
+            validity,
+            offsets,
+            elements,
+        }) => {
+            enc_bm(validity, out)?;
+            enc_le(offsets, u32::to_le_bytes, out)?;
+            encode_shredded_node(elements, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_shredded_variant(body: &[u8], expected_rows: usize) -> Result<ShreddedVariant, StyError> {
+    let mut cur = ShredCur(body);
+    if cur.take(4)? != SHRED_MAGIC || cur.u32()? != expected_rows {
+        return Err(StyError::CorruptFormat("invalid SVS1 header"));
+    }
+    let mlen = cur.u32()?;
+    let mut metadata = try_vec(mlen)?;
+    metadata.extend_from_slice(cur.take(mlen)?);
+    let root = decode_shredded_node(&mut cur, expected_rows, 0)?;
+    if cur.0.len() >= 8 || cur.0.iter().any(|&b| b != 0) {
+        return Err(StyError::CorruptFormat("SVS1 trailing bytes"));
+    }
+    Ok(ShreddedVariant { metadata, root })
+}
+
+fn decode_shredded_node(
+    cur: &mut ShredCur<'_>,
+    n: usize,
+    depth: usize,
+) -> Result<ShreddedNode, StyError> {
+    use {ShredPrimType as P, ShredTypedData as T, TypedPrimBuf as B};
+    if depth > MAX_VARIANT_DEPTH {
+        return Err(StyError::CorruptFormat("shred decode depth exceeded"));
+    }
+    let flags = cur.take(1)?[0];
+    if (flags & !0x07) != 0 {
+        return Err(StyError::InvalidReservedBytes("shred node flags"));
+    }
+    let residual_value = if (flags & 1) != 0 {
+        let validity = cur.bm(n)?;
+        let (offsets, data) = cur.var(n, false)?;
+        let null_count = validity.count_nulls();
+        Some(ResidualColumn {
+            validity,
+            offsets,
+            data,
+            null_count,
+        })
+    } else {
+        None
+    };
+    let typed_value = match (flags >> 1) & 0x03 {
+        0 => None,
+        1 => {
+            let h = cur.take(4)?;
+            let pt = match h[0] {
+                0..=9 if h[1..4] == [0; 3] => SIMPLE_SHRED_PRIMS[usize::from(h[0])],
+                10..=12 if h[2..4] == [0, 0] => [
+                    P::Decimal4 { scale: h[1] as i8 },
+                    P::Decimal8 { scale: h[1] as i8 },
+                    P::Decimal16 { scale: h[1] as i8 },
+                ][usize::from(h[0] - 10)],
+                13 => P::Timestamp64 {
+                    tz_id: u16::from_le_bytes([h[2], h[3]]),
+                    unit: match h[1] {
+                        0 => TimeUnit::Second,
+                        1 => TimeUnit::Millisecond,
+                        2 => TimeUnit::Microsecond,
+                        3 => TimeUnit::Nanosecond,
+                        _ => return Err(StyError::CorruptFormat("invalid shred Timestamp64 unit")),
+                    },
+                },
+                0..=12 => return Err(StyError::InvalidReservedBytes("shred prim reserved")),
+                _ => return Err(StyError::CorruptFormat("unknown shred prim tag")),
+            };
+            let validity = cur.bm(n)?;
+            let buf = match pt {
+                P::Bool => {
+                    let s = cur.take(align_up_usize(n.div_ceil(8), 8)?)?;
+                    let bm = decode_bitmap_strict(s, n, None, "shred bool")?;
+                    B::Bool((0..n).map(|r| u8::from(bm.is_valid(r))).collect())
+                }
+                P::Int8 | P::Int16 | P::Int32 | P::Decimal4 { .. } | P::Date32 => {
+                    B::I32(cur.le(n, i32::from_le_bytes)?)
+                }
+                P::Int64 | P::Decimal8 { .. } | P::Timestamp64 { .. } => {
+                    B::I64(cur.le(n, i64::from_le_bytes)?)
+                }
+                P::Decimal16 { .. } => B::I128(cur.le(n, i128::from_le_bytes)?),
+                P::Float32 => B::F32(cur.le(n, f32::from_le_bytes)?),
+                P::Float64 => B::F64(cur.le(n, f64::from_le_bytes)?),
+                P::Utf8 | P::Binary => {
+                    let (offsets, data) = cur.var(n, pt == P::Utf8)?;
+                    B::Var { offsets, data }
+                }
+            };
+            Some(T::Primitive {
+                validity,
+                values: TypedPrimValues::new(pt, buf),
+            })
+        }
+        2 => {
+            let fcnt = cur.u32()?;
+            if fcnt > MAX_SHRED_OBJECT_FIELDS {
+                return Err(StyError::CorruptFormat("shred object field count OOB"));
+            }
+            let validity = cur.bm(n)?;
+            let mut fields = try_vec(fcnt)?;
+            for _ in 0..fcnt {
+                let nlen = cur.u32()?;
+                let name = core::str::from_utf8(cur.take(nlen)?)
+                    .map_err(|_| StyError::CorruptFormat("invalid UTF-8 shred field name"))?;
+                fields.push((Box::from(name), decode_shredded_node(cur, n, depth + 1)?));
+            }
+            Some(T::Object { validity, fields })
+        }
+        3 => {
+            let validity = cur.bm(n)?;
+            let offsets = cur.le(
+                n.checked_add(1).ok_or(StyError::AddressSpaceOverflow)?,
+                u32::from_le_bytes,
+            )?;
+            if offsets.first().copied() != Some(0) || offsets.windows(2).any(|w| w[1] < w[0]) {
+                return Err(StyError::CorruptFormat("invalid shred array offsets"));
+            }
+            let elems = wire_len_to_usize(u64::from(*offsets.last().unwrap_or(&0)))?;
+            Some(T::Array {
+                validity,
+                offsets,
+                elements: Box::new(decode_shredded_node(cur, elems, depth + 1)?),
+            })
+        }
+        _ => unreachable!(),
+    };
+    Ok(ShreddedNode {
+        row_count: n,
+        residual_value,
+        typed_value,
+    })
+}
+
+pub(crate) fn decode_shredded_variant_page(
+    hdr: &StyPageFrameHeader,
+    payload: &[u8],
+    decompressor: &mut BlockDecompressor,
+    max_page_bytes: usize,
+    verify_crc: bool,
+) -> Result<Option<ShreddedVariant>, StyError> {
+    if hdr.stage0_codec != Stage0Codec::VariantShredded || hdr.null_count == hdr.row_count {
+        return Ok(None);
+    }
+    let (logical, pos, rows) = decode_page_frame_header_and_bitmaps(
+        hdr,
+        payload,
+        decompressor,
+        max_page_bytes,
+        verify_crc,
+    )?;
+    let body = logical
+        .get(pos..)
+        .ok_or(StyError::CorruptFormat("page body OOB"))?;
+    Ok(Some(decode_shredded_variant(body, rows.valid_count)?))
 }

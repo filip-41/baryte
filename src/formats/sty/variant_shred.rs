@@ -474,6 +474,7 @@ mod columnar_impl {
             row: usize,
             out: &mut Vec<u8>,
         ) -> Result<(), VariantShredError> {
+            use {ShredPrimType as P, TypedPrimBuf as B};
             macro_rules! at {
                 ($v:expr) => {
                     *$v.get(row)
@@ -481,49 +482,33 @@ mod columnar_impl {
                 };
             }
             match (self.prim_type, &self.buf) {
-                (ShredPrimType::Bool, TypedPrimBuf::Bool(v)) => {
-                    variant_enc::encode_bool(out, at!(v) != 0);
+                (P::Bool, B::Bool(v)) => variant_enc::encode_bool(out, at!(v) != 0),
+                (P::Int8, B::I32(v)) => variant_enc::encode_i8(out, at!(v) as i8),
+                (P::Int16, B::I32(v)) => variant_enc::encode_i16(out, at!(v) as i16),
+                (P::Int32, B::I32(v)) => variant_enc::encode_i32(out, at!(v)),
+                (P::Decimal4 { scale }, B::I32(v)) => {
+                    variant_enc::encode_decimal4(out, at!(v), scale)
                 }
-                (ShredPrimType::Int8, TypedPrimBuf::I32(v)) => {
-                    variant_enc::encode_i8(out, at!(v) as i8);
+                (P::Date32, B::I32(v)) => variant_enc::encode_date32(out, at!(v)),
+                (P::Int64, B::I64(v)) => variant_enc::encode_i64(out, at!(v)),
+                (P::Decimal8 { scale }, B::I64(v)) => {
+                    variant_enc::encode_decimal8(out, at!(v), scale)
                 }
-                (ShredPrimType::Int16, TypedPrimBuf::I32(v)) => {
-                    variant_enc::encode_i16(out, at!(v) as i16);
-                }
-                (ShredPrimType::Int32, TypedPrimBuf::I32(v)) => {
-                    variant_enc::encode_i32(out, at!(v))
-                }
-                (ShredPrimType::Decimal4 { scale }, TypedPrimBuf::I32(v)) => {
-                    variant_enc::encode_decimal4(out, at!(v), scale);
-                }
-                (ShredPrimType::Date32, TypedPrimBuf::I32(v)) => {
-                    variant_enc::encode_date32(out, at!(v));
-                }
-                (ShredPrimType::Int64, TypedPrimBuf::I64(v)) => {
-                    variant_enc::encode_i64(out, at!(v))
-                }
-                (ShredPrimType::Decimal8 { scale }, TypedPrimBuf::I64(v)) => {
-                    variant_enc::encode_decimal8(out, at!(v), scale);
-                }
-                (ShredPrimType::Timestamp64 { tz_id, unit }, TypedPrimBuf::I64(v)) => {
+                (P::Timestamp64 { tz_id, unit }, B::I64(v)) => {
                     if !variant_enc::encode_timestamp64(out, at!(v), tz_id, unit) {
                         return Err(VariantShredError::Corrupt("timestamp encode overflow"));
                     }
                 }
-                (ShredPrimType::Decimal16 { scale }, TypedPrimBuf::I128(v)) => {
-                    variant_enc::encode_decimal16(out, at!(v), scale);
+                (P::Decimal16 { scale }, B::I128(v)) => {
+                    variant_enc::encode_decimal16(out, at!(v), scale)
                 }
-                (ShredPrimType::Float32, TypedPrimBuf::F32(v)) => {
-                    variant_enc::encode_f64(out, f64::from(at!(v)));
+                (P::Float32, B::F32(v)) => variant_enc::encode_f64(out, f64::from(at!(v))),
+                (P::Float64, B::F64(v)) => variant_enc::encode_f64(out, at!(v)),
+                (P::Utf8, B::Var { offsets, data }) => {
+                    variant_enc::encode_str(out, get_var_slice(offsets, data, row)?)
                 }
-                (ShredPrimType::Float64, TypedPrimBuf::F64(v)) => {
-                    variant_enc::encode_f64(out, at!(v));
-                }
-                (ShredPrimType::Utf8, TypedPrimBuf::Var { offsets, data }) => {
-                    variant_enc::encode_str(out, get_var_slice(offsets, data, row)?);
-                }
-                (ShredPrimType::Binary, TypedPrimBuf::Var { offsets, data }) => {
-                    variant_enc::encode_binary(out, get_var_slice(offsets, data, row)?);
+                (P::Binary, B::Var { offsets, data }) => {
+                    variant_enc::encode_binary(out, get_var_slice(offsets, data, row)?)
                 }
                 _ => return Err(VariantShredError::Corrupt("typed prim buffer mismatch")),
             }

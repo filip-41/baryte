@@ -7,10 +7,13 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod alp;
 pub(crate) mod cascade;
+pub(crate) mod cst_slab;
 pub(crate) mod footer;
 pub(crate) mod io;
 pub(crate) mod stats;
+pub(crate) mod variant_shred;
 pub(crate) mod wire;
 
 use alloc::format;
@@ -117,6 +120,37 @@ impl From<EncodingError> for StyError {
         match err {
             EncodingError::OutOfMemory => Self::OutOfMemory,
             EncodingError::UnexpectedEof(m) | EncodingError::Corrupt(m) => Self::CorruptFormat(m),
+        }
+    }
+}
+
+macro_rules! impl_from_leaf_err {
+    ($($ty:path),+ $(,)?) => {
+        $(impl From<$ty> for StyError {
+            #[inline]
+            fn from(err: $ty) -> Self {
+                use $ty as E;
+                match err {
+                    E::Truncated(m) | E::Corrupt(m) => Self::CorruptFormat(m),
+                    E::OutOfMemory => Self::OutOfMemory,
+                    E::Unsupported(m) => Self::UnsupportedCapability(m),
+                }
+            }
+        })+
+    };
+}
+impl_from_leaf_err!(alp::AlpError, variant_shred::VariantShredError);
+
+impl From<cst_slab::CstSlabError> for StyError {
+    #[inline]
+    fn from(err: cst_slab::CstSlabError) -> Self {
+        use cst_slab::CstSlabError as E;
+        match err {
+            E::Truncated(m) | E::Corrupt(m) => Self::CorruptFormat(m),
+            E::ChecksumMismatch(m) => Self::ChecksumMismatch(m),
+            E::DecompressionBomb => Self::DecompressionBombOrMismatch("CST slab cap"),
+            E::OutOfMemory => Self::OutOfMemory,
+            E::Unsupported(m) => Self::UnsupportedCapability(m),
         }
     }
 }
@@ -1136,9 +1170,14 @@ mod tests {
         );
         assert!(matches!(res, Err(StyError::OutOfMemory)));
 
-        // 5. Aux slab ("sty.cst") roundtrip & unknown-key miss
+        // 5. Generic aux slab roundtrip & unknown-key miss
         let mut w = StyWriter::new(StyWriteOptions::default());
-        w.add_aux_slab(String::from("sty.cst"), 1, 0, b"STYC_TEST_PAYLOAD".to_vec());
+        w.add_aux_slab(
+            String::from("sty.custom"),
+            0,
+            0,
+            b"CUSTOM_AUX_PAYLOAD".to_vec(),
+        );
         let mut buf = Vec::new();
         w.begin(&["x"], &[LogicalType::Int64], &mut buf).unwrap();
         w.finish(&mut buf).unwrap();
@@ -1147,11 +1186,11 @@ mod tests {
             &StyReadOptions::default(),
         )
         .unwrap();
-        assert!(reader.meta().has_aux_slab("sty.cst"));
+        assert!(reader.meta().has_aux_slab("sty.custom"));
         assert!(!reader.meta().has_aux_slab("other"));
         assert_eq!(
-            reader.read_aux_slab("sty.cst").unwrap().as_deref(),
-            Some(&b"STYC_TEST_PAYLOAD"[..])
+            reader.read_aux_slab("sty.custom").unwrap().as_deref(),
+            Some(&b"CUSTOM_AUX_PAYLOAD"[..])
         );
         assert_eq!(reader.read_aux_slab("other").unwrap(), None);
         // Zero-row file roundtrips cleanly!

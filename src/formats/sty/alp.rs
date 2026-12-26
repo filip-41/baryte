@@ -108,35 +108,23 @@ fn pad_to_8(out: &mut Vec<u8>) {
     }
 }
 
-#[inline]
-fn rd_u16(src: &[u8], off: usize) -> Result<u16, AlpError> {
-    let b: [u8; 2] = src
-        .get(off..off.checked_add(2).ok_or(AlpError::Truncated("u16"))?)
-        .ok_or(AlpError::Truncated("u16"))?
-        .try_into()
-        .map_err(|_| AlpError::Truncated("u16"))?;
-    Ok(u16::from_le_bytes(b))
+macro_rules! rd_le {
+    ($fn:ident, $t:ty, $n:expr, $lbl:expr) => {
+        #[inline]
+        fn $fn(src: &[u8], off: usize) -> Result<$t, AlpError> {
+            let end = off.checked_add($n).ok_or(AlpError::Truncated($lbl))?;
+            let b: [u8; $n] = src
+                .get(off..end)
+                .ok_or(AlpError::Truncated($lbl))?
+                .try_into()
+                .map_err(|_| AlpError::Truncated($lbl))?;
+            Ok(<$t>::from_le_bytes(b))
+        }
+    };
 }
-
-#[inline]
-fn rd_u32(src: &[u8], off: usize) -> Result<u32, AlpError> {
-    let b: [u8; 4] = src
-        .get(off..off.checked_add(4).ok_or(AlpError::Truncated("u32"))?)
-        .ok_or(AlpError::Truncated("u32"))?
-        .try_into()
-        .map_err(|_| AlpError::Truncated("u32"))?;
-    Ok(u32::from_le_bytes(b))
-}
-
-#[inline]
-fn rd_i64(src: &[u8], off: usize) -> Result<i64, AlpError> {
-    let b: [u8; 8] = src
-        .get(off..off.checked_add(8).ok_or(AlpError::Truncated("i64"))?)
-        .ok_or(AlpError::Truncated("i64"))?
-        .try_into()
-        .map_err(|_| AlpError::Truncated("i64"))?;
-    Ok(i64::from_le_bytes(b))
-}
+rd_le!(rd_u16, u16, 2, "u16");
+rd_le!(rd_u32, u32, 4, "u32");
+rd_le!(rd_i64, i64, 8, "i64");
 
 /// Sealed monomorphization trait unifying `f64` and `f32` ALP / ALPrd hot loops with zero overhead.
 trait AlpFloat: Copy {
@@ -164,6 +152,35 @@ trait AlpFloat: Copy {
     fn unpack_u64_group(src: &[u8], bw: u8, dst: &mut [u64; 32]);
 }
 
+macro_rules! impl_alp_raw {
+    ($n:expr, $bits:ty) => {
+        #[inline]
+        fn decode_raw_slice(raw: &[u8], out: &mut Vec<Self>) {
+            for &c in raw.as_chunks::<$n>().0 {
+                out.push(Self::from_bits(<$bits>::from_le_bytes(c)));
+            }
+        }
+        #[inline]
+        fn patch_exceptions(
+            out: &mut [Self],
+            vec_start: usize,
+            val_bytes: &[u8],
+            pos_bytes: &[u8],
+        ) {
+            for (&vb, &pb) in val_bytes
+                .as_chunks::<$n>()
+                .0
+                .iter()
+                .zip(pos_bytes.as_chunks::<2>().0)
+            {
+                if let Some(slot) = out.get_mut(vec_start + usize::from(u16::from_le_bytes(pb))) {
+                    *slot = Self::from_bits(<$bits>::from_le_bytes(vb));
+                }
+            }
+        }
+    };
+}
+
 impl AlpFloat for f64 {
     const WIDTH: usize = 8;
     const BIT_SIZE: u8 = 64;
@@ -182,23 +199,7 @@ impl AlpFloat for f64 {
     fn push_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bits().to_le_bytes());
     }
-    #[inline]
-    fn decode_raw_slice(raw: &[u8], out: &mut Vec<Self>) {
-        let (chunks, _) = raw.as_chunks::<8>();
-        for &c in chunks {
-            out.push(Self::from_bits(u64::from_le_bytes(c)));
-        }
-    }
-    #[inline]
-    fn patch_exceptions(out: &mut [Self], vec_start: usize, val_bytes: &[u8], pos_bytes: &[u8]) {
-        let (vals, _) = val_bytes.as_chunks::<8>();
-        let (poss, _) = pos_bytes.as_chunks::<2>();
-        for (&vb, &pb) in vals.iter().zip(poss.iter()) {
-            if let Some(slot) = out.get_mut(vec_start + usize::from(u16::from_le_bytes(pb))) {
-                *slot = Self::from_bits(u64::from_le_bytes(vb));
-            }
-        }
-    }
+    impl_alp_raw!(8, u64);
     #[inline(always)]
     fn try_encode_lane(self, exp: usize, fac: usize) -> Option<i64> {
         let x = self * F64_POW10[exp] * F64_INV_POW10[fac];
@@ -256,23 +257,7 @@ impl AlpFloat for f32 {
     fn push_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bits().to_le_bytes());
     }
-    #[inline]
-    fn decode_raw_slice(raw: &[u8], out: &mut Vec<Self>) {
-        let (chunks, _) = raw.as_chunks::<4>();
-        for &c in chunks {
-            out.push(Self::from_bits(u32::from_le_bytes(c)));
-        }
-    }
-    #[inline]
-    fn patch_exceptions(out: &mut [Self], vec_start: usize, val_bytes: &[u8], pos_bytes: &[u8]) {
-        let (vals, _) = val_bytes.as_chunks::<4>();
-        let (poss, _) = pos_bytes.as_chunks::<2>();
-        for (&vb, &pb) in vals.iter().zip(poss.iter()) {
-            if let Some(slot) = out.get_mut(vec_start + usize::from(u16::from_le_bytes(pb))) {
-                *slot = Self::from_bits(u32::from_le_bytes(vb));
-            }
-        }
-    }
+    impl_alp_raw!(4, u32);
     #[inline(always)]
     fn try_encode_lane(self, exp: usize, fac: usize) -> Option<i64> {
         let x = self * F32_POW10[exp] * F32_INV_POW10[fac];
@@ -369,9 +354,7 @@ fn search_best_exp_fac<F: AlpFloat>(chunk: &[F]) -> (u8, u8, usize, usize) {
 fn write_page_header(out: &mut Vec<u8>, scheme: u8, width: u8, total_values: u32) {
     let vec_cnt = total_values.div_ceil(ALP_VECTOR_SIZE as u32);
     out.extend_from_slice(&[scheme, width, ALP_VEC_LOG2, 0]);
-    out.extend_from_slice(&total_values.to_le_bytes());
-    out.extend_from_slice(&vec_cnt.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+    super::wire::push_le!(out, total_values, vec_cnt, 0u32);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,11 +370,7 @@ fn write_alp_vec_header(
     packed_len: u32,
 ) {
     out.extend_from_slice(&[mode, exp_e, fac_f, bw]);
-    out.extend_from_slice(&elem_count.to_le_bytes());
-    out.extend_from_slice(&exc_count.to_le_bytes());
-    out.extend_from_slice(&for_base.to_le_bytes());
-    out.extend_from_slice(&packed_len.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+    super::wire::push_le!(out, elem_count, exc_count, for_base, packed_len, 0u32);
 }
 
 fn emit_raw_fallback<F: AlpFloat>(chunk: &[F], out: &mut Vec<u8>) {
@@ -409,6 +388,23 @@ fn emit_raw_fallback<F: AlpFloat>(chunk: &[F], out: &mut Vec<u8>) {
     for &v in chunk {
         v.push_le(out);
     }
+    pad_to_8(out);
+}
+
+fn pack_groups_into(
+    elem_count: usize,
+    bw: u8,
+    buf: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    mut pack: impl FnMut(usize, usize, &mut [u8]),
+) {
+    let (groups, gb) = (elem_count.div_ceil(32), usize::from(bw) * 4);
+    buf.resize(groups * gb, 0);
+    for g in 0..groups {
+        let base = g * 32;
+        pack(base, (elem_count - base).min(32), &mut buf[g * gb..]);
+    }
+    out.extend_from_slice(buf);
     pad_to_8(out);
 }
 
@@ -475,21 +471,15 @@ fn encode_alp_impl<F: AlpFloat>(values: &[F], out: &mut Vec<u8>) -> Result<(), A
             min_v,
             packed_len as u32,
         );
-        packed_buf.resize(packed_len, 0);
-        let gb = usize::from(bw) * 4;
-        for g in 0..groups {
+        pack_groups_into(elem_count, bw, &mut packed_buf, out, |base, take, dst| {
             let mut lanes = [0u64; 32];
-            let base = g * 32;
-            let take = (elem_count - base).min(32);
             for k in 0..take {
                 lanes[k] = ints[base + k].wrapping_sub(min_v) as u64;
             }
             if bw > 0 {
-                F::pack_u64_group(&lanes, bw, &mut packed_buf[g * gb..]);
+                F::pack_u64_group(&lanes, bw, dst);
             }
-        }
-        out.extend_from_slice(&packed_buf);
-        pad_to_8(out);
+        });
         for &v in &exc_vals {
             v.push_le(out);
         }
@@ -588,45 +578,25 @@ fn encode_alprd_impl<F: AlpFloat>(values: &[F], out: &mut Vec<u8>) -> Result<(),
         let raw_body = align8(elem_count * F::WIDTH).ok_or(AlpError::OutOfMemory)?;
 
         if comp_body >= raw_body {
-            out.extend_from_slice(&ALPRD_RAW_FALLBACK_EXC.to_le_bytes());
-            out.extend_from_slice(&(elem_count as u16).to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            for &v in chunk {
-                v.push_le(out);
-            }
+            super::wire::push_le!(out, ALPRD_RAW_FALLBACK_EXC, elem_count as u16, 0u32);
+            chunk.iter().for_each(|&v| v.push_le(out));
             pad_to_8(out);
             continue;
         }
-
-        out.extend_from_slice(&(exc_left.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(elem_count as u16).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        super::wire::push_le!(out, exc_left.len() as u16, elem_count as u16, 0u32);
 
         if l > 0 {
-            packed_buf.resize(left_bytes, 0);
-            let gb = usize::from(l) * 4;
-            for g in 0..groups {
+            pack_groups_into(elem_count, l, &mut packed_buf, out, |base, take, dst| {
                 let mut lanes = [0u32; 32];
-                let base = g * 32;
-                let take = (elem_count - base).min(32);
                 lanes[..take].copy_from_slice(&left_idx[base..base + take]);
-                pack32_u32(&lanes, l, &mut packed_buf[g * gb..]);
-            }
-            out.extend_from_slice(&packed_buf);
-            pad_to_8(out);
+                pack32_u32(&lanes, l, dst);
+            });
         }
-
-        packed_buf.resize(right_bytes, 0);
-        let gb = usize::from(r) * 4;
-        for g in 0..groups {
+        pack_groups_into(elem_count, r, &mut packed_buf, out, |base, take, dst| {
             let mut lanes = [0u64; 32];
-            let base = g * 32;
-            let take = (elem_count - base).min(32);
             lanes[..take].copy_from_slice(&right_parts[base..base + take]);
-            F::pack_u64_group(&lanes, r, &mut packed_buf[g * gb..]);
-        }
-        out.extend_from_slice(&packed_buf);
-        pad_to_8(out);
+            F::pack_u64_group(&lanes, r, dst);
+        });
 
         for &lv in &exc_left {
             out.extend_from_slice(&lv.to_le_bytes());
@@ -922,54 +892,32 @@ fn decode_alprd_body<F: AlpFloat>(
     Ok(())
 }
 
-/// Encodes `f64` values using decimal-scaled ALP (`alp_scheme = 1`).
-pub(crate) fn encode_alp_f64(values: &[f64], out: &mut Vec<u8>) -> Result<(), AlpError> {
-    encode_alp_impl(values, out)
+macro_rules! pub_alp_fns {
+    ($($fn:ident($v:ty) -> $ret:ty => $imp:ident),+ $(,)?) => {
+        $(pub(crate) fn $fn(values: &[$v], out: &mut Vec<u8>) -> Result<$ret, AlpError> { $imp(values, out) })+
+    };
 }
+pub_alp_fns!(
+    encode_alp_f64(f64) -> () => encode_alp_impl,
+    encode_alp_f32(f32) -> () => encode_alp_impl,
+    encode_alprd_f64(f64) -> () => encode_alprd_impl,
+    encode_alprd_f32(f32) -> () => encode_alprd_impl,
+    encode_auto_f64(f64) -> AlpScheme => encode_auto_impl,
+    encode_auto_f32(f32) -> AlpScheme => encode_auto_impl,
+);
 
-/// Encodes `f32` values using decimal-scaled ALP (`alp_scheme = 1`).
-pub(crate) fn encode_alp_f32(values: &[f32], out: &mut Vec<u8>) -> Result<(), AlpError> {
-    encode_alp_impl(values, out)
-}
-
-/// Encodes `f64` values using high-entropy ALPrd (`alp_scheme = 2`).
-pub(crate) fn encode_alprd_f64(values: &[f64], out: &mut Vec<u8>) -> Result<(), AlpError> {
-    encode_alprd_impl(values, out)
-}
-
-/// Encodes `f32` values using high-entropy ALPrd (`alp_scheme = 2`).
-pub(crate) fn encode_alprd_f32(values: &[f32], out: &mut Vec<u8>) -> Result<(), AlpError> {
-    encode_alprd_impl(values, out)
-}
-
-/// Adaptively encodes `f64` values with ALP or falls back to ALPrd when exception rate exceeds 10%.
-pub(crate) fn encode_auto_f64(values: &[f64], out: &mut Vec<u8>) -> Result<AlpScheme, AlpError> {
+fn encode_auto_impl<F: AlpFloat>(values: &[F], out: &mut Vec<u8>) -> Result<AlpScheme, AlpError> {
     if !values.is_empty() {
         let (_, _, exc, sample_len) = search_best_exp_fac(values);
         if exc * 10 > sample_len {
-            encode_alprd_f64(values, out)?;
+            encode_alprd_impl(values, out)?;
             return Ok(AlpScheme::AlpRd);
         }
     }
-    encode_alp_f64(values, out)?;
+    encode_alp_impl(values, out)?;
     Ok(AlpScheme::Alp)
 }
 
-/// Adaptively encodes `f32` values with ALP or falls back to ALPrd when exception rate exceeds 10%.
-pub(crate) fn encode_auto_f32(values: &[f32], out: &mut Vec<u8>) -> Result<AlpScheme, AlpError> {
-    if !values.is_empty() {
-        let (_, _, exc, sample_len) = search_best_exp_fac(values);
-        if exc * 10 > sample_len {
-            encode_alprd_f32(values, out)?;
-            return Ok(AlpScheme::AlpRd);
-        }
-    }
-    encode_alp_f32(values, out)?;
-    Ok(AlpScheme::Alp)
-}
-
-/// Decodes either an `Alp` (`0x03`) or `AlpRd` (`0x04`) `f64` Stage-0 payload into `out`,
-/// enforcing `max_rows` and strict bounds/ordering checks with zero panics.
 pub(crate) fn decode_alp_page_f64(
     src: &[u8],
     max_rows: usize,
@@ -977,9 +925,6 @@ pub(crate) fn decode_alp_page_f64(
 ) -> Result<(), AlpError> {
     decode_page_impl(src, max_rows, out)
 }
-
-/// Decodes either an `Alp` (`0x03`) or `AlpRd` (`0x04`) `f32` Stage-0 payload into `out`,
-/// enforcing `max_rows` and strict bounds/ordering checks with zero panics.
 pub(crate) fn decode_alp_page_f32(
     src: &[u8],
     max_rows: usize,
@@ -1024,7 +969,7 @@ mod tests {
         assert_f64_bit_exact(&decoded, &prices_f64);
 
         let prices_f32: Vec<f32> = (0..2048)
-            .map(|i| ((5000 + (i as i32 % 211) - 100) as f32) / 100.0)
+            .map(|i| ((5000 + (i % 211) - 100) as f32) / 100.0)
             .collect();
         assert_eq!(
             encode_auto_f32(&prices_f32, &mut encoded).unwrap(),

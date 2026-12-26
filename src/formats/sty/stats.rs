@@ -15,6 +15,9 @@ use crate::model::columnar::{
 
 use super::StyError;
 use super::footer::{PhysicalType, StringPool, StringPoolBuilder};
+use super::variant_shred::{
+    ShreddedVariant, StyVariantShredNode, can_skip_shredded_unit, compute_shred_skip_stats,
+};
 use super::wire::{
     compute_masked_crc, push_le, read_u16_le, read_u32_le, read_u64_le, try_reserve_bytes, try_vec,
     u8_enum, verify_masked_crc, wire_len_to_usize, xxh64,
@@ -979,4 +982,25 @@ fn sbbf_op_may_match(filter: &StySbbfFilter, logical_type: &LogicalType, op: &Pr
             .any(|b| sbbf_op_may_match(filter, logical_type, b)),
         _ => true,
     }
+}
+
+/// Sound 4-state predicate-skipping gate for a shredded Parquet VARIANT v1 leaf path.
+///
+/// Returns `true` if the stripe/page may match `pred` (must read), and `false` ONLY when
+/// `node.is_residual_all_null()`, all ancestor object nodes are purely shredded, and the typed
+/// leaf stats prove zero rows can match.
+#[must_use]
+pub(crate) fn variant_shred_may_match(
+    node: &StyVariantShredNode,
+    shredded: &ShreddedVariant,
+    field_path: &[&str],
+    pred: &PredicateOp,
+) -> bool {
+    if !node.is_residual_all_null() {
+        return true;
+    }
+    let Some((meta, stats)) = compute_shred_skip_stats(shredded, field_path) else {
+        return true;
+    };
+    !can_skip_shredded_unit(&meta, &stats, shredded.root.row_count as u64, pred)
 }

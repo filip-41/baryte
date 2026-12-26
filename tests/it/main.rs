@@ -115,6 +115,9 @@ mod sq_conformance;
 #[cfg(all(feature = "std", feature = "query-core"))]
 mod sql_conformance;
 
+#[cfg(all(feature = "std", feature = "fmt-sty"))]
+mod sty_conformance;
+
 #[cfg(all(
     feature = "std",
     feature = "fmt-config",

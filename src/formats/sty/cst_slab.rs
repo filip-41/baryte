@@ -24,9 +24,9 @@ pub(crate) const MAX_CST_SLAB_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 const DECOMPRESS_RATIO_FLOOR_BYTES: usize = 65_536;
 const MAX_DECOMPRESS_RATIO: usize = 256;
 const TREE_POD_LEN: usize = 16;
-const NODE_POD_LEN: usize = 16;
+const NODE_POD_LEN: usize = 20;
 const TOKEN_POD_LEN: usize = 24;
-const CHILD_POD_LEN: usize = 8;
+const CHILD_POD_LEN: usize = 4;
 const TRIVIA_POD_LEN: usize = 12;
 
 /// Permitted Stage-1 block compression codecs for `CstSlabHeader::block_codec`.
@@ -129,26 +129,25 @@ const fn align64(n: usize) -> Option<usize> {
     }
 }
 
-#[inline]
-fn rd_arr<const N: usize>(b: &[u8], off: usize) -> Result<[u8; N], CstSlabError> {
-    let end = off.checked_add(N).ok_or(CstSlabError::Truncated("field"))?;
-    b.get(off..end)
-        .ok_or(CstSlabError::Truncated("field"))?
-        .try_into()
-        .map_err(|_| CstSlabError::Truncated("field"))
+macro_rules! rd_cst {
+    ($fn:ident, $t:ty, $n:expr) => {
+        #[inline]
+        fn $fn(b: &[u8], off: usize) -> Result<$t, CstSlabError> {
+            let end = off
+                .checked_add($n)
+                .ok_or(CstSlabError::Truncated("field"))?;
+            let a: [u8; $n] = b
+                .get(off..end)
+                .ok_or(CstSlabError::Truncated("field"))?
+                .try_into()
+                .map_err(|_| CstSlabError::Truncated("field"))?;
+            Ok(<$t>::from_le_bytes(a))
+        }
+    };
 }
-#[inline]
-fn rd_u16(b: &[u8], off: usize) -> Result<u16, CstSlabError> {
-    Ok(u16::from_le_bytes(rd_arr(b, off)?))
-}
-#[inline]
-fn rd_u32(b: &[u8], off: usize) -> Result<u32, CstSlabError> {
-    Ok(u32::from_le_bytes(rd_arr(b, off)?))
-}
-#[inline]
-fn rd_u64(b: &[u8], off: usize) -> Result<u64, CstSlabError> {
-    Ok(u64::from_le_bytes(rd_arr(b, off)?))
-}
+rd_cst!(rd_u16, u16, 2);
+rd_cst!(rd_u32, u32, 4);
+rd_cst!(rd_u64, u64, 8);
 
 impl CstSlabHeader {
     /// Serializes this header into an exact 64-byte stack frame with masked header CRC32C.
@@ -239,30 +238,18 @@ mod cst_impl {
     const PERSISTED_NODE_FLAGS: u16 = !(node_flags::DIRTY | node_flags::SUBTREE_DIRTY);
     const PERSISTED_TOKEN_FLAGS: u8 = !token_flags::DIRTY;
 
-    const ALL_FORMATS: [FormatId; 22] = [
-        FormatId::Json,
-        FormatId::Jsonc,
-        FormatId::Json5,
-        FormatId::Yaml,
-        FormatId::Xml,
-        FormatId::Ndjson,
-        FormatId::Rfc7464,
-        FormatId::Csv,
-        FormatId::Tsv,
-        FormatId::Parquet,
-        FormatId::Toml,
-        FormatId::Html,
-        FormatId::Cbor,
-        FormatId::MsgPack,
-        FormatId::Ini,
-        FormatId::Dotenv,
-        FormatId::Hcl,
-        FormatId::Properties,
-        FormatId::Lua,
-        FormatId::Xlsx,
-        FormatId::Ods,
-        FormatId::ArrowIpc,
-    ];
+    macro_rules! define_formats {
+        ($($v:ident),+ $(,)?) => {
+            const ALL_FORMATS: [FormatId; 23] = [$(FormatId::$v),+];
+            const fn format_tag(fmt: FormatId) -> u32 {
+                match fmt { $(FormatId::$v)|+ => fmt as u32 }
+            }
+        };
+    }
+    define_formats!(
+        Json, Jsonc, Json5, Yaml, Xml, Ndjson, Rfc7464, Csv, Tsv, Parquet, Toml, Html, Cbor,
+        MsgPack, Ini, Dotenv, Hcl, Properties, Lua, Xlsx, Ods, ArrowIpc, Sty,
+    );
     const ALL_ENCODINGS: [SourceEncoding; 6] = [
         SourceEncoding::Utf8 { has_bom: false },
         SourceEncoding::Utf8 { has_bom: true },
@@ -291,7 +278,7 @@ mod cst_impl {
             SourceEncoding::Utf16Be { has_bom: false } => 4,
             SourceEncoding::Utf16Be { has_bom: true } => 5,
         };
-        (fmt as u8 as u32) | (etag << 8)
+        format_tag(fmt) | (etag << 8)
     }
 
     const fn unpack_tree_flags(flags: u32) -> Option<(FormatId, SourceEncoding)> {
@@ -333,26 +320,12 @@ mod cst_impl {
         }
     }
 
-    #[inline]
-    fn push_le_u16s(out: &mut Vec<u8>, vals: &[u16]) {
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    #[inline]
-    fn push_le_u32s(out: &mut Vec<u8>, vals: &[u32]) {
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
     #[derive(Default)]
     struct EncState {
         trees: Vec<[u32; 4]>,
-        nodes: Vec<(u16, u16, [u32; 3])>,
+        nodes: Vec<(u16, u16, [u32; 4])>,
         tokens: Vec<(u16, u16, [u32; 5])>,
-        children: Vec<[u32; 2]>,
+        children: Vec<u32>,
         trivia: Vec<(u16, u32, u32)>,
         source: Vec<u8>,
         stack: Vec<(NodeId, u32, usize, u32, u32)>,
@@ -377,11 +350,11 @@ mod cst_impl {
                 .len()
                 .checked_add(klen)
                 .ok_or(CstSlabError::OutOfMemory)?;
-            self.children.resize(new_clen, [0, 0]);
+            self.children.resize(new_clen, 0);
             self.nodes.push((
                 n.kind,
                 n.flags & PERSISTED_NODE_FLAGS,
-                [edge_start, to_u32(klen)?, 0],
+                [edge_start, to_u32(klen)?, 0, n.meta],
             ));
             self.stack.push((nid, new_id, 0, edge_start, sb));
             Ok(new_id)
@@ -460,13 +433,12 @@ mod cst_impl {
                     top.2 += 1;
                     let cid = kids[idx];
                     if let Some(cnid) = cid.as_node() {
-                        let meta = tree.node(cnid).map_or(0, |n| n.meta);
                         let sb = to_u32(st.source.len())?;
                         let cnew = st.push_node(tree, cnid, sb)?;
-                        st.children[slot] = [cnew, meta];
+                        st.children[slot] = cnew;
                     } else if let Some(ctid) = cid.as_token() {
                         let tnew = st.emit_token(tree, ctid)?;
-                        st.children[slot] = [tnew | ChildId::IS_TOKEN, 0];
+                        st.children[slot] = tnew | ChildId::IS_TOKEN;
                     }
                 } else if let Some((_, nid, _, _, start_byte)) = st.stack.pop() {
                     st.nodes[nid as usize].2[2] =
@@ -479,26 +451,24 @@ mod cst_impl {
 
         let mut raw = Vec::new();
         for t in &st.trees {
-            push_le_u32s(&mut raw, t);
+            t.iter()
+                .for_each(|v| raw.extend_from_slice(&v.to_le_bytes()));
         }
         pad_to_64(&mut raw);
         for &(sk, nf, w) in &st.nodes {
-            push_le_u16s(&mut raw, &[sk, nf]);
-            push_le_u32s(&mut raw, &w);
+            super::super::wire::push_le!(raw, sk, nf, w[0], w[1], w[2], w[3]);
         }
         pad_to_64(&mut raw);
         for &(tk, tf, w) in &st.tokens {
-            push_le_u16s(&mut raw, &[tk, tf]);
-            push_le_u32s(&mut raw, &w);
+            super::super::wire::push_le!(raw, tk, tf, w[0], w[1], w[2], w[3], w[4]);
         }
         pad_to_64(&mut raw);
-        for c in &st.children {
-            push_le_u32s(&mut raw, c);
-        }
+        st.children
+            .iter()
+            .for_each(|v| raw.extend_from_slice(&v.to_le_bytes()));
         pad_to_64(&mut raw);
         for &(k, off, len) in &st.trivia {
-            push_le_u16s(&mut raw, &[k, 0]);
-            push_le_u32s(&mut raw, &[off, len]);
+            super::super::wire::push_le!(raw, k, 0u16, off, len);
         }
         pad_to_64(&mut raw);
         raw.extend_from_slice(&st.source);
@@ -586,7 +556,6 @@ mod cst_impl {
         u32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]])
     }
 
-    /// Zero-copy POD accessors over the 64B-aligned uncompressed sections.
     struct SlabView<'a> {
         nodes: &'a [[u8; NODE_POD_LEN]],
         tokens: &'a [[u8; TOKEN_POD_LEN]],
@@ -596,7 +565,7 @@ mod cst_impl {
 
     impl SlabView<'_> {
         #[inline]
-        fn node(&self, i: usize) -> (u16, u16, usize, usize, usize) {
+        fn node(&self, i: usize) -> (u16, u16, usize, usize, usize, u32) {
             let c = &self.nodes[i];
             (
                 le16(c, 0),
@@ -604,12 +573,12 @@ mod cst_impl {
                 le32(c, 4) as usize,
                 le32(c, 8) as usize,
                 le32(c, 12) as usize,
+                le32(c, 16),
             )
         }
         #[inline]
-        fn edge(&self, i: usize) -> (u32, u32) {
-            let c = &self.children[i];
-            (le32(c, 0), le32(c, 4))
+        fn edge(&self, i: usize) -> u32 {
+            le32(&self.children[i], 0)
         }
         #[inline]
         fn token(&self, i: usize) -> (u16, u16, u32, u32, usize, usize, usize) {
@@ -723,7 +692,7 @@ mod cst_impl {
         let mut tok_claimed = try_vec(tc)?;
         tok_claimed.resize(tc, false);
         for p in 0..nc {
-            let (_, _, s, cl, _) = view.node(p);
+            let (_, _, s, cl, _, _) = view.node(p);
             let e = s
                 .checked_add(cl)
                 .ok_or(CstSlabError::Corrupt("child overflow"))?;
@@ -731,7 +700,7 @@ mod cst_impl {
                 return Err(CstSlabError::Corrupt("node child slice OOB"));
             }
             for ei in s..e {
-                let (target, _) = view.edge(ei);
+                let target = view.edge(ei);
                 if (target & ChildId::IS_TOKEN) == 0 {
                     let c = target as usize;
                     if c <= p || c >= nc || core::mem::replace(&mut node_claimed[c], true) {
@@ -774,16 +743,16 @@ mod cst_impl {
             }
             let mut cursor = src_off;
             stack.clear();
-            let (rsk, rnf, _, _, _) = view.node(ridx);
+            let (rsk, rnf, _, _, _, rmeta) = view.node(ridx);
             builder
-                .start_node(SyntaxKind(rsk), rnf, 0)
+                .start_node(SyntaxKind(rsk), rnf, rmeta)
                 .map_err(map_cst_limit)?;
             stack.push((ridx, 0, cursor));
 
             while let Some(top) = stack.last_mut() {
-                let (_, _, fc, cl, span_len) = view.node(top.0);
+                let (_, _, fc, cl, span_len, _) = view.node(top.0);
                 if top.1 < cl {
-                    let (target, slot_meta) = view.edge(fc + top.1);
+                    let target = view.edge(fc + top.1);
                     top.1 += 1;
                     if (target & ChildId::IS_TOKEN) == 0 {
                         if stack.len() >= DEFAULT_MAX_DEPTH {
@@ -792,9 +761,9 @@ mod cst_impl {
                             ));
                         }
                         let ci = target as usize;
-                        let (csk, cnf, _, _, _) = view.node(ci);
+                        let (csk, cnf, _, _, _, cmeta) = view.node(ci);
                         builder
-                            .start_node(SyntaxKind(csk), cnf, slot_meta)
+                            .start_node(SyntaxKind(csk), cnf, cmeta)
                             .map_err(map_cst_limit)?;
                         stack.push((ci, 0, cursor));
                     } else {
@@ -944,101 +913,102 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
-    use crate::formats::dispatch::cst_driver;
-    use crate::model::cst::{FormatId, SourceBuf, SourceEncoding};
+    use crate::model::cst::{
+        CstBuilder, CstTree, FormatId, SourceBuf, SourceEncoding, SpanRef, SyntaxKind, TokenKind,
+        TriviaKind, TriviaPiece,
+    };
 
-    fn roundtrip_format(fmt: FormatId, input: &[u8], enc: SourceEncoding) {
-        let Some(driver) = cst_driver(fmt) else {
-            return;
-        };
-        let encoded_in = SourceBuf::encode_from_utf8(input, enc).unwrap();
-        let src = SourceBuf::from_encoded(&encoded_in, enc).unwrap();
-        let tree = driver.parse(src).expect("parse CST");
+    fn build_sample_tree(fmt: FormatId, enc: SourceEncoding, root_meta: u32) -> CstTree {
+        let input = b"// lead\n{\"a\": 1} // tail\n";
+        let encoded = SourceBuf::encode_from_utf8(input, enc).unwrap();
+        let src = SourceBuf::from_encoded(&encoded, enc).unwrap();
+        let mut b = CstBuilder::new(fmt, src);
+        b.start_node(SyntaxKind::ROOT, 0, root_meta).unwrap();
+        b.start_node(SyntaxKind(4), 1, 0xCAFE_1234).unwrap();
+        let lead = [
+            TriviaPiece::new(TriviaKind::LineComment, false, 0, 7).unwrap(),
+            TriviaPiece::new(TriviaKind::Newline, false, 7, 1).unwrap(),
+        ];
+        b.push_token(
+            TokenKind::IDENT,
+            0,
+            SpanRef::source(8, 5).unwrap(),
+            &lead,
+            &[],
+        )
+        .unwrap();
+        let trail = [
+            TriviaPiece::new(TriviaKind::Space, false, 16, 1).unwrap(),
+            TriviaPiece::new(TriviaKind::LineComment, false, 17, 7).unwrap(),
+            TriviaPiece::new(TriviaKind::Newline, false, 24, 1).unwrap(),
+        ];
+        b.push_token(
+            TokenKind::IDENT,
+            0,
+            SpanRef::source(13, 3).unwrap(),
+            &[],
+            &trail,
+        )
+        .unwrap();
+        b.finish_node().unwrap();
+        b.finish_node().unwrap();
+        b.finish().unwrap()
+    }
+
+    fn roundtrip_tree(tree: &CstTree) {
         let expected_bytes = tree.render();
-        assert_eq!(expected_bytes.as_slice(), input);
-
         for codec in [CstSlabCodec::None, CstSlabCodec::Lz4Raw] {
             let mut wire = Vec::new();
-            encode_ancillary_cst_tree(&tree, codec, &mut wire).unwrap();
+            encode_ancillary_cst_tree(tree, codec, &mut wire).unwrap();
             let decoded = decode_ancillary_cst_tree(&wire).unwrap();
-            assert_eq!(decoded.format(), fmt);
-            assert_eq!(decoded.source().encoding(), enc);
+            assert_eq!(decoded.format(), tree.format());
+            assert_eq!(decoded.source().encoding(), tree.source().encoding());
             assert_eq!(decoded.render(), expected_bytes);
             assert_eq!(decoded.nodes().len(), tree.nodes().len());
             assert_eq!(decoded.tokens().len(), tree.tokens().len());
+            for (d, o) in decoded.nodes().iter().zip(tree.nodes().iter()) {
+                assert_eq!(d.kind, o.kind);
+                assert_eq!(d.meta, o.meta, "CstNode::meta must roundtrip losslessly");
+            }
         }
-
         #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
         {
             let mut wire = Vec::new();
-            encode_ancillary_cst_tree(&tree, CstSlabCodec::Zstd, &mut wire).unwrap();
+            encode_ancillary_cst_tree(tree, CstSlabCodec::Zstd, &mut wire).unwrap();
             let decoded = decode_ancillary_cst_tree(&wire).unwrap();
             assert_eq!(decoded.render(), expected_bytes);
         }
     }
 
-    #[cfg(feature = "fmt-json")]
     #[test]
-    fn jsonc_lossless_roundtrip_and_encodings() {
-        let jsonc = b"// leading comment\n{\n  /* block */\n  \"a\": [1, 2, 3,], // trailing comma\n  \"b\": \"caf\xC3\xA9\",\n}\n";
-        roundtrip_format(
-            FormatId::Jsonc,
-            jsonc,
-            SourceEncoding::Utf8 { has_bom: false },
-        );
-        roundtrip_format(
-            FormatId::Jsonc,
-            jsonc,
-            SourceEncoding::Utf8 { has_bom: true },
-        );
-        roundtrip_format(
-            FormatId::Jsonc,
-            jsonc,
-            SourceEncoding::Utf16Le { has_bom: true },
-        );
+    fn lossless_roundtrip_all_encodings_and_formats() {
+        for (fmt, enc, rmeta) in [
+            (FormatId::Jsonc, SourceEncoding::Utf8 { has_bom: false }, 0),
+            (FormatId::Jsonc, SourceEncoding::Utf8 { has_bom: true }, 1),
+            (
+                FormatId::Yaml,
+                SourceEncoding::Utf16Le { has_bom: true },
+                0xABCD,
+            ),
+            (
+                FormatId::Toml,
+                SourceEncoding::Utf16Be { has_bom: true },
+                0x1100,
+            ),
+            (
+                FormatId::Sty,
+                SourceEncoding::Utf8 { has_bom: false },
+                0xDEAD_BEEF,
+            ),
+        ] {
+            roundtrip_tree(&build_sample_tree(fmt, enc, rmeta));
+        }
     }
 
-    #[cfg(feature = "fmt-yaml")]
-    #[test]
-    fn yaml_anchors_and_comments_lossless_roundtrip() {
-        let yaml = b"# config header\ndefaults: &def\n  retries: 3 # inline\nservice:\n  <<: *def\n  name: api\n";
-        roundtrip_format(
-            FormatId::Yaml,
-            yaml,
-            SourceEncoding::Utf8 { has_bom: false },
-        );
-    }
-
-    #[cfg(feature = "fmt-xml")]
-    #[test]
-    fn xml_namespaces_pi_and_cdata_lossless_roundtrip() {
-        let xml = b"<?xml version=\"1.0\"?>\n<?app-pi target?>\n<!-- note -->\n<ns:root xmlns:ns=\"urn:x\"><![CDATA[<raw>&]]></ns:root>\n";
-        roundtrip_format(FormatId::Xml, xml, SourceEncoding::Utf8 { has_bom: false });
-    }
-
-    #[cfg(feature = "fmt-config")]
-    #[test]
-    fn toml_and_hcl_lossless_roundtrip() {
-        let toml = b"# toml comment\n[server]\nhost = \"localhost\" # inline\nports = [80, 443]\n";
-        roundtrip_format(
-            FormatId::Toml,
-            toml,
-            SourceEncoding::Utf8 { has_bom: false },
-        );
-        let hcl = b"# hcl comment\nresource \"aws_s3\" \"b\" {\n  bucket = \"logs\" // slash\n}\n";
-        roundtrip_format(FormatId::Hcl, hcl, SourceEncoding::Utf8 { has_bom: false });
-    }
-
-    #[cfg(feature = "fmt-json")]
     #[test]
     fn multi_tree_columnar_cst_slab_roundtrip() {
-        let driver = cst_driver(FormatId::Jsonc).unwrap();
-        let t1 = driver
-            .parse(SourceBuf::from_utf8(b"/* t1 */ {\"x\": 1}".to_vec()).unwrap())
-            .unwrap();
-        let t2 = driver
-            .parse(SourceBuf::from_utf8(b"{\"y\": [true, false]} // t2\n".to_vec()).unwrap())
-            .unwrap();
+        let t1 = build_sample_tree(FormatId::Jsonc, SourceEncoding::Utf8 { has_bom: false }, 11);
+        let t2 = build_sample_tree(FormatId::Xml, SourceEncoding::Utf8 { has_bom: true }, 22);
         let mut wire = Vec::new();
         encode_cst_slab(&[&t1, &t2], CstSlabCodec::Lz4Raw, 0, &mut wire).unwrap();
         let (hdr, decoded) = decode_cst_slab(&wire).unwrap();
@@ -1047,6 +1017,8 @@ mod tests {
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].render(), t1.render());
         assert_eq!(decoded[1].render(), t2.render());
+        assert_eq!(decoded[0].node(decoded[0].root()).unwrap().meta, 11);
+        assert_eq!(decoded[1].node(decoded[1].root()).unwrap().meta, 22);
     }
 
     fn resign_uncompressed_slab(wire: &mut [u8]) {
@@ -1056,13 +1028,9 @@ mod tests {
         wire[0x3C..0x40].copy_from_slice(&hdr_crc.to_le_bytes());
     }
 
-    #[cfg(feature = "fmt-json")]
     #[test]
     fn corrupt_cyclic_oob_bad_crc_and_bomb_rejected() {
-        let driver = cst_driver(FormatId::Jsonc).unwrap();
-        let tree = driver
-            .parse(SourceBuf::from_utf8(b"{\"a\": [1, 2]}".to_vec()).unwrap())
-            .unwrap();
+        let tree = build_sample_tree(FormatId::Jsonc, SourceEncoding::Utf8 { has_bom: false }, 5);
         let mut wire = Vec::new();
         encode_ancillary_cst_tree(&tree, CstSlabCodec::None, &mut wire).unwrap();
 

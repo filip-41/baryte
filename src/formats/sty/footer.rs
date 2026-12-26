@@ -12,6 +12,8 @@ use crate::model::columnar::{LogicalType, TimeUnit};
 
 use super::StyError;
 use super::stats::{StySbbfDirEntry, StySketchEntry, StyZoneMapEntry};
+use super::variant_shred::STY_VARIANT_SHRED_NODE_LEN;
+pub(crate) use super::variant_shred::StyVariantShredNode;
 use super::wire::{
     BlockCodec, FOOTER_HEADER_LEN, FOOTER_MAGIC, HEADER_LEN, MAJOR_VERSION, MAX_PAGES_PER_FILE,
     MAX_SCHEMA_COLUMNS, PageKind, Stage0Codec, StyHeader, StyTrailer, align_up_8, align_up_usize,
@@ -382,51 +384,15 @@ impl StyColumnDesc {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StyVariantShredNode {
-    pub(crate) root_variant_col_id: u32,
-    pub(crate) metadata_col_id: u32,
-    pub(crate) residual_value_col_id: u32,
-    pub(crate) typed_value_col_id: u32,
-    pub(crate) field_path_str_id: u32,
-    pub(crate) shred_kind: u8,
-    pub(crate) shred_flags: u8,
-}
-
-impl StyVariantShredNode {
-    pub(crate) const STRIDE: usize = 24;
-
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        push_le!(
-            out,
-            self.root_variant_col_id,
-            self.metadata_col_id,
-            self.residual_value_col_id,
-            self.typed_value_col_id,
-            self.field_path_str_id
-        );
-        out.extend_from_slice(&[self.shred_kind, self.shred_flags, 0, 0]);
+fn decode_variant_shred_node(
+    src: &[u8; STY_VARIANT_SHRED_NODE_LEN],
+) -> Result<StyVariantShredNode, StyError> {
+    if read_u16_le(src, 22)? != 0 {
+        return Err(StyError::InvalidReservedBytes(
+            "variant shred reserved != 0",
+        ));
     }
-
-    pub(crate) fn decode(src: &[u8; Self::STRIDE]) -> Result<Self, StyError> {
-        if read_u16_le(src, 22)? != 0 {
-            return Err(StyError::InvalidReservedBytes(
-                "variant shred reserved != 0",
-            ));
-        }
-        if src[20] > 3 {
-            return Err(StyError::CorruptFormat("unknown variant shred kind"));
-        }
-        Ok(Self {
-            root_variant_col_id: read_u32_le(src, 0)?,
-            metadata_col_id: read_u32_le(src, 4)?,
-            residual_value_col_id: read_u32_le(src, 8)?,
-            typed_value_col_id: read_u32_le(src, 12)?,
-            field_path_str_id: read_u32_le(src, 16)?,
-            shred_kind: src[20],
-            shred_flags: src[21],
-        })
-    }
+    StyVariantShredNode::from_bytes(src).map_err(StyError::from)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -914,7 +880,9 @@ impl StyFooter {
         }
         enc_sec!(sec::SCHEMA_COLS, self.schema_cols);
         let schema_fp = xxh64(&s_bytes[sec::SCHEMA_COLS], 0);
-        enc_sec!(sec::VARIANT_SHRED, self.variant_shred);
+        for node in &self.variant_shred {
+            s_bytes[sec::VARIANT_SHRED].extend_from_slice(&node.to_bytes());
+        }
         enc_sec!(sec::STRIPES, self.stripes);
         enc_sec!(sec::COL_CHUNKS, self.col_chunks);
         enc_sec!(sec::PAGE_INDEX, self.pages);
@@ -992,7 +960,7 @@ impl StyFooter {
             variant_shred: dec!(
                 sec::VARIANT_SHRED,
                 MAX_SCHEMA_COLUMNS,
-                StyVariantShredNode::decode
+                decode_variant_shred_node
             ),
             stripes: dec!(sec::STRIPES, MAX_PAGES_PER_FILE, StyStripeDesc::decode),
             col_chunks: dec!(
