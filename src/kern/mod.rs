@@ -1,5 +1,6 @@
 //! Runtime CPU feature detection and SIMD-accelerated byte primitives.
 
+pub(crate) mod crc32c;
 #[cfg(feature = "fmt-csv")]
 pub(crate) mod csv;
 #[cfg(feature = "fmt-json")]
