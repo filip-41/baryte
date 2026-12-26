@@ -11,10 +11,10 @@ use stury::engine::vm::{
 };
 use stury::engine::{BatchSink, EngineError, WriterBatchSink};
 use stury::formats::{make_batch_writer, make_tree_writer};
-use stury::host::{ByteWrite, InlineExecutor, NeverCancel};
+use stury::host::{ByteWrite, Executor, InlineExecutor, IoError, NeverCancel};
 use stury::ir::nav::DisplaySuffix;
 use stury::lang::sql::TableSchema;
-use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
+use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue, VectorBatch};
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, WriteOptions};
 use stury::model::{NodeKind, TreeTape};
@@ -453,56 +453,38 @@ fn infer_scalar_column_types(trows: &mut [Vec<ScalarValue>], ncols: usize) -> Ve
     for row in trows.iter_mut() {
         for (ci, val) in row.iter_mut().enumerate() {
             match (&tys[ci], &*val) {
-                (LogicalType::Int64, ScalarValue::Int32(n)) => {
-                    *val = ScalarValue::Int64(i64::from(*n));
+                (LogicalType::Int64, &ScalarValue::Int32(n)) => {
+                    *val = ScalarValue::Int64(i64::from(n));
                 }
-                (LogicalType::Float64, ScalarValue::Int32(n)) => {
-                    *val = ScalarValue::Float64(f64::from(*n));
+                (LogicalType::Float64, &ScalarValue::Int32(n)) => {
+                    *val = ScalarValue::Float64(f64::from(n));
                 }
-                (LogicalType::Float64, ScalarValue::Int64(n)) => {
-                    *val = ScalarValue::Float64(*n as f64);
+                (LogicalType::Float64, &ScalarValue::Int64(n)) => {
+                    *val = ScalarValue::Float64(n as f64);
                 }
-                (LogicalType::Float64, ScalarValue::UInt64(n)) => {
-                    *val = ScalarValue::Float64(*n as f64);
+                (LogicalType::Float64, &ScalarValue::UInt64(n)) => {
+                    *val = ScalarValue::Float64(n as f64);
                 }
                 (
-                    LogicalType::Decimal {
+                    &LogicalType::Decimal {
                         precision,
                         scale: 0,
                     },
-                    ScalarValue::Int32(n),
+                    v,
                 ) => {
-                    *val = ScalarValue::Decimal128 {
-                        value: i128::from(*n),
-                        precision: *precision,
-                        scale: 0,
+                    let raw = match *v {
+                        ScalarValue::Int32(n) => Some(i128::from(n)),
+                        ScalarValue::Int64(n) => Some(i128::from(n)),
+                        ScalarValue::UInt64(n) => Some(i128::from(n)),
+                        _ => None,
                     };
-                }
-                (
-                    LogicalType::Decimal {
-                        precision,
-                        scale: 0,
-                    },
-                    ScalarValue::Int64(n),
-                ) => {
-                    *val = ScalarValue::Decimal128 {
-                        value: i128::from(*n),
-                        precision: *precision,
-                        scale: 0,
-                    };
-                }
-                (
-                    LogicalType::Decimal {
-                        precision,
-                        scale: 0,
-                    },
-                    ScalarValue::UInt64(n),
-                ) => {
-                    *val = ScalarValue::Decimal128 {
-                        value: i128::from(*n),
-                        precision: *precision,
-                        scale: 0,
-                    };
+                    if let Some(value) = raw {
+                        *val = ScalarValue::Decimal128 {
+                            value,
+                            precision,
+                            scale: 0,
+                        };
+                    }
                 }
                 _ => {}
             }
@@ -616,6 +598,46 @@ impl CliBatchSink {
             | Self::Table { truthy, .. }
             | Self::DisplayTable { truthy, .. }
             | Self::RawTsv { truthy, .. } => *truthy,
+        }
+    }
+
+    /// Drains all batches from `src` into this sink, mapping `BrokenPipe` cleanly and returning
+    /// the CLI exit status (honoring `-e`/`--exit-status`).
+    pub(crate) fn drain_source(
+        mut self,
+        src: &dyn TableSource,
+        ex: &dyn Executor,
+        ctx: &str,
+        exit_status_flag: bool,
+    ) -> super::input::Res {
+        let ms = src
+            .open_source(None, &[], None, None, ex, &NeverCancel)
+            .map_err(|e| super::diag::CliError::rt_at(ctx, e))?;
+        let types = ms.schema().to_vec();
+        let mut cursor = ms.new_cursor();
+        let mut batch = VectorBatch::new_with_schema(&types, 0);
+        while cursor
+            .next_batch(&mut batch, &NeverCancel)
+            .map_err(|e| super::diag::CliError::rt_at(ctx, e))?
+        {
+            if batch.is_empty() {
+                continue;
+            }
+            let owned = core::mem::replace(&mut batch, VectorBatch::new_with_schema(&types, 0));
+            match self.push_batch(owned) {
+                Ok(()) => {}
+                Err(EngineError::Io(IoError::BrokenPipe)) => return Ok(super::RunExit::BrokenPipe),
+                Err(e) => return Err(super::diag::CliError::rt(e)),
+            }
+        }
+        match self.finish() {
+            Ok(()) => Ok(super::RunExit::Code(super::input::exit_status(
+                exit_status_flag,
+                self.emitted(),
+                self.last_truthy(),
+            ))),
+            Err(EngineError::Io(IoError::BrokenPipe)) => Ok(super::RunExit::BrokenPipe),
+            Err(e) => Err(super::diag::CliError::rt(e)),
         }
     }
 }

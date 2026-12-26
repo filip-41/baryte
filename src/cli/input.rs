@@ -111,6 +111,35 @@ pub(crate) fn finish_out(out: &mut OutWriter, es: bool, em: u64, tr: Option<bool
     Ok(RunExit::Code(exit_status(es, em, tr)))
 }
 
+#[inline]
+pub(crate) fn sf(k: &str, v: ScalarValue) -> (Box<str>, ScalarValue) {
+    (Box::from(k), v)
+}
+#[inline]
+pub(crate) fn ss(k: &str, v: impl Into<String>) -> (Box<str>, ScalarValue) {
+    sf(k, ScalarValue::Utf8(v.into()))
+}
+#[inline]
+pub(crate) fn su(k: &str, v: u64) -> (Box<str>, ScalarValue) {
+    sf(k, ScalarValue::UInt64(v))
+}
+
+pub(crate) fn emit_scalar_report(o: &CliOptions, vals: &[ScalarValue]) -> Res {
+    if let Some(super::args::OutputFormat::Format(out_f)) = o.to {
+        super::out::check_binary_stdout_tty(o, out_f)?;
+    }
+    let mut out = OutWriter::for_options(o)?;
+    let mut sink = super::render::SqValueSink::for_cli(o).map_err(E::use_err)?;
+    let (mut em, mut tr) = (0u64, None);
+    if let Err(e) = sink.emit_values(vals, &mut out, &mut em, &mut tr) {
+        return map_write_err(e);
+    }
+    if let Err(e) = sink.finish(&mut out) {
+        return map_write_err(e);
+    }
+    finish_out(&mut out, o.exit_status, em, tr)
+}
+
 pub(crate) fn into_ra(src: InputSource, mem: Option<usize>) -> Result<Arc<dyn ReadAt>, E> {
     match src {
         InputSource::Random { reader, .. } => Ok(reader),
@@ -839,8 +868,12 @@ pub(crate) fn resolve_bindings(o: &CliOptions) -> Result<ResolvedBindings, E> {
 }
 
 pub(crate) fn load_table(p: &str, f: Option<F>, o: &CliOptions) -> Result<Arc<dyn TableSource>, E> {
-    let mut src = open_input_bounded(Some(p), o.max_memory, f)?;
-    let fmt = src.detect_format(f, Some(p));
+    if super::db::is_dbsty_dir(p) {
+        return super::db::load_dbsty_table(p, None);
+    }
+    let path_opt = (p != "-").then_some(p);
+    let mut src = open_input_bounded(path_opt, o.max_memory, f)?;
+    let fmt = src.detect_format(f, path_opt);
     table_source_from_input(src, fmt, o)
 }
 
@@ -924,7 +957,12 @@ pub(crate) fn prepare_engine(o: &CliOptions) -> Result<QueryEngine, E> {
         eng = eng.with_param("positional", ScalarValue::List(pos));
     }
     for w in &o.with_tables {
-        eng = eng.with_table(&w.name, load_table(&w.path, w.format, o)?);
+        let tbl = if super::db::is_dbsty_dir(&w.path) {
+            super::db::load_dbsty_table(&w.path, Some(&w.name))?
+        } else {
+            load_table(&w.path, w.format, o)?
+        };
+        eng = eng.with_table(&w.name, tbl);
     }
     Ok(eng)
 }
@@ -968,12 +1006,24 @@ pub(crate) fn attach_dbsty_files(
             attached_any: false,
         });
     }
+    let mut seen_tables: std::collections::BTreeMap<String, &str> = o
+        .with_tables
+        .iter()
+        .map(|w| (w.name.to_ascii_lowercase(), "--with"))
+        .collect();
     let mut total_tables = 0usize;
     let mut last_src: Option<Arc<dyn TableSource>> = None;
     for dir in db_dirs {
-        let db = super::db::open_db_ro(dir)?;
+        let db = super::db::open_db(dir, false, false)?;
         let tx = Arc::new(db.begin_read().map_err(|e| E::rt_at(dir, e))?);
         for def in tx.tables() {
+            let key = def.name.to_ascii_lowercase();
+            if let Some(prev) = seen_tables.insert(key, dir) {
+                return Err(E::usage(format!(
+                    "stury: duplicate table '{}' attached from '{dir}' (already registered by '{prev}')",
+                    def.name
+                )));
+            }
             let src: Arc<dyn TableSource> = Arc::new(
                 stury::ops::store::DbTableSource::from_read_tx(Arc::clone(&tx), &def.name)
                     .map_err(|e| E::rt_at(dir, e))?,

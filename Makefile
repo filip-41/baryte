@@ -5,7 +5,7 @@ HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 HOST_TARGET_ENV := $(shell echo $(HOST_TARGET) | tr 'a-z-' 'A-Z_')
 NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sty,dbsty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
 NO_STD_TEST := $(NO_STD_ALL)
-ASAN_TESTS := --lib --test it
+ASAN_TESTS := --lib --test it --test dbsty_dst
 
 check: fmt
 	@if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run; else cargo test; fi
@@ -93,7 +93,8 @@ fuzz-smoke:
 		fuzz_config_cst_edit:cst:8192 \
 		fuzz_writers_transcode:json:8192 \
 		fuzz_binary_arrow::8192 \
-		fuzz_sty::8192; do \
+		fuzz_sty::8192 \
+		fuzz_dbsty::8192; do \
 		target=$${spec%%:*}; rest=$${spec#*:}; dict=$${rest%%:*}; maxlen=$${rest#*:}; \
 		dflag=""; if [ -n "$$dict" ] && [ -f "fuzz/dicts/$$dict.dict" ]; then dflag="-dict=fuzz/dicts/$$dict.dict"; fi; \
 		cargo +nightly fuzz run $$target -- $$dflag -max_total_time=15 -max_len=$$maxlen || exit 1; \

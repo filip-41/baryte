@@ -16,12 +16,10 @@ use stury::host::ReadAtByteRead;
 use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::model::format::FormatId as F;
 
-use super::args::{CliOptions, OutputFormat};
+use super::args::CliOptions;
 use super::diag::CliError as E;
-use super::input::{Res, finish_out, input_files, into_ra, map_write_err};
+use super::input::{Res, emit_scalar_report, input_files, into_ra, sf, ss, su};
 use super::io::{compression_name, open_input_bounded};
-use super::out::{OutWriter, check_binary_stdout_tty};
-use super::render::SqValueSink;
 
 fn enc_name(e: TextEncoding) -> &'static str {
     match e {
@@ -66,18 +64,24 @@ pub(crate) fn logical_type_str(t: &LogicalType) -> String {
     }
 }
 
+pub(crate) fn col_meta_scalar(
+    name: impl Into<String>,
+    ty: &LogicalType,
+    nullable: Option<bool>,
+) -> ScalarValue {
+    let mut fs = vec![ss("name", name), ss("type", logical_type_str(ty))];
+    if let Some(n) = nullable {
+        fs.push(sf("nullable", ScalarValue::Bool(n)));
+    }
+    ScalarValue::Struct(fs)
+}
+
 fn arrow_schema_cols(schema: &ArrowSchema) -> ScalarValue {
     ScalarValue::List(
         schema
             .fields
             .iter()
-            .map(|f| {
-                ScalarValue::Struct(vec![
-                    sfield("name", sstr(&f.name)),
-                    sfield("type", sstr(logical_type_str(&f.logical_type()))),
-                    sfield("nullable", ScalarValue::Bool(f.nullable)),
-                ])
-            })
+            .map(|f| col_meta_scalar(&f.name, &f.logical_type(), Some(f.nullable)))
             .collect(),
     )
 }
@@ -96,14 +100,6 @@ fn pq_codec_name(c: stury::formats::parquet::CompressionCodec) -> &'static str {
     }
 }
 
-fn sfield(k: &str, v: ScalarValue) -> (Box<str>, ScalarValue) {
-    (Box::from(k), v)
-}
-
-fn sstr(s: impl Into<String>) -> ScalarValue {
-    ScalarValue::Utf8(s.into())
-}
-
 fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
     if let Some(path) = fp
         && super::db::is_dbsty_dir(path)
@@ -118,29 +114,31 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
     let sniff = src.sniff_info().cloned();
 
     let mut fields = vec![
-        sfield("file", sstr(&name)),
-        sfield("format", sstr(fmt.name())),
-        sfield("compression", sstr(compression_name(comp))),
+        ss("file", &name),
+        ss("format", fmt.name()),
+        ss("compression", compression_name(comp)),
     ];
     if let Some(len) = byte_len {
-        fields.push(sfield("bytes", ScalarValue::UInt64(len)));
+        fields.push(su("bytes", len));
     }
     if let Some(ref sn) = sniff {
-        fields.push(sfield("encoding", sstr(enc_name(sn.encoding))));
-        fields.push(sfield("confidence", sstr(conf_name(sn.confidence))));
-        fields.push(sfield("score", ScalarValue::Int64(i64::from(sn.score))));
+        fields.extend([
+            ss("encoding", enc_name(sn.encoding)),
+            ss("confidence", conf_name(sn.confidence)),
+            sf("score", ScalarValue::Int64(i64::from(sn.score))),
+        ]);
         if !sn.alternatives.is_empty() {
             let alts = sn
                 .alternatives
                 .iter()
                 .map(|(af, sc)| {
                     ScalarValue::Struct(vec![
-                        sfield("format", sstr(af.name())),
-                        sfield("score", ScalarValue::Int64(i64::from(*sc))),
+                        ss("format", af.name()),
+                        sf("score", ScalarValue::Int64(i64::from(*sc))),
                     ])
                 })
                 .collect();
-            fields.push(sfield("alternatives", ScalarValue::List(alts)));
+            fields.push(sf("alternatives", ScalarValue::List(alts)));
         }
     }
 
@@ -149,62 +147,52 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
             let ra = into_ra(src, o.max_memory)?;
             let pq =
                 ParquetSource::new(ra, None, Vec::new(), None).map_err(|e| E::rt_at(&name, e))?;
-            fields.push(sfield("rows", ScalarValue::UInt64(pq.num_rows())));
-            fields.push(sfield(
-                "row_groups",
-                ScalarValue::UInt64(pq.num_row_groups() as u64),
-            ));
-            let cols: Vec<ScalarValue> = pq
+            fields.extend([
+                su("rows", pq.num_rows()),
+                su("row_groups", pq.num_row_groups() as u64),
+            ]);
+            let cols = pq
                 .file_schema()
                 .iter()
-                .map(|c| {
-                    ScalarValue::Struct(vec![
-                        sfield("name", sstr(&c.name)),
-                        sfield("type", sstr(logical_type_str(&c.logical_type))),
-                        sfield("nullable", ScalarValue::Bool(c.max_def_level > 0)),
-                    ])
-                })
+                .map(|c| col_meta_scalar(&c.name, &c.logical_type, Some(c.max_def_level > 0)))
                 .collect();
-            fields.push(sfield("columns", ScalarValue::List(cols)));
-            let rgs: Vec<ScalarValue> = pq
+            fields.push(sf("columns", ScalarValue::List(cols)));
+            let rgs = pq
                 .row_groups_meta()
                 .into_iter()
                 .map(|rg| {
-                    let chunks: Vec<ScalarValue> = rg
+                    let chunks = rg
                         .columns
                         .into_iter()
                         .map(|ch| {
                             let mut cf = vec![
-                                sfield("name", sstr(&ch.name)),
-                                sfield("codec", sstr(pq_codec_name(ch.codec))),
-                                sfield("compressed_bytes", ScalarValue::UInt64(ch.compressed_size)),
+                                ss("name", ch.name),
+                                ss("codec", pq_codec_name(ch.codec)),
+                                su("compressed_bytes", ch.compressed_size),
                             ];
                             if let Some(st) = ch.stats {
                                 if let Some(nc) = st.null_count {
-                                    cf.push(sfield("null_count", ScalarValue::UInt64(nc)));
+                                    cf.push(su("null_count", nc));
                                 }
                                 if let Some(min) = st.min {
-                                    cf.push(sfield("min", min));
+                                    cf.push(sf("min", min));
                                 }
                                 if let Some(max) = st.max {
-                                    cf.push(sfield("max", max));
+                                    cf.push(sf("max", max));
                                 }
                             }
                             ScalarValue::Struct(cf)
                         })
                         .collect();
                     ScalarValue::Struct(vec![
-                        sfield("index", ScalarValue::UInt64(rg.index as u64)),
-                        sfield("rows", ScalarValue::UInt64(rg.num_rows)),
-                        sfield(
-                            "compressed_bytes",
-                            ScalarValue::UInt64(rg.total_compressed_size),
-                        ),
-                        sfield("columns", ScalarValue::List(chunks)),
+                        su("index", rg.index as u64),
+                        su("rows", rg.num_rows),
+                        su("compressed_bytes", rg.total_compressed_size),
+                        sf("columns", ScalarValue::List(chunks)),
                     ])
                 })
                 .collect();
-            fields.push(sfield("row_group_details", ScalarValue::List(rgs)));
+            fields.push(sf("row_group_details", ScalarValue::List(rgs)));
         }
         F::ArrowIpc => {
             let ra = into_ra(src, o.max_memory)?;
@@ -214,20 +202,21 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
             if is_file {
                 let arrow = ArrowFileSource::new(ra, ArrowReadOptions::default())
                     .map_err(|e| E::rt_at(&name, e))?;
-                fields.push(sfield("arrow_framing", sstr("file")));
-                fields.push(sfield(
-                    "batches",
-                    ScalarValue::UInt64(arrow.num_batches() as u64),
-                ));
-                fields.push(sfield("columns", arrow_schema_cols(arrow.arrow_schema())));
+                fields.extend([
+                    ss("arrow_framing", "file"),
+                    su("batches", arrow.num_batches() as u64),
+                    sf("columns", arrow_schema_cols(arrow.arrow_schema())),
+                ]);
             } else {
                 let stream = ArrowStreamReader::try_new(
                     ReadAtByteRead::new(ra),
                     ArrowReadOptions::default(),
                 )
                 .map_err(|e| E::rt_at(&name, e))?;
-                fields.push(sfield("arrow_framing", sstr("stream")));
-                fields.push(sfield("columns", arrow_schema_cols(stream.schema())));
+                fields.extend([
+                    ss("arrow_framing", "stream"),
+                    sf("columns", arrow_schema_cols(stream.schema())),
+                ]);
             }
         }
         F::Sty => {
@@ -235,52 +224,39 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
             let sty =
                 StyReader::open(ra, &StyReadOptions::default()).map_err(|e| E::rt_at(&name, e))?;
             let m = sty.meta();
-            fields.push(sfield("rows", ScalarValue::UInt64(m.row_count())));
-            fields.push(sfield(
-                "stripes",
-                ScalarValue::UInt64(m.stripe_count() as u64),
-            ));
-            fields.push(sfield(
-                "raw_bytes",
-                ScalarValue::UInt64(m.table_raw_bytes()),
-            ));
-            fields.push(sfield(
-                "stored_bytes",
-                ScalarValue::UInt64(m.table_stored_bytes()),
-            ));
+            fields.extend([
+                su("rows", m.row_count()),
+                su("stripes", m.stripe_count() as u64),
+                su("raw_bytes", m.table_raw_bytes()),
+                su("stored_bytes", m.table_stored_bytes()),
+            ]);
             let cols = m
                 .column_names()
                 .into_iter()
                 .zip(m.logical_types())
-                .map(|(n, ty)| {
-                    ScalarValue::Struct(vec![
-                        sfield("name", sstr(n)),
-                        sfield("type", sstr(logical_type_str(&ty))),
-                    ])
-                })
+                .map(|(n, ty)| col_meta_scalar(n, &ty, None))
                 .collect();
-            fields.push(sfield("columns", ScalarValue::List(cols)));
+            fields.push(sf("columns", ScalarValue::List(cols)));
         }
         F::Xlsx | F::Ods => {
             let raw = src.read_all_bounded(o.max_memory)?;
             let r = SheetReader::open(&raw).map_err(|e| E::rt_at(&name, e))?;
-            fields.push(sfield("date_1904", ScalarValue::Bool(r.date_1904())));
+            fields.push(sf("date_1904", ScalarValue::Bool(r.date_1904())));
             let sheets: Vec<ScalarValue> = r
                 .sheets()
                 .iter()
                 .map(|sh| {
                     ScalarValue::Struct(vec![
-                        sfield("index", ScalarValue::UInt64(sh.index as u64)),
-                        sfield("name", sstr(&sh.name)),
-                        sfield("hidden", ScalarValue::Bool(sh.hidden)),
+                        su("index", sh.index as u64),
+                        ss("name", &sh.name),
+                        sf("hidden", ScalarValue::Bool(sh.hidden)),
                     ])
                 })
                 .collect();
-            fields.push(sfield(
-                "sheet_count",
-                ScalarValue::UInt64(sheets.len() as u64),
-            ));
-            fields.push(sfield("sheets", ScalarValue::List(sheets)));
+            fields.extend([
+                su("sheet_count", sheets.len() as u64),
+                sf("sheets", ScalarValue::List(sheets)),
+            ]);
         }
         F::Csv | F::Tsv => {
             let ra = into_ra(src, o.max_memory)?;
@@ -293,27 +269,27 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
                 ..Default::default()
             };
             let sh = sniff_csv_read_at(Arc::as_ref(&ra), &co).map_err(|e| E::rt_at(&name, e))?;
-            fields.push(sfield(
-                "delimiter",
-                sstr(if sh.delimiter == b'\t' {
-                    "\\t".to_owned()
-                } else {
-                    String::from(sh.delimiter as char)
-                }),
-            ));
-            fields.push(sfield("quote", sstr(String::from(sh.quote as char))));
-            fields.push(sfield("has_header", ScalarValue::Bool(sh.has_header)));
-            let cols = sh
-                .columns
-                .into_iter()
-                .map(|c| {
-                    ScalarValue::Struct(vec![
-                        sfield("name", sstr(c.name)),
-                        sfield("type", sstr(logical_type_str(&c.logical_type))),
-                    ])
-                })
-                .collect();
-            fields.push(sfield("columns", ScalarValue::List(cols)));
+            fields.extend([
+                ss(
+                    "delimiter",
+                    if sh.delimiter == b'\t' {
+                        "\\t".to_owned()
+                    } else {
+                        String::from(sh.delimiter as char)
+                    },
+                ),
+                ss("quote", String::from(sh.quote as char)),
+                sf("has_header", ScalarValue::Bool(sh.has_header)),
+                sf(
+                    "columns",
+                    ScalarValue::List(
+                        sh.columns
+                            .into_iter()
+                            .map(|c| col_meta_scalar(c.name, &c.logical_type, None))
+                            .collect(),
+                    ),
+                ),
+            ]);
         }
         _ => {}
     }
@@ -327,20 +303,9 @@ pub(crate) fn run_inspect(o: &CliOptions) -> Res {
             "stury: inspect requires input file(s) or piped stdin",
         ));
     }
-    if let Some(OutputFormat::Format(out_f)) = o.to {
-        check_binary_stdout_tty(o, out_f)?;
-    }
-    let mut out = OutWriter::for_options(o)?;
-    let mut sink = SqValueSink::for_cli(o).map_err(E::use_err)?;
-    let (mut em, mut tr) = (0u64, None);
-    for fp in input_files(o) {
-        let meta = inspect_one(fp, o)?;
-        if let Err(e) = sink.emit_values(&[meta], &mut out, &mut em, &mut tr) {
-            return map_write_err(e);
-        }
-    }
-    if let Err(e) = sink.finish(&mut out) {
-        return map_write_err(e);
-    }
-    finish_out(&mut out, o.exit_status, em, tr)
+    let vals: Vec<ScalarValue> = input_files(o)
+        .into_iter()
+        .map(|fp| inspect_one(fp, o))
+        .collect::<Result<_, _>>()?;
+    emit_scalar_report(o, &vals)
 }

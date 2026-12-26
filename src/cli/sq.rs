@@ -291,6 +291,18 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
     if explain_sq(o, "Query", &prep.c, None) {
         return Ok(RunExit::Code(EXIT_OK));
     }
+    if prep.has_db_tables && (o.raw_input || prep.pt.is_none() || o.files.len() > 1) {
+        let why = prep
+            .c
+            .plan_decline_reason
+            .unwrap_or("query requires document VM execution");
+        return Err(E::usage(format!(
+            "stury: sq query against .dbsty/ database could not use relational planning ({why})"
+        ))
+        .with_hint(
+            "use --sql 'SELECT ... FROM <table>' to query tables in a .dbsty/ directory, or 'stury db export <DB_DIR> <TABLE>' to export a table",
+        ));
+    }
 
     let mut out = OutWriter::for_options(o)?;
     let mut sink = SqValueSink::for_cli(o).map_err(E::use_err)?;

@@ -60,6 +60,16 @@ fn run_query(o: &CliOptions) -> input::Res {
     if let Some(OutputFormat::Format(out_f)) = o.to {
         out::check_binary_stdout_tty(o, out_f)?;
     }
+    if o.lang == QueryLang::Jq
+        && let Some(dir) = o.files.iter().find(|f| db::is_dbsty_dir(f))
+    {
+        return Err(CliError::usage(format!(
+            "stury: {dir}: --jq does not read .dbsty/ database directories directly"
+        ))
+        .with_hint(
+            "use --sql 'SELECT ... FROM <table>' or pipe 'stury db export <DB_DIR> <TABLE>' into 'stury --jq'",
+        ));
+    }
     if o.stream {
         if o.lang != QueryLang::Jq {
             return Err(CliError::usage(format!(

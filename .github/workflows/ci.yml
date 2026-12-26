@@ -157,7 +157,7 @@ jobs:
           key: asan
       - env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Zsanitizer=address
-        run: cargo +nightly test --lib --test it -Zbuild-std --target x86_64-unknown-linux-gnu
+        run: cargo +nightly test --lib --test it --test dbsty_dst -Zbuild-std --target x86_64-unknown-linux-gnu
 
   macos:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')

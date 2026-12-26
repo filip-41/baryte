@@ -61,7 +61,8 @@ INPUT, OUTPUT & SUBCOMMAND OPTIONS:
   --null-missing-columns       Treat missing SQL/union columns as NULL
   --emit-patch                 Emit RFC 6902 JSON Patch (diff)
   --stat / --no-moves          Show summary counts / disable move detection (diff)
-  --key COLS                   Primary key column(s) for diff/merge
+  --key COLS                   Primary key column(s) for diff/merge/db import
+  --budget-bytes N             Incremental maintenance byte budget (db compact)
   --strategy MODE              ours, theirs, strict, conflict-markers (merge)
   --diff                       Preview unified diff without writing changes (fmt/edit/patch)
   --create / --upsert          Create missing keys/paths during edit
@@ -930,14 +931,15 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             Long("no-moves") => o.no_moves = true,
             Long("key") => {
                 let raw = next_val(&mut p, "--key")?;
-                let cols: Vec<String> = raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                if cols.is_empty() {
-                    return Err(uerr("--key expects non-empty column name(s)"));
+                let mut cols = Vec::new();
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        return Err(uerr(format!(
+                            "--key expects non-empty column name(s), got '{raw}'"
+                        )));
+                    }
+                    cols.push(trimmed.to_owned());
                 }
                 o.keys.extend(cols);
             }
@@ -1187,6 +1189,17 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
             return Err(uerr(
                 "db requires a subcommand (init, import, export, compact, verify, status)",
             ));
+        }
+        Subcommand::Db(Some(_)) => {
+            if o.in_place {
+                return Err(uerr("--in-place is not supported with 'db'"));
+            }
+            if o.check {
+                return Err(uerr("--check is not supported with 'db'"));
+            }
+            if o.diff_preview {
+                return Err(uerr("--diff is not supported with 'db'"));
+            }
         }
         _ => {}
     }

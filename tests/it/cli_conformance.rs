@@ -5914,3 +5914,473 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
         stderr_str(&ver_bad)
     );
 }
+
+#[test]
+fn dbsty_cli_import_safety_chunking_decimal_and_zero_row_validation() {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use stury::host::OsStoreVfs;
+    use stury::model::columnar::{LogicalType, ScalarValue};
+    use stury::ops::store::{ColumnSpec, DbEngine, DbOptions};
+
+    let dir = TempDir::new("dbsty_import_safety");
+    let db_dir = dir.path("safety.dbsty");
+    let db_arg = db_dir.to_str().unwrap();
+
+    assert_eq!(code_of(&run_cli(&["db", "init", db_arg], None)), 0);
+
+    // 1. Seed `users (id, email, name)`.
+    let seed = dir.write(
+        "seed.csv",
+        "id,email,name\n1,a@ex.com,alice\n2,b@ex.com,bob\n",
+    );
+    let r = run_cli(
+        &[
+            "db",
+            "import",
+            db_arg,
+            "users",
+            seed.to_str().unwrap(),
+            "--key",
+            "id",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&r), 0, "stderr={}", stderr_str(&r));
+
+    // 2. Column-name mismatch MUST fail loudly naming missing columns unless `--no-header` is set.
+    let mismatch = dir.write("mismatch.csv", "id,name,dept\n3,carol,eng\n");
+    let r_bad_cols = run_cli(
+        &["db", "import", db_arg, "users", mismatch.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        code_of(&r_bad_cols),
+        5,
+        "expected failure on mismatched columns; stdout={} stderr={}",
+        stdout_str(&r_bad_cols),
+        stderr_str(&r_bad_cols)
+    );
+    let err_cols = stderr_str(&r_bad_cols);
+    assert!(
+        err_cols.contains("email") && err_cols.contains("--no-header"),
+        "expected missing column name and --no-header hint: {err_cols}"
+    );
+
+    // With `--no-header`, positional mapping is explicitly allowed.
+    let no_hdr = dir.write("no_hdr.csv", "3,c@ex.com,carol\n");
+    let r_pos = run_cli(
+        &[
+            "db",
+            "import",
+            db_arg,
+            "users",
+            no_hdr.to_str().unwrap(),
+            "--no-header",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&r_pos), 0, "stderr={}", stderr_str(&r_pos));
+
+    // 3. `--key` mismatch on existing table MUST reject with exit 2.
+    let extra = dir.write("extra.csv", "id,email,name\n4,d@ex.com,dave\n");
+    let r_bad_key = run_cli(
+        &[
+            "db",
+            "import",
+            db_arg,
+            "users",
+            extra.to_str().unwrap(),
+            "--key",
+            "email",
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&r_bad_key),
+        2,
+        "expected exit 2 on --key mismatch; stderr={}",
+        stderr_str(&r_bad_key)
+    );
+    assert!(
+        stderr_str(&r_bad_key).contains("primary key"),
+        "{}",
+        stderr_str(&r_bad_key)
+    );
+    // Matching `--key` succeeds (also via stdin `-`).
+    let r_ok_key = run_cli(
+        &[
+            "db", "import", db_arg, "users", "-", "--from", "csv", "--key", "id",
+        ],
+        Some(b"id,email,name\n4,d@ex.com,dave\n"),
+    );
+    assert_eq!(code_of(&r_ok_key), 0, "stderr={}", stderr_str(&r_ok_key));
+
+    // 4. 0-row import still validates schema compatibility (wrong type rejected!).
+    let bad_zero_csv = dir.write("bad_zero.csv", "id,email,name\n");
+    let r_bad_zero = run_cli(
+        &[
+            "db",
+            "import",
+            db_arg,
+            "users",
+            bad_zero_csv.to_str().unwrap(),
+            "--header",
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&r_bad_zero),
+        5,
+        "expected 0-row schema type mismatch rejection (id: utf8 vs int64); stderr={}",
+        stderr_str(&r_bad_zero)
+    );
+    assert!(
+        stderr_str(&r_bad_zero).contains("incompatible"),
+        "{}",
+        stderr_str(&r_bad_zero)
+    );
+
+    // 5. Arbitrary Decimal scale coercion (Int64 -> Decimal(10, 2) rescaled by 10^2).
+    {
+        let vfs = Arc::new(OsStoreVfs::new(db_dir.clone()));
+        let db = DbEngine::open(vfs, DbOptions::read_write()).unwrap();
+        let mut tx = db.begin_write().unwrap();
+        tx.create_table(
+            "ledger",
+            vec![
+                ColumnSpec {
+                    name: "id".into(),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: "amount".into(),
+                    logical_type: LogicalType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        db.close().unwrap();
+    }
+    let ledger_csv = dir.write("ledger.csv", "id,amount\n1,42\n2,-7\n");
+    let r_dec = run_cli(
+        &[
+            "db",
+            "import",
+            db_arg,
+            "ledger",
+            ledger_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&r_dec), 0, "stderr={}", stderr_str(&r_dec));
+    {
+        let vfs = Arc::new(OsStoreVfs::new(db_dir.clone()));
+        let db = DbEngine::open_read_only(vfs, DbOptions::read_only()).unwrap();
+        let rtx = db.begin_read().unwrap();
+        assert_eq!(
+            rtx.get("ledger", &[ScalarValue::Int64(1)]).unwrap(),
+            Some(vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Decimal128 {
+                    value: 4200,
+                    precision: 10,
+                    scale: 2,
+                },
+            ])
+        );
+        assert_eq!(
+            rtx.get("ledger", &[ScalarValue::Int64(2)]).unwrap(),
+            Some(vec![
+                ScalarValue::Int64(2),
+                ScalarValue::Decimal128 {
+                    value: -700,
+                    precision: 10,
+                    scale: 2,
+                },
+            ])
+        );
+    }
+
+    // 6. Chunked multi-thousand-row import (> 4_096 rows splits across multiple WriteTx commits).
+    let mut big_csv = String::from("id,v\n");
+    for i in 0..5_000u64 {
+        let _ = writeln!(big_csv, "{i},row_{i}");
+    }
+    let big_path = dir.write("big.csv", &big_csv);
+    let before_seq: u64 = {
+        let vfs = Arc::new(OsStoreVfs::new(db_dir.clone()));
+        DbEngine::open_read_only(vfs, DbOptions::read_only())
+            .unwrap()
+            .status()
+            .published_commit_seq
+    };
+    let r_big = run_cli(
+        &[
+            "db",
+            "import",
+            "-c",
+            db_arg,
+            "big",
+            big_path.to_str().unwrap(),
+            "--key",
+            "id",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&r_big), 0, "stderr={}", stderr_str(&r_big));
+    assert!(
+        stdout_str(&r_big).contains("\"rows_imported\":5000"),
+        "{}",
+        stdout_str(&r_big)
+    );
+    let after_seq: u64 = {
+        let vfs = Arc::new(OsStoreVfs::new(db_dir.clone()));
+        DbEngine::open_read_only(vfs, DbOptions::read_only())
+            .unwrap()
+            .status()
+            .published_commit_seq
+    };
+    assert!(
+        after_seq >= before_seq + 2,
+        "expected chunked import to commit across >=2 transactions (before={before_seq}, after={after_seq})"
+    );
+    let cnt_big = run_cli(
+        &["--sql", "-c", "SELECT COUNT(*) AS n FROM big", db_arg],
+        None,
+    );
+    assert_eq!(code_of(&cnt_big), 0, "stderr={}", stderr_str(&cnt_big));
+    assert_eq!(stdout_str(&cnt_big).trim(), "{\"n\":5000}");
+    assert_eq!(code_of(&run_cli(&["db", "verify", db_arg], None)), 0);
+}
+
+#[test]
+fn dbsty_cli_routing_exit_codes_rocksdb_guard_and_flag_validation() {
+    use std::sync::Arc;
+    use stury::host::OsStoreVfs;
+    use stury::model::columnar::LogicalType;
+    use stury::ops::store::{ColumnSpec, DbEngine, DbOptions};
+
+    let dir = TempDir::new("routing");
+
+    // 1. Missing <DB_DIR> returns exit 2 across db subcommands.
+    let missing = dir.path("does_not_exist.dbsty");
+    let missing_s = missing.to_str().unwrap();
+    for args in [
+        vec!["db", "status", missing_s],
+        vec!["db", "verify", missing_s],
+        vec!["db", "compact", missing_s],
+        vec!["db", "export", missing_s, "users"],
+    ] {
+        let out = run_cli(&args, None);
+        assert_eq!(
+            code_of(&out),
+            2,
+            "expected exit 2 for missing DB_DIR on {args:?}; stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    // 2. Flag validation: empty `--key` component, inapplicable `--in-place`/`--check` on `db`,
+    //    and top-level `--help` documents `db import` on `--key` and `--budget-bytes`.
+    assert_eq!(
+        code_of(&run_cli(
+            &["db", "import", missing_s, "t", "f.csv", "--key", "a,,b"],
+            None
+        )),
+        2
+    );
+    assert_eq!(
+        code_of(&run_cli(&["db", "status", "--in-place", missing_s], None)),
+        2
+    );
+    assert_eq!(
+        code_of(&run_cli(&["db", "status", "--check", missing_s], None)),
+        2
+    );
+    let help_top = run_cli(&["--help"], None);
+    assert_eq!(code_of(&help_top), 0);
+    let help_s = stdout_str(&help_top);
+    assert!(
+        help_s.contains("db import") && help_s.contains("--budget-bytes"),
+        "expected --help to document db import --key & --budget-bytes"
+    );
+
+    // 3. RocksDB-like `CURRENT` non-dbsty dir MUST NOT be misclassified as `.dbsty/`.
+    let rocks_dir = dir.path("rocksdb_like");
+    fs::create_dir_all(&rocks_dir).unwrap();
+    fs::write(rocks_dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    let insp_rocks = run_cli(&["inspect", rocks_dir.to_str().unwrap()], None);
+    assert_ne!(code_of(&insp_rocks), 0);
+    let rocks_err = stderr_str(&insp_rocks).to_ascii_lowercase();
+    assert!(
+        !rocks_err.contains("dbsty") && !rocks_err.contains("superblock"),
+        "RocksDB-like dir was misclassified as dbsty: {rocks_err}"
+    );
+
+    // Non-`.dbsty`-named dir with an 8 KiB non-magic CURRENT is also rejected.
+    let fake8k_dir = dir.path("fake8k");
+    fs::create_dir_all(&fake8k_dir).unwrap();
+    fs::write(fake8k_dir.join("CURRENT"), vec![0u8; 8192]).unwrap();
+    let insp_fake = run_cli(&["inspect", fake8k_dir.to_str().unwrap()], None);
+    assert_ne!(code_of(&insp_fake), 0);
+    assert!(
+        !stderr_str(&insp_fake)
+            .to_ascii_lowercase()
+            .contains("superblock"),
+        "fake 8KiB CURRENT was misclassified as dbsty: {}",
+        stderr_str(&insp_fake)
+    );
+
+    // Valid `.dbsty` dir renamed without `.dbsty` suffix + uppercase `.DBSTY/` ARE detected!
+    let renamed_dir = dir.path("renamed_store");
+    assert_eq!(
+        code_of(&run_cli(
+            &["db", "init", renamed_dir.to_str().unwrap()],
+            None
+        )),
+        0
+    );
+    let insp_ren = run_cli(&["inspect", "-c", renamed_dir.to_str().unwrap()], None);
+    assert_eq!(code_of(&insp_ren), 0, "stderr={}", stderr_str(&insp_ren));
+    assert!(
+        stdout_str(&insp_ren).contains("\"format\":\"dbsty\""),
+        "{}",
+        stdout_str(&insp_ren)
+    );
+
+    let upper_dir = dir.path("UPPER.DBSTY");
+    assert_eq!(
+        code_of(&run_cli(&["db", "init", upper_dir.to_str().unwrap()], None)),
+        0
+    );
+    let insp_up = run_cli(&["inspect", "-c", upper_dir.to_str().unwrap()], None);
+    assert_eq!(code_of(&insp_up), 0, "stderr={}", stderr_str(&insp_up));
+    assert!(stdout_str(&insp_up).contains("\"format\":\"dbsty\""));
+
+    // 4. `-e`/`--exit-status` on `db export`: exit 4 on 0 rows, exit 0 on non-empty table.
+    let db_dir = dir.path("multi.dbsty");
+    let db_arg = db_dir.to_str().unwrap();
+    assert_eq!(code_of(&run_cli(&["db", "init", db_arg], None)), 0);
+    {
+        let vfs = Arc::new(OsStoreVfs::new(db_dir.clone()));
+        let db = DbEngine::open(vfs, DbOptions::read_write()).unwrap();
+        let mut tx = db.begin_write().unwrap();
+        tx.create_table(
+            "empty_t",
+            vec![ColumnSpec {
+                name: "id".into(),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            }],
+            vec![0],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        db.close().unwrap();
+    }
+    let exp_empty = run_cli(&["db", "export", "-e", db_arg, "empty_t"], None);
+    assert_eq!(
+        code_of(&exp_empty),
+        4,
+        "expected exit 4 on empty db export -e; stdout={} stderr={}",
+        stdout_str(&exp_empty),
+        stderr_str(&exp_empty)
+    );
+
+    let u_csv = dir.write("u.csv", "id,name\n1,alice\n2,bob\n");
+    let o_csv = dir.write("o.csv", "oid,uid\n10,1\n");
+    assert_eq!(
+        code_of(&run_cli(
+            &["db", "import", db_arg, "users", u_csv.to_str().unwrap()],
+            None
+        )),
+        0
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &["db", "import", db_arg, "orders", o_csv.to_str().unwrap()],
+            None
+        )),
+        0
+    );
+    let exp_non_empty = run_cli(&["db", "export", "-e", db_arg, "users"], None);
+    assert_eq!(
+        code_of(&exp_non_empty),
+        0,
+        "stderr={}",
+        stderr_str(&exp_non_empty)
+    );
+
+    // 5. `sq` fallback error on multi-table `.dbsty/` (NOT raw `Is a directory`!) + `--jq` hint.
+    let sq_fb = run_cli(&["input", db_arg], None);
+    assert_eq!(
+        code_of(&sq_fb),
+        2,
+        "expected crisp exit 2 on sq fallback against multi-table .dbsty/; stderr={}",
+        stderr_str(&sq_fb)
+    );
+    let sq_err = stderr_str(&sq_fb);
+    assert!(
+        !sq_err.contains("Is a directory") && sq_err.contains("--sql"),
+        "expected actionable hint without OS Is a directory: {sq_err}"
+    );
+
+    let jq_fb = run_cli(&["--jq", ".", db_arg], None);
+    assert_eq!(
+        code_of(&jq_fb),
+        2,
+        "expected exit 2 on --jq against .dbsty/; stderr={}",
+        stderr_str(&jq_fb)
+    );
+    assert!(
+        !stderr_str(&jq_fb).contains("Is a directory") && stderr_str(&jq_fb).contains("--sql"),
+        "{}",
+        stderr_str(&jq_fb)
+    );
+
+    // 6. `--with users=multi.dbsty/` resolves matching table; colliding table names across two
+    //    `.dbsty/` dirs fail loudly with exit 2 instead of silently overwriting.
+    let with_sql = run_cli(
+        &[
+            "--sql",
+            "-c",
+            "--with",
+            &format!("users={db_arg}"),
+            "SELECT COUNT(*) AS n FROM users",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&with_sql), 0, "stderr={}", stderr_str(&with_sql));
+    assert_eq!(stdout_str(&with_sql).trim(), "{\"n\":2}");
+
+    let db2_dir = dir.path("collide.dbsty");
+    let db2_arg = db2_dir.to_str().unwrap();
+    assert_eq!(code_of(&run_cli(&["db", "init", db2_arg], None)), 0);
+    assert_eq!(
+        code_of(&run_cli(
+            &["db", "import", db2_arg, "users", u_csv.to_str().unwrap()],
+            None
+        )),
+        0
+    );
+    let collide = run_cli(&["--sql", "SELECT * FROM users", db_arg, db2_arg], None);
+    assert_eq!(
+        code_of(&collide),
+        2,
+        "expected exit 2 on colliding table names across .dbsty/ dirs; stderr={}",
+        stderr_str(&collide)
+    );
+    assert!(
+        stderr_str(&collide).contains("duplicate table 'users'"),
+        "{}",
+        stderr_str(&collide)
+    );
+}
