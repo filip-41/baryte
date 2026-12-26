@@ -26,7 +26,7 @@ USAGE:
   stury diff [OPTIONS] OLD NEW
   stury merge [OPTIONS] BASE OURS THEIRS
   stury inspect [OPTIONS] [FILE...]
-  stury db <init|import|export|compact|verify|status> [OPTIONS] ...
+  stury db <init|import|export|compact|verify|status|index> [OPTIONS] ...
   stury help [SUBCOMMAND]
 
 QUERY LANGUAGES (mutually exclusive; default: sq):
@@ -253,9 +253,17 @@ USAGE:
   stury db compact <DB_DIR> [--budget-bytes N]
   stury db verify <DB_DIR>
   stury db status <DB_DIR>
+  stury db index create <DB_DIR> <TABLE> <NAME> --cols COL[,COL...] [--unique | --secondary | --search] [--weights W[,W...]]
+  stury db index list <DB_DIR> [TABLE]
+  stury db index drop <DB_DIR> <NAME>
 
 OPTIONS:
   --key COLS           Primary key column(s) for new tables on import (default: first column)
+  --cols COLS          Indexed column(s) for 'db index create' (comma-separated)
+  --unique             Create a unique secondary index (default for 'db index create')
+  --secondary          Create a non-unique secondary index
+  --search             Create a full-text / trigram search index
+  --weights W[,W...]   Per-column BM25F weights for 'db index create --search'
   --from FORMAT        Force input format on import (csv, parquet, arrow, ndjson, json, xlsx, sty, ...)
   --to FORMAT          Output format on export/status/verify (json, ndjson, csv, parquet, arrow, sty, xlsx, yaml, toml, table)
   -o/--output FILE     Write output to FILE instead of stdout
@@ -267,6 +275,20 @@ OPTIONS:
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DbIndexSubcmd {
+    Create,
+    List,
+    Drop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DbIndexKindArg {
+    Unique,
+    Secondary,
+    Search,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DbSubcmd {
     Init,
     Import,
@@ -274,6 +296,7 @@ pub(crate) enum DbSubcmd {
     Compact,
     Verify,
     Status,
+    Index(Option<DbIndexSubcmd>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -466,6 +489,9 @@ pub(crate) struct CliOptions {
     pub(crate) max_steps: Option<u64>,
     pub(crate) max_nodes: Option<usize>,
     pub(crate) budget_bytes: Option<usize>,
+    pub(crate) index_cols: Vec<String>,
+    pub(crate) index_kind: Option<DbIndexKindArg>,
+    pub(crate) index_weights: Vec<f64>,
 }
 
 const KNOWN_FLAGS: &[&str] = &[
@@ -548,6 +574,11 @@ const KNOWN_FLAGS: &[&str] = &[
     "max-steps",
     "max-nodes",
     "budget-bytes",
+    "cols",
+    "unique",
+    "secondary",
+    "search",
+    "weights",
 ];
 
 const KNOWN_FORMATS: &[&str] = &[
@@ -694,7 +725,10 @@ fn parse_help_topic(s: &str) -> Option<HelpTopic> {
     }
 }
 
-const DB_SUBCMDS: &[&str] = &["init", "import", "export", "compact", "verify", "status"];
+const DB_SUBCMDS: &[&str] = &[
+    "init", "import", "export", "compact", "verify", "status", "index",
+];
+const DB_INDEX_SUBCMDS: &[&str] = &["create", "list", "drop"];
 
 fn parse_db_subcmd(s: &str) -> Option<DbSubcmd> {
     match s {
@@ -704,6 +738,16 @@ fn parse_db_subcmd(s: &str) -> Option<DbSubcmd> {
         "compact" => Some(DbSubcmd::Compact),
         "verify" => Some(DbSubcmd::Verify),
         "status" => Some(DbSubcmd::Status),
+        "index" => Some(DbSubcmd::Index(None)),
+        _ => None,
+    }
+}
+
+fn parse_db_index_subcmd(s: &str) -> Option<DbIndexSubcmd> {
+    match s {
+        "create" => Some(DbIndexSubcmd::Create),
+        "list" => Some(DbIndexSubcmd::List),
+        "drop" => Some(DbIndexSubcmd::Drop),
         _ => None,
     }
 }
@@ -1007,6 +1051,48 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             Long("max-steps") => o.max_steps = Some(parse_pos(&mut p, "--max-steps")?),
             Long("max-nodes") => o.max_nodes = Some(parse_pos(&mut p, "--max-nodes")?),
             Long("budget-bytes") => o.budget_bytes = Some(parse_pos(&mut p, "--budget-bytes")?),
+            Long("cols") => {
+                let raw = next_val(&mut p, "--cols")?;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        return Err(uerr(format!(
+                            "--cols expects non-empty column name(s), got '{raw}'"
+                        )));
+                    }
+                    o.index_cols.push(trimmed.to_owned());
+                }
+            }
+            Long(k @ ("unique" | "secondary" | "search")) => {
+                let next = match k {
+                    "unique" => DbIndexKindArg::Unique,
+                    "secondary" => DbIndexKindArg::Secondary,
+                    _ => DbIndexKindArg::Search,
+                };
+                if o.index_kind.is_some_and(|prev| prev != next) {
+                    return Err(uerr(
+                        "conflicting index kind flags (--unique, --secondary, --search)",
+                    ));
+                }
+                o.index_kind = Some(next);
+            }
+            Long("weights") => {
+                let raw = next_val(&mut p, "--weights")?;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    let w: f64 = trimmed.parse().map_err(|_| {
+                        uerr(format!(
+                            "--weights expects positive finite numbers, got '{trimmed}'"
+                        ))
+                    })?;
+                    if !w.is_finite() || w <= 0.0 || w > 4095.0 {
+                        return Err(uerr(format!(
+                            "--weights value must be in (0, 4095], got '{trimmed}'"
+                        )));
+                    }
+                    o.index_weights.push(w);
+                }
+            }
             Long(l @ ("argfile" | "run-tests" | "debug-dump-disasm" | "debug-trace")) => {
                 return Err(uerr(format!("unsupported legacy flag '--{l}'")));
             }
@@ -1064,6 +1150,15 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                             return Err(uerr(format!("unknown db subcommand '{s}'{hint}")));
                         };
                         o.subcommand = Subcommand::Db(Some(db_sub));
+                    }
+                    Subcommand::Db(Some(DbSubcmd::Index(None))) => {
+                        let Some(idx_sub) = parse_db_index_subcmd(&s) else {
+                            let hint = did_you_mean(&s, DB_INDEX_SUBCMDS.iter().copied())
+                                .map(|cand| format!(" (did you mean '{cand}'?)"))
+                                .unwrap_or_default();
+                            return Err(uerr(format!("unknown db index subcommand '{s}'{hint}")));
+                        };
+                        o.subcommand = Subcommand::Db(Some(DbSubcmd::Index(Some(idx_sub))));
                     }
                     Subcommand::Db(Some(_))
                     | Subcommand::Validate
@@ -1187,8 +1282,11 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
         }
         Subcommand::Db(None) => {
             return Err(uerr(
-                "db requires a subcommand (init, import, export, compact, verify, status)",
+                "db requires a subcommand (init, import, export, compact, verify, status, index)",
             ));
+        }
+        Subcommand::Db(Some(DbSubcmd::Index(None))) => {
+            return Err(uerr("db index requires a subcommand (create, list, drop)"));
         }
         Subcommand::Db(Some(_)) => {
             if o.in_place {
@@ -1206,6 +1304,22 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
     if o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact)))
     {
         return Err(uerr("--budget-bytes is only supported with 'db compact'"));
+    }
+    let is_idx_create = matches!(
+        o.subcommand,
+        Subcommand::Db(Some(DbSubcmd::Index(Some(DbIndexSubcmd::Create))))
+    );
+    if !is_idx_create
+        && (!o.index_cols.is_empty() || o.index_kind.is_some() || !o.index_weights.is_empty())
+    {
+        return Err(uerr(
+            "--cols/--unique/--secondary/--search/--weights are only supported with 'db index create'",
+        ));
+    }
+    if !o.index_weights.is_empty() && o.index_kind != Some(DbIndexKindArg::Search) {
+        return Err(uerr(
+            "--weights is only supported with 'db index create --search'",
+        ));
     }
     if let Some(OutputFormat::Format(fmt @ (FormatId::Ndjson | FormatId::Rfc7464))) = o.to
         && (o.tab || o.explicit_indent.is_some_and(|n| n > 0))
