@@ -18,6 +18,8 @@ use crate::model::columnar::Sbbf256;
 use crate::model::columnar::encoding::{pack32_u32, read_uleb128, unpack32_u32, write_uleb128};
 
 use super::DbError;
+use super::wire::push_le;
+use SidxError::{ChecksumMismatch, Corrupt, InvalidArgument, OutOfMemory};
 
 pub const SIDX_MAGIC: [u8; 4] = *b"STYS";
 pub const SIDX_VERSION: u16 = 1;
@@ -28,16 +30,17 @@ pub const TERM_DICT_BLOCK_LEN: usize = 256;
 pub const TRIGRAM_ENTRY_LEN: usize = 12;
 pub const POSTINGS_BLOCK_DOCS: usize = 128;
 pub const MAX_TOKEN_BYTES: usize = 128;
-const MAX_TERM_KEY_BYTES: usize = 240;
+const MAX_KEY_BYTES: usize = 240;
 pub const HIGH_FREQ_ELIDED_BIT: u32 = 1 << 31;
 pub const MODE_HAS_TERMS: u16 = 1 << 0;
 pub const MODE_HAS_TRIGRAMS: u16 = 1 << 1;
 pub const MODE_HAS_POSITIONS: u16 = 1 << 2;
 pub const MODE_HAS_SBBF: u16 = 1 << 3;
-const KNOWN_FLAGS: u16 = MODE_HAS_TERMS | MODE_HAS_TRIGRAMS | MODE_HAS_POSITIONS | MODE_HAS_SBBF;
+const KNOWN_FLAGS: u16 = MODE_HAS_TERMS | MODE_HAS_TRIGRAMS | MODE_HAS_SBBF;
 
-type MemTermPostings = BTreeMap<String, BTreeMap<Vec<u8>, Vec<(usize, u32)>>>;
-type DocTermAccum<K> = BTreeMap<K, (u64, Vec<(usize, usize, u32)>)>;
+type MemPostMap = BTreeMap<String, BTreeMap<Vec<u8>, Vec<(usize, u32)>>>;
+type BlockProbe<'a> = (&'a [u32], &'a mut Vec<(u32, u32)>);
+type SidxRes<T> = Result<T, SidxError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidxError {
@@ -51,20 +54,19 @@ impl fmt::Display for SidxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "sidx I/O: {e}"),
-            Self::Corrupt(m) => write!(f, "sidx corrupt: {m}"),
-            Self::ChecksumMismatch(m) => write!(f, "sidx crc: {m}"),
-            Self::InvalidArgument(m) => write!(f, "sidx arg: {m}"),
-            Self::OutOfMemory => f.write_str("sidx oom"),
+            Corrupt(m) => write!(f, "sidx corrupt: {m}"),
+            ChecksumMismatch(m) => write!(f, "sidx crc: {m}"),
+            InvalidArgument(m) => write!(f, "sidx arg: {m}"),
+            OutOfMemory => f.write_str("sidx oom"),
         }
     }
 }
 impl core::error::Error for SidxError {}
 impl From<IoError> for SidxError {
     fn from(e: IoError) -> Self {
-        if matches!(e, IoError::OutOfMemory) {
-            Self::OutOfMemory
-        } else {
-            Self::Io(e)
+        match e {
+            IoError::OutOfMemory => OutOfMemory,
+            e => Self::Io(e),
         }
     }
 }
@@ -72,82 +74,61 @@ impl From<SidxError> for DbError {
     fn from(e: SidxError) -> Self {
         match e {
             SidxError::Io(i) => Self::from(i),
-            SidxError::Corrupt(m) => Self::CorruptIndex(m),
-            SidxError::ChecksumMismatch(m) => Self::ChecksumMismatch(m),
-            SidxError::InvalidArgument(m) => Self::InvalidArgument(m),
-            SidxError::OutOfMemory => Self::OutOfMemory,
+            Corrupt(m) => Self::CorruptIndex(m),
+            ChecksumMismatch(m) => Self::ChecksumMismatch(m),
+            InvalidArgument(m) => Self::InvalidArgument(m),
+            OutOfMemory => Self::OutOfMemory,
         }
     }
 }
 
-macro_rules! ok {
-    ($c:expr, $m:expr) => {
-        if !($c) {
-            return Err(SidxError::Corrupt($m));
-        }
-    };
-    ($c:expr, $e:expr, @e) => {
-        if !($c) {
-            return Err($e);
-        }
-    };
-}
-macro_rules! push_le {
-    ($o:expr, $($v:expr),+ $(,)?) => {{ $($o.extend_from_slice(&($v).to_le_bytes());)+ }};
+macro_rules! put_le {
+    ($b:expr, $p:expr, $($v:expr),+) => {{
+        $({ let s = ($v).to_le_bytes(); $b[$p..$p + s.len()].copy_from_slice(&s); $p += s.len(); })+
+    }};
 }
 macro_rules! def_le {
-    ($($f:ident => $t:ty : $n:expr),+ $(,)?) => {
-        $(fn $f(s: &[u8], o: usize) -> Result<$t, SidxError> {
-            let b = s.get(o..o + $n).ok_or(SidxError::Corrupt("eof"))?;
-            Ok(<$t>::from_le_bytes(b.as_chunks::<$n>().0[0]))
+    ($($f:ident => $t:ty : $n:expr),+) => {
+        $(fn $f(s: &[u8], o: usize) -> SidxRes<$t> {
+            let b = s.get(o..o + $n).ok_or(Corrupt("eof"))?.as_chunks::<$n>().0[0];
+            Ok(<$t>::from_le_bytes(b))
         })+
     };
 }
-def_le!(le_u16 => u16: 2, le_u32 => u32: 4, le_u64 => u64: 8);
+def_le!(le_u16 => u16: 2, le_u32 => u32: 4);
 
-fn try_res<T>(v: &mut Vec<T>, n: usize) -> Result<(), SidxError> {
-    v.try_reserve_exact(n).map_err(|_| SidxError::OutOfMemory)
+fn chk(c: bool, m: &'static str) -> SidxRes<()> {
+    c.then_some(()).ok_or(Corrupt(m))
 }
-fn alloc_zeroed(n: usize) -> Result<Vec<u8>, SidxError> {
+fn chk_arg(c: bool, m: &'static str) -> SidxRes<()> {
+    c.then_some(()).ok_or(InvalidArgument(m))
+}
+fn alloc_zeroed(n: usize) -> SidxRes<Vec<u8>> {
     let mut v = Vec::new();
-    try_res(&mut v, n)?;
+    v.try_reserve_exact(n).map_err(|_| OutOfMemory)?;
     v.resize(n, 0);
     Ok(v)
 }
-fn pad_align(buf: &mut Vec<u8>, align: usize) -> Result<(), SidxError> {
+fn pad_align(buf: &mut Vec<u8>, align: usize) -> SidxRes<()> {
     let rem = buf.len() % align;
     if rem != 0 {
-        try_res(buf, align - rem)?;
+        buf.try_reserve_exact(align - rem)
+            .map_err(|_| OutOfMemory)?;
         buf.resize(buf.len() + align - rem, 0);
     }
     Ok(())
 }
-fn to_usize(v: u64) -> Result<usize, SidxError> {
-    usize::try_from(v).map_err(|_| SidxError::OutOfMemory)
+fn uleb_u32(s: &[u8], p: &mut usize) -> SidxRes<u32> {
+    let v = read_uleb128(s, p).map_err(|_| Corrupt("uleb"))?;
+    u32::try_from(v).map_err(|_| Corrupt("uleb"))
 }
-fn cadd(a: usize, b: usize) -> Result<usize, SidxError> {
-    a.checked_add(b).ok_or(SidxError::Corrupt("ovf"))
-}
-fn cmul(a: usize, b: usize) -> Result<usize, SidxError> {
-    a.checked_mul(b).ok_or(SidxError::Corrupt("ovf"))
-}
-fn uleb_u32(s: &[u8], p: &mut usize) -> Result<u32, SidxError> {
-    u32::try_from(read_uleb128(s, p).map_err(|_| SidxError::Corrupt("uleb"))?)
-        .map_err(|_| SidxError::Corrupt("uleb"))
-}
-fn step_doc(prev: Option<u32>, g: u32, max: u32) -> Result<u32, SidxError> {
-    let d = match prev {
-        None => g,
-        Some(p) => p
-            .checked_add(1)
-            .and_then(|x| x.checked_add(g))
-            .ok_or(SidxError::Corrupt("ovf"))?,
-    };
-    ok!(d < max, "doc OOB");
+fn step_doc(prev: Option<u32>, g: u32, max: u32) -> SidxRes<u32> {
+    let d = prev.map_or(Some(g), |p| p.checked_add(1)?.checked_add(g));
+    let d = d.ok_or(Corrupt("ovf"))?;
+    chk(d < max, "doc OOB")?;
     Ok(d)
 }
 
-/// 64-byte header at offset `0x0000`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchSegmentHeader {
     pub version: u16,
@@ -164,49 +145,52 @@ pub struct SearchSegmentHeader {
 impl SearchSegmentHeader {
     #[must_use]
     pub fn encode(&self) -> [u8; 64] {
-        let mut v = Vec::with_capacity(64);
-        v.extend_from_slice(&SIDX_MAGIC);
-        push_le!(
-            v,
-            self.version,
-            self.mode_flags,
-            self.segment_id,
-            self.bound_sty_id,
-            self.min_seq,
-            self.max_seq,
+        let (mut b, mut p) = ([0u8; 64], 4usize);
+        b[0..4].copy_from_slice(&SIDX_MAGIC);
+        put_le!(b, p, self.version, self.mode_flags, self.segment_id);
+        put_le!(b, p, self.bound_sty_id, self.min_seq, self.max_seq);
+        put_le!(
+            b,
+            p,
             self.doc_count,
             self.index_id,
             self.term_cnt,
             self.tri_cnt,
             0u32
         );
-        push_le!(v, compute_masked_crc(&v));
-        v.as_chunks::<64>().0[0]
+        debug_assert_eq!(p, 60);
+        let crc = compute_masked_crc(&b[..60]);
+        b[60..64].copy_from_slice(&crc.to_le_bytes());
+        b
     }
-    pub fn decode(r: &[u8; 64]) -> Result<Self, SidxError> {
-        ok!(r[0..4] == SIDX_MAGIC, "bad magic");
-        ok!(verify_masked_crc(&r[0..60], le_u32(r, 60)?), SidxError::ChecksumMismatch("hdr"), @e);
-        let (ver, flg, mn, mx) = (le_u16(r, 4)?, le_u16(r, 6)?, le_u64(r, 24)?, le_u64(r, 32)?);
-        ok!(
-            ver == SIDX_VERSION && (flg & !KNOWN_FLAGS) == 0 && le_u32(r, 56)? == 0 && mn <= mx,
-            "hdr"
-        );
+    pub fn decode(r: &[u8; 64]) -> SidxRes<Self> {
+        let (w, q) = (r.as_chunks::<4>().0, r.as_chunks::<8>().0);
+        let u32_ = |i: usize| u32::from_le_bytes(w[i]);
+        let u64_ = |i: usize| u64::from_le_bytes(q[i]);
+        chk(w[0] == SIDX_MAGIC, "bad magic")?;
+        verify_masked_crc(&r[..60], u32_(15))
+            .then_some(())
+            .ok_or(ChecksumMismatch("hdr"))?;
+        let version = u16::from_le_bytes([r[4], r[5]]);
+        let mode_flags = u16::from_le_bytes([r[6], r[7]]);
+        let (min_seq, max_seq) = (u64_(3), u64_(4));
+        let ok = version == SIDX_VERSION && (mode_flags & !KNOWN_FLAGS) == 0 && u32_(14) == 0;
+        chk(ok && min_seq <= max_seq, "hdr")?;
         Ok(Self {
-            version: ver,
-            mode_flags: flg,
-            segment_id: le_u64(r, 8)?,
-            bound_sty_id: le_u64(r, 16)?,
-            min_seq: mn,
-            max_seq: mx,
-            doc_count: le_u32(r, 40)?,
-            index_id: le_u32(r, 44)?,
-            term_cnt: le_u32(r, 48)?,
-            tri_cnt: le_u32(r, 52)?,
+            version,
+            mode_flags,
+            segment_id: u64_(1),
+            bound_sty_id: u64_(2),
+            min_seq,
+            max_seq,
+            doc_count: u32_(10),
+            index_id: u32_(11),
+            term_cnt: u32_(12),
+            tri_cnt: u32_(13),
         })
     }
 }
 
-/// 12-byte section span descriptor inside [`SearchSegmentTrailer`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SectionSpan {
     pub blk64: u32,
@@ -222,7 +206,6 @@ impl SectionSpan {
     }
 }
 
-/// 64-byte trailer at `EOF - 64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchSegmentTrailer {
     pub sbbf: SectionSpan,
@@ -234,87 +217,86 @@ pub struct SearchSegmentTrailer {
 impl SearchSegmentTrailer {
     #[must_use]
     pub fn encode(&self) -> [u8; 64] {
-        let mut v = Vec::with_capacity(64);
+        let (mut b, mut p) = ([0u8; 64], 0usize);
         for s in [self.sbbf, self.term_dict, self.trigram_dict, self.postings] {
-            push_le!(v, s.blk64, s.byte_len, s.crc);
+            put_le!(b, p, s.blk64, s.byte_len, s.crc);
         }
-        push_le!(v, self.total_file_bytes);
-        push_le!(v, compute_masked_crc(&v));
-        v.extend_from_slice(&SIDX_MAGIC);
-        v.as_chunks::<64>().0[0]
+        put_le!(b, p, self.total_file_bytes);
+        debug_assert_eq!(p, 56);
+        let crc = compute_masked_crc(&b[..56]);
+        b[56..60].copy_from_slice(&crc.to_le_bytes());
+        b[60..64].copy_from_slice(&SIDX_MAGIC);
+        b
     }
-    pub fn decode(r: &[u8; 64]) -> Result<Self, SidxError> {
-        ok!(r[60..64] == SIDX_MAGIC, "bad trailer magic");
-        ok!(verify_masked_crc(&r[0..56], le_u32(r, 56)?), SidxError::ChecksumMismatch("trl"), @e);
-        let sp = |o| -> Result<SectionSpan, SidxError> {
-            Ok(SectionSpan {
-                blk64: le_u32(r, o)?,
-                byte_len: le_u32(r, o + 4)?,
-                crc: le_u32(r, o + 8)?,
-            })
+    pub fn decode(r: &[u8; 64]) -> SidxRes<Self> {
+        let (w, q) = (r.as_chunks::<4>().0, r.as_chunks::<8>().0);
+        let u32_ = |i: usize| u32::from_le_bytes(w[i]);
+        chk(w[15] == SIDX_MAGIC, "trailer magic")?;
+        verify_masked_crc(&r[..56], u32_(14))
+            .then_some(())
+            .ok_or(ChecksumMismatch("trl"))?;
+        let sp = |i| SectionSpan {
+            blk64: u32_(i),
+            byte_len: u32_(i + 1),
+            crc: u32_(i + 2),
         };
         Ok(Self {
-            sbbf: sp(0)?,
-            term_dict: sp(12)?,
-            trigram_dict: sp(24)?,
-            postings: sp(36)?,
-            total_file_bytes: le_u64(r, 48)?,
+            sbbf: sp(0),
+            term_dict: sp(3),
+            trigram_dict: sp(6),
+            postings: sp(9),
+            total_file_bytes: u64::from_le_bytes(q[6]),
         })
     }
 }
 
-/// Tokenizes `s` into Unicode alphanumeric case-folded tokens (`<= 128` UTF-8 bytes).
 pub(crate) fn tokenize_utf8(s: &str, out: &mut Vec<String>) {
-    let mut cur = String::new();
+    let (mut cur, mut over) = (String::new(), false);
     for ch in s.chars() {
         if ch.is_alphanumeric() {
-            cur.extend(ch.to_lowercase());
-        } else if !cur.is_empty() {
-            if cur.len() <= MAX_TOKEN_BYTES {
-                out.push(core::mem::take(&mut cur));
-            } else {
-                cur.clear();
+            if !over {
+                cur.extend(ch.to_lowercase());
+                if cur.len() > MAX_TOKEN_BYTES {
+                    cur.clear();
+                    over = true;
+                }
             }
+        } else {
+            if !cur.is_empty() {
+                out.push(core::mem::take(&mut cur));
+            }
+            over = false;
         }
     }
-    if !cur.is_empty() && cur.len() <= MAX_TOKEN_BYTES {
+    if !cur.is_empty() {
         out.push(cur);
     }
 }
 
 #[must_use]
 pub(crate) fn make_term_key(token: &str, field: Option<&str>) -> String {
-    match field {
-        None => String::from(token),
-        Some(col) => [token, "\0", col].concat(),
-    }
+    field.map_or_else(|| String::from(token), |c| [token, "\0", c].concat())
 }
 
 fn collect_trigrams(bytes: &[u8], out: &mut Vec<u32>) {
-    if bytes.len() < 3 {
-        return;
-    }
-    let (mut b0, mut b1) = (bytes[0].to_ascii_lowercase(), bytes[1].to_ascii_lowercase());
-    for &raw in &bytes[2..] {
-        let b2 = raw.to_ascii_lowercase();
-        out.push((u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2));
-        (b0, b1) = (b1, b2);
+    let lo = |b: u8| u32::from(b.to_ascii_lowercase());
+    for w in bytes.windows(3) {
+        out.push((lo(w[0]) << 16) | (lo(w[1]) << 8) | lo(w[2]));
     }
 }
 
-const LOG_BASE: f64 = 1.06;
 fn enc_dl(dl: u32) -> u8 {
     if dl <= 64 {
         return dl as u8;
     }
-    let q = 64.0 + libm::log(f64::from(dl) / 64.0) / libm::log(LOG_BASE);
-    (libm::round(q) as i64).clamp(65, 255) as u8
+    let q = libm::round(64.0 + libm::log(f64::from(dl) / 64.0) / libm::log(1.06)) as i64;
+    q.clamp(65, 255) as u8
 }
 fn dec_dl(q: u8) -> f64 {
     if q <= 64 {
         f64::from(q)
     } else {
-        64.0 * libm::exp(f64::from(q - 64) * libm::log(LOG_BASE))
+        64.0 * libm::exp(f64::from(q - 64) * libm::log(1.06))
     }
 }
 
@@ -332,21 +314,14 @@ pub struct SidxBuildSpec {
 }
 impl SidxBuildSpec {
     #[must_use]
-    pub fn standard(
-        segment_id: u64,
-        bound_sty_id: u64,
-        min_seq: u64,
-        max_seq: u64,
-        index_id: u32,
-        field_names: Vec<String>,
-    ) -> Self {
+    pub fn standard(seg: u64, sty: u64, min: u64, max: u64, idx: u32, fields: Vec<String>) -> Self {
         Self {
-            segment_id,
-            bound_sty_id,
-            min_seq,
-            max_seq,
-            index_id,
-            field_names,
+            segment_id: seg,
+            bound_sty_id: sty,
+            min_seq: min,
+            max_seq: max,
+            index_id: idx,
+            field_names: fields,
             enable_terms: true,
             enable_trigrams: true,
             enable_sbbf: true,
@@ -359,34 +334,34 @@ impl SidxWriter {
     pub fn write_to_vec<D: AsRef<[S]>, S: AsRef<str>>(
         spec: &SidxBuildSpec,
         docs: &[D],
-    ) -> Result<Vec<u8>, SidxError> {
-        let arg = SidxError::InvalidArgument;
+    ) -> SidxRes<Vec<u8>> {
         let fc = spec.field_names.len();
-        ok!(spec.min_seq <= spec.max_seq && (1..=65535).contains(&fc), arg("spec"), @e);
-        for (i, n) in spec.field_names.iter().enumerate() {
-            let v = !n.is_empty()
+        let names_ok = spec.field_names.iter().enumerate().all(|(i, n)| {
+            let lim = MAX_KEY_BYTES - MAX_TOKEN_BYTES;
+            !n.is_empty()
                 && !n.contains('\0')
-                && n.len() < MAX_TERM_KEY_BYTES - MAX_TOKEN_BYTES
-                && !spec.field_names[..i].iter().any(|p| p == n);
-            ok!(v, arg("field name"), @e);
-        }
-        let doc_count = u32::try_from(docs.len()).map_err(|_| arg("too many docs"))?;
-        let (mut tpost, mut tripost) = (
-            BTreeMap::<String, Vec<(u32, u32)>>::new(),
-            BTreeMap::<u32, Vec<u32>>::new(),
-        );
+                && n.len() < lim
+                && !spec.field_names[..i].contains(n)
+        });
+        chk_arg(
+            spec.min_seq <= spec.max_seq && (1..=65535).contains(&fc) && names_ok,
+            "spec",
+        )?;
+        let doc_count = u32::try_from(docs.len()).map_err(|_| InvalidArgument("too many docs"))?;
+        let mut tpost = BTreeMap::<String, Vec<(u32, u32)>>::new();
+        let mut tripost = BTreeMap::<u32, Vec<u32>>::new();
         let mut fsums = vec![0u64; fc];
-        let mut norms = if spec.enable_terms {
-            alloc_zeroed(cmul(fc, docs.len()).map_err(|_| SidxError::OutOfMemory)?)?
+        let n_norms = if spec.enable_terms {
+            fc.checked_mul(docs.len()).ok_or(OutOfMemory)?
         } else {
-            Vec::new()
+            0
         };
+        let mut norms = alloc_zeroed(n_norms)?;
         let (mut tbuf, mut dtf, mut dtris) =
             (Vec::new(), BTreeMap::<String, u32>::new(), Vec::new());
-
         for (di, fields) in docs.iter().enumerate() {
             let row = fields.as_ref();
-            ok!(row.len() == fc, arg("field count"), @e);
+            chk_arg(row.len() == fc, "field count")?;
             dtris.clear();
             for (fi, cell) in row.iter().enumerate() {
                 let text = cell.as_ref();
@@ -412,12 +387,10 @@ impl SidxWriter {
                     collect_trigrams(text.as_bytes(), &mut dtris);
                 }
             }
-            if spec.enable_trigrams && !dtris.is_empty() {
-                dtris.sort_unstable();
-                dtris.dedup();
-                for &tri in &dtris {
-                    tripost.entry(tri).or_default().push(di as u32);
-                }
+            dtris.sort_unstable();
+            dtris.dedup();
+            for &tri in &dtris {
+                tripost.entry(tri).or_default().push(di as u32);
             }
         }
 
@@ -425,70 +398,54 @@ impl SidxWriter {
         if spec.enable_terms {
             push_le!(postings, fc as u16, 0u16);
             for &s in &fsums {
-                let avg = if doc_count == 0 {
-                    0
-                } else {
-                    let n = u128::from(s) * 16 + u128::from(doc_count / 2);
-                    u32::try_from(n / u128::from(doc_count)).unwrap_or(u32::MAX)
-                };
-                push_le!(postings, avg);
+                let n = u128::from(s) * 16 + u128::from(doc_count / 2);
+                let q = n.checked_div(u128::from(doc_count)).unwrap_or(0);
+                push_le!(postings, u32::try_from(q).unwrap_or(u32::MAX));
             }
             postings.extend_from_slice(&norms);
             pad_align(&mut postings, 8)?;
         }
 
         let (mut term_dict, mut sbbf_bytes) = (Vec::new(), Vec::new());
-        let term_cnt = u32::try_from(tpost.len()).map_err(|_| arg("too many terms"))?;
+        let term_cnt = u32::try_from(tpost.len()).map_err(|_| InvalidArgument("too many terms"))?;
         if spec.enable_terms && term_cnt > 0 {
             let mut sbbf = spec
                 .enable_sbbf
                 .then(|| Sbbf256::with_ndv_parquet(tpost.len()));
-            let (mut used, mut prev, mut ent) = (0usize, &[][..], Vec::with_capacity(256));
+            let (mut prev, mut tail) = (&[][..], Vec::with_capacity(24));
             for (key, list) in &tpost {
                 let kb = key.as_bytes();
                 if let Some(ref mut f) = sbbf {
                     f.insert_hash(xxh64_seed0(kb));
                 }
                 let off = postings.len() as u64;
-                encode_postings(
-                    list.len(),
-                    |i| list[i].0,
-                    Some(|i: usize| list[i].1),
-                    &mut postings,
-                )?;
+                encode_postings(list.len(), |i| list[i], true, &mut postings)?;
                 let df = list.len() as u32;
                 let tf_sum: u64 = list.iter().map(|&(_, tf)| u64::from(tf)).sum();
                 let avg = ((u128::from(tf_sum) * 256) / u128::from(df)).min(65535) as u16;
-                let mut sh = if used == 0 {
-                    0
-                } else {
-                    kb.iter()
-                        .zip(prev)
-                        .take_while(|(a, b)| a == b)
-                        .count()
-                        .min(255)
-                };
-                loop {
-                    ent.clear();
-                    ent.extend_from_slice(&[sh as u8, (kb.len() - sh) as u8]);
-                    ent.extend_from_slice(&kb[sh..]);
-                    write_uleb128(u64::from(df), &mut ent);
-                    write_uleb128(off, &mut ent);
-                    push_le!(ent, avg);
-                    if used > 0 && used + ent.len() > 256 {
-                        term_dict.resize(term_dict.len() + 256 - used, 0);
-                        (used, sh) = (0, 0);
-                    } else {
-                        break;
-                    }
+                tail.clear();
+                write_uleb128(u64::from(df), &mut tail);
+                write_uleb128(off, &mut tail);
+                push_le!(tail, avg);
+                let used = term_dict.len() % 256;
+                let sh0 = kb
+                    .iter()
+                    .zip(prev)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(255);
+                let mut sh = if used == 0 { 0 } else { sh0 };
+                if used > 0 && used + 2 + (kb.len() - sh) + tail.len() > 256 {
+                    pad_align(&mut term_dict, 256)?;
+                    sh = 0;
                 }
-                ok!(ent.len() <= 256, arg("term > 256B"), @e);
-                term_dict.extend_from_slice(&ent);
-                (used, prev) = (used + ent.len(), kb);
+                chk_arg(2 + (kb.len() - sh) + tail.len() <= 256, "term > 256B")?;
+                term_dict.extend_from_slice(&[sh as u8, (kb.len() - sh) as u8]);
+                term_dict.extend_from_slice(&kb[sh..]);
+                term_dict.extend_from_slice(&tail);
+                prev = kb;
             }
-            if used > 0 {
-                term_dict.resize(term_dict.len() + 256 - used, 0);
-            }
+            pad_align(&mut term_dict, 256)?;
             if let Some(mut f) = sbbf {
                 f.fold_to_target_fpp(tpost.len(), 0.01);
                 sbbf_bytes.extend_from_slice(f.as_bytes());
@@ -496,40 +453,29 @@ impl SidxWriter {
         }
 
         let mut tri_dict = Vec::new();
-        let tri_cnt = u32::try_from(tripost.len()).map_err(|_| arg("too many trigrams"))?;
+        let tri_cnt = u32::try_from(tripost.len()).map_err(|_| InvalidArgument("too many tris"))?;
         if spec.enable_trigrams && tri_cnt > 0 {
-            try_res(&mut tri_dict, tripost.len() * 12)?;
+            tri_dict
+                .try_reserve_exact(tripost.len() * 12)
+                .map_err(|_| OutOfMemory)?;
             for (&tri, dlist) in &tripost {
                 let df = dlist.len() as u32;
-                let (tf, off) = if doc_count >= 16 && u64::from(df) * 5 >= u64::from(doc_count) * 4
-                {
+                let elide = doc_count >= 16 && u64::from(df) * 5 >= u64::from(doc_count) * 4;
+                let (tf, off) = if elide {
                     (tri | HIGH_FREQ_ELIDED_BIT, 0u32)
                 } else {
-                    let o = u32::try_from(postings.len()).map_err(|_| arg("postings > 4G"))?;
-                    encode_postings(
-                        dlist.len(),
-                        |i| dlist[i],
-                        None::<fn(usize) -> u32>,
-                        &mut postings,
-                    )?;
+                    let o = u32::try_from(postings.len()).map_err(|_| InvalidArgument("> 4G"))?;
+                    encode_postings(dlist.len(), |i| (dlist[i], 0), false, &mut postings)?;
                     (tri, o)
                 };
                 push_le!(tri_dict, tf, df, off);
             }
         }
 
-        let mode_flags = (if spec.enable_terms { MODE_HAS_TERMS } else { 0 })
-            | (if spec.enable_trigrams {
-                MODE_HAS_TRIGRAMS
-            } else {
-                0
-            })
-            | (if !sbbf_bytes.is_empty() {
-                MODE_HAS_SBBF
-            } else {
-                0
-            });
-        let hdr = SearchSegmentHeader {
+        let mode_flags = (u16::from(spec.enable_terms) * MODE_HAS_TERMS)
+            | (u16::from(spec.enable_trigrams) * MODE_HAS_TRIGRAMS)
+            | (u16::from(!sbbf_bytes.is_empty()) * MODE_HAS_SBBF);
+        let mut out = SearchSegmentHeader {
             version: SIDX_VERSION,
             mode_flags,
             segment_id: spec.segment_id,
@@ -540,44 +486,47 @@ impl SidxWriter {
             index_id: spec.index_id,
             term_cnt,
             tri_cnt,
-        };
-        let mut out = hdr.encode().to_vec();
-        let sbbf = append_section(&mut out, &sbbf_bytes)?;
-        let term_dict = append_section(&mut out, &term_dict)?;
-        let trigram_dict = append_section(&mut out, &tri_dict)?;
-        let postings = append_section(&mut out, &postings)?;
-        let total = (out.len() as u64)
-            .checked_add(64)
-            .ok_or(SidxError::OutOfMemory)?;
+        }
+        .encode()
+        .to_vec();
+        let mut sp = [SectionSpan::default(); 4];
+        for (dst, data) in sp
+            .iter_mut()
+            .zip([&sbbf_bytes, &term_dict, &tri_dict, &postings])
+        {
+            *dst = append_section(&mut out, data)?;
+        }
+        let total = (out.len() as u64).checked_add(64).ok_or(OutOfMemory)?;
         let trl = SearchSegmentTrailer {
-            sbbf,
-            term_dict,
-            trigram_dict,
-            postings,
+            sbbf: sp[0],
+            term_dict: sp[1],
+            trigram_dict: sp[2],
+            postings: sp[3],
             total_file_bytes: total,
         };
         out.extend_from_slice(&trl.encode());
         Ok(out)
     }
+
     pub fn write<D: AsRef<[S]>, S: AsRef<str>>(
         spec: &SidxBuildSpec,
         docs: &[D],
         out: &dyn WriteAt,
-    ) -> Result<u64, SidxError> {
+    ) -> SidxRes<u64> {
         let buf = Self::write_to_vec(spec, docs)?;
         out.write_all_at(0, &buf)?;
         Ok(buf.len() as u64)
     }
 }
 
-fn append_section(out: &mut Vec<u8>, data: &[u8]) -> Result<SectionSpan, SidxError> {
+fn append_section(out: &mut Vec<u8>, data: &[u8]) -> SidxRes<SectionSpan> {
     if data.is_empty() {
         return Ok(SectionSpan::default());
     }
     pad_align(out, 64)?;
-    let blk64 = u32::try_from(out.len() / 64).map_err(|_| SidxError::InvalidArgument("ovf"))?;
-    let byte_len = u32::try_from(data.len()).map_err(|_| SidxError::InvalidArgument("> 4G"))?;
-    try_res(out, data.len())?;
+    let blk64 = u32::try_from(out.len() / 64).map_err(|_| InvalidArgument("ovf"))?;
+    let byte_len = u32::try_from(data.len()).map_err(|_| InvalidArgument("> 4G"))?;
+    out.try_reserve_exact(data.len()).map_err(|_| OutOfMemory)?;
     out.extend_from_slice(data);
     pad_align(out, 64)?;
     Ok(SectionSpan {
@@ -588,9 +537,6 @@ fn append_section(out: &mut Vec<u8>, data: &[u8]) -> Result<SectionSpan, SidxErr
 }
 
 fn pack_128(vals: &[u32; 128], bw: u8, out: &mut Vec<u8>) {
-    if bw == 0 {
-        return;
-    }
     let (start, stride) = (out.len(), 4 * usize::from(bw));
     out.resize(start + 4 * stride, 0);
     for (i, ch) in vals.as_chunks::<32>().0.iter().enumerate() {
@@ -601,13 +547,10 @@ fn pack_128(vals: &[u32; 128], bw: u8, out: &mut Vec<u8>) {
         );
     }
 }
-fn unpack_128(src: &[u8], bw: u8, out: &mut [u32; 128]) -> Result<usize, SidxError> {
+
+fn unpack_128(src: &[u8], bw: u8, out: &mut [u32; 128]) -> SidxRes<usize> {
     let total = 16 * usize::from(bw);
-    ok!(bw <= 32 && src.len() >= total, "bad packed block");
-    if bw == 0 {
-        out.fill(0);
-        return Ok(0);
-    }
+    chk(bw <= 32 && src.len() >= total, "packed block")?;
     let stride = 4 * usize::from(bw);
     for (i, ch) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
         unpack32_u32(&src[i * stride..(i + 1) * stride], bw, ch);
@@ -617,33 +560,30 @@ fn unpack_128(src: &[u8], bw: u8, out: &mut [u32; 128]) -> Result<usize, SidxErr
 
 fn encode_postings(
     len: usize,
-    doc_at: impl Fn(usize) -> u32,
-    tf_at: Option<impl Fn(usize) -> u32>,
+    at: impl Fn(usize) -> (u32, u32),
+    has_tf: bool,
     out: &mut Vec<u8>,
-) -> Result<(), SidxError> {
+) -> SidxRes<()> {
     let full = len / 128;
     let (mut blks, mut skips, mut prev) = (Vec::new(), Vec::with_capacity(full), None);
     for b in 0..full {
-        let off = u32::try_from(blks.len()).map_err(|_| SidxError::InvalidArgument("> 4G"))?;
-        let docs: [u32; 128] = core::array::from_fn(|i| doc_at(b * 128 + i));
-        let (mut gaps, mut mx, mut p) = ([0u32; 128], 0u32, prev);
-        for (dst, &d) in gaps.iter_mut().zip(&docs) {
+        let off = u32::try_from(blks.len()).map_err(|_| InvalidArgument("> 4G"))?;
+        let (mut docs, mut tfs, mut gaps, mut mx) = ([0u32; 128], [0u32; 128], [0u32; 128], 0u32);
+        let mut p = prev;
+        for i in 0..128 {
+            let (d, tf) = at(b * 128 + i);
             let g = p.map_or(d, |v| d - v - 1);
-            (*dst, mx, p) = (g, mx | g, Some(d));
+            (docs[i], tfs[i], gaps[i], mx, p) = (d, tf.saturating_sub(1), g, mx | g, Some(d));
         }
-        let (bw, d0, span) = (
-            (32 - mx.leading_zeros()) as u8,
-            docs[0],
-            docs[127] - docs[0],
-        );
-        let words = ((span as usize) / 64) + 1;
+        let bw = (32 - mx.leading_zeros()) as u8;
+        let (d0, span) = (docs[0], docs[127] - docs[0]);
+        let words = (span as usize) / 64 + 1;
         if span < 1024 && (2..=16).contains(&words) && 4 + 8 * words < 16 * usize::from(bw) {
             blks.push((-(words as i8)) as u8);
             push_le!(blks, d0);
             let mut bits = [0u64; 16];
             for &d in &docs {
-                let o = (d - d0) as usize;
-                bits[o >> 6] |= 1u64 << (o & 63);
+                bits[((d - d0) >> 6) as usize] |= 1u64 << ((d - d0) & 63);
             }
             for &w in &bits[..words] {
                 push_le!(blks, w);
@@ -652,8 +592,7 @@ fn encode_postings(
             blks.push(bw);
             pack_128(&gaps, bw, &mut blks);
         }
-        if let Some(ref f) = tf_at {
-            let tfs: [u32; 128] = core::array::from_fn(|i| f(b * 128 + i).saturating_sub(1));
+        if has_tf {
             let tf_bw = (32 - tfs.iter().fold(0u32, |a, &v| a | v).leading_zeros()) as u8;
             blks.push(tf_bw);
             pack_128(&tfs, tf_bw, &mut blks);
@@ -666,10 +605,10 @@ fn encode_postings(
     }
     out.extend_from_slice(&blks);
     for i in full * 128..len {
-        let d = doc_at(i);
+        let (d, tf) = at(i);
         write_uleb128(u64::from(prev.map_or(d, |p| d - p - 1)), out);
-        if let Some(ref f) = tf_at {
-            write_uleb128(u64::from(f(i).saturating_sub(1)), out);
+        if has_tf {
+            write_uleb128(u64::from(tf.saturating_sub(1)), out);
         }
         prev = Some(d);
     }
@@ -691,10 +630,7 @@ pub enum CandidateDocs {
 impl CandidateDocs {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        match self {
-            Self::All(n) => *n == 0,
-            Self::Docs(v) => v.is_empty(),
-        }
+        matches!(self, Self::All(0)) || matches!(self, Self::Docs(v) if v.is_empty())
     }
     #[must_use]
     pub fn into_vec(self) -> Vec<u32> {
@@ -706,8 +642,9 @@ impl CandidateDocs {
     #[must_use]
     pub fn intersect(self, other: Self) -> Self {
         match (self, other) {
+            (Self::All(0), _) | (_, Self::All(0)) => Self::All(0),
             (Self::All(a), Self::All(b)) => Self::All(a.min(b)),
-            (Self::All(_), d @ Self::Docs(_)) | (d @ Self::Docs(_), Self::All(_)) => d,
+            (Self::All(_), d) | (d, Self::All(_)) => d,
             (Self::Docs(a), Self::Docs(b)) => Self::Docs(intersect_sorted(&a, &b)),
         }
     }
@@ -715,7 +652,7 @@ impl CandidateDocs {
     pub fn union(self, other: Self) -> Self {
         match (self, other) {
             (Self::All(a), Self::All(b)) => Self::All(a.max(b)),
-            (Self::All(n), Self::Docs(_)) | (Self::Docs(_), Self::All(n)) => Self::All(n),
+            (Self::All(n), _) | (_, Self::All(n)) => Self::All(n),
             (Self::Docs(a), Self::Docs(b)) => Self::Docs(union_sorted(&a, &b)),
         }
     }
@@ -724,14 +661,11 @@ impl CandidateDocs {
 fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
     let (mut out, mut i, mut j) = (Vec::with_capacity(a.len().min(b.len()).min(64)), 0, 0);
     while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal => {
-                out.push(a[i]);
-                (i, j) = (i + 1, j + 1);
-            }
+        let (x, y) = (a[i], b[j]);
+        if x == y {
+            out.push(x);
         }
+        (i, j) = (i + usize::from(x <= y), j + usize::from(y <= x));
     }
     out
 }
@@ -761,21 +695,19 @@ impl SidxReader {
         reader: Arc<dyn ReadAt>,
         exp_seg: Option<u64>,
         exp_sty: Option<u64>,
-    ) -> Result<Self, SidxError> {
+    ) -> SidxRes<Self> {
         let flen = reader.len();
-        ok!(flen >= 128, "sidx < 128B");
+        chk(flen >= 128, "sidx < 128B")?;
         let (mut hb, mut tb) = ([0u8; 64], [0u8; 64]);
         reader.read_exact_at(0, &mut hb)?;
         reader.read_exact_at(flen - 64, &mut tb)?;
-        let (header, trailer) = (
-            SearchSegmentHeader::decode(&hb)?,
-            SearchSegmentTrailer::decode(&tb)?,
-        );
+        let header = SearchSegmentHeader::decode(&hb)?;
+        let trailer = SearchSegmentTrailer::decode(&tb)?;
         let id_ok = exp_seg.is_none_or(|e| header.segment_id == e)
             && exp_sty.is_none_or(|e| header.bound_sty_id == e)
             && trailer.total_file_bytes == flen;
-        ok!(id_ok, "identity/size mismatch");
-        let (limit, mut cur) = (flen - 64, 64u64);
+        chk(id_ok, "identity/size")?;
+        let mut cur = 64u64;
         for sp in [
             trailer.sbbf,
             trailer.term_dict,
@@ -783,42 +715,41 @@ impl SidxReader {
             trailer.postings,
         ] {
             if sp.is_empty() {
-                ok!(sp.blk64 == 0 && sp.crc == 0, "empty span");
-                continue;
+                chk(sp.blk64 == 0 && sp.crc == 0, "empty span")?;
+            } else {
+                let end = sp.offset() + u64::from(sp.byte_len);
+                chk(sp.offset() >= cur && end <= flen - 64, "section overlap")?;
+                cur = end.next_multiple_of(64);
             }
-            let end = sp
-                .offset()
-                .checked_add(u64::from(sp.byte_len))
-                .ok_or(SidxError::Corrupt("ovf"))?;
-            ok!(sp.offset() >= cur && end <= limit, "section overlap");
-            cur = end
-                .checked_next_multiple_of(64)
-                .ok_or(SidxError::Corrupt("ovf"))?;
         }
-        let exp_tri = u64::from(header.tri_cnt)
-            .checked_mul(12)
-            .ok_or(SidxError::Corrupt("ovf"))?;
-        let td = trailer.term_dict;
-        let ok_sec = (header.term_cnt == 0
-            || ((header.mode_flags & MODE_HAS_TERMS) != 0 && !td.is_empty()))
-            && (td.is_empty()
-                || ((td.byte_len as usize).is_multiple_of(256) && header.term_cnt > 0))
-            && u64::from(trailer.trigram_dict.byte_len) == exp_tri
-            && (header.tri_cnt == 0 || (header.mode_flags & MODE_HAS_TRIGRAMS) != 0)
-            && ((header.mode_flags & MODE_HAS_SBBF) == 0 || !trailer.sbbf.is_empty());
-        ok!(ok_sec, "section mismatch");
-        let sbbf = if !trailer.sbbf.is_empty() {
-            let raw = read_section(reader.as_ref(), trailer.sbbf, "sbbf")?;
-            Some(Sbbf256::from_bytes_parquet(&raw).ok_or(SidxError::Corrupt("sbbf"))?)
-        } else {
-            None
-        };
+        let (mf, td) = (header.mode_flags, trailer.term_dict);
+        let has_t = (mf & MODE_HAS_TERMS) != 0;
+        let has_tri = (mf & MODE_HAS_TRIGRAMS) != 0;
+        let td_ok =
+            td.is_empty() || ((td.byte_len as usize).is_multiple_of(256) && header.term_cnt > 0);
+        let sec_ok = (header.doc_count > 0 || (header.term_cnt == 0 && header.tri_cnt == 0))
+            && (header.term_cnt == 0 || (has_t && !td.is_empty()))
+            && (!has_t || !trailer.postings.is_empty())
+            && (trailer.postings.is_empty() || has_t || has_tri)
+            && td_ok
+            && u64::from(trailer.trigram_dict.byte_len) == u64::from(header.tri_cnt) * 12
+            && (header.tri_cnt == 0 || has_tri)
+            && (((mf & MODE_HAS_SBBF) != 0) != trailer.sbbf.is_empty())
+            && (header.term_cnt > 0 || trailer.sbbf.is_empty());
+        chk(sec_ok, "section mismatch")?;
+        let sbbf = (!trailer.sbbf.is_empty())
+            .then(|| {
+                let raw = read_section(reader.as_ref(), trailer.sbbf, "sbbf")?;
+                Sbbf256::from_bytes_parquet(&raw).ok_or(Corrupt("sbbf"))
+            })
+            .transpose()?;
+        let sections = SyncLock::new([None, None, None]);
         Ok(Self {
             reader,
             header,
             trailer,
             sbbf,
-            sections: SyncLock::new([None, None, None]),
+            sections,
         })
     }
 
@@ -832,19 +763,11 @@ impl SidxReader {
     }
     #[must_use]
     pub fn may_contain_term_key(&self, key: &[u8]) -> bool {
-        self.header.term_cnt > 0
-            && self
-                .sbbf
-                .as_ref()
-                .is_none_or(|f| f.contains_hash(xxh64_seed0(key)))
+        let h = xxh64_seed0(key);
+        self.header.term_cnt > 0 && self.sbbf.as_ref().is_none_or(|f| f.contains_hash(h))
     }
 
-    fn load(
-        &self,
-        slot: usize,
-        span: SectionSpan,
-        ctx: &'static str,
-    ) -> Result<Arc<[u8]>, SidxError> {
+    fn load(&self, slot: usize, span: SectionSpan, ctx: &'static str) -> SidxRes<Arc<[u8]>> {
         if let Some(b) = self.sections.with(|s| s[slot].clone()) {
             return Ok(b);
         }
@@ -855,48 +778,45 @@ impl SidxReader {
         Ok(a)
     }
 
-    fn norms<'a>(&self, p: &'a [u8]) -> Result<(u16, usize, &'a [u8]), SidxError> {
+    fn postings(&self) -> SidxRes<Arc<[u8]>> {
+        self.load(2, self.trailer.postings, "postings")
+    }
+
+    fn norms<'a>(&self, p: &'a [u8]) -> SidxRes<(u16, usize, &'a [u8])> {
         if (self.header.mode_flags & MODE_HAS_TERMS) == 0 {
             return Ok((0, 0, &[]));
         }
-        ok!(p.len() >= 4 && le_u16(p, 2)? == 0, "norms");
+        chk(p.len() >= 4 && le_u16(p, 2)? == 0, "norms")?;
         let fc = le_u16(p, 0)?;
-        let noff = cadd(4, cmul(usize::from(fc), 4)?)?;
-        let nend = cadd(noff, cmul(usize::from(fc), self.header.doc_count as usize)?)?;
-        let plen = nend
-            .checked_next_multiple_of(8)
-            .ok_or(SidxError::Corrupt("ovf"))?;
-        ok!(plen <= p.len(), "norms OOB");
+        chk(fc > 0, "fc == 0")?;
+        let (fcu, noff) = (usize::from(fc), 4 + usize::from(fc) * 4);
+        let nlen = fcu
+            .checked_mul(self.header.doc_count as usize)
+            .ok_or(Corrupt("ovf"))?;
+        let nend = noff.checked_add(nlen).ok_or(Corrupt("ovf"))?;
+        let plen = nend.checked_next_multiple_of(8).ok_or(Corrupt("ovf"))?;
+        chk(plen <= p.len(), "norms OOB")?;
         Ok((fc, plen, &p[noff..nend]))
     }
 
-    pub fn field_count(&self) -> Result<u16, SidxError> {
-        if (self.header.mode_flags & MODE_HAS_TERMS) == 0 {
-            return Ok(0);
-        }
-        Ok(self
-            .norms(&self.load(2, self.trailer.postings, "postings")?)?
-            .0)
+    pub fn field_count(&self) -> SidxRes<u16> {
+        Ok(self.norms(&self.postings()?)?.0)
     }
-    pub fn avg_dl_x16(&self) -> Result<Vec<u32>, SidxError> {
-        if (self.header.mode_flags & MODE_HAS_TERMS) == 0 {
-            return Ok(Vec::new());
-        }
-        let p = self.load(2, self.trailer.postings, "postings")?;
+    pub fn avg_dl_x16(&self) -> SidxRes<Vec<u32>> {
+        let p = self.postings()?;
         (0..usize::from(self.norms(&p)?.0))
             .map(|i| le_u32(&p, 4 + i * 4))
             .collect()
     }
-    pub fn doc_len(&self, field_idx: usize, doc_id: u32) -> Result<f64, SidxError> {
-        let p = self.load(2, self.trailer.postings, "postings")?;
+    pub fn doc_len(&self, field_idx: usize, doc_id: u32) -> SidxRes<f64> {
+        let p = self.postings()?;
         let (fc, _, norms) = self.norms(&p)?;
-        ok!(field_idx < usize::from(fc) && doc_id < self.header.doc_count, SidxError::InvalidArgument("OOB"), @e);
-        Ok(dec_dl(
-            norms[field_idx * (self.header.doc_count as usize) + doc_id as usize],
-        ))
+        let dc = self.header.doc_count;
+        chk_arg(field_idx < usize::from(fc) && doc_id < dc, "OOB")?;
+        Ok(dec_dl(norms[field_idx * (dc as usize) + doc_id as usize]))
     }
 
-    pub fn lookup_term(&self, key: &[u8]) -> Result<Option<TermEntry>, SidxError> {
+    pub fn lookup_term(&self, key: &[u8]) -> SidxRes<Option<TermEntry>> {
         if !self.may_contain_term_key(key) {
             return Ok(None);
         }
@@ -906,14 +826,11 @@ impl SidxReader {
         while lo < hi {
             let m = lo + (hi - lo) / 2;
             let (b, sl) = (&blks[m], usize::from(blks[m][1]));
-            ok!(b[0] == 0 && sl > 0 && 2 + sl <= 256, "dict blk0");
-            match b[2..2 + sl].cmp(key) {
-                Ordering::Less => lo = m + 1,
-                Ordering::Greater => hi = m,
-                Ordering::Equal => {
-                    lo = m + 1;
-                    break;
-                }
+            chk(b[0] == 0 && sl > 0 && 2 + sl <= 256, "dict blk0")?;
+            if b[2..2 + sl].cmp(key) == Ordering::Greater {
+                hi = m;
+            } else {
+                lo = m + 1;
             }
         }
         let mut found = None;
@@ -928,25 +845,23 @@ impl SidxReader {
         Ok(found)
     }
 
-    pub fn read_term_postings(&self, key: &[u8]) -> Result<Vec<(u32, u32)>, SidxError> {
+    pub fn read_term_postings(&self, key: &[u8]) -> SidxRes<Vec<(u32, u32)>> {
         let Some(e) = self.lookup_term(key)? else {
             return Ok(Vec::new());
         };
-        let p = self.load(2, self.trailer.postings, "postings")?;
-        let (_, plen, _) = self.norms(&p)?;
-        let off = to_usize(e.postings_rel_off)?;
-        ok!(off >= plen, "posting in norms");
+        let p = self.postings()?;
+        let off = usize::try_from(e.postings_rel_off).map_err(|_| OutOfMemory)?;
+        chk(off >= self.norms(&p)?.1, "posting in norms")?;
         decode_postings(&p, off, e.doc_freq, self.header.doc_count, true, None)
     }
 
-    pub fn eval_trigram(&self, query: &TrigramQuery) -> Result<CandidateDocs, SidxError> {
+    pub fn eval_trigram(&self, query: &TrigramQuery) -> SidxRes<CandidateDocs> {
         if (self.header.mode_flags & MODE_HAS_TRIGRAMS) == 0 {
             return Ok(CandidateDocs::All(self.header.doc_count));
         }
         let td = self.load(1, self.trailer.trigram_dict, "trigram_dict")?;
-        let p = self.load(2, self.trailer.postings, "postings")?;
-        let (_, plen, _) = self.norms(&p)?;
-        self.eval_tri_rec(query, &td, &p, plen)
+        let p = self.postings()?;
+        self.eval_tri_rec(query, &td, &p, self.norms(&p)?.1)
     }
 
     fn eval_tri_rec(
@@ -955,69 +870,61 @@ impl SidxReader {
         td: &[u8],
         p: &[u8],
         plen: usize,
-    ) -> Result<CandidateDocs, SidxError> {
+    ) -> SidxRes<CandidateDocs> {
+        use CandidateDocs as Cd;
+        use TrigramQuery as Tq;
         let dc = self.header.doc_count;
+        let read_tri = |df, off: u32, flt: Option<&[u32]>| -> SidxRes<CandidateDocs> {
+            chk(off as usize >= plen, "tri in norms")?;
+            let list = decode_postings(p, off as usize, df, dc, false, flt)?;
+            Ok(Cd::Docs(list.into_iter().map(|(x, _)| x).collect()))
+        };
         match q {
-            TrigramQuery::All => Ok(CandidateDocs::All(dc)),
-            TrigramQuery::None => Ok(CandidateDocs::Docs(Vec::new())),
-            TrigramQuery::Tri(tri) => match lookup_trigram(td, *tri)? {
-                None => Ok(CandidateDocs::Docs(Vec::new())),
-                Some(None) => Ok(CandidateDocs::All(dc)),
-                Some(Some((df, off))) => {
-                    ok!(off as usize >= plen, "tri in norms");
-                    Ok(CandidateDocs::Docs(
-                        decode_postings(p, off as usize, df, dc, false, None)?
-                            .into_iter()
-                            .map(|(x, _)| x)
-                            .collect(),
-                    ))
-                }
+            Tq::All => Ok(Cd::All(dc)),
+            Tq::None => Ok(Cd::Docs(Vec::new())),
+            Tq::Tri(tri) => match lookup_trigram(td, *tri, dc)? {
+                None => Ok(Cd::Docs(Vec::new())),
+                Some(None) => Ok(Cd::All(dc)),
+                Some(Some((df, off))) => read_tri(df, off, None),
             },
-            TrigramQuery::And(children) => {
+            Tq::And(ch) => {
                 let (mut leaves, mut rest) = (Vec::new(), Vec::new());
-                for ch in children {
-                    if let TrigramQuery::Tri(t) = ch {
-                        match lookup_trigram(td, *t)? {
-                            None => return Ok(CandidateDocs::Docs(Vec::new())),
+                for c in ch {
+                    match c {
+                        Tq::Tri(t) => match lookup_trigram(td, *t, dc)? {
+                            None => return Ok(Cd::Docs(Vec::new())),
                             Some(None) => {}
-                            Some(Some(pair)) => leaves.push(pair),
-                        }
-                    } else {
-                        rest.push(ch);
+                            Some(Some(x)) => leaves.push(x),
+                        },
+                        _ => rest.push(c),
                     }
                 }
                 leaves.sort_unstable_by_key(|&(df, _)| df);
-                let mut acc = CandidateDocs::All(dc);
+                let mut acc = Cd::All(dc);
                 for (df, off) in leaves {
-                    ok!(off as usize >= plen, "tri in norms");
                     let flt = match &acc {
-                        CandidateDocs::All(_) => None,
-                        CandidateDocs::Docs(v) => Some(v.as_slice()),
+                        Cd::All(_) => None,
+                        Cd::Docs(v) => Some(v.as_slice()),
                     };
-                    acc = CandidateDocs::Docs(
-                        decode_postings(p, off as usize, df, dc, false, flt)?
-                            .into_iter()
-                            .map(|(x, _)| x)
-                            .collect(),
-                    );
+                    acc = read_tri(df, off, flt)?;
                     if acc.is_empty() {
                         return Ok(acc);
                     }
                 }
-                for ch in rest {
-                    acc = acc.intersect(self.eval_tri_rec(ch, td, p, plen)?);
+                for c in rest {
                     if acc.is_empty() {
-                        return Ok(acc);
+                        break;
                     }
+                    acc = acc.intersect(self.eval_tri_rec(c, td, p, plen)?);
                 }
                 Ok(acc)
             }
-            TrigramQuery::Or(children) => {
-                let mut acc = CandidateDocs::Docs(Vec::new());
-                for ch in children {
-                    acc = acc.union(self.eval_tri_rec(ch, td, p, plen)?);
-                    if matches!(acc, CandidateDocs::All(_)) {
-                        return Ok(acc);
+            Tq::Or(ch) => {
+                let mut acc = Cd::Docs(Vec::new());
+                for c in ch {
+                    acc = acc.union(self.eval_tri_rec(c, td, p, plen)?);
+                    if matches!(acc, Cd::All(_)) {
+                        break;
                     }
                 }
                 Ok(acc)
@@ -1025,28 +932,13 @@ impl SidxReader {
         }
     }
 
-    pub fn eval_fulltext_and(&self, query: &str, fields: &[&str]) -> Result<Vec<u32>, SidxError> {
+    pub fn eval_fulltext_and(&self, query: &str, fields: &[&str]) -> SidxRes<Vec<u32>> {
         let mut toks = Vec::new();
         tokenize_utf8(query, &mut toks);
         toks.sort();
         toks.dedup();
-        if toks.is_empty() || self.header.doc_count == 0 || self.header.term_cnt == 0 {
-            return Ok(Vec::new());
-        }
-        let m = fields.len() > 1;
-        if toks.iter().any(|t| {
-            !fields
-                .iter()
-                .any(|&c| self.may_contain_term_key(make_term_key(t, m.then_some(c)).as_bytes()))
-        }) {
-            return Ok(Vec::new());
-        }
-        Ok(self
-            .collect_bm25f_candidates(&toks, fields, true)?
-            .1
-            .into_iter()
-            .map(|c| c.key)
-            .collect())
+        let (_, cands) = self.collect_bm25f_candidates(&toks, fields, true)?;
+        Ok(cands.into_iter().map(|c| c.key).collect())
     }
 
     pub fn collect_bm25f_candidates(
@@ -1054,156 +946,139 @@ impl SidxReader {
         toks: &[String],
         fields: &[&str],
         req_all: bool,
-    ) -> Result<(Vec<u64>, Vec<Bm25fDocInput<u32>>), SidxError> {
+    ) -> SidxRes<(Vec<u64>, Vec<Bm25fDocInput<u32>>)> {
         let mut dfs = vec![0u64; toks.len()];
         if toks.is_empty() || self.header.doc_count == 0 || self.header.term_cnt == 0 {
             return Ok((dfs, Vec::new()));
         }
-        let p = self.load(2, self.trailer.postings, "postings")?;
+        let p = self.postings()?;
         let (fc, plen, norms) = self.norms(&p)?;
         let fcu = usize::from(fc);
-        ok!(fcu == fields.len(), SidxError::InvalidArgument("fields"), @e);
-        let (mut map, mut seen) = (DocTermAccum::<u32>::new(), Vec::new());
+        chk_arg(fcu == fields.len(), "fields")?;
+        let (mut map, mut seen, dc) = (
+            BTreeMap::<u32, Vec<_>>::new(),
+            Vec::new(),
+            self.header.doc_count,
+        );
         for (ti, tok) in toks.iter().enumerate() {
             seen.clear();
             for (fi, &col) in fields.iter().enumerate() {
-                let Some(e) =
-                    self.lookup_term(make_term_key(tok, (fcu > 1).then_some(col)).as_bytes())?
-                else {
+                let key = make_term_key(tok, (fcu > 1).then_some(col));
+                let Some(e) = self.lookup_term(key.as_bytes())? else {
                     continue;
                 };
-                let off = to_usize(e.postings_rel_off)?;
-                ok!(off >= plen, "posting in norms");
-                for (d, tf) in
-                    decode_postings(&p, off, e.doc_freq, self.header.doc_count, true, None)?
-                {
+                let off = usize::try_from(e.postings_rel_off).map_err(|_| OutOfMemory)?;
+                chk(off >= plen, "posting in norms")?;
+                for (d, tf) in decode_postings(&p, off, e.doc_freq, dc, true, None)? {
                     seen.push(d);
-                    let r = map.entry(d).or_default();
-                    if ti < 64 {
-                        r.0 |= 1u64 << ti;
-                    }
-                    r.1.push((ti, fi, tf));
+                    map.entry(d).or_default().push((ti, fi, tf));
                 }
             }
             seen.sort_unstable();
             seen.dedup();
             dfs[ti] = seen.len() as u64;
         }
-        let dc = self.header.doc_count as usize;
-        let out = map
-            .into_iter()
-            .filter_map(|(d, (mask, tfs))| {
-                if req_all && !all_hit(toks.len(), mask, &tfs) {
-                    return None;
-                }
-                let lens = (0..fcu)
-                    .map(|fi| dec_dl(norms[fi * dc + d as usize]))
+        let dcu = dc as usize;
+        let mut out = Vec::new();
+        for (d, tfs) in map {
+            if !req_all || all_terms_hit(toks.len(), &tfs) {
+                let field_lens = (0..fcu)
+                    .map(|fi| dec_dl(norms[fi * dcu + d as usize]))
                     .collect();
-                Some(Bm25fDocInput {
+                out.push(Bm25fDocInput {
                     key: d,
-                    field_lens: lens,
+                    field_lens,
                     term_field_tfs: tfs,
-                })
-            })
-            .collect();
+                });
+            }
+        }
         Ok((dfs, out))
     }
 
-    pub fn verify(&self) -> Result<(), SidxError> {
-        if !self.trailer.sbbf.is_empty() {
-            let raw = read_section(self.reader.as_ref(), self.trailer.sbbf, "sbbf")?;
-            ok!(Sbbf256::from_bytes_parquet(&raw).is_some(), "sbbf");
-        }
-        let p = self.load(2, self.trailer.postings, "postings")?;
+    pub fn verify(&self) -> SidxRes<()> {
+        let p = self.postings()?;
         let (_, plen, _) = self.norms(&p)?;
         let dict = self.load(0, self.trailer.term_dict, "term_dict")?;
         let (mut seen, mut prev, dc) = (0u32, Vec::<u8>::new(), self.header.doc_count);
         for blk in dict.as_chunks::<256>().0 {
             scan_term_block(blk, true, |k, e| {
-                let good =
-                    e.doc_freq > 0 && e.doc_freq <= dc && (prev.is_empty() || prev.as_slice() < k);
-                ok!(
-                    good && self
-                        .sbbf
-                        .as_ref()
-                        .is_none_or(|f| f.contains_hash(xxh64_seed0(k))),
-                    "term_dict"
-                );
+                let in_sbbf = self
+                    .sbbf
+                    .as_ref()
+                    .is_none_or(|f| f.contains_hash(xxh64_seed0(k)));
+                let ord = prev.is_empty() || prev.as_slice() < k;
+                chk(
+                    e.doc_freq > 0 && e.doc_freq <= dc && ord && in_sbbf,
+                    "term_dict",
+                )?;
                 prev.clear();
                 prev.extend_from_slice(k);
-                let off = to_usize(e.postings_rel_off)?;
-                ok!(off >= plen, "posting in norms");
-                let _ = decode_postings(&p, off, e.doc_freq, dc, true, None)?;
+                let off = usize::try_from(e.postings_rel_off).map_err(|_| OutOfMemory)?;
+                chk(off >= plen, "posting in norms")?;
+                decode_postings(&p, off, e.doc_freq, dc, true, None)?;
                 seen += 1;
                 Ok(true)
             })?;
         }
-        ok!(seen == self.header.term_cnt, "term_cnt");
+        chk(seen == self.header.term_cnt, "term_cnt")?;
         let td = self.load(1, self.trailer.trigram_dict, "trigram_dict")?;
         let mut ptri: Option<u32> = None;
         for ch in td.as_chunks::<12>().0 {
             let (tf, df, off) = (le_u32(ch, 0)?, le_u32(ch, 4)?, le_u32(ch, 8)?);
             let tri = tf & 0x00FF_FFFF;
-            ok!(
-                (tf & 0x7F00_0000) == 0 && ptri.is_none_or(|x| x < tri) && df > 0 && df <= dc,
-                "trigram"
-            );
+            let ok = (tf & 0x7F00_0000) == 0 && ptri.is_none_or(|x| x < tri) && df > 0 && df <= dc;
+            chk(ok, "tri")?;
             ptri = Some(tri);
             if (tf & HIGH_FREQ_ELIDED_BIT) != 0 {
-                ok!(off == 0, "elided off");
+                chk(off == 0, "elided off")?;
             } else {
-                ok!(off as usize >= plen, "tri in norms");
-                let _ = decode_postings(&p, off as usize, df, dc, false, None)?;
+                chk(off as usize >= plen, "tri in norms")?;
+                decode_postings(&p, off as usize, df, dc, false, None)?;
             }
         }
         Ok(())
     }
 }
 
-fn all_hit(n: usize, mask: u64, tfs: &[(usize, usize, u32)]) -> bool {
-    if n <= 64 {
-        mask == if n == 64 { u64::MAX } else { (1u64 << n) - 1 }
-    } else {
-        (0..n).all(|ti| tfs.iter().any(|&(t, _, _)| t == ti))
-    }
+fn all_terms_hit(n: usize, tfs: &[(usize, usize, u32)]) -> bool {
+    tfs.iter()
+        .fold(0usize, |exp, &(t, _, _)| exp + usize::from(t == exp))
+        == n
 }
 
-fn read_section(
-    reader: &dyn ReadAt,
-    span: SectionSpan,
-    ctx: &'static str,
-) -> Result<Vec<u8>, SidxError> {
+fn read_section(reader: &dyn ReadAt, span: SectionSpan, ctx: &'static str) -> SidxRes<Vec<u8>> {
     if span.is_empty() {
         return Ok(Vec::new());
     }
-    let mut buf = alloc_zeroed(to_usize(u64::from(span.byte_len))?)?;
+    let len = usize::try_from(u64::from(span.byte_len)).map_err(|_| OutOfMemory)?;
+    let mut buf = alloc_zeroed(len)?;
     reader.read_exact_at(span.offset(), &mut buf)?;
-    ok!(verify_masked_crc(&buf, span.crc), SidxError::ChecksumMismatch(ctx), @e);
-    Ok(buf)
+    verify_masked_crc(&buf, span.crc)
+        .then_some(buf)
+        .ok_or(ChecksumMismatch(ctx))
 }
 
 fn scan_term_block(
     blk: &[u8; 256],
     strict: bool,
-    mut f: impl FnMut(&[u8], TermEntry) -> Result<bool, SidxError>,
-) -> Result<(), SidxError> {
+    mut f: impl FnMut(&[u8], TermEntry) -> SidxRes<bool>,
+) -> SidxRes<()> {
     let (mut cur, mut clen, mut pos, mut first) = ([0u8; 256], 0usize, 0usize, true);
     while pos + 2 <= 256 {
         let (sh, sl) = (usize::from(blk[pos]), usize::from(blk[pos + 1]));
         if sl == 0 {
-            ok!(!strict || blk[pos..].iter().all(|&b| b == 0), "pad");
-            return Ok(());
+            return chk(
+                !first && (!strict || blk[pos..].iter().all(|&b| b == 0)),
+                "pad",
+            );
         }
-        ok!(
-            (!first || sh == 0) && sh <= clen && sh + sl <= 255 && pos + 2 + sl <= 256,
-            "term"
-        );
+        let ok = (!first || sh == 0) && sh <= clen && sh + sl <= 255 && pos + 2 + sl <= 256;
+        chk(ok, "term")?;
         first = false;
         cur[sh..sh + sl].copy_from_slice(&blk[pos + 2..pos + 2 + sl]);
         (clen, pos) = (sh + sl, pos + 2 + sl);
         let doc_freq = uleb_u32(blk, &mut pos)?;
-        let postings_rel_off =
-            read_uleb128(blk, &mut pos).map_err(|_| SidxError::Corrupt("off"))?;
+        let postings_rel_off = read_uleb128(blk, &mut pos).map_err(|_| Corrupt("off"))?;
         let avg_tf_norm_q8 = le_u16(blk, pos)?;
         pos += 2;
         if !f(
@@ -1217,69 +1092,95 @@ fn scan_term_block(
             return Ok(());
         }
     }
-    ok!(!strict || blk[pos..].iter().all(|&b| b == 0), "tail");
-    Ok(())
+    chk(
+        !first && (!strict || blk[pos..].iter().all(|&b| b == 0)),
+        "tail",
+    )
 }
 
-fn lookup_trigram(td: &[u8], target: u32) -> Result<Option<Option<(u32, u32)>>, SidxError> {
+fn lookup_trigram(td: &[u8], target: u32, dc: u32) -> SidxRes<Option<Option<(u32, u32)>>> {
     let ents = td.as_chunks::<12>().0;
     let (mut lo, mut hi) = (0usize, ents.len());
     while lo < hi {
         let m = lo + (hi - lo) / 2;
         let tf = le_u32(&ents[m], 0)?;
-        ok!((tf & 0x7F00_0000) == 0, "tri flags");
+        chk((tf & 0x7F00_0000) == 0, "tri flags")?;
         match (tf & 0x00FF_FFFF).cmp(&target) {
             Ordering::Less => lo = m + 1,
             Ordering::Greater => hi = m,
             Ordering::Equal => {
-                let p = ((tf & HIGH_FREQ_ELIDED_BIT) == 0)
-                    .then_some((le_u32(&ents[m], 4)?, le_u32(&ents[m], 8)?));
-                return Ok(Some(p));
+                let (df, off) = (le_u32(&ents[m], 4)?, le_u32(&ents[m], 8)?);
+                chk(df > 0 && df <= dc, "tri df")?;
+                if (tf & HIGH_FREQ_ELIDED_BIT) != 0 {
+                    chk(off == 0, "elided off")?;
+                    return Ok(Some(None));
+                }
+                return Ok(Some(Some((df, off))));
             }
         }
     }
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_block(
     src: &[u8],
     pos: &mut usize,
     prev: Option<u32>,
+    slast: u32,
     dc: u32,
     docs: &mut [u32; 128],
     tfs: Option<&mut [u32; 128]>,
-) -> Result<u32, SidxError> {
-    let tag = *src.get(*pos).ok_or(SidxError::Corrupt("tag"))? as i8;
+    probe: Option<BlockProbe<'_>>,
+) -> SidxRes<()> {
+    let tag = *src.get(*pos).ok_or(Corrupt("tag"))? as i8;
     *pos += 1;
     if tag < 0 {
         let w = (-i32::from(tag)) as usize;
-        ok!((2..=16).contains(&w), "bs words");
+        chk((2..=16).contains(&w), "bs words")?;
         let base = le_u32(src, *pos)?;
         *pos += 4;
-        ok!(prev.is_none_or(|p| base > p), "bs order");
+        chk(prev.is_none_or(|p| base > p) && base <= slast, "bs order")?;
         let raw = src
             .get(*pos..*pos + w * 8)
-            .ok_or(SidxError::Corrupt("bs"))?;
+            .ok_or(Corrupt("bs"))?
+            .as_chunks::<8>()
+            .0;
         *pos += w * 8;
-        let mut idx = 0usize;
-        for (wi, ch) in raw.as_chunks::<8>().0.iter().enumerate() {
-            let mut word = u64::from_le_bytes(*ch);
-            while word != 0 {
-                ok!(idx < 128, "bs > 128");
-                let d = base
-                    .checked_add((wi as u32) * 64 + word.trailing_zeros())
-                    .ok_or(SidxError::Corrupt("ovf"))?;
-                ok!(d < dc, "bs OOB");
-                docs[idx] = d;
-                idx += 1;
-                word &= word - 1;
+        if tfs.is_none()
+            && let Some((cands, out)) = probe
+        {
+            for &d in cands {
+                if let Some(o) = d.checked_sub(base)
+                    && o < (w as u32) * 64
+                    && ((u64::from_le_bytes(raw[(o >> 6) as usize]) >> (o & 63)) & 1) != 0
+                {
+                    out.push((d, 1));
+                }
+            }
+        } else {
+            let mut idx = 0usize;
+            for (wi, ch) in raw.iter().enumerate() {
+                let mut word = u64::from_le_bytes(*ch);
+                while word != 0 {
+                    chk(idx < 128, "bs > 128")?;
+                    let d = base.checked_add((wi as u32) * 64 + word.trailing_zeros());
+                    let d = d.ok_or(Corrupt("ovf"))?;
+                    chk(d < dc, "bs OOB")?;
+                    docs[idx] = d;
+                    idx += 1;
+                    word &= word - 1;
+                }
+            }
+            chk(idx == 128 && docs[127] == slast, "bs last")?;
+            if let Some((cands, out)) = probe {
+                out.extend(intersect_sorted(cands, docs).into_iter().map(|d| (d, 1)));
             }
         }
-        ok!(idx == 128, "bs != 128");
     } else {
         let mut gaps = [0u32; 128];
         *pos += unpack_128(
-            src.get(*pos..).ok_or(SidxError::Corrupt("gaps"))?,
+            src.get(*pos..).ok_or(Corrupt("gaps"))?,
             tag as u8,
             &mut gaps,
         )?;
@@ -1288,42 +1189,20 @@ fn decode_block(
             let d = step_doc(p, g, dc)?;
             (*dst, p) = (d, Some(d));
         }
+        chk(docs[127] == slast, "skip last")?;
+        if let Some((cands, out)) = probe {
+            out.extend(intersect_sorted(cands, docs).into_iter().map(|d| (d, 1)));
+        }
     }
     if let Some(t) = tfs {
-        let bw = *src.get(*pos).ok_or(SidxError::Corrupt("tf_bw"))?;
+        let bw = *src.get(*pos).ok_or(Corrupt("tf_bw"))?;
         *pos += 1;
-        *pos += unpack_128(src.get(*pos..).ok_or(SidxError::Corrupt("tf"))?, bw, t)?;
+        *pos += unpack_128(src.get(*pos..).ok_or(Corrupt("tf"))?, bw, t)?;
         for v in t.iter_mut() {
-            *v = v.checked_add(1).ok_or(SidxError::Corrupt("tf"))?;
+            *v = v.checked_add(1).ok_or(Corrupt("tf"))?;
         }
     }
-    Ok(docs[127])
-}
-
-fn probe_bitset(
-    p: &[u8],
-    bstart: usize,
-    words: usize,
-    cands: &[u32],
-    out: &mut Vec<(u32, u32)>,
-) -> Result<usize, SidxError> {
-    ok!((2..=16).contains(&words), "bs words");
-    let d0 = le_u32(p, bstart + 1)?;
-    let end = bstart + 5 + words * 8;
-    let ch = p
-        .get(bstart + 5..end)
-        .ok_or(SidxError::Corrupt("bs"))?
-        .as_chunks::<8>()
-        .0;
-    for &d in cands {
-        if let Some(o) = d.checked_sub(d0)
-            && o < (words as u32) * 64
-            && ((u64::from_le_bytes(ch[(o >> 6) as usize]) >> (o & 63)) & 1) != 0
-        {
-            out.push((d, 1));
-        }
-    }
-    Ok(end)
+    Ok(())
 }
 
 fn decode_postings(
@@ -1333,91 +1212,73 @@ fn decode_postings(
     dc: u32,
     has_tf: bool,
     flt: Option<&[u32]>,
-) -> Result<Vec<(u32, u32)>, SidxError> {
+) -> SidxRes<Vec<(u32, u32)>> {
     let dfu = df as usize;
-    ok!(dfu <= dc as usize, "df > dc");
+    chk(dfu <= dc as usize, "df > dc")?;
     if flt.is_some_and(<[u32]>::is_empty) {
         return Ok(Vec::new());
     }
-    let full = dfu / 128;
-    let base = cadd(rel_off, cmul(full, 8)?)?;
-    ok!(base <= p.len(), "skip eof");
+    let (full, rem) = (dfu / 128, dfu % 128);
+    let base = rel_off.checked_add(full * 8).ok_or(Corrupt("ovf"))?;
+    let min_body = (full + rem)
+        .checked_mul(1 + usize::from(has_tf))
+        .ok_or(Corrupt("ovf"))?;
+    chk(
+        base.checked_add(min_body).is_some_and(|e| e <= p.len()),
+        "postings eof",
+    )?;
     let mut out = Vec::new();
     if flt.is_none() {
-        try_res(&mut out, dfu)?;
+        out.try_reserve_exact(dfu.min(4096))
+            .map_err(|_| OutOfMemory)?;
     }
-    let (mut pos, mut prev, mut ci, mut docs, mut tfs) =
-        (base, None, 0usize, [0u32; 128], [1u32; 128]);
-
+    let (mut pos, mut prev, mut ci) = (base, None, 0usize);
+    let (mut docs, mut tfs) = ([0u32; 128], [1u32; 128]);
     for b in 0..full {
-        let (slast, soff) = (
-            le_u32(p, rel_off + b * 8)?,
-            le_u32(p, rel_off + b * 8 + 4)? as usize,
-        );
-        let bstart = cadd(base, soff)?;
+        let slast = le_u32(p, rel_off + b * 8)?;
+        chk(slast < dc && prev.is_none_or(|pr| slast > pr), "skip order")?;
+        let soff = le_u32(p, rel_off + b * 8 + 4)? as usize;
+        let bstart = base.checked_add(soff).ok_or(Corrupt("ovf"))?;
+        let mut pr: Option<BlockProbe<'_>> = None;
         if let Some(cands) = flt {
-            if ci < cands.len() && cands[ci] <= slast {
-                let end = ci + cands[ci..].partition_point(|&d| d <= slast);
-                let tag = *p.get(bstart).ok_or(SidxError::Corrupt("tag"))? as i8;
-                if !has_tf && tag < 0 {
-                    pos = probe_bitset(
-                        p,
-                        bstart,
-                        (-i32::from(tag)) as usize,
-                        &cands[ci..end],
-                        &mut out,
-                    )?;
-                } else {
-                    pos = bstart;
-                    ok!(
-                        decode_block(p, &mut pos, prev, dc, &mut docs, None)? == slast,
-                        "skip last"
-                    );
-                    out.extend(
-                        intersect_sorted(&cands[ci..end], &docs)
-                            .into_iter()
-                            .map(|d| (d, 1)),
-                    );
-                }
+            let end = ci + cands[ci..].partition_point(|&d| d <= slast);
+            if ci < end {
+                pr = Some((&cands[ci..end], &mut out));
                 ci = end;
-            } else if b + 1 == full && ci < cands.len() {
-                pos = bstart;
-                let _ = decode_block(p, &mut pos, prev, dc, &mut docs, None)?;
+            } else if !(b + 1 == full && rem > 0 && ci < cands.len()) {
+                prev = Some(slast);
+                continue;
             }
-            prev = Some(slast);
+            pos = bstart;
         } else {
-            ok!(bstart == pos, "skip off");
-            let last = decode_block(p, &mut pos, prev, dc, &mut docs, has_tf.then_some(&mut tfs))?;
-            ok!(last == slast, "skip last");
-            for i in 0..128 {
-                out.push((docs[i], if has_tf { tfs[i] } else { 1 }));
-            }
-            prev = Some(last);
+            chk(bstart == pos, "skip off")?;
         }
+        let tbuf = has_tf.then_some(&mut tfs);
+        decode_block(p, &mut pos, prev, slast, dc, &mut docs, tbuf, pr)?;
+        if flt.is_none() {
+            out.extend((0..128).map(|i| (docs[i], if has_tf { tfs[i] } else { 1 })));
+        }
+        prev = Some(slast);
     }
-    if flt.is_none_or(|c| ci < c.len()) {
-        for _ in 0..(dfu % 128) {
-            let g = uleb_u32(p, &mut pos)?;
-            let tf = if has_tf {
-                uleb_u32(p, &mut pos)?
-                    .checked_add(1)
-                    .ok_or(SidxError::Corrupt("tf"))?
-            } else {
-                1
-            };
-            let d = step_doc(prev, g, dc)?;
-            if let Some(cands) = flt {
-                while ci < cands.len() && cands[ci] < d {
-                    ci += 1;
-                }
-                if ci < cands.len() && cands[ci] == d {
-                    out.push((d, 1));
-                    ci += 1;
-                }
-            } else {
-                out.push((d, tf));
+    for _ in 0..rem {
+        if flt.is_some_and(|c| ci >= c.len()) {
+            break;
+        }
+        let d = step_doc(prev, uleb_u32(p, &mut pos)?, dc)?;
+        let tf = if has_tf {
+            uleb_u32(p, &mut pos)?.checked_add(1).ok_or(Corrupt("tf"))?
+        } else {
+            1
+        };
+        prev = Some(d);
+        if let Some(c) = flt {
+            ci += c[ci..].partition_point(|&x| x < d);
+            if c.get(ci) == Some(&d) {
+                out.push((d, 1));
+                ci += 1;
             }
-            prev = Some(d);
+        } else {
+            out.push((d, tf));
         }
     }
     Ok(out)
@@ -1455,22 +1316,30 @@ impl TrigramQuery {
     #[must_use]
     pub fn from_like_mode(pat: &str, escape: Option<char>, ci: bool) -> Self {
         let (mut parts, mut run, mut chars) = (Vec::new(), Vec::new(), pat.chars());
+        let is_esc = |c: char| {
+            escape.is_some_and(|e| {
+                if ci {
+                    c.to_lowercase().eq(e.to_lowercase())
+                } else {
+                    c == e
+                }
+            })
+        };
         while let Some(ch) = chars.next() {
-            let lit = if escape == Some(ch) {
+            let lit = if is_esc(ch) {
                 chars.next()
             } else {
                 (!matches!(ch, '%' | '_')).then_some(ch)
             };
-            match lit {
-                Some(c) if !ci || c.is_ascii() => {
-                    run.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes())
+            if let Some(c) =
+                lit.filter(|&c| !ci || (c.is_ascii() && !matches!(c, 'i' | 'I' | 'k' | 'K')))
+            {
+                run.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes());
+            } else {
+                if run.len() >= 3 {
+                    parts.push(q_bytes(&run));
                 }
-                _ => {
-                    if run.len() >= 3 {
-                        parts.push(q_bytes(&run));
-                    }
-                    run.clear();
-                }
+                run.clear();
             }
         }
         if run.len() >= 3 {
@@ -1491,49 +1360,38 @@ impl TrigramQuery {
             dep: 0,
         };
         match p.alt() {
-            Some(i) if p.pos == p.ch.len() => i.q,
+            Some(i) if p.pos == p.ch.len() => i.1,
             _ => Self::All,
         }
     }
 }
 
 fn combine_q(items: Vec<TrigramQuery>, and: bool) -> TrigramQuery {
-    let mut flat = Vec::new();
+    use TrigramQuery as Tq;
+    let mut uniq = Vec::new();
+    let mut push = |x: Tq| {
+        if !uniq.contains(&x) {
+            uniq.push(x);
+        }
+    };
     for it in items {
         match (and, it) {
-            (true, TrigramQuery::None) => return TrigramQuery::None,
-            (false, TrigramQuery::All) => return TrigramQuery::All,
-            (true, TrigramQuery::All) | (false, TrigramQuery::None) => {}
-            (true, TrigramQuery::And(s)) | (false, TrigramQuery::Or(s)) => flat.extend(s),
-            (_, o) => flat.push(o),
+            (true, Tq::None) => return Tq::None,
+            (false, Tq::All) => return Tq::All,
+            (true, Tq::All) | (false, Tq::None) => {}
+            (true, Tq::And(s)) | (false, Tq::Or(s)) => s.into_iter().for_each(&mut push),
+            (_, o) => push(o),
         }
     }
-    let mut i = 0;
-    while i < flat.len() {
-        if flat[..i].contains(&flat[i]) {
-            flat.remove(i);
-        } else {
-            i += 1;
-        }
-    }
-    match flat.len() {
-        0 => {
-            if and {
-                TrigramQuery::All
-            } else {
-                TrigramQuery::None
-            }
-        }
-        1 => flat.pop().unwrap(),
-        _ => {
-            if and {
-                TrigramQuery::And(flat)
-            } else {
-                TrigramQuery::Or(flat)
-            }
-        }
+    match (uniq.len(), and) {
+        (0, true) => Tq::All,
+        (0, false) => Tq::None,
+        (1, _) => uniq.pop().unwrap(),
+        (_, true) => Tq::And(uniq),
+        (_, false) => Tq::Or(uniq),
     }
 }
+
 fn q_bytes(b: &[u8]) -> TrigramQuery {
     let mut tris = Vec::new();
     collect_trigrams(b, &mut tris);
@@ -1541,160 +1399,75 @@ fn q_bytes(b: &[u8]) -> TrigramQuery {
 }
 
 const RE_MAX: usize = 32;
-fn norm(mut s: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    s.sort();
-    s.dedup();
-    s
-}
-fn cross(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    norm(
-        a.iter()
-            .flat_map(|x| b.iter().map(move |y| [x.as_slice(), y.as_slice()].concat()))
-            .collect(),
-    )
-}
-fn cap_affix(mut s: Vec<Vec<u8>>, pfx: bool) -> Vec<Vec<u8>> {
-    s = norm(s);
-    if s.len() <= RE_MAX {
-        return s;
-    }
-    for lim in [2usize, 1] {
-        for v in &mut s {
-            if v.len() > lim {
-                if pfx {
-                    v.truncate(lim);
-                } else {
-                    v.drain(..v.len() - lim);
-                }
-            }
-        }
-        s = norm(s);
-        if s.len() <= RE_MAX {
-            return s;
-        }
-    }
-    vec![Vec::new()]
-}
+const RE_ANY: ReInfo = ReInfo(None, TrigramQuery::All);
 
 #[derive(Clone)]
-enum ReSet {
-    Exact(Vec<Vec<u8>>),
-    Split(Vec<Vec<u8>>, Vec<Vec<u8>>),
-}
-impl ReSet {
-    fn pfx(&self) -> &[Vec<u8>] {
-        match self {
-            Self::Exact(s) | Self::Split(s, _) => s,
-        }
-    }
-    fn sfx(&self) -> &[Vec<u8>] {
-        match self {
-            Self::Exact(s) | Self::Split(_, s) => s,
-        }
-    }
-    fn exact(&self) -> Option<&[Vec<u8>]> {
-        match self {
-            Self::Exact(s) => Some(s),
-            Self::Split(..) => None,
-        }
-    }
-    fn into_split(self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-        match self {
-            Self::Exact(s) => (s.clone(), s),
-            Self::Split(p, s) => (p, s),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct ReInfo {
-    set: ReSet,
-    q: TrigramQuery,
-}
+struct ReInfo(Option<Vec<Vec<u8>>>, TrigramQuery);
 impl ReInfo {
     fn empty() -> Self {
-        Self {
-            set: ReSet::Exact(vec![Vec::new()]),
-            q: TrigramQuery::All,
-        }
+        Self(Some(vec![Vec::new()]), TrigramQuery::All)
     }
-    fn any() -> Self {
-        Self {
-            set: ReSet::Split(vec![Vec::new()], vec![Vec::new()]),
-            q: TrigramQuery::All,
+    fn exact(mut v: Vec<Vec<u8>>) -> Self {
+        v.sort();
+        v.dedup();
+        if v.is_empty() || v.len() > RE_MAX {
+            return RE_ANY;
         }
-    }
-    fn exact(s: Vec<Vec<u8>>) -> Self {
-        let s = norm(s);
-        if s.is_empty() || s.len() > RE_MAX {
-            return Self::any();
-        }
-        let q = TrigramQuery::or(s.iter().map(|v| q_bytes(v)).collect());
-        Self {
-            set: ReSet::Exact(s),
-            q,
-        }
+        let q = TrigramQuery::or(v.iter().map(|b| q_bytes(b)).collect());
+        Self(Some(v), q)
     }
     fn concat(a: Self, b: Self) -> Self {
-        if let (Some(ea), Some(eb)) = (a.set.exact(), b.set.exact())
+        if let (Some(ea), Some(eb)) = (&a.0, &b.0)
             && ea.len().saturating_mul(eb.len()) <= RE_MAX
         {
-            return Self::exact(cross(ea, eb));
+            let mut v = Vec::with_capacity(ea.len() * eb.len());
+            for x in ea {
+                for y in eb {
+                    v.push([x.as_slice(), y.as_slice()].concat());
+                }
+            }
+            return Self::exact(v);
         }
-        let cq = if a.set.sfx().len().saturating_mul(b.set.pfx().len()) <= RE_MAX {
-            TrigramQuery::or(
-                cross(a.set.sfx(), b.set.pfx())
-                    .iter()
-                    .map(|v| q_bytes(v))
-                    .collect(),
-            )
-        } else {
-            TrigramQuery::All
-        };
-        let pfx = a
-            .set
-            .exact()
-            .filter(|e| e.len().saturating_mul(b.set.pfx().len()) <= RE_MAX)
-            .map_or_else(
-                || a.set.pfx().to_vec(),
-                |e| cap_affix(cross(e, b.set.pfx()), true),
-            );
-        let sfx = b
-            .set
-            .exact()
-            .filter(|e| a.set.sfx().len().saturating_mul(e.len()) <= RE_MAX)
-            .map_or_else(
-                || b.set.sfx().to_vec(),
-                |e| cap_affix(cross(a.set.sfx(), e), false),
-            );
-        Self {
-            set: ReSet::Split(pfx, sfx),
-            q: TrigramQuery::and(vec![a.q, b.q, cq]),
-        }
+        Self(None, TrigramQuery::and(vec![a.1, b.1]))
     }
     fn alt(a: Self, b: Self) -> Self {
-        let q = TrigramQuery::or(vec![a.q, b.q]);
-        if let (ReSet::Exact(ea), ReSet::Exact(eb)) = (&a.set, &b.set)
+        if let (Some(mut ea), Some(eb)) = (a.0, b.0)
             && ea.len() + eb.len() <= RE_MAX
         {
-            let mut merged = ea.clone();
-            merged.extend_from_slice(eb);
-            let u = norm(merged);
-            if u.len() <= RE_MAX {
-                return Self {
-                    set: ReSet::Exact(u),
-                    q,
-                };
-            }
+            ea.extend(eb);
+            return Self::exact(ea);
         }
-        let ((mut p, mut s), (bp, bs)) = (a.set.into_split(), b.set.into_split());
-        p.extend(bp);
-        s.extend(bs);
-        Self {
-            set: ReSet::Split(cap_affix(p, true), cap_affix(s, false)),
-            q,
-        }
+        Self(None, TrigramQuery::or(vec![a.1, b.1]))
     }
+}
+
+fn re_esc(c: char) -> Option<char> {
+    match c {
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        c if ".\\+*?()[]{}|^$/-".contains(c) => Some(c),
+        _ => None,
+    }
+}
+
+fn push_re_char(dst: &mut Vec<Vec<u8>>, c: char, ci: bool) -> bool {
+    if ci && !c.is_ascii() {
+        return false;
+    }
+    let ex: Option<&[u8]> = match (ci, c) {
+        (true, 'k' | 'K') => Some("\u{212a}".as_bytes()),
+        (true, 's' | 'S') => Some("\u{017f}".as_bytes()),
+        _ => None,
+    };
+    if dst.len() + 1 + usize::from(ex.is_some()) > RE_MAX {
+        return false;
+    }
+    dst.push(c.encode_utf8(&mut [0u8; 4]).as_bytes().to_vec());
+    if let Some(b) = ex {
+        dst.push(b.to_vec());
+    }
+    true
 }
 
 struct ReParser {
@@ -1712,10 +1485,20 @@ impl ReParser {
         self.pos += 1;
         Some(c)
     }
+    fn ch_info(&self, c: char) -> ReInfo {
+        let mut v = Vec::new();
+        if push_re_char(&mut v, c, self.ci) {
+            ReInfo::exact(v)
+        } else {
+            RE_ANY
+        }
+    }
     fn alt(&mut self) -> Option<ReInfo> {
+        let saved = self.ci;
         let mut lhs = self.concat()?;
         while self.peek() == Some('|') {
             self.pos += 1;
+            self.ci |= saved;
             lhs = ReInfo::alt(lhs, self.concat()?);
         }
         Some(lhs)
@@ -1735,210 +1518,138 @@ impl ReParser {
         while let Some(q) = self.peek() {
             match q {
                 '?' | '*' | '+' => {
-                    self.pos += 1;
-                    self.pos += usize::from(self.peek() == Some('?'));
+                    self.pos += 1 + usize::from(self.ch.get(self.pos + 1) == Some(&'?'));
                     a = match q {
                         '?' => ReInfo::alt(ReInfo::empty(), a),
-                        '*' => ReInfo::any(),
-                        _ => {
-                            let (p, s) = a.set.into_split();
-                            ReInfo {
-                                set: ReSet::Split(p, s),
-                                q: a.q,
-                            }
-                        }
+                        '*' => RE_ANY,
+                        _ => ReInfo(None, a.1),
                     };
                 }
                 '{' => {
-                    let sv = self.pos;
-                    if let Some((lo, hi)) = self.brace() {
-                        self.pos += usize::from(self.peek() == Some('?'));
-                        a = if lo == 0 {
-                            if hi == Some(0) {
-                                ReInfo::empty()
-                            } else {
-                                ReInfo::any()
-                            }
-                        } else {
-                            let mut acc = a.clone();
-                            for _ in 1..lo.min(4) {
-                                acc = ReInfo::concat(acc, a.clone());
-                            }
-                            if hi == Some(lo) && lo <= 4 {
-                                acc
-                            } else {
-                                ReInfo {
-                                    set: ReSet::Split(acc.set.pfx().to_vec(), a.set.sfx().to_vec()),
-                                    q: acc.q,
-                                }
-                            }
-                        };
-                    } else {
-                        self.pos = sv;
-                        break;
-                    }
+                    self.pos += 1;
+                    while self.next().is_some_and(|c| c != '}') {}
+                    self.pos += usize::from(self.peek() == Some('?'));
+                    a = RE_ANY;
                 }
                 _ => break,
             }
         }
         Some(a)
     }
-    fn brace(&mut self) -> Option<(usize, Option<usize>)> {
-        let num = |s: &mut Self| -> Option<usize> {
-            let (st, mut v) = (s.pos, 0usize);
-            while let Some(d) = s.peek().and_then(|c| c.to_digit(10)) {
-                (v, s.pos) = (v.saturating_mul(10).saturating_add(d as usize), s.pos + 1);
-            }
-            (s.pos > st).then_some(v)
-        };
-        self.pos += 1;
-        let lo = num(self)?;
-        let hi = match self.peek()? {
-            '}' => {
-                self.pos += 1;
-                Some(lo)
-            }
-            ',' => {
-                self.pos += 1;
-                if self.peek() == Some('}') {
-                    self.pos += 1;
-                    None
-                } else {
-                    let h = num(self)?;
-                    if self.next()? != '}' || h < lo {
-                        return None;
-                    }
-                    Some(h)
-                }
-            }
-            _ => return None,
-        };
-        Some((lo, hi))
-    }
-    fn ch_info(&self, c: char) -> ReInfo {
-        if self.ci && !c.is_ascii() {
-            ReInfo::any()
-        } else {
-            ReInfo::exact(vec![c.encode_utf8(&mut [0u8; 4]).as_bytes().to_vec()])
-        }
-    }
     fn atom(&mut self) -> Option<ReInfo> {
-        let esc = |c: char| match c {
-            'n' => Some('\n'),
-            'r' => Some('\r'),
-            't' => Some('\t'),
-            '.' | '\\' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$'
-            | '/' | '-' => Some(c),
-            _ => None,
-        };
         match self.next()? {
-            '.' => Some(ReInfo::any()),
+            '.' => Some(RE_ANY),
             '^' | '$' => Some(ReInfo::empty()),
             '\\' => match self.next()? {
-                'A' | 'z' | 'Z' | 'b' | 'B' => Some(ReInfo::empty()),
-                e @ ('d' | 'D' | 'w' | 'W' | 's' | 'S' | 'p' | 'P') => {
-                    if matches!(e, 'p' | 'P') && self.peek() == Some('{') {
-                        while self.next().is_some_and(|c| c != '}') {}
-                    }
-                    Some(ReInfo::any())
-                }
-                '0'..='9' => None,
-                c => Some(esc(c).map_or_else(ReInfo::any, |l| self.ch_info(l))),
-            },
-            '(' => {
-                if self.dep >= RE_MAX {
-                    return None;
-                }
-                self.dep += 1;
-                let (saved, mut scoped) = (self.ci, false);
-                if self.peek() == Some('?') {
-                    self.pos += 1;
-                    match self.peek()? {
-                        ':' => self.pos += 1,
-                        'i' | 'm' | 's' | 'u' | 'U' | 'R' | '-' | 'x' => {
-                            let (mut neg, mut nci) = (false, self.ci);
-                            loop {
-                                match self.next()? {
-                                    '-' => neg = true,
-                                    'i' => nci = !neg,
-                                    'x' if !neg => return None,
-                                    'm' | 's' | 'u' | 'U' | 'R' | 'x' => {}
-                                    ')' => {
-                                        (self.ci, self.dep) = (nci, self.dep - 1);
-                                        return Some(ReInfo::empty());
-                                    }
-                                    ':' => {
-                                        (self.ci, scoped) = (nci, true);
-                                        break;
-                                    }
-                                    _ => return None,
-                                }
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                let inner = self.alt()?;
-                if self.next() != Some(')') {
-                    return None;
-                }
-                if scoped {
-                    self.ci = saved;
-                }
-                self.dep -= 1;
-                Some(inner)
-            }
-            '[' => {
-                let neg = self.peek() == Some('^');
-                self.pos += usize::from(neg);
-                let (mut it, mut unk, mut first) = (Vec::new(), neg, true);
-                let push = |v: &mut Vec<Vec<u8>>, c: char, ci: bool, u: &mut bool| {
-                    if *u || (ci && !c.is_ascii()) || v.len() >= RE_MAX {
-                        *u = true;
-                    } else {
-                        v.push(c.encode_utf8(&mut [0u8; 4]).as_bytes().to_vec());
-                    }
-                };
-                while let Some(c) = self.next() {
-                    if c == ']' && !first {
-                        return Some(if unk || it.is_empty() || it.len() > RE_MAX {
-                            ReInfo::any()
-                        } else {
-                            ReInfo::exact(it)
-                        });
-                    }
-                    first = false;
-                    if c == '\\' {
-                        match esc(self.next()?) {
-                            Some(l) => push(&mut it, l, self.ci, &mut unk),
-                            None => unk = true,
-                        }
-                    } else if self.peek() == Some('-')
-                        && self.ch.get(self.pos + 1).is_some_and(|&n| n != ']')
-                    {
+                'A' | 'z' | 'Z' => Some(ReInfo::empty()),
+                'b' | 'B' => (self.peek() != Some('{')).then(ReInfo::empty),
+                'd' | 'D' | 'w' | 'W' | 's' | 'S' => Some(RE_ANY),
+                'p' | 'P' => {
+                    if self.peek() == Some('{') {
                         self.pos += 1;
-                        let hi = self.next()?;
-                        if hi == '\\' {
-                            let _ = self.next()?;
-                            unk = true;
-                        } else if !unk
-                            && c.is_ascii()
-                            && hi.is_ascii()
-                            && c <= hi
-                            && it.len() + ((hi as usize) - (c as usize) + 1) <= RE_MAX
-                        {
-                            it.extend(((c as u8)..=(hi as u8)).map(|b| vec![b]));
-                        } else {
-                            unk = true;
-                        }
+                        while self.next()? != '}' {}
                     } else {
-                        push(&mut it, c, self.ci, &mut unk);
+                        self.next()?;
                     }
+                    Some(RE_ANY)
                 }
-                None
-            }
+                c => Some(self.ch_info(re_esc(c)?)),
+            },
+            '(' => self.group(),
+            '[' => self.class(),
             c => Some(self.ch_info(c)),
         }
+    }
+    fn group(&mut self) -> Option<ReInfo> {
+        (self.dep < RE_MAX).then_some(())?;
+        self.dep += 1;
+        let saved = self.ci;
+        if self.peek() == Some('?') {
+            self.pos += 1;
+            let (mut neg, mut nci) = (false, self.ci);
+            loop {
+                match self.next()? {
+                    '-' => neg = true,
+                    'i' => nci = !neg,
+                    'x' if !neg => return None,
+                    'm' | 's' | 'u' | 'U' | 'R' | 'x' => {}
+                    ')' => {
+                        (self.ci, self.dep) = (nci, self.dep - 1);
+                        return Some(ReInfo::empty());
+                    }
+                    ':' => {
+                        self.ci = nci;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        let inner = self.alt()?;
+        (self.next() == Some(')')).then_some(())?;
+        self.ci = saved;
+        self.dep -= 1;
+        Some(inner)
+    }
+    fn class(&mut self) -> Option<ReInfo> {
+        let neg = self.peek() == Some('^');
+        self.pos += usize::from(neg);
+        let (mut it, mut unk, mut first) = (Vec::new(), neg, true);
+        while let Some(c) = self.next() {
+            if c == ']' && !first {
+                return Some(if unk || it.is_empty() {
+                    RE_ANY
+                } else {
+                    ReInfo::exact(it)
+                });
+            }
+            if c == '[' || (matches!(c, '&' | '-' | '~') && self.peek() == Some(c)) {
+                return None;
+            }
+            first = false;
+            let lo = if c == '\\' {
+                let ec = self.next()?;
+                if re_esc(ec).is_none() && !matches!(ec, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                    return None;
+                }
+                unk = true;
+                None
+            } else {
+                Some(c)
+            };
+            if self.peek() == Some('-') && self.ch.get(self.pos + 1).is_some_and(|&n| n != ']') {
+                self.pos += 1;
+                let hi = self.next()?;
+                if hi == '[' {
+                    return None;
+                }
+                if hi == '\\' {
+                    let ec = self.next()?;
+                    re_esc(ec)?;
+                    unk = true;
+                } else if !unk
+                    && let Some(a) = lo
+                    && a.is_ascii()
+                    && hi.is_ascii()
+                    && a <= hi
+                {
+                    for b in a as u8..=hi as u8 {
+                        if !push_re_char(&mut it, b as char, self.ci) {
+                            unk = true;
+                            break;
+                        }
+                    }
+                } else {
+                    unk = true;
+                }
+            } else if !unk
+                && let Some(ch) = lo
+                && !push_re_char(&mut it, ch, self.ci)
+            {
+                unk = true;
+            }
+        }
+        None
     }
 }
 
@@ -1972,7 +1683,6 @@ pub struct Bm25fDocInput<K> {
     pub field_lens: Vec<f64>,
     pub term_field_tfs: Vec<(usize, usize, u32)>,
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredDoc<K> {
     pub key: K,
@@ -1990,11 +1700,24 @@ pub fn bm25f_merge_hits<K: Ord>(
     if total_docs == 0 || term_dfs.is_empty() {
         return Vec::new();
     }
-    let (n, k1, b) = (total_docs as f64, opts.k1.max(0.0), opts.b.clamp(0.0, 1.0));
-    let idfs: Vec<f64> = term_dfs
-        .iter()
-        .map(|&df| libm::log(1.0 + ((n - df as f64 + 0.5) / (df as f64 + 0.5)).max(0.0)))
-        .collect();
+    let n = total_docs as f64;
+    let k1 = if opts.k1.is_finite() {
+        opts.k1.max(0.0)
+    } else {
+        1.2
+    };
+    let b = if opts.b.is_finite() {
+        opts.b.clamp(0.0, 1.0)
+    } else {
+        0.75
+    };
+    let idf = |df: u64| {
+        let df_c = df.min(total_docs) as f64;
+        libm::log(1.0 + ((n - df_c + 0.5) / (df_c + 0.5)).max(0.0))
+    };
+    let idfs: Vec<f64> = term_dfs.iter().map(|&df| idf(df)).collect();
+    let fin =
+        |s: &[f64], i: usize, d: f64| s.get(i).copied().filter(|x| x.is_finite()).unwrap_or(d);
     let (mut eff, mut hits) = (vec![0.0f64; term_dfs.len()], Vec::new());
     for doc in candidates {
         eff.fill(0.0);
@@ -2002,21 +1725,21 @@ pub fn bm25f_merge_hits<K: Ord>(
             if ti >= eff.len() || tf == 0 {
                 continue;
             }
-            let w = opts.field_weights.get(fi).copied().unwrap_or(1.0).max(0.0);
-            let dl = doc.field_lens.get(fi).copied().unwrap_or(0.0).max(0.0);
-            let avg = avg_field_lens.get(fi).copied().unwrap_or(0.0);
+            let w = fin(&opts.field_weights, fi, 1.0).max(0.0);
+            let dl = fin(&doc.field_lens, fi, 0.0).max(0.0);
+            let avg = fin(avg_field_lens, fi, 0.0);
             let ratio = if avg > 0.0 { dl / avg } else { 1.0 };
             eff[ti] += w * f64::from(tf) / ((1.0 - b) + b * ratio).max(1e-9);
         }
         if opts.require_all_terms && eff.iter().any(|&v| v <= 0.0) {
             continue;
         }
-        let score: f64 = idfs
-            .iter()
-            .zip(&eff)
-            .filter(|&(_, &t)| t > 0.0)
-            .map(|(&i, &t)| i * t / (k1 + t))
-            .sum();
+        let mut score = 0.0;
+        for (&i, &t) in idfs.iter().zip(&eff) {
+            if t > 0.0 {
+                score += i * t / (k1 + t);
+            }
+        }
         if score > 0.0 {
             hits.push(ScoredDoc {
                 key: doc.key,
@@ -2052,7 +1775,7 @@ struct MemDocEntry {
 pub struct MemSearchDelta {
     field_names: Vec<String>,
     docs: BTreeMap<Vec<u8>, MemDocEntry>,
-    term_postings: MemTermPostings,
+    term_postings: MemPostMap,
     trigram_postings: BTreeMap<u32, BTreeSet<Vec<u8>>>,
     field_len_sums: Vec<u64>,
 }
@@ -2100,13 +1823,8 @@ impl MemSearchDelta {
     pub fn upsert_doc(&mut self, doc_key: Vec<u8>, field_texts: &[&str]) {
         self.remove_doc(&doc_key);
         let fc = self.field_names.len();
-        let (mut flens, mut terms, mut tris, mut tbuf, mut tfm) = (
-            vec![0u32; fc],
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            BTreeMap::<String, u32>::new(),
-        );
+        let (mut flens, mut terms, mut tris) = (vec![0u32; fc], Vec::new(), Vec::new());
+        let (mut tbuf, mut tfm) = (Vec::new(), BTreeMap::<String, u32>::new());
         for (fi, &text) in field_texts.iter().take(fc).enumerate() {
             tbuf.clear();
             tokenize_utf8(text, &mut tbuf);
@@ -2119,12 +1837,8 @@ impl MemSearchDelta {
             }
             for (tok, &tf) in &tfm {
                 terms.push(tok.clone());
-                self.term_postings
-                    .entry(tok.clone())
-                    .or_default()
-                    .entry(doc_key.clone())
-                    .or_default()
-                    .push((fi, tf));
+                let p = self.term_postings.entry(tok.clone()).or_default();
+                p.entry(doc_key.clone()).or_default().push((fi, tf));
             }
             collect_trigrams(text.as_bytes(), &mut tris);
         }
@@ -2138,22 +1852,20 @@ impl MemSearchDelta {
                 .or_default()
                 .insert(doc_key.clone());
         }
-        self.docs.insert(
-            doc_key,
-            MemDocEntry {
-                field_lens: flens,
-                terms,
-                trigrams: tris,
-            },
-        );
+        let entry = MemDocEntry {
+            field_lens: flens,
+            terms,
+            trigrams: tris,
+        };
+        self.docs.insert(doc_key, entry);
     }
 
     pub fn remove_doc(&mut self, doc_key: &[u8]) -> bool {
         let Some(old) = self.docs.remove(doc_key) else {
             return false;
         };
-        for (fi, &dl) in old.field_lens.iter().enumerate() {
-            self.field_len_sums[fi] = self.field_len_sums[fi].saturating_sub(u64::from(dl));
+        for (s, dl) in self.field_len_sums.iter_mut().zip(old.field_lens) {
+            *s = s.saturating_sub(u64::from(dl));
         }
         for tok in old.terms {
             if let Some(p) = self.term_postings.get_mut(&tok) {
@@ -2183,36 +1895,36 @@ impl MemSearchDelta {
 
     #[must_use]
     pub fn eval_trigram(&self, query: &TrigramQuery) -> MemTrigramResult {
+        use MemTrigramResult as Mtr;
+        use TrigramQuery as Tq;
         match query {
-            TrigramQuery::All => MemTrigramResult::All,
-            TrigramQuery::None => MemTrigramResult::Keys(BTreeSet::new()),
-            TrigramQuery::Tri(t) => {
-                MemTrigramResult::Keys(self.trigram_postings.get(t).cloned().unwrap_or_default())
-            }
-            TrigramQuery::And(children) => {
-                let mut acc = MemTrigramResult::All;
-                for ch in children {
-                    acc = match (acc, self.eval_trigram(ch)) {
-                        (MemTrigramResult::All, s) | (s, MemTrigramResult::All) => s,
-                        (MemTrigramResult::Keys(a), MemTrigramResult::Keys(b)) => {
-                            MemTrigramResult::Keys(a.intersection(&b).cloned().collect())
+            Tq::All => Mtr::All,
+            Tq::None => Mtr::Keys(BTreeSet::new()),
+            Tq::Tri(t) => Mtr::Keys(self.trigram_postings.get(t).cloned().unwrap_or_default()),
+            Tq::And(ch) => {
+                let mut acc = Mtr::All;
+                for c in ch {
+                    acc = match (acc, self.eval_trigram(c)) {
+                        (Mtr::All, s) | (s, Mtr::All) => s,
+                        (Mtr::Keys(a), Mtr::Keys(b)) => {
+                            Mtr::Keys(a.intersection(&b).cloned().collect())
                         }
                     };
-                    if matches!(&acc, MemTrigramResult::Keys(k) if k.is_empty()) {
-                        return acc;
+                    if matches!(&acc, Mtr::Keys(k) if k.is_empty()) {
+                        break;
                     }
                 }
                 acc
             }
-            TrigramQuery::Or(children) => {
+            Tq::Or(ch) => {
                 let mut acc = BTreeSet::new();
-                for ch in children {
-                    match self.eval_trigram(ch) {
-                        MemTrigramResult::All => return MemTrigramResult::All,
-                        MemTrigramResult::Keys(k) => acc.extend(k),
+                for c in ch {
+                    match self.eval_trigram(c) {
+                        Mtr::All => return Mtr::All,
+                        Mtr::Keys(k) => acc.extend(k),
                     }
                 }
-                MemTrigramResult::Keys(acc)
+                Mtr::Keys(acc)
             }
         }
     }
@@ -2222,7 +1934,7 @@ impl MemSearchDelta {
         if tokens.is_empty() || self.docs.is_empty() {
             return Vec::new();
         }
-        let mut by_doc: DocTermAccum<&[u8]> = BTreeMap::new();
+        let mut by_doc: BTreeMap<&[u8], Vec<(usize, usize, u32)>> = BTreeMap::new();
         for (ti, tok) in tokens.iter().enumerate() {
             let Some(post) = self.term_postings.get(tok) else {
                 if require_all {
@@ -2231,29 +1943,28 @@ impl MemSearchDelta {
                 continue;
             };
             for (k, field_tfs) in post {
-                let r = by_doc.entry(k.as_slice()).or_default();
-                if ti < 64 {
-                    r.0 |= 1u64 << ti;
-                }
+                let dst = by_doc.entry(k.as_slice()).or_default();
                 for &(fi, tf) in field_tfs {
-                    r.1.push((ti, fi, tf));
+                    dst.push((ti, fi, tf));
                 }
             }
         }
-        by_doc
-            .into_iter()
-            .filter_map(|(k, (mask, tfs))| {
-                if require_all && !all_hit(tokens.len(), mask, &tfs) {
-                    return None;
-                }
-                let e = self.docs.get(k)?;
-                Some(Bm25fDocInput {
+        let mut out = Vec::new();
+        for (k, tfs) in by_doc {
+            if !require_all || all_terms_hit(tokens.len(), &tfs) {
+                let lens = self.docs[k]
+                    .field_lens
+                    .iter()
+                    .map(|&l| f64::from(l))
+                    .collect();
+                out.push(Bm25fDocInput {
                     key: k.to_vec(),
-                    field_lens: e.field_lens.iter().map(|&l| f64::from(l)).collect(),
+                    field_lens: lens,
                     term_field_tfs: tfs,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        out
     }
 }
 
@@ -2578,6 +2289,155 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adversarial_zero_fn_and_wire_hardening_regressions() {
+        // P0 #1-#5: Unicode case-fold, multi-char escapes, nested/escaped classes,
+        // group-scoped (?-i), and case-insensitive LIKE ESCAPE.
+        let docs = [
+            "Kelvin",
+            "baİ",
+            "ſtop",
+            "Abcd",
+            "afoo",
+            "foo",
+            "a{3}",
+            "aÜBER",
+            "xyz%",
+            "(?-i)ÜBER",
+        ];
+        let mut d = MemSearchDelta::new(vec![String::from("c")]);
+        for (i, &s) in docs.iter().enumerate() {
+            d.upsert_doc(vec![i as u8], &[s]);
+        }
+        let hits = |q: &TrigramQuery| -> BTreeSet<usize> {
+            match d.eval_trigram(q) {
+                MemTrigramResult::All => (0..docs.len()).collect(),
+                MemTrigramResult::Keys(ks) => ks.into_iter().map(|k| k[0] as usize).collect(),
+            }
+        };
+        assert!(hits(&TrigramQuery::from_like_mode("%kelvin%", None, true)).contains(&0));
+        assert!(hits(&TrigramQuery::from_like_mode("%bai%", None, true)).contains(&1));
+        assert!(hits(&TrigramQuery::from_like_mode("xyzA%", Some('a'), true)).contains(&8));
+        assert!(hits(&TrigramQuery::from_regex("(?i)kelvin")).contains(&0));
+        assert!(hits(&TrigramQuery::from_regex("(?i)stop")).contains(&2));
+        assert!(hits(&TrigramQuery::from_regex("(?i)[a-z]top")).contains(&2));
+        assert!(hits(&TrigramQuery::from_regex(r"\x41bcd")).contains(&3));
+        assert!(hits(&TrigramQuery::from_regex(r"\pLfoo")).contains(&4));
+        assert!(hits(&TrigramQuery::from_regex(r"\b{start}foo")).contains(&5));
+        assert!(hits(&TrigramQuery::from_regex(r"\Qa{3}\E")).contains(&6));
+        assert!(hits(&TrigramQuery::from_regex(r"(?i)\Q(?-i)\Eüber")).contains(&9));
+        assert!(hits(&TrigramQuery::from_regex("[[:alpha:]]foo")).contains(&4));
+        assert!(hits(&TrigramQuery::from_regex(r"[a-z&&[^c]]foo")).contains(&4));
+        assert!(hits(&TrigramQuery::from_regex(r"[\n-z]foo")).contains(&4));
+        assert!(hits(&TrigramQuery::from_regex("(?i)((?-i)a)über")).contains(&7));
+        assert!(hits(&TrigramQuery::from_regex("(?i)(?:(?-i)a)über")).contains(&7));
+        #[cfg(feature = "query-core")]
+        {
+            use regex_automata::nfa::thompson::pikevm::PikeVM;
+            for pat in [
+                "(?i)kelvin",
+                "(?i)stop",
+                "(?i)[a-z]top",
+                r"\x41bcd",
+                r"\pLfoo",
+                r"\b{start}foo",
+                "[[:alpha:]]foo",
+                r"[a-z&&[^c]]foo",
+                r"[\n-z]foo",
+                "(?i)((?-i)a)über",
+                "(?i)(?:(?-i)a)über",
+            ] {
+                let vm = PikeVM::new(pat).unwrap();
+                let mut cache = vm.create_cache();
+                let cands = hits(&TrigramQuery::from_regex(pat));
+                for (i, &doc) in docs.iter().enumerate() {
+                    if vm.is_match(&mut cache, doc) {
+                        assert!(
+                            cands.contains(&i),
+                            "adversarial regex FN: pat={pat} doc={doc}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // P0 #6: OOM amplification bomb in decode_postings rejected before allocating.
+        let mut bomb_post = vec![0u8; 64];
+        for b in 0..8usize {
+            bomb_post[b * 8..b * 8 + 4].copy_from_slice(&((b as u32) * 128 + 127).to_le_bytes());
+        }
+        assert!(matches!(
+            decode_postings(&bomb_post, 0, 1024, u32::MAX, false, None),
+            Err(SidxError::Corrupt(_))
+        ));
+
+        // P1 #7: all-zero 256B term_dict block rejected by verify().
+        assert!(matches!(
+            scan_term_block(&[0u8; 256], true, |_, _| Ok(true)),
+            Err(SidxError::Corrupt(_))
+        ));
+
+        // P1 #8: field_count == 0 in norms and MODE_HAS_POSITIONS rejected.
+        let mut bad_hdr = SearchSegmentHeader {
+            version: SIDX_VERSION,
+            mode_flags: MODE_HAS_POSITIONS,
+            segment_id: 1,
+            bound_sty_id: 1,
+            min_seq: 1,
+            max_seq: 1,
+            doc_count: 1,
+            index_id: 1,
+            term_cnt: 0,
+            tri_cnt: 0,
+        };
+        assert!(matches!(
+            SearchSegmentHeader::decode(&bad_hdr.encode()),
+            Err(SidxError::Corrupt(_))
+        ));
+        bad_hdr.mode_flags = MODE_HAS_TERMS;
+        let zero_norms = vec![0u8; 64];
+        let mut craft = bad_hdr.encode().to_vec();
+        let sp = append_section(&mut craft, &zero_norms).unwrap();
+        let trl = SearchSegmentTrailer {
+            sbbf: SectionSpan::default(),
+            term_dict: SectionSpan::default(),
+            trigram_dict: SectionSpan::default(),
+            postings: sp,
+            total_file_bytes: (craft.len() + 64) as u64,
+        };
+        craft.extend_from_slice(&trl.encode());
+        let r = open_bytes(craft, Some(1), Some(1)).unwrap();
+        assert!(matches!(r.field_count(), Err(SidxError::Corrupt(_))));
+
+        // P1 #10: df > N and NaN options still emit matches with positive score.
+        let cands = vec![Bm25fDocInput {
+            key: 1u32,
+            field_lens: vec![3.0],
+            term_field_tfs: vec![(0, 0, 2)],
+        }];
+        let opts = SearchOptions {
+            k1: f64::NAN,
+            b: f64::NAN,
+            ..SearchOptions::default()
+        };
+        let hits_bm = bm25f_merge_hits(2, &[5], &[3.0], cands, &opts);
+        assert_eq!(hits_bm.len(), 1);
+        assert!(hits_bm[0].score > 0.0);
+
+        // P2 #11: >128B token streaming guard drops overlong token without buffering it.
+        let mut big = "a".repeat(20_000);
+        big.push_str(" ok");
+        let mut toks = Vec::new();
+        tokenize_utf8(&big, &mut toks);
+        assert_eq!(toks, vec![String::from("ok")]);
+
+        // P2 #12: All(0) intersect Docs(...) is All(0).
+        assert_eq!(
+            CandidateDocs::All(0).intersect(CandidateDocs::Docs(vec![1, 2])),
+            CandidateDocs::All(0)
+        );
     }
 
     #[test]
