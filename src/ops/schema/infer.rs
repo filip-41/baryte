@@ -12,14 +12,20 @@ use crate::formats::json;
 use crate::host::SplitMix64;
 use crate::model::columnar::hash::{hash_bytes, mix64};
 #[cfg(feature = "__columnar")]
-use crate::model::columnar::{ColumnData, ColumnVector, VectorBatch};
+use crate::model::columnar::{
+    ColumnData, ColumnVector, VariantRef, VectorBatch, decode_variant_framed,
+};
 use crate::model::sketches::{DdSketch, FlatKll, KLL_DEFAULT_K, UltraLogLog, f64_kll_key};
 #[cfg(feature = "__columnar")]
 use crate::model::value_view::ValueView;
+#[cfg(feature = "__columnar")]
+use crate::model::write::write_timestamp64_bytes;
+use crate::model::write::{write_date32_bytes, write_timestamp64_raw_bytes};
 use crate::model::{
     DemandSink, NodeKind as TapeKind, NodeRole, SinkAction, TreeTape, node_flags as tape_flags,
     unescape_json_string,
 };
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -41,7 +47,11 @@ const W_TYP: u16 = 1 << 7;
 const F_TOPK_OVF: u16 = 1 << 8;
 const F_PROP_OVF: u16 = 1 << 9;
 const F_SHAPE_OVF: u16 = 1 << 10;
+const F_NUM_LOSSY: u16 = 1 << 11;
 const MAX_DEPTH: usize = 64;
+const MAX_OBJ_FRAME_KEYS: usize = 128;
+const MAX_KEY_BYTES: usize = 256;
+const MAX_PROP_PRESENCE: usize = 256;
 const KT: [ST; 7] = [
     ST::NULL,
     ST::BOOL,
@@ -116,11 +126,26 @@ fn child_path(base: &[PathSeg], seg: PathSeg) -> PathKey {
     v.push(seg);
     v
 }
+fn path_key_bytes(key: &[PathSeg]) -> usize {
+    core::mem::size_of_val(key)
+        + key
+            .iter()
+            .map(|s| match s {
+                PathSeg::Prop(k) => k.capacity(),
+                _ => 0,
+            })
+            .sum::<usize>()
+}
+fn path_entry_bytes(key: &[PathSeg], st: &PathStats) -> usize {
+    48usize
+        .saturating_add(path_key_bytes(key))
+        .saturating_add(st.estimated_bytes())
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShapeCluster {
     key_counts: BTreeMap<String, u64>,
     count: u64,
-    const_strs: BTreeMap<String, Option<String>>,
+    const_strs: BTreeMap<String, String>,
 }
 fn sort_shapes(v: &mut [ShapeCluster]) {
     v.sort_by(|a, b| {
@@ -133,8 +158,10 @@ impl ShapeCluster {
     fn from_obs(props: BTreeMap<String, Option<String>>) -> Self {
         let (mut key_counts, mut const_strs) = (BTreeMap::new(), BTreeMap::new());
         for (k, v) in props {
-            if v.is_some() && const_strs.len() < 16 {
-                const_strs.insert(k.clone(), v);
+            if let Some(s) = v
+                && const_strs.len() < 16
+            {
+                const_strs.insert(k.clone(), s);
             }
             key_counts.insert(k, 1);
         }
@@ -147,18 +174,24 @@ impl ShapeCluster {
     fn merge_with(&mut self, o: &Self) {
         self.count = self.count.saturating_add(o.count);
         for (k, &c) in &o.key_counts {
-            *self.key_counts.entry(k.clone()).or_insert(0) += c;
+            let e = self.key_counts.entry(k.clone()).or_insert(0);
+            *e = e.saturating_add(c);
         }
-        for (k, s) in &mut self.const_strs {
-            if o.const_strs.get(k).and_then(Option::as_deref) != s.as_deref() {
-                *s = None;
-            }
-        }
-        for k in o.const_strs.keys() {
-            if self.const_strs.len() < 16 {
-                self.const_strs.entry(k.clone()).or_insert(None);
-            }
-        }
+        self.const_strs
+            .retain(|k, v| o.const_strs.get(k) == Some(v));
+    }
+    fn estimated_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+            + self
+                .key_counts
+                .keys()
+                .map(|k| 48 + k.capacity())
+                .sum::<usize>()
+            + self
+                .const_strs
+                .iter()
+                .map(|(k, v)| 48 + k.capacity() + v.capacity())
+                .sum::<usize>()
     }
 }
 #[derive(Copy, Clone)]
@@ -166,8 +199,17 @@ enum ObsScalar<'a> {
     Null,
     Bool,
     Int(i128),
-    Float(f64),
+    Float(f64, Option<Decimal128>),
     Str(&'a str),
+    Binary,
+}
+fn float_obs(v: f64) -> ObsScalar<'static> {
+    let dec = v
+        .is_finite()
+        .then(|| Decimal128::from_str_exact(&format!("{v}")))
+        .flatten()
+        .filter(|d| d.to_f64_lossy() == v);
+    ObsScalar::Float(v, dec)
 }
 fn fold_pair<T: Copy>(
     dst: &mut Option<(T, T)>,
@@ -190,6 +232,8 @@ pub struct PathStats {
     pub int_bounds: Option<(i128, i128)>,
     /// Numeric `(min, max)` bounds observed across ints and floats.
     pub num_bounds: Option<(f64, f64)>,
+    dec_bounds: Option<(Decimal128, Decimal128)>,
+    bin_count: u64,
     num_kll: Option<FlatKll<f64>>,
     num_dd: Option<DdSketch>,
     lens: [(u32, u32); 3],
@@ -198,7 +242,6 @@ pub struct PathStats {
     str_top_k: BTreeMap<String, u64>,
     enum_cap: usize,
     format_mask: u16,
-    str_reservoir: Vec<String>,
     arr_pos_types: Vec<ST>,
     prop_presence: BTreeMap<String, u64>,
     shapes: Vec<ShapeCluster>,
@@ -214,6 +257,8 @@ impl PathStats {
             type_counts: [0; 7],
             int_bounds: None,
             num_bounds: None,
+            dec_bounds: None,
+            bin_count: 0,
             num_kll: None,
             num_dd: None,
             lens: [(u32::MAX, 0); 3],
@@ -222,7 +267,6 @@ impl PathStats {
             str_top_k: BTreeMap::new(),
             enum_cap: opts.max_enum_values.max(1),
             format_mask: 0x7F,
-            str_reservoir: Vec::new(),
             arr_pos_types: Vec::new(),
             prop_presence: BTreeMap::new(),
             shapes: Vec::new(),
@@ -257,10 +301,27 @@ impl PathStats {
             + self.str_ull.estimated_bytes()
             + self.num_kll.as_ref().map_or(0, FlatKll::estimated_bytes)
             + self.num_dd.as_ref().map_or(0, DdSketch::estimated_bytes)
-            + self.str_top_k.len() * 64
-            + self.str_reservoir.len() * 48
-            + self.prop_presence.len() * 56
-            + self.shapes.len() * 160
+            + self.arr_pos_types.capacity() * core::mem::size_of::<ST>()
+            + self
+                .str_top_k
+                .keys()
+                .map(|k| 48 + k.capacity())
+                .sum::<usize>()
+            + self
+                .prop_presence
+                .keys()
+                .map(|k| 48 + k.capacity())
+                .sum::<usize>()
+            + self.shapes.capacity() * core::mem::size_of::<ShapeCluster>()
+            + self
+                .shapes
+                .iter()
+                .map(ShapeCluster::estimated_bytes)
+                .sum::<usize>()
+    }
+    fn sketch_bytes(&self) -> usize {
+        self.num_kll.as_ref().map_or(0, FlatKll::estimated_bytes)
+            + self.num_dd.as_ref().map_or(0, DdSketch::estimated_bytes)
     }
     fn record_num(&mut self, v: f64, rng: &mut SplitMix64) {
         if !v.is_finite() {
@@ -276,28 +337,66 @@ impl PathStats {
             .get_or_insert_with(|| DdSketch::new(0.01))
             .update(v);
     }
-    fn evict_top_k_min(&mut self) -> Option<u64> {
-        let (k, v) = self
+    fn evict_top_k_min(&mut self) -> Option<(u64, usize)> {
+        let (k, v, cap) = self
             .str_top_k
             .iter()
             .min_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| kb.cmp(ka)))
-            .map(|(k, &v)| (k.clone(), v))?;
+            .map(|(k, &v)| (k.clone(), v, k.capacity()))?;
         self.str_top_k.remove(&k);
-        Some(v)
+        Some((v, 48 + cap))
     }
-    fn observe_scalar(&mut self, val: ObsScalar<'_>, det_fmt: bool, rng: &mut SplitMix64) {
+    /// Observes a scalar and returns `(removed_bytes, added_bytes)` for incremental budget updates.
+    fn observe_scalar(
+        &mut self,
+        val: ObsScalar<'_>,
+        det_fmt: bool,
+        rng: &mut SplitMix64,
+    ) -> (usize, usize) {
         self.total_count = self.total_count.saturating_add(1);
         match val {
-            ObsScalar::Null => self.type_counts[0] += 1,
-            ObsScalar::Bool => self.type_counts[1] += 1,
-            ObsScalar::Int(v) => {
-                self.type_counts[2] += 1;
-                fold_pair(&mut self.int_bounds, Some((v, v)), i128::min, i128::max);
-                self.record_num(v as f64, rng);
+            ObsScalar::Null => {
+                self.type_counts[0] = self.type_counts[0].saturating_add(1);
+                (0, 0)
             }
-            ObsScalar::Float(v) => {
-                self.type_counts[3] += 1;
+            ObsScalar::Bool => {
+                self.type_counts[1] = self.type_counts[1].saturating_add(1);
+                (0, 0)
+            }
+            ObsScalar::Binary => {
+                self.bin_count = self.bin_count.saturating_add(1);
+                (0, 0)
+            }
+            ObsScalar::Int(v) => {
+                let before = self.sketch_bytes();
+                self.type_counts[2] = self.type_counts[2].saturating_add(1);
+                fold_pair(&mut self.int_bounds, Some((v, v)), i128::min, i128::max);
+                let d = Decimal128::from_i128(v);
+                fold_pair(
+                    &mut self.dec_bounds,
+                    Some((d, d)),
+                    core::cmp::min,
+                    core::cmp::max,
+                );
+                self.record_num(v as f64, rng);
+                (before, self.sketch_bytes())
+            }
+            ObsScalar::Float(v, exact_dec) => {
+                let before = self.sketch_bytes();
+                self.type_counts[3] = self.type_counts[3].saturating_add(1);
+                match exact_dec {
+                    Some(d) => {
+                        fold_pair(
+                            &mut self.dec_bounds,
+                            Some((d, d)),
+                            core::cmp::min,
+                            core::cmp::max,
+                        );
+                    }
+                    None => self.flags |= F_NUM_LOSSY,
+                }
                 self.record_num(v, rng);
+                (before, self.sketch_bytes())
             }
             ObsScalar::Str(s) => {
                 let n = self.type_counts[4].saturating_add(1);
@@ -307,29 +406,37 @@ impl PathStats {
                 self.total_str_chars = self.total_str_chars.saturating_add(u64::from(cl));
                 let h = hash_bytes(s.as_bytes(), 0x517c_c1b7_2722_0a95);
                 self.str_ull.insert_hash(h);
-                if s.len() > 256 {
+                let (mut sub, mut add) = (0usize, 0usize);
+                if s.len() > MAX_KEY_BYTES {
                     self.flags |= F_TOPK_OVF;
                 } else if let Some(c) = self.str_top_k.get_mut(s) {
                     *c = c.saturating_add(1);
                 } else if self.str_top_k.len() < self.enum_cap {
-                    self.str_top_k.insert(s.into(), 1);
+                    let owned = String::from(s);
+                    add = 48 + owned.capacity();
+                    self.str_top_k.insert(owned, 1);
                 } else {
                     self.flags |= F_TOPK_OVF;
-                    if let Some(vc) = self.evict_top_k_min() {
-                        self.str_top_k.insert(s.into(), vc.saturating_add(1));
+                    if let Some((vc, evicted)) = self.evict_top_k_min() {
+                        sub = evicted;
+                        let owned = String::from(s);
+                        add = 48 + owned.capacity();
+                        self.str_top_k.insert(owned, vc.saturating_add(1));
                     }
                 }
                 if det_fmt && self.format_mask != 0 {
-                    self.format_mask &= detect_formats(s);
-                }
-                if s.len() <= 128 {
-                    let slot = (rng.next_word() % n) as usize;
-                    if self.str_reservoir.len() < 16 {
-                        self.str_reservoir.push(s.into());
-                    } else if slot < 16 {
-                        self.str_reservoir[slot] = s.into();
+                    let mut keep = 0u16;
+                    for (i, &fmt) in FMTS.iter().enumerate() {
+                        let bit = 1u16 << i;
+                        if (self.format_mask & bit) != 0
+                            && super::validate::validate_format(fmt, s, false)
+                        {
+                            keep |= bit;
+                        }
                     }
+                    self.format_mask = keep;
                 }
+                (sub, add)
             }
         }
     }
@@ -342,16 +449,32 @@ impl PathStats {
             *d = d.union(t);
         }
     }
-    fn add_prop(&mut self, k: &str, c: u64) {
-        if let Some(sc) = self.prop_presence.get_mut(k) {
-            *sc = sc.saturating_add(c);
-        } else if self.prop_presence.len() < 256 {
-            self.prop_presence.insert(k.into(), c);
-        } else {
-            self.flags |= F_PROP_OVF;
+    fn evict_prop_min(&mut self) {
+        if let Some(k) = self
+            .prop_presence
+            .iter()
+            .min_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| kb.cmp(ka)))
+            .map(|(k, _)| k.clone())
+        {
+            self.prop_presence.remove(&k);
         }
     }
-    fn add_shape(&mut self, cl: ShapeCluster) {
+    fn add_prop(&mut self, k: &str, c: u64) {
+        if k.len() > MAX_KEY_BYTES {
+            self.flags |= F_PROP_OVF;
+            return;
+        }
+        if let Some(sc) = self.prop_presence.get_mut(k) {
+            *sc = sc.saturating_add(c);
+        } else {
+            self.prop_presence.insert(k.into(), c);
+            if self.prop_presence.len() > MAX_PROP_PRESENCE {
+                self.flags |= F_PROP_OVF;
+                self.evict_prop_min();
+            }
+        }
+    }
+    fn insert_shape_no_trunc(&mut self, cl: ShapeCluster) {
         if let Some(s) = self.shapes.iter_mut().find(|c| {
             c.key_counts.len() == cl.key_counts.len()
                 && c.key_counts.keys().eq(cl.key_counts.keys())
@@ -360,11 +483,17 @@ impl PathStats {
         } else {
             self.shapes.push(cl);
         }
+    }
+    fn finish_shapes(&mut self) {
         sort_shapes(&mut self.shapes);
         if self.shapes.len() > self.shape_cap {
             self.flags |= F_SHAPE_OVF;
             self.shapes.truncate(self.shape_cap);
         }
+    }
+    fn add_shape(&mut self, cl: ShapeCluster) {
+        self.insert_shape_no_trunc(cl);
+        self.finish_shapes();
     }
     /// Associatively and commutatively merges `other` into `self`.
     pub fn merge(&mut self, other: &Self, seed: u64) {
@@ -376,8 +505,15 @@ impl PathStats {
         for i in 0..7 {
             self.type_counts[i] = self.type_counts[i].saturating_add(other.type_counts[i]);
         }
+        self.bin_count = self.bin_count.saturating_add(other.bin_count);
         fold_pair(&mut self.int_bounds, other.int_bounds, i128::min, i128::max);
         fold_pair(&mut self.num_bounds, other.num_bounds, f64::min, f64::max);
+        fold_pair(
+            &mut self.dec_bounds,
+            other.dec_bounds,
+            core::cmp::min,
+            core::cmp::max,
+        );
         let mut r = mix64(seed ^ self.total_count);
         match (&mut self.num_kll, &other.num_kll) {
             (None, Some(b)) => self.num_kll = Some(b.clone()),
@@ -401,24 +537,26 @@ impl PathStats {
         self.shape_cap = self.shape_cap.max(other.shape_cap);
         self.format_mask &= other.format_mask;
         for (k, &c) in &other.str_top_k {
-            *self.str_top_k.entry(k.clone()).or_insert(0) += c;
+            let e = self.str_top_k.entry(k.clone()).or_insert(0);
+            *e = e.saturating_add(c);
         }
         while self.str_top_k.len() > self.enum_cap {
             self.flags |= F_TOPK_OVF;
             self.evict_top_k_min();
         }
-        self.str_reservoir
-            .extend(other.str_reservoir.iter().cloned());
-        self.str_reservoir.sort();
-        self.str_reservoir.dedup();
-        self.str_reservoir.truncate(16);
         self.merge_pos(&other.arr_pos_types);
         for (k, &c) in &other.prop_presence {
-            self.add_prop(k, c);
+            let e = self.prop_presence.entry(k.clone()).or_insert(0);
+            *e = e.saturating_add(c);
+        }
+        while self.prop_presence.len() > MAX_PROP_PRESENCE {
+            self.flags |= F_PROP_OVF;
+            self.evict_prop_min();
         }
         for cl in &other.shapes {
-            self.add_shape(cl.clone());
+            self.insert_shape_no_trunc(cl.clone());
         }
+        self.finish_shapes();
     }
 }
 /// Streaming MDL schema inferrer accumulating mergeable [`PathStats`] across documents and chunks.
@@ -440,8 +578,9 @@ impl SchemaInferrer {
     #[must_use]
     pub fn new(opts: InferOptions) -> Self {
         let st = PathStats::new(&opts);
-        let (estimated_bytes, rng) = (st.estimated_bytes(), SplitMix64::new(opts.seed));
-        let paths = BTreeMap::from([(PathKey::new(), st)]);
+        let root = PathKey::new();
+        let (estimated_bytes, rng) = (path_entry_bytes(&root, &st), SplitMix64::new(opts.seed));
+        let paths = BTreeMap::from([(root, st)]);
         Self {
             opts,
             paths,
@@ -486,42 +625,185 @@ impl SchemaInferrer {
             let st = PathStats::new(&self.opts);
             self.estimated_bytes = self
                 .estimated_bytes
-                .saturating_add(key.len() * 32 + st.estimated_bytes());
+                .saturating_add(path_entry_bytes(&key, &st));
             self.paths.insert(key.clone(), st);
         }
         key
     }
-    fn mark_parent_map(&mut self, parent: &[PathSeg]) -> PathKey {
+    fn mark_parent_ovf(&mut self, parent: &[PathSeg]) {
         if let Some(ps) = self.paths.get_mut(parent) {
             ps.flags |= F_PROP_OVF;
         }
-        child_path(parent, PathSeg::MapVal)
+    }
+    /// Collapses `prefix` (which must end in `PathSeg::Prop(_)`) and relocates all descendants
+    /// `[prefix..., rest...]` into `[prefix[..len-1]..., MapVal, rest...]` without orphaning them.
+    fn collapse_prop_prefix(&mut self, prefix: &[PathSeg]) {
+        if prefix.is_empty() {
+            return;
+        }
+        let seed = self.opts.seed;
+        let parent = &prefix[..prefix.len() - 1];
+        self.mark_parent_ovf(parent);
+        let to_move: Vec<PathKey> = self
+            .paths
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        if to_move.is_empty() {
+            return;
+        }
+        self.collapsed_paths = self.collapsed_paths.saturating_add(1);
+        for old_key in to_move {
+            let Some(st) = self.paths.remove(&old_key) else {
+                continue;
+            };
+            self.estimated_bytes = self
+                .estimated_bytes
+                .saturating_sub(path_entry_bytes(&old_key, &st));
+            let mut dst = Vec::with_capacity(old_key.len());
+            dst.extend_from_slice(parent);
+            dst.push(PathSeg::MapVal);
+            dst.extend_from_slice(&old_key[prefix.len()..]);
+            if let Some(cur) = self.paths.get_mut(&dst) {
+                let before = cur.estimated_bytes();
+                cur.merge(&st, seed);
+                let after = cur.estimated_bytes();
+                self.estimated_bytes = self
+                    .estimated_bytes
+                    .saturating_sub(before)
+                    .saturating_add(after);
+            } else {
+                self.estimated_bytes = self
+                    .estimated_bytes
+                    .saturating_add(path_entry_bytes(&dst, &st));
+                self.paths.insert(dst, st);
+            }
+        }
+    }
+    fn pick_prop_victim(&self, active_parent: Option<&[PathSeg]>) -> Option<PathKey> {
+        let pick = |exact_last: bool| -> Option<PathKey> {
+            let mut best: Option<(PathKey, u64)> = None;
+            for (k, st) in &self.paths {
+                let pref = if exact_last {
+                    if !matches!(k.last(), Some(PathSeg::Prop(_))) {
+                        continue;
+                    }
+                    k.as_slice()
+                } else {
+                    let Some(pidx) = k.iter().rposition(|s| matches!(s, PathSeg::Prop(_))) else {
+                        continue;
+                    };
+                    &k[..=pidx]
+                };
+                if let Some(ap) = active_parent
+                    && (st.total_count == 0 || ap.starts_with(pref))
+                {
+                    continue;
+                }
+                let take = match &best {
+                    None => true,
+                    Some((bk, bc)) => {
+                        st.total_count < *bc
+                            || (st.total_count == *bc
+                                && (pref.len() < bk.len()
+                                    || (pref.len() == bk.len() && pref > bk.as_slice())))
+                    }
+                };
+                if take {
+                    best = Some((pref.to_vec(), st.total_count));
+                }
+            }
+            best.map(|(k, _)| k)
+        };
+        pick(true).or_else(|| pick(false))
+    }
+    fn make_room_for_map(&mut self, parent: &[PathSeg], wc: &[PathSeg]) -> bool {
+        // Prefer collapsing a closed Prop sibling directly under `parent`, which creates `wc`
+        // in-place without growing path count or memory.
+        let sib = self
+            .paths
+            .iter()
+            .filter(|(k, st)| {
+                k.len() == parent.len() + 1
+                    && k.starts_with(parent)
+                    && matches!(k.last(), Some(PathSeg::Prop(_)))
+                    && st.total_count > 0
+            })
+            .min_by(|(ka, va), (kb, vb)| {
+                va.total_count.cmp(&vb.total_count).then_with(|| kb.cmp(ka))
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(vk) = sib {
+            self.collapse_prop_prefix(&vk);
+            if self.paths.contains_key(wc) {
+                return true;
+            }
+        }
+        if self.paths.len() < self.opts.max_active_paths
+            && self.estimated_bytes < self.opts.max_bytes
+        {
+            self.ensure_path(wc.to_vec());
+            return true;
+        }
+        // Try collapsing one closed global Prop victim to make room for `wc`.
+        if let Some(vk) = self.pick_prop_victim(Some(parent)) {
+            self.collapse_prop_prefix(&vk);
+            if self.paths.contains_key(wc) {
+                return true;
+            }
+            if self.paths.len() < self.opts.max_active_paths
+                && self.estimated_bytes < self.opts.max_bytes
+            {
+                self.ensure_path(wc.to_vec());
+                return true;
+            }
+        }
+        false
+    }
+    fn enforce_budget(&mut self) {
+        while self.paths.len() > self.opts.max_active_paths
+            || self.estimated_bytes > self.opts.max_bytes
+        {
+            let Some(vk) = self.pick_prop_victim(None) else {
+                break;
+            };
+            self.collapse_prop_prefix(&vk);
+        }
     }
     fn resolve_or_collapse(&mut self, key: &[PathSeg]) -> Option<PathKey> {
-        let owned = key.to_vec();
-        if self.paths.contains_key(&owned) {
-            return Some(owned);
+        if self.paths.contains_key(key) {
+            return Some(key.to_vec());
         }
-        let ok = self.paths.len() < self.opts.max_active_paths
-            && self.estimated_bytes < self.opts.max_bytes;
-        if ok {
-            return Some(self.ensure_path(owned));
+        if self.paths.len() < self.opts.max_active_paths
+            && self.estimated_bytes < self.opts.max_bytes
+        {
+            return Some(self.ensure_path(key.to_vec()));
         }
-        self.collapsed_paths += 1;
+        self.collapsed_paths = self.collapsed_paths.saturating_add(1);
         for d in (1..=key.len()).rev() {
-            if matches!(key[d - 1], PathSeg::Prop(_)) {
-                let wc = self.mark_parent_map(&key[..d - 1]);
-                if self.paths.contains_key(&wc) || self.paths.len() <= self.opts.max_active_paths {
-                    return Some(self.ensure_path(wc));
-                }
+            if !matches!(key[d - 1], PathSeg::Prop(_)) {
+                continue;
+            }
+            self.mark_parent_ovf(&key[..d - 1]);
+            let mut wc = Vec::with_capacity(key.len());
+            wc.extend_from_slice(&key[..d - 1]);
+            wc.push(PathSeg::MapVal);
+            wc.extend_from_slice(&key[d..]);
+            if self.paths.contains_key(&wc) {
+                return Some(wc);
+            }
+            if d == key.len() && self.make_room_for_map(&key[..d - 1], &wc) {
+                return Some(wc);
             }
         }
         None
     }
     fn refresh_bytes(&mut self) {
-        self.estimated_bytes = self.paths.iter().fold(0, |a, (k, v)| {
-            a.saturating_add(k.len() * 32 + v.estimated_bytes())
-        });
+        self.estimated_bytes = self
+            .paths
+            .iter()
+            .fold(0, |a, (k, v)| a.saturating_add(path_entry_bytes(k, v)));
     }
     /// Streams a single JSON document via [`DemandSink`] without materializing a [`TreeTape`].
     pub fn observe_json(&mut self, src: &[u8]) -> Result<(), SchemaError> {
@@ -552,7 +834,7 @@ impl SchemaInferrer {
     }
     /// Observes a parsed [`TreeTape`] document.
     pub fn observe_tape(&mut self, tape: &TreeTape<'_>) -> Result<(), SchemaError> {
-        feed_tape(&mut StreamObs::new(self), tape, 0, &mut Vec::new());
+        feed_tape(&mut StreamObs::new(self), tape, 0, 0, &mut Vec::new());
         self.refresh_bytes();
         Ok(())
     }
@@ -564,21 +846,35 @@ impl SchemaInferrer {
         batch: &VectorBatch<'_>,
         col_names: &[&str],
     ) -> Result<(), SchemaError> {
-        let mut obs = StreamObs::new(self);
-        for pos in 0..batch.len() {
-            let row = batch.sel.as_ref().map_or(pos, |s| s[pos] as usize);
-            obs.open(true);
-            for (ci, col) in batch.columns.iter().enumerate() {
-                if !col.is_absent(row) {
-                    let nm = col_names
-                        .get(ci)
-                        .copied()
-                        .map_or_else(|| format!("col_{ci}"), String::from);
-                    obs.key = Some(nm);
-                    feed_col(&mut obs, col, row);
+        {
+            let mut obs = StreamObs::new(self);
+            for pos in 0..batch.len() {
+                let row = batch.sel.as_ref().map_or(pos, |s| s[pos] as usize);
+                if batch.is_outlier(row) {
+                    continue;
+                }
+                obs.open(true);
+                for (ci, col) in batch.columns.iter().enumerate() {
+                    if !col.is_absent(row) {
+                        match col_names.get(ci) {
+                            Some(&nm) => obs.set_key_str(nm),
+                            None => obs.set_key_str(&format!("col_{ci}")),
+                        }
+                        feed_col(&mut obs, col, row, 0);
+                    }
+                }
+                obs.close();
+            }
+        }
+        if batch.has_outliers() {
+            for pos in 0..batch.len() {
+                let row = batch.sel.as_ref().map_or(pos, |s| s[pos] as usize);
+                if batch.is_outlier(row)
+                    && let Some(raw) = batch.outlier_raw_bytes(row as u32)
+                {
+                    self.observe_json(raw)?;
                 }
             }
-            obs.close();
         }
         self.refresh_bytes();
         Ok(())
@@ -588,46 +884,32 @@ impl SchemaInferrer {
         let seed = self.opts.seed;
         self.collapsed_paths = self.collapsed_paths.saturating_add(other.collapsed_paths);
         for (path, st) in &other.paths {
-            let dst = if self.paths.contains_key(path) {
-                Some(path.clone())
-            } else {
-                self.resolve_or_collapse(path)
-            };
-            if let Some(cur) = dst.and_then(|k| self.paths.get_mut(&k)) {
-                cur.merge(st, seed);
-            }
-        }
-        while self.paths.len() > self.opts.max_active_paths {
-            let vic = self
-                .paths
-                .iter()
-                .filter(|(k, _)| matches!(k.last(), Some(PathSeg::Prop(_))))
-                .min_by(|(ka, va), (kb, vb)| {
-                    va.total_count.cmp(&vb.total_count).then_with(|| kb.cmp(ka))
-                })
-                .map(|(k, _)| k.clone());
-            let Some(vk) = vic else { break };
-            if let Some(vs) = self.paths.remove(&vk) {
-                self.collapsed_paths += 1;
-                let wc = self.mark_parent_map(&vk[..vk.len() - 1]);
-                let wc = self.ensure_path(wc);
-                if let Some(dst) = self.paths.get_mut(&wc) {
-                    dst.merge(&vs, seed);
+            match self.paths.get_mut(path) {
+                Some(cur) => cur.merge(st, seed),
+                None => {
+                    self.paths.insert(path.clone(), st.clone());
                 }
             }
         }
+        self.refresh_bytes();
+        self.enforce_budget();
         self.refresh_bytes();
     }
     /// Applies graduated widening to every path matching `failing_paths` (RFC 6901 instance
     /// pointers such as `""`, `"/a/b"`, `"/items/0/status"`), returning how many paths widened.
     pub fn widen_for_failures(&mut self, failing_paths: &[&str]) -> usize {
         let keys: Vec<PathKey> = self.paths.keys().cloned().collect();
+        let unique_ptrs: BTreeSet<&str> = failing_paths.iter().copied().collect();
         let (s1, mut n) = (W_ENUM | W_FMT | W_BND, 0);
         let s2 = s1 | W_TUP | W_UNI | W_MAP | W_REQ;
-        for &ptr in failing_paths {
+        let mut widened: BTreeSet<PathKey> = BTreeSet::new();
+        for ptr in unique_ptrs {
             let mut segs = parse_ptr_segs(ptr);
+            let mut popped = false;
             loop {
                 let mut matched = false;
+                let mut progressed = false;
+                let mut escalate_parent = false;
                 for k in &keys {
                     let hit = k.len() == segs.len()
                         && k.iter().zip(&segs).all(|(s, t)| match s {
@@ -638,8 +920,21 @@ impl SchemaInferrer {
                         });
                     if hit && let Some(st) = self.paths.get_mut(k) {
                         matched = true;
+                        if !widened.insert(k.clone()) {
+                            progressed = true;
+                            continue;
+                        }
                         let prev = st.flags;
-                        let add = if (prev & s1) != s1 {
+                        let is_container = st.type_counts[5] > 0 || st.type_counts[6] > 0;
+                        if !popped
+                            && !segs.is_empty()
+                            && ((!is_container && (prev & s1) == s1) || (prev & s2) == s2)
+                        {
+                            escalate_parent = true;
+                        }
+                        let add = if popped {
+                            if (prev & s2) != s2 { s2 } else { W_TYP }
+                        } else if (prev & s1) != s1 {
                             s1
                         } else if (prev & s2) != s2 {
                             s2
@@ -647,13 +942,18 @@ impl SchemaInferrer {
                             W_TYP
                         };
                         st.flags |= add;
-                        n += usize::from(st.flags != prev);
+                        if st.flags != prev {
+                            n += 1;
+                            progressed = true;
+                        }
                     }
                 }
-                if matched || segs.is_empty() {
-                    break;
+                if (!matched || !progressed || escalate_parent) && !segs.is_empty() {
+                    segs.pop();
+                    popped = true;
+                    continue;
                 }
-                segs.pop();
+                break;
             }
         }
         n
@@ -692,7 +992,7 @@ impl SchemaInferrer {
         F: FnMut(&SchemaDoc) -> Result<Vec<String>, E>,
     {
         let mut doc = self.finish()?;
-        for _ in 0..4 {
+        for _ in 0..6 {
             let fails = validate_fn(&doc).map_err(|_| SchemaError::InvalidSchema {
                 path: "#".into(),
                 message: "two-pass validation callback failed".into(),
@@ -715,6 +1015,7 @@ impl SchemaInferrer {
         let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
         doc.root = Builder {
             inf: self,
+            overlay: BTreeMap::new(),
             doc: &mut doc,
             d: 0,
         }
@@ -723,62 +1024,170 @@ impl SchemaInferrer {
         Ok(doc)
     }
 }
+enum KeyState {
+    Named(String),
+    Oversized,
+}
 enum FrameKind {
-    Obj(BTreeMap<String, Option<String>>),
+    Obj {
+        props: BTreeMap<String, Option<String>>,
+        total_keys: u32,
+        prop_ovf: bool,
+        shape_ovf: bool,
+    },
     Arr(usize, Vec<ST>),
+}
+struct Frame {
+    path: Option<PathKey>,
+    tuple_path: Option<PathKey>,
+    kind: FrameKind,
 }
 struct StreamObs<'a> {
     inf: &'a mut SchemaInferrer,
-    stack: Vec<(PathKey, FrameKind)>,
-    key: Option<String>,
+    stack: Vec<Frame>,
+    ignored_depth: usize,
+    key: Option<KeyState>,
 }
 impl<'a> StreamObs<'a> {
     fn new(inf: &'a mut SchemaInferrer) -> Self {
         Self {
             inf,
             stack: Vec::with_capacity(16),
+            ignored_depth: 0,
             key: None,
         }
     }
-    fn cur_path(&self) -> (PathKey, Option<PathKey>) {
+    fn is_ignored(&self) -> bool {
+        self.ignored_depth > 0
+    }
+    fn set_key_str(&mut self, s: &str) {
+        if self.ignored_depth > 0 {
+            self.key = None;
+            return;
+        }
+        let capped = matches!(
+            self.stack.last(),
+            Some(Frame {
+                kind: FrameKind::Obj {
+                    props,
+                    prop_ovf,
+                    ..
+                },
+                ..
+            }) if *prop_ovf || (props.len() >= MAX_OBJ_FRAME_KEYS && !props.contains_key(s))
+        );
+        self.key = Some(if s.len() > MAX_KEY_BYTES || capped {
+            KeyState::Oversized
+        } else {
+            KeyState::Named(String::from(s))
+        });
+    }
+    fn cur_paths(&self) -> (Option<PathKey>, Option<PathKey>) {
         match self.stack.last() {
-            None => (PathKey::new(), None),
-            Some((p, FrameKind::Obj(_))) => {
-                let k = self.key.clone().unwrap_or_default();
-                (child_path(p, PathSeg::Prop(k)), None)
+            None => (Some(PathKey::new()), None),
+            Some(Frame {
+                path,
+                tuple_path,
+                kind: FrameKind::Obj { .. },
+            }) => {
+                let seg = match &self.key {
+                    Some(KeyState::Named(k)) => PathSeg::Prop(k.clone()),
+                    Some(KeyState::Oversized) => PathSeg::MapVal,
+                    None => PathSeg::Prop(String::new()),
+                };
+                (
+                    path.as_deref().map(|p| child_path(p, seg.clone())),
+                    tuple_path.as_deref().map(|t| child_path(t, seg)),
+                )
             }
-            Some((p, FrameKind::Arr(i, _))) => {
-                let tp = (*i < 16).then(|| child_path(p, PathSeg::TupleIdx(*i)));
-                (child_path(p, PathSeg::Elem), tp)
+            Some(Frame {
+                path,
+                tuple_path,
+                kind: FrameKind::Arr(i, _),
+            }) => {
+                let p0 = path.as_deref().map(|p| child_path(p, PathSeg::Elem));
+                let p1 = match tuple_path.as_deref() {
+                    Some(t) => Some(child_path(t, PathSeg::Elem)),
+                    None if *i < 16 => path
+                        .as_deref()
+                        .map(|p| child_path(p, PathSeg::TupleIdx(*i))),
+                    None => None,
+                };
+                (p0, p1)
             }
         }
     }
     fn note_parent(&mut self, ty: ST, cstr: Option<&str>) {
         match self.stack.last_mut() {
-            Some((_, FrameKind::Obj(props))) => {
-                if let Some(k) = self.key.take() {
-                    let v = cstr.filter(|s| s.len() <= 48).map(String::from);
-                    props.insert(k, v);
+            Some(Frame {
+                kind:
+                    FrameKind::Obj {
+                        props,
+                        total_keys,
+                        prop_ovf,
+                        shape_ovf,
+                    },
+                ..
+            }) => match self.key.take() {
+                Some(KeyState::Named(k)) => {
+                    if let Some(slot) = props.get_mut(&k) {
+                        *slot = cstr.filter(|s| s.len() <= 48).map(String::from);
+                    } else if props.len() < MAX_OBJ_FRAME_KEYS {
+                        let v = cstr.filter(|s| s.len() <= 48).map(String::from);
+                        props.insert(k, v);
+                        *total_keys = total_keys.saturating_add(1);
+                    } else {
+                        *prop_ovf = true;
+                        *shape_ovf = true;
+                        *total_keys = total_keys.saturating_add(1);
+                    }
                 }
-            }
-            Some((_, FrameKind::Arr(i, pos))) => {
+                Some(KeyState::Oversized) => {
+                    *prop_ovf = true;
+                    *shape_ovf = true;
+                    *total_keys = total_keys.saturating_add(1);
+                }
+                None => {}
+            },
+            Some(Frame {
+                kind: FrameKind::Arr(i, pos),
+                ..
+            }) => {
                 if *i < 16 {
                     pos.push(ty);
                 }
                 *i += 1;
             }
-            None => {}
+            None => {
+                self.key = None;
+            }
         }
     }
+    fn resolve_secondary(&mut self, p: &[PathSeg]) -> Option<PathKey> {
+        let r = self.inf.resolve_or_collapse(p);
+        if matches!(p.last(), Some(PathSeg::TupleIdx(_))) && r.as_deref() != Some(p) {
+            if let Some(ps) = self.inf.paths.get_mut(&p[..p.len() - 1]) {
+                ps.flags |= W_TUP;
+            }
+            return None;
+        }
+        r
+    }
     fn scalar(&mut self, val: ObsScalar<'_>) {
+        if self.ignored_depth > 0 {
+            self.key = None;
+            return;
+        }
         if self.stack.len() <= MAX_DEPTH {
-            let ((p0, tp), det) = (self.cur_path(), self.inf.opts.detect_formats);
-            for p in [Some(p0), tp].into_iter().flatten() {
-                if let Some(r) = self.inf.resolve_or_collapse(&p) {
-                    let inf = &mut *self.inf;
-                    if let Some(st) = inf.paths.get_mut(&r) {
-                        st.observe_scalar(val, det, &mut inf.rng);
-                    }
+            let ((p0, p1), det) = (self.cur_paths(), self.inf.opts.detect_formats);
+            let r0 = p0.as_deref().and_then(|p| self.inf.resolve_or_collapse(p));
+            let r1 = p1.as_deref().and_then(|p| self.resolve_secondary(p));
+            for r in [r0, r1].into_iter().flatten() {
+                let inf = &mut *self.inf;
+                if let Some(st) = inf.paths.get_mut(&r) {
+                    let (sub, add) = st.observe_scalar(val, det, &mut inf.rng);
+                    inf.estimated_bytes =
+                        inf.estimated_bytes.saturating_sub(sub).saturating_add(add);
                 }
             }
         }
@@ -786,67 +1195,155 @@ impl<'a> StreamObs<'a> {
             ObsScalar::Null => (ST::NULL, None),
             ObsScalar::Bool => (ST::BOOL, None),
             ObsScalar::Int(_) => (ST::SEMANTIC_INT, None),
-            ObsScalar::Float(_) => (ST::JSON_NUM, None),
+            ObsScalar::Float(_, _) => (ST::JSON_NUM, None),
             ObsScalar::Str(s) => (ST::STRING, Some(s)),
+            ObsScalar::Binary => (ST::BINARY, None),
         };
         self.note_parent(ty, cs);
     }
     fn raw_num(&mut self, raw: &[u8]) {
+        if self.ignored_depth > 0 {
+            self.key = None;
+            return;
+        }
         if let Ok(s) = core::str::from_utf8(raw) {
             let flt = s.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
             if !flt && let Ok(v) = s.parse::<i128>() {
                 return self.scalar(ObsScalar::Int(v));
             }
             if let Ok(v) = s.parse::<f64>() {
-                return self.scalar(ObsScalar::Float(v));
+                return self.scalar(ObsScalar::Float(v, Decimal128::from_str_exact(s)));
             }
         }
         self.note_parent(ST::JSON_NUM, None);
     }
     fn open(&mut self, is_obj: bool) {
-        let (path, _) = self.cur_path();
-        self.note_parent(if is_obj { ST::OBJECT } else { ST::ARRAY }, None);
-        if self.stack.len() <= MAX_DEPTH {
-            let _ = self.inf.resolve_or_collapse(&path);
+        if self.ignored_depth > 0 {
+            self.ignored_depth += 1;
+            self.key = None;
+            return;
         }
-        let fk = if is_obj {
-            FrameKind::Obj(BTreeMap::new())
+        let ty = if is_obj { ST::OBJECT } else { ST::ARRAY };
+        if self.stack.len() >= MAX_DEPTH {
+            if let Some(Frame {
+                path: Some(p),
+                tuple_path: None,
+                kind: FrameKind::Arr(i, _),
+            }) = self.stack.last()
+                && *i < 16
+                && let Some(ps) = self.inf.paths.get_mut(p)
+            {
+                ps.flags |= W_TUP;
+            }
+            self.note_parent(ty, None);
+            self.ignored_depth = 1;
+            return;
+        }
+        let (p0, p1) = self.cur_paths();
+        self.note_parent(ty, None);
+        let r0 = p0.as_deref().and_then(|p| self.inf.resolve_or_collapse(p));
+        let r1 = p1.as_deref().and_then(|p| self.resolve_secondary(p));
+        if r0.is_none() && r1.is_none() {
+            self.ignored_depth = 1;
+            return;
+        }
+        let kind = if is_obj {
+            FrameKind::Obj {
+                props: BTreeMap::new(),
+                total_keys: 0,
+                prop_ovf: false,
+                shape_ovf: false,
+            }
         } else {
             FrameKind::Arr(0, Vec::new())
         };
-        self.stack.push((path, fk));
+        self.stack.push(Frame {
+            path: r0,
+            tuple_path: r1,
+            kind,
+        });
     }
-    fn close(&mut self) {
-        let Some((path, fk)) = self.stack.pop() else {
+    fn apply_close_stats(&mut self, target: &[PathSeg], fk: FrameKind, is_tuple_slot: bool) {
+        let Some(st) = self.inf.paths.get_mut(target) else {
             return;
         };
-        let r = (self.stack.len() <= MAX_DEPTH)
-            .then(|| self.inf.resolve_or_collapse(&path))
-            .flatten();
-        let Some(st) = r.and_then(|k| self.inf.paths.get_mut(&k)) else {
-            return;
-        };
+        let before = st.estimated_bytes();
         st.total_count = st.total_count.saturating_add(1);
         match fk {
-            FrameKind::Obj(props) => {
-                st.type_counts[6] += 1;
-                let nk = u32::try_from(props.len()).unwrap_or(u32::MAX);
-                st.lens[2] = (st.lens[2].0.min(nk), st.lens[2].1.max(nk));
+            FrameKind::Obj {
+                props,
+                total_keys,
+                prop_ovf,
+                shape_ovf,
+            } => {
+                st.type_counts[6] = st.type_counts[6].saturating_add(1);
+                st.lens[2] = (st.lens[2].0.min(total_keys), st.lens[2].1.max(total_keys));
                 for k in props.keys() {
                     st.add_prop(k, 1);
                 }
-                if props.len() > 128 {
+                if prop_ovf {
+                    st.flags |= F_PROP_OVF;
+                }
+                if shape_ovf {
                     st.flags |= F_SHAPE_OVF;
                 } else {
                     st.add_shape(ShapeCluster::from_obs(props));
                 }
             }
             FrameKind::Arr(idx, pos) => {
-                st.type_counts[5] += 1;
+                st.type_counts[5] = st.type_counts[5].saturating_add(1);
                 let n = u32::try_from(idx).unwrap_or(u32::MAX);
                 st.lens[1] = (st.lens[1].0.min(n), st.lens[1].1.max(n));
-                st.merge_pos(&pos);
+                if is_tuple_slot {
+                    st.flags |= W_TUP;
+                } else {
+                    st.merge_pos(&pos);
+                }
             }
+        }
+        let after = st.estimated_bytes();
+        self.inf.estimated_bytes = self
+            .inf
+            .estimated_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+    }
+    fn close(&mut self) {
+        if self.ignored_depth > 0 {
+            self.ignored_depth -= 1;
+            return;
+        }
+        let Some(Frame {
+            path,
+            tuple_path,
+            kind,
+        }) = self.stack.pop()
+        else {
+            return;
+        };
+        let dup_tuple = tuple_path.filter(|tp| path.as_ref() != Some(tp));
+        match (path, dup_tuple) {
+            (Some(p), Some(tp)) => {
+                let kind2 = match &kind {
+                    FrameKind::Obj {
+                        props,
+                        total_keys,
+                        prop_ovf,
+                        shape_ovf,
+                    } => FrameKind::Obj {
+                        props: props.clone(),
+                        total_keys: *total_keys,
+                        prop_ovf: *prop_ovf,
+                        shape_ovf: *shape_ovf,
+                    },
+                    FrameKind::Arr(idx, pos) => FrameKind::Arr(*idx, pos.clone()),
+                };
+                self.apply_close_stats(&p, kind, false);
+                self.apply_close_stats(&tp, kind2, true);
+            }
+            (Some(p), None) => self.apply_close_stats(&p, kind, false),
+            (None, Some(tp)) => self.apply_close_stats(&tp, kind, true),
+            (None, None) => {}
         }
     }
 }
@@ -869,16 +1366,30 @@ impl DemandSink for InferJsonSink<'_> {
         role: NodeRole,
         flags: u16,
     ) -> ((), SinkAction) {
+        if self.obs.is_ignored() {
+            return ((), SinkAction::Continue);
+        }
         let s = usize::try_from(lo).unwrap_or(self.src.len());
         let raw = &self.src[s..s.saturating_add(len as usize).min(self.src.len())];
         match kind {
             _ if role == NodeRole::Key || kind == TapeKind::String => {
-                let dec = (flags & tape_flags::NEEDS_DECODE) != 0
-                    && unescape_json_string(raw, &mut self.scratch).is_ok();
-                let txt =
-                    String::from_utf8_lossy(if dec { &self.scratch } else { raw }).into_owned();
+                if role == NodeRole::Key && raw.len() > MAX_KEY_BYTES * 6 {
+                    self.obs.key = Some(KeyState::Oversized);
+                    return ((), SinkAction::Continue);
+                }
+                let bytes = if (flags & tape_flags::NEEDS_DECODE) != 0
+                    && unescape_json_string(raw, &mut self.scratch).is_ok()
+                {
+                    self.scratch.as_slice()
+                } else {
+                    raw
+                };
+                let txt = match core::str::from_utf8(bytes) {
+                    Ok(s) => Cow::Borrowed(s),
+                    Err(_) => String::from_utf8_lossy(bytes),
+                };
                 if role == NodeRole::Key {
-                    self.obs.key = Some(txt);
+                    self.obs.set_key_str(&txt);
                 } else {
                     self.obs.scalar(ObsScalar::Str(&txt));
                 }
@@ -899,7 +1410,122 @@ impl DemandSink for InferJsonSink<'_> {
         ((), SinkAction::Continue)
     }
 }
-fn feed_tape(obs: &mut StreamObs<'_>, tape: &TreeTape<'_>, idx: usize, sc: &mut Vec<u8>) {
+fn feed_date32(obs: &mut StreamObs<'_>, days: i32) {
+    let mut s = String::with_capacity(16);
+    write_date32_bytes(days, &mut s);
+    obs.scalar(ObsScalar::Str(&s));
+}
+fn observe_decimal128(obs: &mut StreamObs<'_>, value: i128, scale: i8) {
+    if scale == 0 {
+        return obs.scalar(ObsScalar::Int(value));
+    }
+    if scale < 0 {
+        let exp = u32::from(scale.unsigned_abs());
+        if let Some(scaled) = 10i128.checked_pow(exp).and_then(|p| value.checked_mul(p)) {
+            return obs.scalar(ObsScalar::Int(scaled));
+        }
+        let approx = (value as f64) * libm::pow(10.0, f64::from(exp));
+        return obs.scalar(ObsScalar::Float(approx, None));
+    }
+    let sc = scale as u8;
+    let approx = (value as f64) / libm::pow(10.0, f64::from(sc));
+    obs.scalar(ObsScalar::Float(approx, Decimal128::new(value, sc)));
+}
+fn feed_tape_element(
+    obs: &mut StreamObs<'_>,
+    tape: &TreeTape<'_>,
+    idx: usize,
+    depth: usize,
+    sc: &mut Vec<u8>,
+) {
+    let nodes = tape.nodes();
+    let end = idx.saturating_add(nodes[idx].n() as usize).min(nodes.len());
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    let mut children: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut all_text = String::new();
+    let mut non_ws_text = String::new();
+    let mut cur = idx + 2;
+    while cur < end {
+        let cn = nodes[cur];
+        match cn.kind() {
+            Some(TapeKind::String) if cn.role() == Some(NodeRole::Key) => {
+                if cur + 1 < end && nodes[cur + 1].kind() == Some(TapeKind::Attr) {
+                    let mut k = String::from("@");
+                    k.push_str(&tape.decode_string_lossy(cn, sc));
+                    let v = tape
+                        .raw_bytes(nodes[cur + 1])
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    attrs.push((k, v));
+                }
+                cur += 2;
+            }
+            Some(TapeKind::Element) => {
+                let tag = nodes
+                    .get(cur + 1)
+                    .and_then(|tn| tape.raw_bytes(*tn))
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
+                    list.push(cur);
+                } else {
+                    children.push((tag, alloc::vec![cur]));
+                }
+                cur = tape.next_sibling(cur);
+            }
+            Some(TapeKind::Text) => {
+                if let Some(b) = tape.raw_bytes(cn) {
+                    let s = String::from_utf8_lossy(b);
+                    all_text.push_str(&s);
+                    if !cn.is_ws_only() {
+                        non_ws_text.push_str(&s);
+                    }
+                }
+                cur += 1;
+            }
+            _ => cur = tape.next_sibling(cur),
+        }
+    }
+    if attrs.is_empty() && children.is_empty() {
+        return obs.scalar(ObsScalar::Str(&all_text));
+    }
+    obs.open(true);
+    if depth < MAX_DEPTH {
+        for (k, v) in attrs {
+            obs.set_key_str(&k);
+            obs.scalar(ObsScalar::Str(&v));
+        }
+        if !non_ws_text.is_empty() {
+            obs.set_key_str("#text");
+            obs.scalar(ObsScalar::Str(&non_ws_text));
+        }
+        for (tag, indices) in children {
+            obs.set_key_str(&tag);
+            if indices.len() == 1 {
+                feed_tape(obs, tape, indices[0], depth + 1, sc);
+            } else {
+                obs.open(false);
+                if depth + 1 < MAX_DEPTH {
+                    for ci in indices {
+                        feed_tape(obs, tape, ci, depth + 2, sc);
+                    }
+                }
+                obs.close();
+            }
+        }
+    }
+    obs.close();
+}
+fn feed_tape(
+    obs: &mut StreamObs<'_>,
+    tape: &TreeTape<'_>,
+    idx: usize,
+    depth: usize,
+    sc: &mut Vec<u8>,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     let Some(&node) = tape.nodes().get(idx) else {
         return;
     };
@@ -911,73 +1537,240 @@ fn feed_tape(obs: &mut StreamObs<'_>, tape: &TreeTape<'_>, idx: usize, sc: &mut 
         Some(TapeKind::False | TapeKind::True) => obs.scalar(ObsScalar::Bool),
         Some(TapeKind::Int) => obs.scalar(ObsScalar::Int(i128::from(node.lo() as i64))),
         Some(TapeKind::Uint) => obs.scalar(ObsScalar::Int(i128::from(node.lo()))),
-        Some(TapeKind::Float) => obs.scalar(ObsScalar::Float(f64::from_bits(node.lo()))),
+        Some(TapeKind::Float) => obs.scalar(float_obs(f64::from_bits(node.lo()))),
+        Some(TapeKind::Decimal64) => observe_decimal128(
+            obs,
+            i128::from(node.lo() as i64),
+            ((node.n() >> 8) & 0xFF) as i8,
+        ),
         Some(TapeKind::Number) => obs.raw_num(tape.raw_bytes(node).unwrap_or(&[])),
+        Some(TapeKind::Date32) => feed_date32(obs, node.lo() as i32),
+        Some(TapeKind::Timestamp64) => {
+            let mut s = String::with_capacity(32);
+            write_timestamp64_raw_bytes(
+                node.lo() as i64,
+                ((node.n() >> 16) & 3) as u8,
+                (node.n() & 0xFFFF) as u16,
+                &mut s,
+            );
+            obs.scalar(ObsScalar::Str(&s));
+        }
+        Some(TapeKind::Bytes) => obs.scalar(ObsScalar::Binary),
         Some(TapeKind::String | TapeKind::Text | TapeKind::Attr) => {
             obs.scalar(ObsScalar::Str(&tape.decode_string_lossy(node, sc)))
         }
         Some(k @ (TapeKind::Array | TapeKind::Object)) => {
             obs.open(k == TapeKind::Object);
-            let mut c = idx + 1;
-            while c < end {
-                let mut vi = c;
-                if k == TapeKind::Object {
-                    vi = tape.next_sibling(c);
-                    if vi >= end {
-                        break;
+            if depth < MAX_DEPTH {
+                let mut c = idx + 1;
+                while c < end {
+                    let mut vi = c;
+                    if k == TapeKind::Object {
+                        vi = tape.next_sibling(c);
+                        if vi >= end {
+                            break;
+                        }
+                        let ktxt = tape.decode_string_lossy(tape.nodes()[c], sc);
+                        obs.set_key_str(&ktxt);
                     }
-                    obs.key = Some(tape.decode_string_lossy(tape.nodes()[c], sc));
+                    feed_tape(obs, tape, vi, depth + 1, sc);
+                    c = tape.next_sibling(vi);
                 }
-                feed_tape(obs, tape, vi, sc);
-                c = tape.next_sibling(vi);
             }
             obs.close();
         }
+        Some(TapeKind::Element) => feed_tape_element(obs, tape, idx, depth, sc),
         Some(TapeKind::Document) => {
             if let Some(c) =
                 (idx + 1..end).find(|&i| tape.nodes()[i].kind() == Some(TapeKind::Element))
             {
-                feed_tape(obs, tape, c, sc);
+                feed_tape(obs, tape, c, depth, sc);
             }
         }
         _ => {}
     }
 }
 #[cfg(feature = "__columnar")]
-fn feed_col(obs: &mut StreamObs<'_>, col: &ColumnVector<'_>, row: usize) {
-    if let Some(vv) = col.row_view(row) {
-        if let ValueView::Utf8(b) = vv {
-            return obs.scalar(ObsScalar::Str(&String::from_utf8_lossy(b)));
-        }
-        return obs.scalar(match vv {
-            ValueView::Bool(_) => ObsScalar::Bool,
-            ValueView::Int32(n) => ObsScalar::Int(i128::from(n)),
-            ValueView::Int64(n) => ObsScalar::Int(i128::from(n)),
-            ValueView::UInt64(n) => ObsScalar::Int(i128::from(n)),
-            ValueView::Int128(n) => ObsScalar::Int(n.get()),
-            ValueView::Float64(f) => ObsScalar::Float(f),
-            ValueView::Decimal128 { value, scale, .. } if scale <= 0 => ObsScalar::Int(value.get()),
-            ValueView::Decimal128 { value, scale, .. } => {
-                ObsScalar::Float(value.get() as f64 / libm::pow(10.0, f64::from(scale)))
-            }
-            _ => ObsScalar::Null,
-        });
+fn feed_ts64(obs: &mut StreamObs<'_>, ticks: i64, unit: crate::model::columnar::TimeUnit, tz: u16) {
+    let mut s = String::with_capacity(32);
+    write_timestamp64_bytes(ticks, unit, tz, &mut s);
+    obs.scalar(ObsScalar::Str(&s));
+}
+#[cfg(feature = "__columnar")]
+fn feed_str_bytes(obs: &mut StreamObs<'_>, b: &[u8]) {
+    match core::str::from_utf8(b) {
+        Ok(s) => obs.scalar(ObsScalar::Str(s)),
+        Err(_) => obs.scalar(ObsScalar::Str(&String::from_utf8_lossy(b))),
     }
-    match &col.data {
+}
+#[cfg(feature = "__columnar")]
+fn feed_variant_ref(obs: &mut StreamObs<'_>, vref: VariantRef<'_>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match vref {
+        VariantRef::Null => obs.scalar(ObsScalar::Null),
+        VariantRef::Bool(_) => obs.scalar(ObsScalar::Bool),
+        VariantRef::Int8(n) => obs.scalar(ObsScalar::Int(i128::from(n))),
+        VariantRef::Int16(n) => obs.scalar(ObsScalar::Int(i128::from(n))),
+        VariantRef::Int32(n) => obs.scalar(ObsScalar::Int(i128::from(n))),
+        VariantRef::Int64(n) => obs.scalar(ObsScalar::Int(i128::from(n))),
+        VariantRef::Float64(f) => obs.scalar(float_obs(f)),
+        VariantRef::Decimal4 { value, scale } => observe_decimal128(obs, i128::from(value), scale),
+        VariantRef::Decimal8 { value, scale } => observe_decimal128(obs, i128::from(value), scale),
+        VariantRef::Decimal16 { value, scale } => observe_decimal128(obs, value, scale),
+        VariantRef::Date32(d) => feed_date32(obs, d),
+        VariantRef::Timestamp64 { ticks, unit, tz_id } => feed_ts64(obs, ticks, unit, tz_id),
+        VariantRef::Str(b) => feed_str_bytes(obs, b),
+        VariantRef::Binary(_) => obs.scalar(ObsScalar::Binary),
+        VariantRef::Array(arr) => {
+            obs.open(false);
+            if depth < MAX_DEPTH {
+                for i in 0..arr.len() {
+                    if let Some(el) = arr.get(i) {
+                        feed_variant_ref(obs, el, depth + 1);
+                    }
+                }
+            }
+            obs.close();
+        }
+        VariantRef::Object(obj) => {
+            obs.open(true);
+            if depth < MAX_DEPTH {
+                for i in 0..obj.len() {
+                    if let Some((kb, val)) = obj.get_at(i) {
+                        match core::str::from_utf8(kb) {
+                            Ok(s) => obs.set_key_str(s),
+                            Err(_) => obs.set_key_str(&String::from_utf8_lossy(kb)),
+                        }
+                        feed_variant_ref(obs, val, depth + 1);
+                    }
+                }
+            }
+            obs.close();
+        }
+    }
+}
+#[cfg(feature = "__columnar")]
+fn feed_value_view(obs: &mut StreamObs<'_>, vv: ValueView<'_>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match vv {
+        ValueView::Absent => {}
+        ValueView::Null => obs.scalar(ObsScalar::Null),
+        ValueView::Bool(_) => obs.scalar(ObsScalar::Bool),
+        ValueView::Int32(n) => obs.scalar(ObsScalar::Int(i128::from(n))),
+        ValueView::Int64(n) => obs.scalar(ObsScalar::Int(i128::from(n))),
+        ValueView::UInt64(n) => obs.scalar(ObsScalar::Int(i128::from(n))),
+        ValueView::Int128(n) => obs.scalar(ObsScalar::Int(n.get())),
+        ValueView::Float64(f) => obs.scalar(float_obs(f)),
+        ValueView::Decimal128 { value, scale, .. } => observe_decimal128(obs, value.get(), scale),
+        ValueView::BigInt { neg, limbs } => match limbs {
+            [] => obs.scalar(ObsScalar::Int(0)),
+            &[lo] if !neg => obs.scalar(ObsScalar::Int(i128::from(lo))),
+            &[lo] => obs.scalar(ObsScalar::Int(-i128::from(lo))),
+            &[lo, hi] => {
+                let mag = u128::from(lo) | (u128::from(hi) << 64);
+                if neg && mag == (i128::MAX as u128) + 1 {
+                    obs.scalar(ObsScalar::Int(i128::MIN));
+                } else if let Ok(v) = i128::try_from(mag) {
+                    obs.scalar(ObsScalar::Int(if neg { -v } else { v }));
+                } else {
+                    let f = mag as f64;
+                    obs.scalar(ObsScalar::Float(if neg { -f } else { f }, None));
+                }
+            }
+            _ => {
+                let f = limbs.iter().rev().fold(0.0f64, |acc, &w| {
+                    acc * 18_446_744_073_709_551_616.0 + (w as f64)
+                });
+                obs.scalar(ObsScalar::Float(if neg { -f } else { f }, None));
+            }
+        },
+        ValueView::Date32(d) => feed_date32(obs, d),
+        ValueView::Timestamp64 { ticks, unit, tz_id } => feed_ts64(obs, ticks, unit, tz_id),
+        ValueView::Utf8(b) => feed_str_bytes(obs, b),
+        ValueView::Binary(_) => obs.scalar(ObsScalar::Binary),
+        ValueView::Variant(raw) => {
+            if let Some((meta, val)) = decode_variant_framed(raw)
+                && let Some(vref) = VariantRef::decode(meta, val)
+            {
+                feed_variant_ref(obs, vref, depth);
+            } else {
+                obs.scalar(ObsScalar::Null);
+            }
+        }
+        ValueView::List(items) => {
+            obs.open(false);
+            if depth < MAX_DEPTH {
+                for item in items {
+                    feed_value_view(obs, item.as_view(), depth + 1);
+                }
+            }
+            obs.close();
+        }
+        ValueView::Struct(fields) => {
+            obs.open(true);
+            if depth < MAX_DEPTH {
+                for (name, val) in fields {
+                    if !val.is_absent() {
+                        obs.set_key_str(name);
+                        feed_value_view(obs, val.as_view(), depth + 1);
+                    }
+                }
+            }
+            obs.close();
+        }
+    }
+}
+#[cfg(feature = "__columnar")]
+fn feed_col(obs: &mut StreamObs<'_>, col: &ColumnVector<'_>, mut row: usize, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if col.is_absent(row) {
+        return;
+    }
+    if !col.is_valid(row) {
+        return obs.scalar(ObsScalar::Null);
+    }
+    let mut cur = col;
+    while let ColumnData::Dictionary { keys, values } = &cur.data {
+        row = keys.get(row);
+        cur = values.as_ref();
+        if cur.is_absent(row) {
+            return;
+        }
+        if !cur.is_valid(row) {
+            return obs.scalar(ObsScalar::Null);
+        }
+    }
+    if let Some(vv) = cur.row_view(row) {
+        return feed_value_view(obs, vv, depth);
+    }
+    if let Some(vref) = cur.variant_ref_at(row) {
+        return feed_variant_ref(obs, vref, depth);
+    }
+    match &cur.data {
         ColumnData::Struct { fields, .. } => {
             obs.open(true);
-            for (name, child) in fields {
-                if !child.is_absent(row) {
-                    obs.key = Some(name.as_ref().into());
-                    feed_col(obs, child, row);
+            if depth < MAX_DEPTH {
+                for (name, child) in fields {
+                    if !child.is_absent(row) {
+                        obs.set_key_str(name);
+                        feed_col(obs, child, row, depth + 1);
+                    }
                 }
             }
             obs.close();
         }
         ColumnData::List { offsets, values } => {
             obs.open(false);
-            for er in (offsets[row] as usize)..(offsets[row + 1] as usize) {
-                feed_col(obs, values, er);
+            if depth < MAX_DEPTH {
+                for er in (offsets[row] as usize)..(offsets[row + 1] as usize) {
+                    feed_col(obs, values, er, depth + 1);
+                }
             }
             obs.close();
         }
@@ -986,10 +1779,17 @@ fn feed_col(obs: &mut StreamObs<'_>, col: &ColumnVector<'_>, row: usize) {
 }
 struct Builder<'a> {
     inf: &'a SchemaInferrer,
+    overlay: BTreeMap<PathKey, PathStats>,
     doc: &'a mut SchemaDoc,
     d: usize,
 }
 impl Builder<'_> {
+    fn get_stats(&self, path: &[PathSeg]) -> Option<&PathStats> {
+        self.overlay.get(path).or_else(|| self.inf.paths.get(path))
+    }
+    fn has_path(&self, path: &[PathSeg]) -> bool {
+        self.overlay.contains_key(path) || self.inf.paths.contains_key(path)
+    }
     fn child(&mut self, base: &[PathSeg], seg: PathSeg) -> Res {
         self.d += 1;
         let r = self.build_path(&child_path(base, seg));
@@ -998,10 +1798,10 @@ impl Builder<'_> {
     }
     fn build_path(&mut self, path: &[PathSeg]) -> Res {
         match (self.d <= MAX_DEPTH)
-            .then(|| self.inf.paths.get(path))
+            .then(|| self.get_stats(path).cloned())
             .flatten()
         {
-            Some(st) => self.build_stats(path, st),
+            Some(st) => self.build_stats(path, &st),
             None => self.doc.push_true(),
         }
     }
@@ -1015,6 +1815,9 @@ impl Builder<'_> {
                 mask = mask.union(t);
             }
         }
+        if st.bin_count > 0 {
+            mask = mask.union(ST::BINARY);
+        }
         if tc[1] > 0 {
             br.push(self.doc.push_type(ST::BOOL)?);
         }
@@ -1023,6 +1826,9 @@ impl Builder<'_> {
         }
         if tc[4] > 0 {
             br.push(self.build_str(st)?);
+        }
+        if st.bin_count > 0 {
+            br.push(self.doc.push_type(ST::BINARY)?);
         }
         if tc[5] > 0 {
             br.push(self.build_arr(path, st)?);
@@ -1060,30 +1866,20 @@ impl Builder<'_> {
         } else {
             ST::JSON_NUM
         };
-        if (st.flags & W_BND) != 0 || st.type_counts[2] + st.type_counts[3] < 2 {
+        if (st.flags & (W_BND | F_NUM_LOSSY)) != 0 || st.type_counts[2] + st.type_counts[3] < 2 {
             return self.doc.push_type(mask);
         }
-        let mut sp = NumSpec::default();
-        if is_int && let Some((a, b)) = st.int_bounds {
-            (sp.min, sp.max) = (
-                Some(Decimal128::from_i128(a)),
-                Some(Decimal128::from_i128(b)),
-            );
-        } else if !is_int && let Some((a, b)) = st.num_bounds {
-            sp.min = a
-                .is_finite()
-                .then(|| Decimal128::from_str_exact(&format!("{a}")))
-                .flatten();
-            sp.max = b
-                .is_finite()
-                .then(|| Decimal128::from_str_exact(&format!("{b}")))
-                .flatten();
-        }
-        if sp.min.is_none() && sp.max.is_none() {
-            self.doc.push_type(mask)
-        } else {
-            self.doc.push_num(mask, sp)
-        }
+        let Some((lo, hi)) = st.dec_bounds else {
+            return self.doc.push_type(mask);
+        };
+        self.doc.push_num(
+            mask,
+            NumSpec {
+                min: Some(lo),
+                max: Some(hi),
+                ..NumSpec::default()
+            },
+        )
     }
     fn build_str(&mut self, st: &PathStats) -> Res {
         let n = st.type_counts[4];
@@ -1132,11 +1928,7 @@ impl Builder<'_> {
             (spec.min_items, spec.max_items) = (lo, Some(hi));
             return self.doc.push_arr(ST::ARRAY, spec, 0);
         }
-        if self
-            .inf
-            .paths
-            .contains_key(&child_path(path, PathSeg::Elem))
-        {
+        if self.has_path(&child_path(path, PathSeg::Elem)) {
             spec.items = Some(self.child(path, PathSeg::Elem)?);
         }
         (spec.min_items, spec.max_items) = bounds_u32(st.flags, n, (lo, hi));
@@ -1172,31 +1964,65 @@ impl Builder<'_> {
         }
         Ok(spec)
     }
+    fn fold_dynamic_map_subtree(&self, path: &[PathSeg]) -> BTreeMap<PathKey, PathStats> {
+        let seed = self.inf.opts.seed;
+        let plen = path.len();
+        let mut merged: BTreeMap<PathKey, PathStats> = BTreeMap::new();
+        let mut fold_one = |k: &[PathSeg], st: &PathStats| {
+            if k.len() <= plen
+                || !k.starts_with(path)
+                || !matches!(k[plen], PathSeg::Prop(_) | PathSeg::MapVal)
+            {
+                return;
+            }
+            let mut dst = Vec::with_capacity(k.len());
+            dst.extend_from_slice(path);
+            dst.push(PathSeg::MapVal);
+            dst.extend_from_slice(&k[plen + 1..]);
+            match merged.get_mut(&dst) {
+                Some(cur) => cur.merge(st, seed),
+                None => {
+                    merged.insert(dst, st.clone());
+                }
+            }
+        };
+        for (k, st) in &self.overlay {
+            fold_one(k, st);
+        }
+        for (k, st) in &self.inf.paths {
+            if !self.overlay.contains_key(k) {
+                fold_one(k, st);
+            }
+        }
+        merged
+    }
     fn build_obj(&mut self, path: &[PathSeg], st: &PathStats) -> Res {
         let n = st.type_counts[6];
         let (min_props, max_props) = bounds_u32(st.flags, n, st.lens[2]);
         let wc = child_path(path, PathSeg::MapVal);
         if self.inf.opts.detect_maps && (st.flags & W_MAP) == 0 && should_emit_dynamic_map(st) {
-            let mut m = self
-                .inf
-                .paths
-                .get(&wc)
-                .cloned()
-                .unwrap_or_else(|| PathStats::new(&self.inf.opts));
-            for k in st.prop_presence.keys() {
-                if let Some(cs) = self
-                    .inf
-                    .paths
-                    .get(&child_path(path, PathSeg::Prop(k.clone())))
-                {
-                    m.merge(cs, self.inf.opts.seed);
-                }
+            let folded = self.fold_dynamic_map_subtree(path);
+            let mut prev_saved: Vec<(PathKey, Option<PathStats>)> =
+                Vec::with_capacity(folded.len());
+            for (k, v) in folded {
+                let old = self.overlay.insert(k.clone(), v);
+                prev_saved.push((k, old));
             }
             self.d += 1;
-            let ap = self.build_stats(&wc, &m)?;
+            let ap = self.build_path(&wc);
             self.d -= 1;
+            for (k, old) in prev_saved {
+                match old {
+                    Some(v) => {
+                        self.overlay.insert(k, v);
+                    }
+                    None => {
+                        self.overlay.remove(&k);
+                    }
+                }
+            }
             let mut sp = ObjectSpec::default();
-            (sp.additional_props, sp.min_props, sp.max_props) = (Some(ap), min_props, max_props);
+            (sp.additional_props, sp.min_props, sp.max_props) = (Some(ap?), min_props, max_props);
             return self.doc.push_obj(ST::OBJECT, sp);
         }
         if (st.flags & (W_UNI | F_SHAPE_OVF)) == 0
@@ -1208,10 +2034,10 @@ impl Builder<'_> {
         }
         let mut spec = self.make_obj(path, &st.prop_presence, n, st.flags, None)?;
         (spec.min_props, spec.max_props) = (min_props, max_props);
-        spec.additional_props = match self.inf.paths.get(&wc) {
+        spec.additional_props = match self.get_stats(&wc).cloned() {
             Some(s) => {
                 self.d += 1;
-                let r = self.build_stats(&wc, s)?;
+                let r = self.build_stats(&wc, &s)?;
                 self.d -= 1;
                 Some(r)
             }
@@ -1289,16 +2115,13 @@ pub fn infer_ndjson_two_pass(
     let (mut inf, mut recs) = (SchemaInferrer::new(opts), Vec::new());
     for line in src
         .split(|&b| b == b'\n')
-        .map(slice_trim_ascii)
+        .map(<[u8]>::trim_ascii)
         .filter(|t| !t.is_empty())
     {
         inf.observe_json(line)?;
         recs.push(line);
     }
     inf.finish_two_pass_json(&recs, val_opts)
-}
-fn slice_trim_ascii(b: &[u8]) -> &[u8] {
-    b.trim_ascii()
 }
 /// Convenience helper inferring a compiled [`SchemaDoc`] from a [`TreeTape`].
 pub fn infer_tape(tape: &TreeTape<'_>, opts: InferOptions) -> Result<SchemaDoc, SchemaError> {
@@ -1418,6 +2241,7 @@ fn should_emit_tuple(st: &PathStats) -> bool {
     for (i, m) in KT.into_iter().enumerate() {
         k += u32::from(i != 2 && u.intersects(m));
     }
+    k += u32::from(u.intersects(ST::BINARY));
     let ks = f64::from(k.max(2));
     elias_delta_bits(len as u64) + len as f64 * 2.5
         < ks * 2.5 + st.type_counts[5] as f64 * len as f64 * libm::log2(ks)
@@ -1436,7 +2260,7 @@ fn should_emit_dynamic_map(st: &PathStats) -> bool {
     let l_map = 32.0
         + pres as f64 * (avg * 5.0 + elias_delta_bits(avg as u64 + 1))
         + elias_delta_bits(n.max(1));
-    (n >= 3 && ratio <= 0.30 && l_map < fixed_obj_mdl_bits(st)) || (n == 1 && k >= 16)
+    n >= 3 && ratio <= 0.30 && l_map < fixed_obj_mdl_bits(st)
 }
 fn agglomerative_cluster(raw: &[ShapeCluster], jmin: f64) -> Vec<ShapeCluster> {
     let mut cls = raw.to_vec();
@@ -1465,13 +2289,10 @@ fn agglomerative_cluster(raw: &[ShapeCluster], jmin: f64) -> Vec<ShapeCluster> {
     cls
 }
 fn find_discriminator(cls: &[ShapeCluster]) -> Option<(String, Vec<String>)> {
-    for (k, v0) in &cls.first()?.const_strs {
-        if v0.is_none() {
-            continue;
-        }
+    for k in cls.first()?.const_strs.keys() {
         let (mut vals, mut seen) = (Vec::with_capacity(cls.len()), BTreeSet::new());
         if cls.iter().all(|cl| match cl.const_strs.get(k) {
-            Some(Some(v)) if cl.key_counts.get(k) == Some(&cl.count) && seen.insert(v.clone()) => {
+            Some(v) if cl.key_counts.get(k) == Some(&cl.count) && seen.insert(v.clone()) => {
                 vals.push(v.clone());
                 true
             }
@@ -1484,79 +2305,6 @@ fn find_discriminator(cls: &[ShapeCluster]) -> Option<(String, Vec<String>)> {
 }
 fn best_format(mask: u16) -> Option<StringFormat> {
     FMTS.get(mask.trailing_zeros() as usize).copied()
-}
-fn d2(b: &[u8], i: usize, hi: u8) -> bool {
-    let (a, c) = (b[i], b[i + 1]);
-    a.is_ascii_digit() && c.is_ascii_digit() && (a - b'0') * 10 + (c - b'0') <= hi
-}
-fn is_date_b(b: &[u8]) -> bool {
-    let y = b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b[..4].iter().all(u8::is_ascii_digit);
-    y && d2(b, 5, 12) && &b[5..7] != b"00" && d2(b, 8, 31) && &b[8..10] != b"00"
-}
-fn detect_formats(s: &str) -> u16 {
-    let b = s.as_bytes();
-    if b.len() < 2 || b.iter().any(u8::is_ascii_whitespace) {
-        return 0;
-    }
-    let mut m = 0u16;
-    let uuid = b.len() == 36
-        && b.iter().enumerate().all(|(i, &c)| {
-            let dash = matches!(i, 8 | 13 | 18 | 23);
-            (dash && c == b'-') || (!dash && c.is_ascii_hexdigit())
-        });
-    m |= u16::from(uuid);
-    let dt = b.len() >= 20
-        && is_date_b(&b[..10])
-        && matches!(b[10], b'T' | b't')
-        && b[13] == b':'
-        && b[16] == b':';
-    if dt && d2(b, 11, 23) && d2(b, 14, 59) && d2(b, 17, 60) {
-        let mut r = &b[19..];
-        if let Some(x) = r.strip_prefix(b".") {
-            let k = x.iter().take_while(|c| c.is_ascii_digit()).count();
-            r = if k > 0 { &x[k..] } else { b"!" };
-        }
-        let tz = r.len() == 6
-            && matches!(r[0], b'+' | b'-')
-            && r[3] == b':'
-            && d2(r, 1, 23)
-            && d2(r, 4, 59);
-        m |= u16::from(matches!(r, [b'Z' | b'z']) || tz) << 1;
-    }
-    m |= u16::from(is_date_b(b)) << 2;
-    let v4 = s.split('.').count() == 4
-        && s.split('.')
-            .all(|p| !(p.len() > 1 && p.starts_with('0')) && p.parse::<u8>().is_ok());
-    m |= u16::from(v4) << 3;
-    if s.contains(':') && b.len() <= 45 {
-        let hs: Vec<&str> = s.split("::").collect();
-        let (mut g, mut ok) = (0u8, hs.len() <= 2);
-        for x in hs
-            .iter()
-            .filter(|h| !h.is_empty())
-            .flat_map(|h| h.split(':'))
-        {
-            g = g.saturating_add(1);
-            ok &= !x.is_empty() && x.len() <= 4 && x.bytes().all(|c| c.is_ascii_hexdigit());
-        }
-        m |= u16::from(ok && if hs.len() == 2 { g < 8 } else { g == 8 }) << 4;
-    }
-    let email = s.split_once('@').is_some_and(|(l, d)| {
-        (5..=254).contains(&b.len())
-            && !l.is_empty()
-            && d.contains('.')
-            && d.split('.')
-                .all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
-    });
-    m |= u16::from(email) << 5;
-    let uri = s.split_once("://").is_some_and(|(sc, r)| {
-        !r.is_empty()
-            && sc.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && sc
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-    });
-    m | (u16::from(uri) << 6)
 }
 
 #[cfg(test)]
@@ -1860,5 +2608,711 @@ mod tests {
         };
         assert_eq!(obj.props.len(), 2);
         assert_eq!(obj.required.len(), 2);
+    }
+
+    #[test]
+    fn p0_1_depth_key_and_byte_budget_caps() {
+        // Deep nesting (> MAX_DEPTH) stays bounded without quadratic PathKey allocation.
+        let mut deep = String::new();
+        for _ in 0..200 {
+            deep.push('[');
+        }
+        deep.push('1');
+        for _ in 0..200 {
+            deep.push(']');
+        }
+        let mut inf_deep = SchemaInferrer::new(InferOptions::default());
+        inf_deep.observe_json(deep.as_bytes()).unwrap();
+        assert!(inf_deep.active_path_count() <= 2 * MAX_DEPTH + 2);
+
+        // Single object with >128 keys + >256B key caps FrameKind::Obj and sets overflow flags.
+        let long_key = "k".repeat(300);
+        let mut wide = format!(r#"{{"{long_key}":0"#);
+        for i in 0..160 {
+            wide.push_str(&format!(r#","f{i}":{i}"#));
+        }
+        wide.push('}');
+        let mut inf_wide = SchemaInferrer::new(InferOptions::default());
+        inf_wide.observe_json(wide.as_bytes()).unwrap();
+        let root_st = inf_wide.path_stats("").unwrap();
+        assert_ne!(root_st.flags & F_PROP_OVF, 0);
+        assert_ne!(root_st.flags & F_SHAPE_OVF, 0);
+        assert_eq!(root_st.lens[2], (161, 161));
+        let doc_wide = inf_wide.finish().unwrap();
+        assert!(
+            validate_json_bytes(
+                &doc_wide,
+                wide.as_bytes(),
+                &ValidateOptions::default(),
+                &mut ValidateScratch::new()
+            )
+            .valid
+        );
+
+        // Strict active_path_count <= max_active_paths (never +1) and real string-capacity bytes.
+        let mut short_s = SchemaInferrer::new(InferOptions::default());
+        let mut long_s = SchemaInferrer::new(InferOptions::default());
+        short_s.observe_json(br#"{"s":"a"}"#).unwrap();
+        let big = format!(r#"{{"s":"{}"}}"#, "x".repeat(200));
+        long_s.observe_json(big.as_bytes()).unwrap();
+        assert!(
+            long_s.path_stats("/s").unwrap().estimated_bytes()
+                > short_s.path_stats("/s").unwrap().estimated_bytes() + 100
+        );
+
+        let opts = InferOptions {
+            max_active_paths: 16,
+            ..InferOptions::default()
+        };
+        let mut capped = SchemaInferrer::new(opts);
+        let mut obj = String::from("{");
+        for i in 0..40 {
+            if i > 0 {
+                obj.push(',');
+            }
+            obj.push_str(&format!(r#""k{i}":{i}"#));
+        }
+        obj.push('}');
+        capped.observe_json(obj.as_bytes()).unwrap();
+        assert!(capped.active_path_count() <= 16);
+
+        // Byte budget enforced mid-document and in merge.
+        let bopts = InferOptions {
+            max_active_paths: 4096,
+            max_bytes: 8_000,
+            ..InferOptions::default()
+        };
+        let mut a = SchemaInferrer::new(bopts.clone());
+        let mut b = SchemaInferrer::new(bopts);
+        let val = "v".repeat(200);
+        for i in 0..25 {
+            a.observe_json(format!(r#"{{"a{i}":"{val}"}}"#).as_bytes())
+                .unwrap();
+            b.observe_json(format!(r#"{{"b{i}":"{val}"}}"#).as_bytes())
+                .unwrap();
+        }
+        assert!(a.collapsed_path_count() > 0);
+        let mut merged = a.clone();
+        merged.merge(&b);
+        assert!(merged.estimated_bytes() <= 8_000 || merged.active_path_count() <= 3);
+    }
+
+    #[test]
+    fn p0_2_collapsed_containers_keep_descendants_separate() {
+        let opts = InferOptions {
+            max_active_paths: 6,
+            ..InferOptions::default()
+        };
+        let mut inf = SchemaInferrer::new(opts);
+        let mut obj = String::from("{");
+        for i in 0..12 {
+            if i > 0 {
+                obj.push(',');
+            }
+            obj.push_str(&format!(r#""k{i}":{{"x":{i}}}"#));
+        }
+        obj.push('}');
+        inf.observe_json(obj.as_bytes()).unwrap();
+        assert!(inf.active_path_count() <= 6);
+        let mv = inf.path_stats("/{*}").expect("expected collapsed MapVal");
+        assert!(mv.type_counts[6] > 0, "MapVal should record objects");
+        assert_eq!(
+            mv.type_counts[2], 0,
+            "grandchild Int must NOT mix into parent MapVal"
+        );
+        let doc = inf.finish().unwrap();
+        assert!(
+            validate_json_bytes(
+                &doc,
+                obj.as_bytes(),
+                &ValidateOptions::default(),
+                &mut ValidateScratch::new()
+            )
+            .valid
+        );
+    }
+
+    #[test]
+    fn p0_3_tuple_with_nested_containers_validates_observed_inputs() {
+        let mut sc = ValidateScratch::new();
+        let vopts = ValidateOptions::default();
+
+        // Mixed object + null in slot 1 triggers tuple mode and must not drop object observation.
+        let recs1: &[&[u8]] = &[br#"["a",{"x":1}]"#, br#"["b",null]"#, br#"["c",null]"#];
+        let mut inf1 = SchemaInferrer::new(InferOptions::default());
+        for r in recs1 {
+            inf1.observe_json(r).unwrap();
+        }
+        let doc1 = inf1.finish().unwrap();
+        let Constraint::Array(arr1) = doc1.constraint(doc1.root) else {
+            panic!("expected tuple array for recs1");
+        };
+        assert_eq!(doc1.prefix_items(arr1).len(), 2);
+        for r in recs1 {
+            assert!(
+                validate_json_bytes(&doc1, r, &vopts, &mut sc).valid,
+                "failed for {}",
+                String::from_utf8_lossy(r)
+            );
+        }
+
+        // Consistent object in slot 1 preserves object schema (not degraded to True).
+        let recs2: &[&[u8]] = &[
+            br#"["a",{"x":1}]"#,
+            br#"["b",{"x":2}]"#,
+            br#"["c",{"x":3}]"#,
+        ];
+        let mut inf2 = SchemaInferrer::new(InferOptions::default());
+        for r in recs2 {
+            inf2.observe_json(r).unwrap();
+        }
+        let doc2 = inf2.finish().unwrap();
+        let Constraint::Array(arr) = doc2.constraint(doc2.root) else {
+            panic!("expected tuple array");
+        };
+        let pref = doc2.prefix_items(arr);
+        assert_eq!(pref.len(), 2);
+        assert!(matches!(doc2.constraint(pref[1]), Constraint::Object(_)));
+        for r in recs2 {
+            assert!(validate_json_bytes(&doc2, r, &vopts, &mut sc).valid);
+        }
+
+        // Nested array in slot 1 validates cleanly.
+        let recs3: &[&[u8]] = &[br#"["a",[1,2]]"#, br#"["b",[3,4]]"#, br#"["c",[5,6]]"#];
+        let mut inf3 = SchemaInferrer::new(InferOptions::default());
+        for r in recs3 {
+            inf3.observe_json(r).unwrap();
+        }
+        let doc3 = inf3.finish().unwrap();
+        for r in recs3 {
+            assert!(validate_json_bytes(&doc3, r, &vopts, &mut sc).valid);
+        }
+    }
+
+    #[test]
+    fn p0_4_format_detection_strict_validator_parity() {
+        let long_local = format!("{}@example.com", "a".repeat(65));
+        let bogus: &[(&str, String)] = &[
+            ("d1", "2026-02-31".into()),
+            ("d2", "2025-02-29".into()),
+            ("dt", "2026-05-01T12:00:60Z".into()),
+            ("e1", ".a@b.c".into()),
+            ("e2", "a..b@c.d".into()),
+            ("e3", "a@b@c.d".into()),
+            ("e4", "a@-b.c".into()),
+            ("e5", long_local),
+            ("u1", "http://a<b>c".into()),
+            ("u2", "http://foo%ZZ".into()),
+            ("u3", "http://café".into()),
+        ];
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        let mut rec = String::from("{");
+        for (i, (k, v)) in bogus.iter().enumerate() {
+            if i > 0 {
+                rec.push(',');
+            }
+            rec.push_str(&format!(r#""{k}":"{v}""#));
+        }
+        rec.push('}');
+        inf.observe_json(rec.as_bytes()).unwrap();
+        let doc = inf.finish().unwrap();
+        let vopts = ValidateOptions {
+            assert_format: Some(true),
+            ..ValidateOptions::default()
+        };
+        let rep = validate_json_bytes(&doc, rec.as_bytes(), &vopts, &mut ValidateScratch::new());
+        assert!(
+            rep.valid,
+            "bogus formats must not be asserted: {:?}",
+            rep.details
+        );
+    }
+
+    #[test]
+    fn p0_5_exact_decimal128_bounds_for_large_int_and_float() {
+        let mut sc = ValidateScratch::new();
+        let vopts = ValidateOptions::default();
+
+        // 2^53 + 1 mixed with float must preserve exact maximum 9007199254740993.
+        let recs: &[&[u8]] = &[br#"{"v":9007199254740993}"#, br#"{"v":1.5}"#];
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        for r in recs {
+            inf.observe_json(r).unwrap();
+        }
+        let doc = inf.finish().unwrap();
+        for r in recs {
+            assert!(
+                validate_json_bytes(&doc, r, &vopts, &mut sc).valid,
+                "failed for {}",
+                String::from_utf8_lossy(r)
+            );
+        }
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected object");
+        };
+        let vid = obj
+            .find_prop(doc.symbols.lookup("v").unwrap())
+            .unwrap()
+            .schema;
+        let Constraint::Numeric(ns) = doc.constraint(vid) else {
+            panic!("expected numeric bounds");
+        };
+        assert_eq!(ns.max, Some(Decimal128::from_i128(9_007_199_254_740_993)));
+
+        // Out-of-range float (1e100) omits bounds safely rather than rejecting observed records.
+        let recs2: &[&[u8]] = &[br#"{"v":1e100}"#, br#"{"v":1.5}"#];
+        let mut inf2 = SchemaInferrer::new(InferOptions::default());
+        for r in recs2 {
+            inf2.observe_json(r).unwrap();
+        }
+        let doc2 = inf2.finish().unwrap();
+        for r in recs2 {
+            assert!(validate_json_bytes(&doc2, r, &vopts, &mut sc).valid);
+        }
+    }
+
+    #[test]
+    fn p0_6_dynamic_map_folds_nested_objects_and_arrays() {
+        let mut sc = ValidateScratch::new();
+        let vopts = ValidateOptions::default();
+
+        // Map of objects across 8 records with disjoint keys.
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        let mut recs = Vec::new();
+        for i in 0..8 {
+            let s = format!(
+                r#"{{"u{}":{{"age":{}}},"u{}":{{"age":{}}}}}"#,
+                i * 2,
+                10 + i,
+                i * 2 + 1,
+                20 + i
+            );
+            inf.observe_json(s.as_bytes()).unwrap();
+            recs.push(s);
+        }
+        let doc = inf.finish().unwrap();
+        let Constraint::Object(root) = doc.constraint(doc.root) else {
+            panic!("expected dynamic map object");
+        };
+        assert!(root.props.is_empty());
+        let ap = root
+            .additional_props
+            .expect("expected additionalProperties");
+        let Constraint::Object(val_obj) = doc.constraint(ap) else {
+            panic!("expected nested object schema in additionalProperties");
+        };
+        let age_sym = doc.symbols.lookup("age").expect("expected age prop");
+        assert!(val_obj.find_prop(age_sym).is_some());
+        for r in &recs {
+            assert!(validate_json_bytes(&doc, r.as_bytes(), &vopts, &mut sc).valid);
+        }
+        assert!(
+            !validate_json_bytes(&doc, br#"{"u99":{"age":"nope"}}"#, &vopts, &mut sc).valid,
+            "nested object schema must reject wrong field type"
+        );
+
+        // Partial collapse on map of objects must merge both collapsed and uncollapsed descendants.
+        let mut inf_p = SchemaInferrer::new(InferOptions {
+            max_active_paths: 10,
+            ..InferOptions::default()
+        });
+        for r in &recs {
+            inf_p.observe_json(r.as_bytes()).unwrap();
+        }
+        let doc_p = inf_p.finish().unwrap();
+        for r in &recs {
+            assert!(validate_json_bytes(&doc_p, r.as_bytes(), &vopts, &mut sc).valid);
+        }
+
+        // Map of arrays preserves element schema.
+        let mut inf_a = SchemaInferrer::new(InferOptions::default());
+        let mut arecs = Vec::new();
+        for i in 0..6 {
+            let s = format!(
+                r#"{{"k{}":[{},{}],"k{}":[{}]}}"#,
+                i * 2,
+                i,
+                i + 1,
+                i * 2 + 1,
+                i + 2
+            );
+            inf_a.observe_json(s.as_bytes()).unwrap();
+            arecs.push(s);
+        }
+        let doc_a = inf_a.finish().unwrap();
+        let Constraint::Object(ra) = doc_a.constraint(doc_a.root) else {
+            panic!("expected object");
+        };
+        let apa = ra.additional_props.expect("expected additionalProperties");
+        assert!(matches!(doc_a.constraint(apa), Constraint::Array(_)));
+        for r in &arecs {
+            assert!(validate_json_bytes(&doc_a, r.as_bytes(), &vopts, &mut sc).valid);
+        }
+        assert!(!validate_json_bytes(&doc_a, br#"{"k99":["bad"]}"#, &vopts, &mut sc).valid);
+    }
+
+    #[test]
+    fn p0_7_monoid_commutativity_shapes_overflow_and_relocation() {
+        // Shape cluster merge must not evict shared cluster before summing counts.
+        let opts = InferOptions {
+            max_shape_clusters: 2,
+            ..InferOptions::default()
+        };
+        let mut a = SchemaInferrer::new(opts.clone());
+        let mut b = SchemaInferrer::new(opts);
+        for _ in 0..2 {
+            a.observe_json(br#"{"a":1}"#).unwrap();
+        }
+        a.observe_json(br#"{"shared":1}"#).unwrap();
+        for _ in 0..2 {
+            b.observe_json(br#"{"b":1}"#).unwrap();
+            b.observe_json(br#"{"shared":1}"#).unwrap();
+        }
+        let (mut ab, mut ba) = (a.clone(), b.clone());
+        ab.merge(&b);
+        ba.merge(&a);
+        assert_eq!(
+            ab.path_stats("").unwrap().shapes,
+            ba.path_stats("").unwrap().shapes
+        );
+        assert_eq!(ab.path_stats("").unwrap().shapes[0].count, 3);
+
+        // Saturating counts on u64::MAX must not overflow/panic.
+        let mut s1 = PathStats::new(&InferOptions::default());
+        let mut s2 = PathStats::new(&InferOptions::default());
+        s1.total_count = 1;
+        s2.total_count = 1;
+        s1.str_top_k.insert("x".into(), u64::MAX);
+        s2.str_top_k.insert("x".into(), 5);
+        let mut c1 = ShapeCluster {
+            key_counts: BTreeMap::from([("k".into(), u64::MAX)]),
+            count: u64::MAX,
+            const_strs: BTreeMap::new(),
+        };
+        let c2 = ShapeCluster {
+            key_counts: BTreeMap::from([("k".into(), 5)]),
+            count: 5,
+            const_strs: BTreeMap::new(),
+        };
+        c1.merge_with(&c2);
+        assert_eq!(c1.key_counts["k"], u64::MAX);
+        s1.merge(&s2, DEFAULT_INFER_SEED);
+        assert_eq!(s1.str_top_k["x"], u64::MAX);
+
+        // Symmetric merge under tight path cap relocates descendants (no orphans).
+        let mopts = InferOptions {
+            max_active_paths: 6,
+            ..InferOptions::default()
+        };
+        let mut ma = SchemaInferrer::new(mopts.clone());
+        let mut mb = SchemaInferrer::new(mopts);
+        ma.observe_json(br#"{"a":{"x":1},"b":{"x":2}}"#).unwrap();
+        mb.observe_json(br#"{"c":{"x":3},"d":{"x":4}}"#).unwrap();
+        let (mut mab, mut mba) = (ma.clone(), mb.clone());
+        mab.merge(&mb);
+        mba.merge(&ma);
+        assert_eq!(
+            mab.paths.keys().collect::<Vec<_>>(),
+            mba.paths.keys().collect::<Vec<_>>()
+        );
+        assert!(mab.active_path_count() <= 6);
+        assert!(mab.path_stats("/{*}/x").is_some());
+        for k in mab.paths.keys() {
+            if k.len() > 1 {
+                assert!(
+                    mab.paths.contains_key(&k[..k.len() - 1]),
+                    "orphaned path: {k:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p0_8_feed_tape_depth_cap_bytes_and_xml() {
+        // Deep TreeTape does not overflow the call stack.
+        let mut deep = String::new();
+        for _ in 0..200 {
+            deep.push('[');
+        }
+        deep.push('1');
+        for _ in 0..200 {
+            deep.push(']');
+        }
+        let tape = json::build(deep.as_bytes()).unwrap();
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        inf.observe_tape(&tape).unwrap();
+        assert!(inf.finish().unwrap().compiled);
+
+        // TapeKind::Bytes infers ST::BINARY and validates cleanly.
+        let raw = b"\x01\x02\x03\x04";
+        let bytes_tape = TreeTape::from_parallel_parts(
+            raw,
+            vec![crate::model::Node::new_raw(
+                0,
+                raw.len() as u32,
+                TapeKind::Bytes,
+                NodeRole::Value,
+                0,
+            )],
+            Vec::new(),
+            Vec::new(),
+            raw.len() as u64,
+        );
+        let bdoc = infer_tape(&bytes_tape, InferOptions::default()).unwrap();
+        assert!(bdoc.node(bdoc.root).unwrap().types.contains(ST::BINARY));
+        assert!(
+            super::super::validate::validate_tape(
+                &bdoc,
+                &bytes_tape,
+                &ValidateOptions::default(),
+                &mut ValidateScratch::new()
+            )
+            .valid
+        );
+
+        #[cfg(feature = "fmt-xml")]
+        {
+            let xml = br#"<order id="42"><item>apple</item><item>banana</item></order>"#;
+            let (xtape, _) = crate::formats::xml::parse_xml_to_tape(xml).unwrap();
+            let xdoc = infer_tape(&xtape, InferOptions::default()).unwrap();
+            let Constraint::Object(obj) = xdoc.constraint(xdoc.root) else {
+                panic!(
+                    "expected XML root object, got {:?}",
+                    xdoc.constraint(xdoc.root)
+                );
+            };
+            assert!(
+                xdoc.symbols
+                    .lookup("@id")
+                    .and_then(|s| obj.find_prop(s))
+                    .is_some()
+            );
+            let item_id = obj
+                .find_prop(xdoc.symbols.lookup("item").unwrap())
+                .unwrap()
+                .schema;
+            assert!(matches!(xdoc.constraint(item_id), Constraint::Array(_)));
+        }
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[test]
+    fn p0_9_columnar_neg_scale_temporal_binary_dict_variant_outliers() {
+        use crate::model::columnar::{
+            BufferBacking, BufferBackingList, DictKeys, LogicalType, StringView, TimeUnit,
+            VariantColumn, encode_variant_metadata, variant_enc,
+        };
+        use alloc::boxed::Box;
+        use alloc::sync::Arc;
+
+        let mut batch = VectorBatch::new_with_schema(
+            &[
+                LogicalType::Decimal {
+                    precision: 10,
+                    scale: -2,
+                },
+                LogicalType::Date32,
+                LogicalType::Timestamp64 {
+                    unit: TimeUnit::Millisecond,
+                    tz_id: 1,
+                },
+                LogicalType::Binary,
+            ],
+            3,
+        );
+        batch.columns[0] = ColumnVector::new(
+            LogicalType::Decimal {
+                precision: 10,
+                scale: -2,
+            },
+            ColumnData::FlatI128(vec![5, 7, 9]),
+        );
+        batch.columns[1] = ColumnVector::new(
+            LogicalType::Date32,
+            ColumnData::FlatI32(vec![19_723, 19_724, 19_725]),
+        );
+        batch.columns[2] = ColumnVector::new(
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Millisecond,
+                tz_id: 1,
+            },
+            ColumnData::FlatI64(vec![
+                1_704_067_200_000,
+                1_704_153_600_000,
+                1_704_240_000_000,
+            ]),
+        );
+        batch.columns[3] = ColumnVector::new(
+            LogicalType::Binary,
+            ColumnData::StringView {
+                views: vec![
+                    StringView::new_inline(b"\xde\xad"),
+                    StringView::new_inline(b"\xbe\xef"),
+                    StringView::new_inline(b"\xca\xfe"),
+                ],
+                buffers: BufferBackingList::Empty,
+            },
+        );
+
+        // Dictionary-encoded Struct column.
+        let dict_struct_vals = ColumnVector::new(
+            LogicalType::Struct(Arc::from([(Box::from("n"), LogicalType::Int64)])),
+            ColumnData::Struct {
+                fields: vec![(
+                    Box::from("n"),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20])),
+                )],
+                len: 2,
+            },
+        );
+        batch.columns.push(ColumnVector::new(
+            LogicalType::Dict {
+                key_bits: 16,
+                value_type: Box::new(dict_struct_vals.logical_type.clone()),
+            },
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(vec![0, 1, 0]),
+                values: Arc::new(dict_struct_vals),
+            },
+        ));
+
+        // Dictionary-encoded List column.
+        let dict_list_vals = ColumnVector::new(
+            LogicalType::List(Box::new(LogicalType::Int64)),
+            ColumnData::List {
+                offsets: vec![0, 2, 3],
+                values: Box::new(ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![1, 2, 3]),
+                )),
+            },
+        );
+        batch.columns.push(ColumnVector::new(
+            LogicalType::Dict {
+                key_bits: 16,
+                value_type: Box::new(dict_list_vals.logical_type.clone()),
+            },
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(vec![0, 1, 0]),
+                values: Arc::new(dict_list_vals),
+            },
+        ));
+
+        // Container Variant column holding `{"k": 1}`.
+        let meta = encode_variant_metadata(&[b"k"]);
+        let mut vviews = Vec::new();
+        let mut vbufs = BufferBackingList::Empty;
+        for v in [1i64, 2, 3] {
+            let mut fv = Vec::new();
+            variant_enc::encode_i64(&mut fv, v);
+            let mut obj_bytes = Vec::new();
+            variant_enc::encode_object(&mut obj_bytes, &[(0, fv.as_slice())]);
+            let sv = StringView::try_new_inline(&obj_bytes).unwrap_or_else(|| {
+                let len = obj_bytes.len();
+                let bi = vbufs.push(BufferBacking::from_vec(obj_bytes));
+                StringView::new_outline(&vbufs.as_slice()[bi as usize].as_slice()[..len], bi, 0)
+            });
+            vviews.push(sv);
+        }
+        let vcol = VariantColumn::from_parts(meta, vviews, vbufs);
+        batch.columns.push(ColumnVector::new(
+            LogicalType::Variant,
+            ColumnData::Variant(Box::new(vcol)),
+        ));
+        batch.raw_len = 3;
+
+        // Mark row 2 as an outlier with raw JSON introducing an extra field.
+        let outlier_raw: &[u8] =
+            br#"{"dec":900,"day":"2024-01-03","ts":"2024-01-03T00:00:00Z","extra":"ok"}"#;
+        batch.mark_outlier(2);
+        batch.record_outlier_bytes(2, outlier_raw, BufferBacking::Borrowed(outlier_raw));
+
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        inf.observe_batch(&batch, &["dec", "day", "ts", "bin", "ds", "dl", "var"])
+            .unwrap();
+        assert_eq!(inf.path_stats("/dec").unwrap().int_bounds, Some((500, 900)));
+        assert!(inf.path_stats("/extra").is_some());
+
+        let doc = inf.finish().unwrap();
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected root object");
+        };
+        let prop = |name: &str| {
+            obj.find_prop(doc.symbols.lookup(name).unwrap())
+                .unwrap()
+                .schema
+        };
+        match doc.constraint(prop("day")) {
+            Constraint::String(sp) => assert_eq!(sp.format, Some(StringFormat::Date as u16)),
+            other => panic!("expected Date string, got {other:?}"),
+        }
+        match doc.constraint(prop("ts")) {
+            Constraint::String(sp) => assert_eq!(sp.format, Some(StringFormat::DateTime as u16)),
+            other => panic!("expected DateTime string, got {other:?}"),
+        }
+        assert!(doc.node(prop("bin")).unwrap().types.contains(ST::BINARY));
+        assert!(matches!(doc.constraint(prop("ds")), Constraint::Object(_)));
+        assert!(matches!(doc.constraint(prop("dl")), Constraint::Array(_)));
+        assert!(matches!(doc.constraint(prop("var")), Constraint::Object(_)));
+    }
+
+    #[test]
+    fn p1_1_single_16_field_object_stays_fixed_struct() {
+        let mut s = String::from("{");
+        for i in 0..20 {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(r#""field_{i}":{i}"#));
+        }
+        s.push('}');
+        let doc = infer_json(s.as_bytes(), InferOptions::default()).unwrap();
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected fixed root object");
+        };
+        assert_eq!(obj.props.len(), 20);
+        assert!(obj.additional_props.is_none());
+    }
+
+    #[test]
+    fn p1_2_widen_dedup_and_ancestor_container_constraints() {
+        // Duplicate pointers only advance one widening stage per call.
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        inf.observe_json(br#"{"a":"x"}"#).unwrap();
+        inf.observe_json(br#"{"a":"x"}"#).unwrap();
+        assert_eq!(inf.widen_for_failures(&["/a", "/a", "/a"]), 1);
+        assert_eq!(inf.path_stats("/a").unwrap().flags & W_TYP, 0);
+
+        // Parent constraints (/obj/extra and /arr/2) widen parent container, not root to True.
+        let mut inf2 = SchemaInferrer::new(InferOptions::default());
+        for i in 0..4 {
+            inf2.observe_json(
+                format!(r#"{{"obj":{{"kind":"a","v":{i}}},"arr":["s{i}",{i}]}}"#).as_bytes(),
+            )
+            .unwrap();
+            inf2.observe_json(
+                format!(r#"{{"obj":{{"kind":"b","w":"x"}},"arr":["t{i}",{i}]}}"#).as_bytes(),
+            )
+            .unwrap();
+        }
+        let extra = br#"{"obj":{"kind":"a","v":9,"extra":true},"arr":["u",1,2]}"#;
+        let doc = inf2
+            .finish_two_pass_json(&[extra], &ValidateOptions::default())
+            .unwrap();
+        assert!(
+            matches!(doc.constraint(doc.root), Constraint::Object(_)),
+            "root must remain Object, got {:?}, root flags={:#x}",
+            doc.constraint(doc.root),
+            inf2.path_stats("").unwrap().flags
+        );
+        assert!(
+            validate_json_bytes(
+                &doc,
+                extra,
+                &ValidateOptions::default(),
+                &mut ValidateScratch::new()
+            )
+            .valid
+        );
     }
 }
