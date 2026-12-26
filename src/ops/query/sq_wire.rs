@@ -63,53 +63,7 @@ pub struct SqQueryResult {
     pub warnings: Vec<SqWarning>,
 }
 
-/// Severity of a declarative `check { ... }` finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SqSeverity {
-    /// `assert` or `shape` validation error.
-    Error,
-    /// `warn` advisory finding.
-    Warning,
-}
-
-/// Source provenance location attached to a finding or returned by `loc()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SqLoc {
-    /// Byte offset in the source document.
-    pub offset: usize,
-    /// Byte length of the source span.
-    pub length: usize,
-    /// Optional 1-based line number (text formats).
-    pub line: Option<usize>,
-    /// Optional 1-based column number (text formats).
-    pub column: Option<usize>,
-    /// Format label (`"json"`, `"yaml"`, `"xml"`, `"peg"`, etc.).
-    pub format: Option<String>,
-    /// Source filename if known.
-    pub file: Option<String>,
-}
-
-/// Structured finding emitted by `check { assert/warn }` or `shape` validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SqFinding {
-    /// Finding severity.
-    pub severity: SqSeverity,
-    /// Human-readable message.
-    pub message: String,
-    /// Optional source location provenance.
-    pub loc: Option<SqLoc>,
-}
-
-/// Aggregated result of running `check_sq_doc` / `check { ... }`.
-#[derive(Debug, Clone, Default)]
-pub struct SqCheckResult {
-    /// All emitted findings in evaluation order.
-    pub findings: Vec<SqFinding>,
-    /// Count of `Error`-severity findings.
-    pub error_count: usize,
-    /// Count of `Warning`-severity findings.
-    pub warning_count: usize,
-}
+pub use crate::model::diag::{SqCheckResult, SqFinding, SqLoc, SqSeverity};
 
 /// Execution options for `sq` queries, checks, and document updates.
 #[derive(Clone)]
@@ -724,15 +678,7 @@ impl QueryEngine {
     ) -> Result<SqCheckResult, QueryError> {
         let (res, mut findings) = self.eval_doc_with_facts(compiled, bytes, format, opts, true)?;
         findings.extend(res.values.into_iter().filter_map(scalar_to_finding));
-        let error_count = findings
-            .iter()
-            .filter(|f| f.severity == SqSeverity::Error)
-            .count();
-        Ok(SqCheckResult {
-            warning_count: findings.len() - error_count,
-            findings,
-            error_count,
-        })
+        Ok(SqCheckResult::from_findings(findings))
     }
 
     #[cfg(feature = "cst")]
@@ -910,13 +856,12 @@ impl QueryEngine {
         res
     }
 
-    fn build_sq_vm_vars(
+    fn insert_sq_args_var(
         &self,
         prog: &crate::ir::JqProgram,
-        store: &mut VmStore<'static>,
-        opts: &SqRunOptions<'_>,
-    ) -> Result<BTreeMap<String, ValueHandle>, QueryError> {
-        let mut vars = BTreeMap::new();
+        store: &mut VmStore<'_>,
+        vars: &mut BTreeMap<String, ValueHandle>,
+    ) {
         if prog.globals.iter().any(|g| g == "args") {
             let fs = self
                 .params
@@ -928,6 +873,16 @@ impl QueryEngine {
                 store.from_scalar(&ScalarValue::Struct(fs)),
             );
         }
+    }
+
+    fn build_sq_vm_vars(
+        &self,
+        prog: &crate::ir::JqProgram,
+        store: &mut VmStore<'static>,
+        opts: &SqRunOptions<'_>,
+    ) -> Result<BTreeMap<String, ValueHandle>, QueryError> {
+        let mut vars = BTreeMap::new();
+        self.insert_sq_args_var(prog, store, &mut vars);
         if prog.globals.iter().any(|g| g == "sources") {
             let (cancel, exec) = (
                 opts.cancel.unwrap_or(&NeverCancel),
@@ -967,17 +922,7 @@ impl QueryEngine {
             )));
         };
         let mut vars = BTreeMap::new();
-        if prog.globals.iter().any(|g| g == "args") {
-            let fs = self
-                .params
-                .iter()
-                .map(|(k, v)| (k.clone().into_boxed_str(), v.clone()))
-                .collect();
-            vars.insert(
-                String::from("args"),
-                store.from_scalar(&ScalarValue::Struct(fs)),
-            );
-        }
+        self.insert_sq_args_var(prog, store, &mut vars);
         if prog.globals.iter().any(|g| g == "sources") {
             let (cancel, exec) = (
                 opts.cancel.unwrap_or(&NeverCancel),

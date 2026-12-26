@@ -12,8 +12,6 @@ use crate::engine::vm::{ValueHandle, ValueTag, VmStore, handle_to_scalar};
 #[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
 use crate::host::CancelToken;
 #[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
-use crate::ir::{JqProgram, Op};
-#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
 use crate::lang::sq::CompiledSq;
 use crate::lang::sq::ast::RelPos;
 use crate::lang::sq::update::{UpdateFacet, UpdateIntent, UpdatePathStep};
@@ -184,11 +182,7 @@ pub(super) fn try_static_root_fast_commit(
     if !supported {
         return Ok(None);
     }
-    let Some(sets) = compiled
-        .bytecode
-        .as_ref()
-        .and_then(extract_static_root_sets)
-    else {
+    let Some(sets) = compiled.static_root_sets() else {
         return Ok(None);
     };
     if cancel.is_some_and(CancelToken::is_cancelled) {
@@ -200,7 +194,7 @@ pub(super) fn try_static_root_fast_commit(
         .collect();
     let ops: Vec<_> = steps
         .iter()
-        .zip(&sets)
+        .zip(sets)
         .map(|(p, (_, v))| BatchEditOp::Set {
             path: p.as_slice(),
             value: v.clone(),
@@ -216,75 +210,6 @@ pub(super) fn try_static_root_fast_commit(
         FormatId::Hcl => EditSession::try_fast_hcl_commit(bytes, &ops, edit_opts).map_err(pe),
         _ => Ok(None),
     }
-}
-
-#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
-fn extract_static_root_sets(prog: &JqProgram) -> Option<Vec<(String, ValueSpec)>> {
-    #[rustfmt::skip]
-    const PAT: [Op; 23] = [
-        Op::PushConst, Op::Comma, Op::Pop, Op::PushConst, Op::StoreLocal, Op::LoadInput,
-        Op::StoreLocal, Op::LoadLocal, Op::Field, Op::StoreLocal, Op::LoadLocal, Op::CallBuiltin,
-        Op::StoreLocal, Op::PushConst, Op::LoadLocal, Op::LoadLocal, Op::PushConst, Op::PushConst,
-        Op::PushConst, Op::PushConst, Op::PushConst, Op::CallBuiltin, Op::Pop,
-    ];
-    let code = &prog.code;
-    if !prog.funcs.is_empty()
-        || !prog.globals.is_empty()
-        || !prog.embeds.is_empty()
-        || !prog.patterns.is_empty()
-        || code.len() < 26
-        || code[0].op != Op::Jump
-        || code[0].imm32 != 1
-        || code[code.len() - 1].op != Op::Ret
-        || code[code.len() - 2].op != Op::PushConst
-    {
-        return None;
-    }
-    let body = &code[1..code.len() - 2];
-    if !body.len().is_multiple_of(23) {
-        return None;
-    }
-    let is_null = |imm: u32| matches!(prog.consts.get(imm as usize), Some(ScalarValue::Null));
-    let is_bi = |ins: crate::ir::Instr, id: u16| {
-        (ins.flags & Op::BUILTIN_BY_ID) != 0 && ins.imm32 == u32::from(id)
-    };
-    body.as_chunks::<23>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(ci, b)| {
-            if !b.iter().zip(PAT).all(|(ins, op)| ins.op == op)
-                || b[1].imm32 as usize != 1 + ci * 23 + 22
-                || !is_bi(b[11], Op::SQ_BI_TREE_NODE_IDX)
-                || !is_bi(b[21], Op::SQ_BI_EMIT_INTENT)
-                || !matches!(
-                    prog.consts.get(b[13].imm32 as usize),
-                    Some(ScalarValue::Int64(0))
-                )
-                || b[14].reg_a != b[4].reg_a
-                || b[15].reg_a != b[12].reg_a
-                || ![b[0], b[16], b[18], b[19], b[20]]
-                    .into_iter()
-                    .all(|x| is_null(x.imm32))
-            {
-                return None;
-            }
-            let Some(ScalarValue::List(ks)) = prog.consts.get(b[3].imm32 as usize) else {
-                return None;
-            };
-            let [ScalarValue::Utf8(key)] = ks.as_slice() else {
-                return None;
-            };
-            let val = prog.consts.get(b[17].imm32 as usize)?;
-            if prog.key_consts.get(b[8].imm32 as usize).map(String::as_str) != Some(key.as_str())
-                || matches!(val, ScalarValue::Absent)
-                || matches!(val, ScalarValue::Float64(f) if !f.is_finite())
-            {
-                return None;
-            }
-            Some((key.clone(), ValueSpec::from_scalar(val)))
-        })
-        .collect()
 }
 
 pub(super) fn collect_existing_keys_scalar(
