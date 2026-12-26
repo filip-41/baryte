@@ -6384,3 +6384,192 @@ fn dbsty_cli_routing_exit_codes_rocksdb_guard_and_flag_validation() {
         stderr_str(&collide)
     );
 }
+
+#[test]
+fn dbsty_cli_index_create_list_drop() {
+    let dir = TempDir::new("dbsty_idx_cli");
+    let db_dir = dir.path("idx.dbsty");
+    let db_arg = db_dir.to_str().unwrap();
+    let docs_csv = dir.write(
+        "docs.csv",
+        b"id,email,tag,title,body\n1,a@x.io,rust,Rust Engine,fast storage\n2,b@x.io,rust,SQL Guide,query engine\n",
+    );
+    let users_csv = dir.write("users.csv", b"id,name\n1,alice\n");
+
+    assert_eq!(code_of(&run_cli(&["db", "init", db_arg], None)), 0);
+    assert_eq!(
+        code_of(&run_cli(
+            &["db", "import", db_arg, "docs", docs_csv.to_str().unwrap()],
+            None
+        )),
+        0
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &["db", "import", db_arg, "users", users_csv.to_str().unwrap()],
+            None
+        )),
+        0
+    );
+
+    // 1. Default `--unique` index, explicit `--secondary`, and weighted `--search`.
+    let c_uniq = run_cli(
+        &[
+            "db",
+            "index",
+            "create",
+            "-c",
+            db_arg,
+            "docs",
+            "idx_email",
+            "--cols",
+            "email",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&c_uniq), 0, "stderr={}", stderr_str(&c_uniq));
+    let u_out = stdout_str(&c_uniq);
+    assert!(
+        u_out.contains("\"status\":\"created\"")
+            && u_out.contains("\"kind\":\"unique\"")
+            && u_out.contains("\"columns\":[\"email\"]"),
+        "{u_out}"
+    );
+
+    let c_sec = run_cli(
+        &[
+            "db",
+            "index",
+            "create",
+            "-c",
+            db_arg,
+            "docs",
+            "idx_tag",
+            "--cols",
+            "tag",
+            "--secondary",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&c_sec), 0, "stderr={}", stderr_str(&c_sec));
+    assert!(stdout_str(&c_sec).contains("\"kind\":\"secondary\""));
+
+    let c_srch = run_cli(
+        &[
+            "db",
+            "index",
+            "create",
+            "-c",
+            db_arg,
+            "docs",
+            "idx_ft",
+            "--cols",
+            "title,body",
+            "--search",
+            "--weights",
+            "2.5,1.0",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&c_srch), 0, "stderr={}", stderr_str(&c_srch));
+    let s_out = stdout_str(&c_srch);
+    assert!(
+        s_out.contains("\"kind\":\"search\"")
+            && s_out.contains("\"columns\":[\"title\",\"body\"]")
+            && s_out.contains("\"weights\":[2.5,1"),
+        "{s_out}"
+    );
+
+    // 2. `db index list` (all tables + filtered by table).
+    let list_all = run_cli(&["db", "index", "list", "-c", db_arg], None);
+    assert_eq!(code_of(&list_all), 0, "stderr={}", stderr_str(&list_all));
+    let la_s = stdout_str(&list_all);
+    assert!(
+        la_s.contains("\"name\":\"idx_email\"")
+            && la_s.contains("\"name\":\"idx_tag\"")
+            && la_s.contains("\"name\":\"idx_ft\""),
+        "{la_s}"
+    );
+
+    let list_users = run_cli(&["db", "index", "list", "-c", db_arg, "users"], None);
+    assert_eq!(
+        code_of(&list_users),
+        0,
+        "stderr={}",
+        stderr_str(&list_users)
+    );
+    assert!(
+        stdout_str(&list_users).contains("\"indexes\":[]"),
+        "{}",
+        stdout_str(&list_users)
+    );
+
+    // 3. `db status`, `inspect`, and `db verify` surface `indexes`, `live_sidx_segments`,
+    //    and `verified_sidx_segments`.
+    for args in [
+        vec!["db", "status", "-c", db_arg],
+        vec!["inspect", "-c", db_arg],
+    ] {
+        let r = run_cli(&args, None);
+        assert_eq!(code_of(&r), 0, "stderr={}", stderr_str(&r));
+        let out = stdout_str(&r);
+        assert!(
+            out.contains("\"live_sidx_segments\":")
+                && out.contains("\"indexes\":[")
+                && out.contains("\"name\":\"idx_ft\""),
+            "{out}"
+        );
+    }
+    let ver = run_cli(&["db", "verify", "-c", db_arg], None);
+    assert_eq!(code_of(&ver), 0, "stderr={}", stderr_str(&ver));
+    assert!(
+        stdout_str(&ver).contains("\"verified_sidx_segments\":"),
+        "{}",
+        stdout_str(&ver)
+    );
+
+    // 4. Usage error guards (missing subcommand, conflicting kinds, --weights without --search).
+    assert_eq!(code_of(&run_cli(&["db", "index"], None)), 2);
+    assert_eq!(
+        code_of(&run_cli(
+            &[
+                "db", "index", "create", db_arg, "docs", "bad", "--cols", "email", "--unique",
+                "--search",
+            ],
+            None
+        )),
+        2
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &[
+                "db",
+                "index",
+                "create",
+                db_arg,
+                "docs",
+                "badw",
+                "--cols",
+                "email",
+                "--weights",
+                "2.0",
+            ],
+            None
+        )),
+        2
+    );
+
+    // 5. `db index drop` removes index cleanly and updates `db index list`.
+    let drop_res = run_cli(&["db", "index", "drop", "-c", db_arg, "idx_tag"], None);
+    assert_eq!(code_of(&drop_res), 0, "stderr={}", stderr_str(&drop_res));
+    assert!(stdout_str(&drop_res).contains("\"status\":\"dropped\""));
+    let list_after = run_cli(&["db", "index", "list", "-c", db_arg, "docs"], None);
+    assert_eq!(code_of(&list_after), 0);
+    let after_s = stdout_str(&list_after);
+    assert!(
+        after_s.contains("\"name\":\"idx_email\"")
+            && after_s.contains("\"name\":\"idx_ft\"")
+            && !after_s.contains("\"name\":\"idx_tag\""),
+        "{after_s}"
+    );
+}

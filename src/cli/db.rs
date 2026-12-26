@@ -14,10 +14,11 @@ use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 use stury::ops::query::TableSource;
 use stury::ops::store::{
-    ColumnSpec, DbEngine, DbError, DbOptions, DbStatus, DbTableSource, EngineState, TableDef,
+    ColumnSpec, DbEngine, DbError, DbOptions, DbStatus, DbTableSource, EngineState, IndexDef,
+    IndexKind, TableDef,
 };
 
-use super::args::{CliOptions, DbSubcmd, OutputFormat};
+use super::args::{CliOptions, DbIndexKindArg, DbIndexSubcmd, DbSubcmd, OutputFormat};
 use super::diag::CliError as E;
 use super::input::{Res, emit_scalar_report, load_table, sf, ss, su};
 use super::inspect::{col_meta_scalar, logical_type_str};
@@ -136,6 +137,43 @@ const fn state_name(state: EngineState) -> &'static str {
     }
 }
 
+const fn index_kind_name(kind: IndexKind) -> &'static str {
+    match kind {
+        IndexKind::Unique => "unique",
+        IndexKind::Secondary => "secondary",
+        IndexKind::Search => "search",
+    }
+}
+
+fn index_def_to_scalar(idx: &IndexDef, table: Option<&TableDef>) -> ScalarValue {
+    let cols = idx
+        .cols
+        .iter()
+        .filter_map(|&i| {
+            table
+                .and_then(|t| t.columns.get(i))
+                .map(|c| ScalarValue::Utf8(c.name.clone()))
+        })
+        .collect();
+    let mut f = vec![
+        su("index_id", u64::from(idx.index_id)),
+        su("table_id", u64::from(idx.table_id)),
+        ss("table", table.map_or("", |t| t.name.as_str())),
+        ss("name", &idx.name),
+        ss("kind", index_kind_name(idx.kind)),
+        sf("columns", ScalarValue::List(cols)),
+    ];
+    if !idx.col_weights.is_empty() {
+        let ws = idx
+            .col_weights
+            .iter()
+            .map(|&w| ScalarValue::Float64(f64::from(w) / 16.0))
+            .collect();
+        f.push(sf("weights", ScalarValue::List(ws)));
+    }
+    ScalarValue::Struct(f)
+}
+
 fn status_to_scalar(path: &str, st: &DbStatus, inspect: bool) -> ScalarValue {
     let mut f = Vec::with_capacity(16);
     if inspect {
@@ -185,15 +223,29 @@ fn status_to_scalar(path: &str, st: &DbStatus, inspect: bool) -> ScalarValue {
             ])
         })
         .collect();
+    let indexes = st
+        .indexes
+        .iter()
+        .map(|idx| {
+            let tbl = st
+                .tables
+                .iter()
+                .find(|t| t.def.table_id == idx.table_id)
+                .map(|t| &t.def);
+            index_def_to_scalar(idx, tbl)
+        })
+        .collect();
     f.extend([
         su("live_rows_estimate", st.live_rows_estimate),
         su("live_sty_segments", st.live_sty_segments as u64),
+        su("live_sidx_segments", st.live_sidx_segments as u64),
         su("live_wal_segments", st.live_wal_segments as u64),
         su("live_vlog_segments", st.live_vlog_segments as u64),
         su("index_allocated_pages", st.index_allocated_pages),
         su("vlog_total_bytes", st.vlog_total_bytes),
         su("vlog_dead_bytes", st.vlog_dead_bytes),
         sf("tables", ScalarValue::List(tables)),
+        sf("indexes", ScalarValue::List(indexes)),
     ]);
     ScalarValue::Struct(f)
 }
@@ -220,6 +272,10 @@ pub(crate) fn run_db(o: &CliOptions, sub: DbSubcmd) -> Res {
         DbSubcmd::Compact => run_db_compact(o),
         DbSubcmd::Verify => run_db_verify(o),
         DbSubcmd::Status => run_db_status(o),
+        DbSubcmd::Index(Some(DbIndexSubcmd::Create)) => run_db_index_create(o),
+        DbSubcmd::Index(Some(DbIndexSubcmd::List)) => run_db_index_list(o),
+        DbSubcmd::Index(Some(DbIndexSubcmd::Drop)) => run_db_index_drop(o),
+        DbSubcmd::Index(None) => unreachable!("validated in args::validate_option_matrix"),
     }
 }
 
@@ -632,6 +688,7 @@ fn run_db_verify(o: &CliOptions) -> Res {
             ss("status", "ok"),
             su("generation", r.generation),
             su("verified_sty_segments", r.verified_sty_segments as u64),
+            su("verified_sidx_segments", r.verified_sidx_segments as u64),
             su("verified_vlog_segments", r.verified_vlog_segments as u64),
             su("verified_index_pages", r.verified_index_pages),
             su("free_index_pages", r.free_index_pages),
@@ -646,4 +703,159 @@ fn run_db_status(o: &CliOptions) -> Res {
     };
     let st = open_db(db_dir, false, false)?.status();
     emit_scalar_report(o, &[status_to_scalar(db_dir, &st, false)])
+}
+
+fn resolve_table_col(def: &TableDef, name: &str) -> Option<usize> {
+    def.columns.iter().position(|c| c.name == name).or_else(|| {
+        def.columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    })
+}
+
+fn run_db_index_create(o: &CliOptions) -> Res {
+    let [db_dir, table, name] = o.files.as_slice() else {
+        return Err(E::usage(
+            "stury: usage: stury db index create <DB_DIR> <TABLE> <NAME> --cols COL[,COL...] [--unique | --secondary | --search] [--weights W[,W...]]",
+        ));
+    };
+    if table.is_empty() || name.is_empty() {
+        return Err(E::usage("stury: table and index name cannot be empty"));
+    }
+    if o.index_cols.is_empty() {
+        return Err(E::usage(
+            "stury: 'db index create' requires --cols COL[,COL...]",
+        ));
+    }
+    let kind = match o.index_kind {
+        None | Some(DbIndexKindArg::Unique) => IndexKind::Unique,
+        Some(DbIndexKindArg::Secondary) => IndexKind::Secondary,
+        Some(DbIndexKindArg::Search) => IndexKind::Search,
+    };
+    let db = open_db(db_dir, true, false)?;
+    let def = db
+        .table_def(table)
+        .ok_or_else(|| E::rt_at(db_dir, DbError::NotFound(format!("table '{table}'"))))?;
+    let mut col_ids = Vec::with_capacity(o.index_cols.len());
+    let mut col_names = Vec::with_capacity(o.index_cols.len());
+    for col in &o.index_cols {
+        let pos = resolve_table_col(&def, col).ok_or_else(|| {
+            let avail: Vec<&str> = def.columns.iter().map(|c| c.name.as_str()).collect();
+            E::usage(format!(
+                "stury: --cols column '{col}' not found in table '{}' (available: {})",
+                def.name,
+                avail.join(", ")
+            ))
+        })?;
+        if col_ids.contains(&pos) {
+            return Err(E::usage(format!("stury: duplicate --cols column '{col}'")));
+        }
+        col_ids.push(pos);
+        col_names.push(ScalarValue::Utf8(def.columns[pos].name.clone()));
+    }
+    let mut weights = Vec::with_capacity(o.index_weights.len());
+    if !o.index_weights.is_empty() {
+        if o.index_weights.len() != col_ids.len() {
+            return Err(E::usage(format!(
+                "stury: --weights count ({}) must match --cols count ({})",
+                o.index_weights.len(),
+                col_ids.len()
+            )));
+        }
+        for &w in &o.index_weights {
+            let q = (w * 16.0).round();
+            if !(1.0..=f64::from(u16::MAX)).contains(&q) {
+                return Err(E::usage(format!(
+                    "stury: --weights value {w} out of representable fixed-point range"
+                )));
+            }
+            weights.push(q as u16);
+        }
+    }
+    let id = db
+        .create_index_with_weights(&def.name, name, col_ids, kind, weights.clone())
+        .map_err(|e| E::rt_at(db_dir, e))?;
+    db.close().map_err(|e| E::rt_at(db_dir, e))?;
+    let mut fields = vec![
+        ss("path", db_dir),
+        ss("status", "created"),
+        su("index_id", u64::from(id)),
+        ss("table", &def.name),
+        ss("name", name),
+        ss("kind", index_kind_name(kind)),
+        sf("columns", ScalarValue::List(col_names)),
+    ];
+    if !weights.is_empty() {
+        let ws = weights
+            .iter()
+            .map(|&w| ScalarValue::Float64(f64::from(w) / 16.0))
+            .collect();
+        fields.push(sf("weights", ScalarValue::List(ws)));
+    }
+    emit_obj(o, fields)
+}
+
+fn run_db_index_list(o: &CliOptions) -> Res {
+    let (db_dir, table_filter) = match o.files.as_slice() {
+        [db_dir] => (db_dir.as_str(), None),
+        [db_dir, table] => (db_dir.as_str(), Some(table.as_str())),
+        _ => {
+            return Err(E::usage(
+                "stury: usage: stury db index list <DB_DIR> [TABLE]",
+            ));
+        }
+    };
+    let st = open_db(db_dir, false, false)?.status();
+    let filter_tid = match table_filter {
+        Some(tbl) => Some(
+            st.tables
+                .iter()
+                .find(|t| t.def.name == tbl)
+                .ok_or_else(|| E::rt_at(db_dir, DbError::NotFound(format!("table '{tbl}'"))))?
+                .def
+                .table_id,
+        ),
+        None => None,
+    };
+    let items: Vec<ScalarValue> = st
+        .indexes
+        .iter()
+        .filter(|idx| filter_tid.is_none_or(|tid| idx.table_id == tid))
+        .map(|idx| {
+            let tbl = st
+                .tables
+                .iter()
+                .find(|t| t.def.table_id == idx.table_id)
+                .map(|t| &t.def);
+            index_def_to_scalar(idx, tbl)
+        })
+        .collect();
+    let mut fields = vec![ss("path", db_dir)];
+    if let Some(tbl) = table_filter {
+        fields.push(ss("table", tbl));
+    }
+    fields.push(sf("indexes", ScalarValue::List(items)));
+    emit_obj(o, fields)
+}
+
+fn run_db_index_drop(o: &CliOptions) -> Res {
+    let [db_dir, name] = o.files.as_slice() else {
+        return Err(E::usage(
+            "stury: usage: stury db index drop <DB_DIR> <NAME>",
+        ));
+    };
+    if name.is_empty() {
+        return Err(E::usage("stury: index name cannot be empty"));
+    }
+    let db = open_db(db_dir, true, false)?;
+    db.drop_index(name).map_err(|e| E::rt_at(db_dir, e))?;
+    db.close().map_err(|e| E::rt_at(db_dir, e))?;
+    emit_obj(
+        o,
+        vec![
+            ss("path", db_dir),
+            ss("name", name),
+            ss("status", "dropped"),
+        ],
+    )
 }
