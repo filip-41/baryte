@@ -48,6 +48,9 @@ pub mod properties;
 /// Streaming `.xlsx`/`.xlsm` and `.ods` spreadsheet reader, formula engine, and surgical writeback.
 #[cfg(feature = "fmt-sheet")]
 pub mod sheet;
+/// Native `.sty` (`STYF v1.0`) single-file columnar binary container reader and writer.
+#[cfg(feature = "fmt-sty")]
+pub mod sty;
 /// TOML 1.0/1.1 lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and streaming writer.
 #[cfg(feature = "fmt-config")]
 pub mod toml;

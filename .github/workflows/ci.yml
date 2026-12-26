@@ -13,8 +13,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  NO_STD_ALL: cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
-  NO_STD_TEST: cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
+  NO_STD_ALL: cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
+  NO_STD_TEST: cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
 
 jobs:
   test:
@@ -44,6 +44,7 @@ jobs:
       - run: cargo clippy --lib --no-default-features --features fmt-json -- -D warnings
       - run: cargo clippy --lib --no-default-features --features fmt-config,fmt-html,cst -- -D warnings
       - run: cargo clippy --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet -- -D warnings
+      - run: cargo clippy --lib --no-default-features --features fmt-sty -- -D warnings
       - run: cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,query-nav -- -D warnings
       - run: cargo clippy --lib --no-default-features --features query-core -- -D warnings
       - if: matrix.os == 'ubuntu-latest'
@@ -87,6 +88,7 @@ jobs:
       - run: cargo check --lib --no-default-features --features fmt-json --target wasm32-unknown-unknown
       - run: cargo check --lib --no-default-features --features fmt-sheet --target wasm32-unknown-unknown
       - run: cargo check --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet --target wasm32-unknown-unknown
+      - run: cargo check --lib --no-default-features --features fmt-sty --target wasm32-unknown-unknown
       - run: cargo check --lib --no-default-features --features ${{ env.NO_STD_ALL }} --target wasm32-unknown-unknown
       - env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C target-feature=+simd128

@@ -1520,6 +1520,9 @@ pub(crate) fn table_source_from_input(
         F::ArrowIpc => Ok(Arc::new(
             stury::ops::query::ArrowTableSource::from_read_at(ra(src)?).map_err(rt)?,
         )),
+        F::Sty => Ok(Arc::new(
+            stury::ops::query::StyTableSource::from_read_at(ra(src)?).map_err(rt)?,
+        )),
         F::Xlsx | F::Ods => Ok(Arc::new(
             stury::ops::query::SheetTableSource::from_bytes(
                 &src.read_all_bounded(o.max_memory)?,

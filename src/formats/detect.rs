@@ -259,6 +259,10 @@ fn tier(s: u8) -> Sc {
 }
 
 fn sniff_magic(b: &[u8], eof: bool) -> Option<F> {
+    if b.len() >= 4 && &b[..4] == b"STYF" && !matches!(b.get(4), Some(b',' | b'\t' | b'\r' | b'\n'))
+    {
+        return Some(F::Sty);
+    }
     if b.starts_with(b"ARROW1\0\0") {
         return Some(F::ArrowIpc);
     }
@@ -976,4 +980,18 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
     let mut r = hit(best, cf, Te::Utf8, sc);
     (r.ambiguous, r.alternatives) = (amb, cands[1..].to_vec());
     r
+}
+
+#[cfg(test)]
+mod sty_detect_tests {
+    use super::*;
+
+    #[test]
+    fn sniff_sty_magic_and_csv_non_collision() {
+        let mut sty_hdr = [0u8; 64];
+        sty_hdr[0..4].copy_from_slice(b"STYF");
+        sty_hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(sniff_bytes(&sty_hdr).format, Some(F::Sty));
+        assert_ne!(sniff_bytes(b"STYF,b\n1,2\n").format, Some(F::Sty));
+    }
 }

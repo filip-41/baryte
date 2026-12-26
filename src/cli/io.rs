@@ -704,6 +704,7 @@ pub(crate) fn detect_format_from_path(path: Option<&str>) -> Option<FormatId> {
         "json" => Some(FormatId::Json),
         "csv" => Some(FormatId::Csv),
         "parquet" | "pq" => Some(FormatId::Parquet),
+        "sty" | "styf" => Some(FormatId::Sty),
         _ => FormatId::from_extension(ext),
     }
 }

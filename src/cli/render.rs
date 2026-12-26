@@ -33,6 +33,7 @@ pub(crate) fn is_binary_output_format(fmt: FormatId) -> bool {
             | FormatId::MsgPack
             | FormatId::Parquet
             | FormatId::ArrowIpc
+            | FormatId::Sty
             | FormatId::Xlsx
             | FormatId::Ods
     )

@@ -80,6 +80,8 @@ pub enum FormatId {
     Ods = 20,
     /// Apache Arrow IPC file or stream (`.arrow`, `.ipc`, `.feather`).
     ArrowIpc = 21,
+    /// Native `.sty` (`STYF v1.0`) single-file columnar binary container.
+    Sty = 22,
 }
 
 /// Bitflag capability set describing what a [`FormatId`] supports natively.
@@ -333,6 +335,7 @@ impl FormatId {
                 D::Last,
                 None,
             ),
+            Self::Sty => mk_caps(PAR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None),
         }
     }
 
@@ -376,6 +379,7 @@ impl FormatId {
             Self::Xlsx => "xlsx",
             Self::Ods => "ods",
             Self::ArrowIpc => "arrow",
+            Self::Sty => "sty",
         }
     }
 
@@ -407,6 +411,7 @@ impl FormatId {
             "ods" | "odf" | "opendocument" => Some(Self::Ods),
             "arrow" | "arrow-ipc" | "arrows" | "arrow:stream" | "arrow:file" | "ipc"
             | "feather" => Some(Self::ArrowIpc),
+            "sty" | "styf" => Some(Self::Sty),
             _ => None,
         }
     }

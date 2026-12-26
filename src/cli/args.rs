@@ -33,7 +33,7 @@ QUERY LANGUAGES (mutually exclusive; default: sq):
 INPUT, OUTPUT & SUBCOMMAND OPTIONS:
   --from FORMAT                json, jsonc, json5, ndjson, json-seq, csv, tsv, yaml, toml,
                                hcl, xml, html, ini, dotenv, properties, lua, cbor, msgpack,
-                               parquet, arrow, xlsx, ods
+                               parquet, arrow, sty, xlsx, ods
   --to FORMAT                  Any writable format above or raw
   -o/--output FILE             Write output to FILE instead of stdout
   --force                      Allow writing binary formats to an interactive terminal

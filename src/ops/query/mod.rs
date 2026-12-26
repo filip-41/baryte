@@ -419,13 +419,13 @@ impl MorselSource<'static> for OwnedBatchMorselSource {
     }
 }
 
-#[cfg(feature = "fmt-parquet")]
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
 struct RowCountMorselSource {
     row_count: u64,
     next_chunk: core::sync::atomic::AtomicU64,
 }
 
-#[cfg(feature = "fmt-parquet")]
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
 impl MorselSource<'static> for RowCountMorselSource {
     type Morsel = Option<(usize, u64)>;
     type WorkerState = ();
@@ -1445,6 +1445,132 @@ impl TableSource for ArrowTableSource {
     }
 }
 
+/// Native `.sty` (`STYF v1.0`) [`TableSource`] backed by a [`crate::host::ReadAt`] reader with
+/// zero-I/O `COUNT(*)`, zone-map + SBBF pruning, late materialization, and sketch-hydrated
+/// [`TableStats`].
+#[cfg(feature = "fmt-sty")]
+pub struct StyTableSource {
+    reader: Arc<dyn crate::host::ReadAt>,
+    meta: Arc<crate::formats::sty::StyFileMeta>,
+    table_schema: TableSchema,
+}
+
+#[cfg(feature = "fmt-sty")]
+impl StyTableSource {
+    /// Opens a `.sty` container from owned `bytes`.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
+        Self::from_read_at(Arc::new(crate::host::OwnedReadAt::from_vec(bytes)))
+    }
+
+    /// Opens a `.sty` container from a [`crate::host::ReadAt`] reader by auditing its footer once.
+    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        let probe = crate::formats::sty::StyReader::open(
+            Arc::clone(&reader),
+            &crate::formats::sty::StyReadOptions::default(),
+        )
+        .map_err(SourceError::from)?;
+        let meta = probe.meta_arc();
+        let table_schema =
+            TableSchema::from_pairs(meta.column_names().into_iter().zip(meta.logical_types()));
+        Ok(Self {
+            reader,
+            meta,
+            table_schema,
+        })
+    }
+}
+
+#[cfg(feature = "fmt-sty")]
+impl TableSource for StyTableSource {
+    impl_table_source_meta!(table_schema, |s: &Self| usize::try_from(s.meta.row_count())
+        .ok());
+
+    fn exact_row_count(&self) -> Option<u64> {
+        Some(self.meta.row_count())
+    }
+
+    fn table_stats(&self) -> Option<TableStats> {
+        use crate::engine::sketches::UltraLogLog;
+        use crate::formats::sty::stats::{parse_ull_wire_registers, stat_flags};
+
+        let n_cols = self.meta.column_count();
+        let mut columns = Vec::with_capacity(n_cols);
+        for ci in 0..n_cols {
+            let ty = &self.table_schema.columns[ci].logical_type;
+            let mut cs = ColumnStats::default();
+            if let Some(zm) = self.meta.column_zone_map(ci) {
+                cs.null_count = Some(zm.null_count);
+                let (min, max) = zm.to_min_max_scalars(ty, self.meta.string_pool());
+                cs.min = min;
+                cs.max = max;
+                if (zm.stat_flags & stat_flags::EXACT_NDV) != 0
+                    && zm.distinct_count_exact_or_est != u32::MAX
+                {
+                    cs.ndv = Some(u64::from(zm.distinct_count_exact_or_est));
+                }
+            }
+            if cs.ndv.is_none()
+                && let Some(blob) = self.meta.column_ull_sketch_blob(ci)
+                && let Some(regs) = parse_ull_wire_registers(blob)
+            {
+                let mut framed = Vec::with_capacity(1 + regs.len());
+                framed.push(1u8);
+                framed.extend_from_slice(regs);
+                if let Some(ull) = UltraLogLog::decode(&framed) {
+                    let est = ull.estimate_i64().max(0) as u64;
+                    cs.ndv = Some(est);
+                }
+            }
+            if cs.ndv.is_none()
+                && let Some(zm) = self.meta.column_zone_map(ci)
+                && zm.distinct_count_exact_or_est != u32::MAX
+            {
+                cs.ndv = Some(u64::from(zm.distinct_count_exact_or_est));
+            }
+            columns.push(cs);
+        }
+        Some(TableStats {
+            row_count: self.meta.row_count(),
+            columns,
+            ..TableStats::default()
+        })
+    }
+
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        _: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        if projection == Some(&[]) && predicates.is_empty() && dynamic_filter.is_none() {
+            return Ok(Box::new(RowCountMorselSource {
+                row_count: self.meta.row_count(),
+                next_chunk: core::sync::atomic::AtomicU64::new(0),
+            }));
+        }
+        let opts = crate::formats::sty::StyReadOptions {
+            projection: projection.map(<[usize]>::to_vec),
+            predicates: predicates.to_vec(),
+            budget,
+            dynamic_filter,
+            ..Default::default()
+        };
+        let src = crate::formats::sty::StyFileSource::with_meta(
+            Arc::clone(&self.reader),
+            Arc::clone(&self.meta),
+            opts,
+        )
+        .map_err(SourceError::from)?;
+        Ok(Box::new(src))
+    }
+}
+
 /// Spreadsheet (`.xlsx` / `.xlsm` / `.ods`) [`TableSource`] for SQL, `jq`, and `sq` queries.
 #[cfg(feature = "fmt-sheet")]
 pub struct SheetTableSource {
@@ -1937,5 +2063,83 @@ impl QueryEngine {
             }
             _ => self.primary.as_ref().or_else(|| self.tables.get("input")),
         }
+    }
+}
+
+#[cfg(all(test, feature = "fmt-sty"))]
+mod sty_tests {
+    use super::*;
+    use crate::formats::sty::{StyWriteOptions, write_sty_batches};
+    use crate::model::columnar::ColumnVector;
+
+    #[test]
+    fn sty_table_source_sql_and_table_stats() {
+        let n = 500usize;
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let vals: Vec<i64> = (0..n as i64).map(|i| i % 25).collect();
+        let batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
+            ],
+            n,
+            0,
+        );
+        let bytes = write_sty_batches(
+            &["id", "grp"],
+            &[LogicalType::Int64, LogicalType::Int64],
+            &[batch],
+            StyWriteOptions {
+                stripe_row_limit: 100,
+                ..StyWriteOptions::default()
+            },
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+
+        let src = Arc::new(StyTableSource::from_bytes(bytes).unwrap());
+        assert_eq!(src.exact_row_count(), Some(500));
+
+        // Verify TableStats hydrated from zone maps + UltraLogLog FGRA!
+        let stats = src.table_stats().unwrap();
+        assert_eq!(stats.row_count, 500);
+        assert_eq!(stats.columns.len(), 2);
+        assert_eq!(stats.columns[0].min, Some(ScalarValue::Int64(0)));
+        assert_eq!(stats.columns[0].max, Some(ScalarValue::Int64(499)));
+        assert_eq!(stats.columns[0].null_count, Some(0));
+        let ndv0 = stats.columns[0].ndv.unwrap();
+        assert!(
+            (450..=550).contains(&ndv0),
+            "ULL NDV estimate for 500 distinct: {ndv0}"
+        );
+        let ndv1 = stats.columns[1].ndv.unwrap();
+        assert!(
+            (20..=30).contains(&ndv1),
+            "ULL NDV estimate for 25 distinct: {ndv1}"
+        );
+
+        let eng = QueryEngine::new().with_table("t", src);
+        let cnt_res = eng.query_sql_serial("SELECT COUNT(*) FROM t").unwrap();
+        assert_eq!(
+            cnt_res.batches[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Int64(500)
+        );
+
+        let filt_res = eng
+            .query_sql_serial("SELECT COUNT(*), SUM(id) FROM t WHERE id >= 400 AND grp = 0")
+            .unwrap();
+        assert_eq!(
+            filt_res.batches[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Int64(4)
+        );
+        assert_eq!(
+            filt_res.batches[0].columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: 1750,
+                precision: 38,
+                scale: 0,
+            }
+        );
     }
 }

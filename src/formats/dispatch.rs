@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use alloc::format;
 #[cfg(feature = "__columnar")]
 use alloc::string::String;
-#[cfg(any(feature = "fmt-parquet", feature = "fmt-arrow"))]
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-arrow", feature = "fmt-sty"))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -212,6 +212,8 @@ pub fn make_batch_writer(
         F::Parquet => bx!(fmts::parquet::write::ParquetBatchWriter::new(opts)),
         #[cfg(feature = "fmt-arrow")]
         F::ArrowIpc => bx!(fmts::arrow::ArrowBatchWriter::from_write_options(opts)),
+        #[cfg(feature = "fmt-sty")]
+        F::Sty => bx!(fmts::sty::StyWriter::from_write_options(opts)),
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => bx!(fmts::sheet::SheetBatchWriter::new(fmt, opts)),
         _ => Err(WriteError::BadOption("feature not enabled: batch writer")),
@@ -646,6 +648,14 @@ pub fn validate_bytes(
                 })?;
             Ok(())
         }
+        #[cfg(feature = "fmt-sty")]
+        F::Sty => {
+            let r: Arc<dyn crate::host::ReadAt> =
+                Arc::new(crate::host::OwnedReadAt::from_vec(bytes.to_vec()));
+            fmts::sty::validate_sty(r, exec, cancel)
+                .map(|_| ())
+                .map_err(Into::into)
+        }
         #[cfg(feature = "__columnar")]
         f if f.caps().flags.contains(C::READ_TABLE) && !f.caps().flags.contains(C::READ_TREE) => {
             read_table_batches(bytes, fmt, opts, exec, cancel).map(|_| ())
@@ -684,7 +694,7 @@ pub(crate) fn read_table_batches(
         return Err(se(fmt, K::Unsupported, "format has no table reader"));
     }
     let _ = (bytes, opts, exec, cancel);
-    #[cfg(any(feature = "fmt-parquet", feature = "fmt-arrow"))]
+    #[cfg(any(feature = "fmt-parquet", feature = "fmt-arrow", feature = "fmt-sty"))]
     let rd = || -> Arc<dyn crate::host::ReadAt> {
         Arc::new(crate::host::OwnedReadAt::from_vec(bytes.to_vec()))
     };
@@ -735,6 +745,11 @@ pub(crate) fn read_table_batches(
                 sh.logical_types(),
                 bs,
             )
+        }
+        #[cfg(feature = "fmt-sty")]
+        F::Sty => {
+            let (meta, bs) = fmts::sty::read_sty_batches(rd(), Default::default(), exec, cancel)?;
+            mk_tbl(meta.column_names(), meta.logical_types(), bs)
         }
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
@@ -950,7 +965,7 @@ mod tests {
     use crate::host::{InlineExecutor, NeverCancel};
     use alloc::vec;
 
-    const ALL_FORMATS: [F; 22] = [
+    const ALL_FORMATS: [F; 23] = [
         F::Json,
         F::Jsonc,
         F::Json5,
@@ -973,6 +988,7 @@ mod tests {
         F::Xlsx,
         F::Ods,
         F::ArrowIpc,
+        F::Sty,
     ];
 
     fn sample_bytes(fmt: F) -> Vec<u8> {
@@ -1001,7 +1017,7 @@ mod tests {
                 w.finish(&mut out).unwrap();
                 out
             }
-            F::Parquet | F::ArrowIpc | F::Xlsx | F::Ods => {
+            F::Parquet | F::ArrowIpc | F::Sty | F::Xlsx | F::Ods => {
                 let tbl = read_table_batches(
                     b"a,b\n1,ok\n2,hi\n",
                     F::Csv,
@@ -1106,6 +1122,8 @@ mod tests {
     #[test]
     fn odin_format_aliases_resolve() {
         for (alias, expected) in vec![
+            ("sty", F::Sty),
+            ("styf", F::Sty),
             ("xlsm", F::Xlsx),
             ("excel", F::Xlsx),
             ("odf", F::Ods),
