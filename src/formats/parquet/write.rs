@@ -177,19 +177,32 @@ fn encode_rle_hybrid(values: &[u32], bw_u8: u8, out: &mut Vec<u8>) {
             bp[*len..*len + (8 - rem)].fill(0);
             *len += 8 - rem;
         }
-        uleb((((*len >> 3) as u64) << 1) | 1, dst);
-        dst.reserve((*len >> 3) * bw);
-        for grp in bp[..*len].as_chunks::<8>().0 {
-            let mut acc = 0u128;
-            for (l, &v) in grp.iter().enumerate() {
-                acc |= u128::from(v) << (l * bw);
-            }
+        let groups = *len >> 3;
+        uleb(((groups as u64) << 1) | 1, dst);
+        dst.reserve(groups * bw);
+        for g in bp[..*len].as_chunks::<8>().0 {
+            let acc = u128::from(g[0])
+                | (u128::from(g[1]) << bw)
+                | (u128::from(g[2]) << (bw * 2))
+                | (u128::from(g[3]) << (bw * 3))
+                | (u128::from(g[4]) << (bw * 4))
+                | (u128::from(g[5]) << (bw * 5))
+                | (u128::from(g[6]) << (bw * 6))
+                | (u128::from(g[7]) << (bw * 7));
             dst.extend_from_slice(&acc.to_le_bytes()[..bw]);
         }
         *len = 0;
     };
     while i < n {
-        let (v, mut run) = (values[i], 1usize);
+        let v = values[i];
+        if i + 1 >= n || values[i + 1] != v {
+            (bp[bp_len], bp_len, i) = (v, bp_len + 1, i + 1);
+            if bp_len == 512 {
+                flush(&mut bp, &mut bp_len, out);
+            }
+            continue;
+        }
+        let mut run = 2usize;
         while i + run < n && values[i + run] == v {
             run += 1;
         }
@@ -201,12 +214,11 @@ fn encode_rle_hybrid(values: &[u32], bw_u8: u8, out: &mut Vec<u8>) {
             uleb(((run - need) as u64) << 1, out);
             out.extend_from_slice(&v.to_le_bytes()[..byte_w]);
         } else {
-            let mut off = 0usize;
-            while off < run {
-                let take = (run - off).min(512 - bp_len);
-                bp[bp_len..bp_len + take].copy_from_slice(&values[i + off..i + off + take]);
-                bp_len += take;
-                off += take;
+            let mut left = run;
+            while left > 0 {
+                let take = left.min(512 - bp_len);
+                bp[bp_len..bp_len + take].fill(v);
+                (bp_len, left) = (bp_len + take, left - take);
                 if bp_len == 512 {
                     flush(&mut bp, &mut bp_len, out);
                 }
@@ -219,76 +231,100 @@ fn encode_rle_hybrid(values: &[u32], bw_u8: u8, out: &mut Vec<u8>) {
 
 // Pure no_std + alloc compression codecs (UNCOMPRESSED, SNAPPY, GZIP, ZSTD).
 
-fn compress_snappy_raw(src: &[u8], out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(src.len() + (src.len() >> 10) + 64);
-    uleb(src.len() as u64, out);
+fn compress_snappy_raw(src: &[u8], out: &mut Vec<u8>) -> usize {
+    let max_len = 64 + src.len() + src.len() / 6;
+    if out.len() < max_len {
+        out.resize(max_len, 0);
+    }
+    let (dst, mut op, mut rem) = (&mut out[..max_len], 0usize, src.len() as u64);
+    while rem >= 0x80 {
+        (dst[op], rem, op) = ((rem as u8) | 0x80, rem >> 7, op + 1);
+    }
+    (dst[op], op) = (rem as u8, op + 1);
     #[inline(always)]
-    fn emit_lit(lit: &[u8], out: &mut Vec<u8>) {
-        let Some(n) = lit.len().checked_sub(1) else {
+    fn emit_lit(blk: &[u8], start: usize, len: usize, dst: &mut [u8], op: &mut usize) {
+        if len == 0 {
             return;
-        };
-        if n < 60 {
-            out.push((n as u8) << 2);
+        }
+        let p = *op;
+        if len <= 16 && start + 16 <= blk.len() {
+            let w = if len <= 8 { 8 } else { 16 };
+            dst[p] = ((len - 1) as u8) << 2;
+            dst[p + 1..p + 1 + w].copy_from_slice(&blk[start..start + w]);
+            *op = p + 1 + len;
+            return;
+        }
+        let n = len - 1;
+        let hdr = if n < 60 {
+            dst[p] = (n as u8) << 2;
+            1
         } else {
             let k = (32 - (n as u32).leading_zeros()).div_ceil(8) as usize;
-            out.push((59 + k as u8) << 2);
-            out.extend_from_slice(&(n as u32).to_le_bytes()[..k]);
-        }
-        out.extend_from_slice(lit);
+            dst[p] = (59 + k as u8) << 2;
+            dst[p + 1..p + 1 + k].copy_from_slice(&(n as u32).to_le_bytes()[..k]);
+            1 + k
+        };
+        dst[p + hdr..p + hdr + len].copy_from_slice(&blk[start..start + len]);
+        *op = p + hdr + len;
     }
     #[inline(always)]
-    fn emit_copy(off: usize, mut len: usize, out: &mut Vec<u8>) {
-        let o16 = (off as u16).to_le_bytes();
-        while len > 0 {
-            let step = if len >= 68 {
-                64
-            } else if len > 64 {
-                60
-            } else {
-                0
-            };
-            if step != 0 {
-                out.push((((step - 1) as u8) << 2) | 2);
-                out.extend_from_slice(&o16);
-                len -= step;
-            } else if (4..=11).contains(&len) && off < 2048 {
-                out.push((((off >> 8) as u8) << 5) | (((len - 4) as u8) << 2) | 1);
-                out.push(off as u8);
-                break;
-            } else {
-                out.push((((len - 1) as u8) << 2) | 2);
-                out.extend_from_slice(&o16);
-                break;
-            }
+    fn emit_copy(off: usize, mut len: usize, dst: &mut [u8], op: &mut usize) {
+        let (mut p, o16) = (*op, (off as u16).to_le_bytes());
+        while len > 64 {
+            let s = if len >= 68 { 64 } else { 60 };
+            dst[p..p + 3].copy_from_slice(&[(((s - 1) as u8) << 2) | 2, o16[0], o16[1]]);
+            (p, len) = (p + 3, len - s);
         }
+        let n = if len <= 11 && off < 2048 {
+            dst[p] = (((off >> 8) as u8) << 5) | (((len - 4) as u8) << 2) | 1;
+            dst[p + 1] = off as u8;
+            2
+        } else {
+            dst[p..p + 3].copy_from_slice(&[(((len - 1) as u8) << 2) | 2, o16[0], o16[1]]);
+            3
+        };
+        *op = p + n;
     }
-    #[inline(always)]
-    fn ld32(b: &[u8], p: usize) -> u32 {
-        u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
-    }
+    let ld32 = |b: &[u8], p: usize| u32::from_le_bytes(b[p..p + 4].try_into().unwrap());
+    let ld64 = |b: &[u8], p: usize| u64::from_le_bytes(b[p..p + 8].try_into().unwrap());
+    const HM: u32 = 0x1e35_a7bd;
     let mut table = [0u16; 1 << 12];
-    for blk in src.chunks(32 * 1024) {
+    for blk in src.chunks(64 * 1024) {
         let len = blk.len();
         if len < 15 {
-            emit_lit(blk, out);
+            emit_lit(blk, 0, len, dst, &mut op);
             continue;
         }
-        table.fill(0);
-        let (limit, mut next_emit, mut ip, mut skip) = (len - 4, 0usize, 1usize, 32usize);
-        while ip <= limit {
-            let v = ld32(blk, ip);
-            let h = (v.wrapping_mul(0x1e35_a7bd) >> 20) as usize;
-            let cand = usize::from(table[h]);
-            table[h] = ip as u16;
-            if cand < ip && ld32(blk, cand) == v {
-                emit_lit(&blk[next_emit..ip], out);
+        let tbits = (len.next_power_of_two().trailing_zeros()).clamp(8, 12);
+        let (shift, tbl, limit) = (32 - tbits, &mut table[..1 << tbits], len - 15);
+        tbl.fill(0);
+        let (mut next_emit, mut ip) = (0usize, 1usize);
+        let mut next_v = ld32(blk, ip);
+        let mut next_hash = (next_v.wrapping_mul(HM) >> shift) as usize;
+        'outer: loop {
+            let (mut skip, mut next_ip) = (32usize, ip);
+            let mut cand;
+            loop {
+                let (v, h) = (next_v, next_hash);
+                (ip, next_ip, skip) = (next_ip, next_ip + (skip >> 5), skip + 2);
+                if next_ip > limit {
+                    break 'outer;
+                }
+                next_v = ld32(blk, next_ip);
+                next_hash = (next_v.wrapping_mul(HM) >> shift) as usize;
+                cand = usize::from(tbl[h]);
+                tbl[h] = ip as u16;
+                if v == ld32(blk, cand) {
+                    break;
+                }
+            }
+            emit_lit(blk, next_emit, ip - next_emit, dst, &mut op);
+            loop {
                 let mut m = 4usize;
                 while ip + m + 8 <= len {
-                    let a = u64::from_le_bytes(blk[cand + m..cand + m + 8].try_into().unwrap());
-                    let b = u64::from_le_bytes(blk[ip + m..ip + m + 8].try_into().unwrap());
-                    if a != b {
-                        m += ((a ^ b).trailing_zeros() >> 3) as usize;
+                    let diff = ld64(blk, cand + m) ^ ld64(blk, ip + m);
+                    if diff != 0 {
+                        m += (diff.trailing_zeros() >> 3) as usize;
                         break;
                     }
                     m += 8;
@@ -296,21 +332,28 @@ fn compress_snappy_raw(src: &[u8], out: &mut Vec<u8>) {
                 while ip + m < len && blk[cand + m] == blk[ip + m] {
                     m += 1;
                 }
-                emit_copy(ip - cand, m, out);
-                ip += m;
-                next_emit = ip;
-                skip = 32;
-                if ip <= limit {
-                    let ph = (ld32(blk, ip - 1).wrapping_mul(0x1e35_a7bd) >> 20) as usize;
-                    table[ph] = (ip - 1) as u16;
+                emit_copy(ip - cand, m, dst, &mut op);
+                (ip, next_emit) = (ip + m, ip + m);
+                if ip >= limit {
+                    break 'outer;
                 }
-            } else {
-                ip += skip >> 5;
-                skip += 2;
+                let w = ld64(blk, ip - 1);
+                tbl[((w as u32).wrapping_mul(HM) >> shift) as usize] = (ip - 1) as u16;
+                let cur_v = (w >> 8) as u32;
+                let cur_h = (cur_v.wrapping_mul(HM) >> shift) as usize;
+                cand = usize::from(tbl[cur_h]);
+                tbl[cur_h] = ip as u16;
+                if cur_v != ld32(blk, cand) {
+                    next_v = (w >> 16) as u32;
+                    next_hash = (next_v.wrapping_mul(HM) >> shift) as usize;
+                    break;
+                }
             }
+            ip += 1;
         }
-        emit_lit(&blk[next_emit..], out);
+        emit_lit(blk, next_emit, len - next_emit, dst, &mut op);
     }
+    op
 }
 
 #[cfg(feature = "io-gzip")]
@@ -352,7 +395,10 @@ fn compress_page<'a>(
 ) -> Result<&'a [u8], WriteError> {
     match codec {
         CompressionCodec::Uncompressed => return Ok(src),
-        CompressionCodec::Snappy => compress_snappy_raw(src, out),
+        CompressionCodec::Snappy => {
+            let n = compress_snappy_raw(src, out);
+            return Ok(&out[..n]);
+        }
         #[cfg(feature = "io-gzip")]
         CompressionCodec::Gzip => compress_gzip_raw(src, out),
         #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
@@ -567,25 +613,19 @@ fn compute_page_stats(
     }
     macro_rules! scan_f {
         ($s:expr, $w:expr, $t:ty) => {{
-            let (mut lo, mut hi) = (None::<$t>, None::<$t>);
+            let (mut lo, mut hi, mut has_nan) = (<$t>::INFINITY, <$t>::NEG_INFINITY, false);
             for ch in $s.chunks_exact($w) {
                 let f = <$t>::from_le_bytes(ch.try_into().unwrap());
-                if f.is_nan() {
-                    st.has_nan = true;
-                    continue;
-                }
-                let (lv, hv) = if f == 0.0 { (-0.0, 0.0) } else { (f, f) };
-                if lo.is_none_or(|c| lv.total_cmp(&c).is_lt()) {
-                    lo = Some(lv);
-                }
-                if hi.is_none_or(|c| hv.total_cmp(&c).is_gt()) {
-                    hi = Some(hv);
-                }
+                (has_nan, lo, hi) = (has_nan | f.is_nan(), lo.min(f), hi.max(f));
             }
-            if let (Some(l), Some(h)) = (lo, hi) {
-                st.set(&l.to_le_bytes(), &h.to_le_bytes());
+            st.has_nan = has_nan;
+            if lo <= hi {
+                st.set(
+                    &(if lo == 0.0 { -0.0 } else { lo }).to_le_bytes(),
+                    &(if hi == 0.0 { 0.0 } else { hi }).to_le_bytes(),
+                );
             } else {
-                st.bounds_invalid = st.has_nan;
+                st.bounds_invalid = has_nan;
             }
         }};
     }
@@ -611,15 +651,20 @@ fn compute_page_stats(
             }
         }
         ColBuffer::VarBytes { data, offsets } => {
-            let (mut lo, mut hi) = (None::<&[u8]>, None::<&[u8]>);
-            for i in start..start + n_valid {
-                let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
+            let mut prev = offsets[start] as usize;
+            let (mut lo, mut hi) = (
+                &data[prev..offsets[start + 1] as usize],
+                &data[prev..offsets[start + 1] as usize],
+            );
+            for (k, &end_u32) in offsets[start + 1..=start + n_valid].iter().enumerate() {
+                let s = &data[prev..end_u32 as usize];
+                prev = end_u32 as usize;
                 if s.len() > MAX_STAT_BYTES {
-                    if let (Some(l), Some(h)) = (lo, hi) {
-                        st.set(l, h);
+                    if k > 0 {
+                        st.set(lo, hi);
                     }
-                    for j in i..start + n_valid {
-                        let raw = &data[offsets[j] as usize..offsets[j + 1] as usize];
+                    for w in offsets[start + k..=start + n_valid].windows(2) {
+                        let raw = &data[w[0] as usize..w[1] as usize];
                         if raw.len() <= MAX_STAT_BYTES {
                             st.update(kind, raw, raw);
                         } else if let Some((l, h)) = truncate_var(kind, raw) {
@@ -631,12 +676,9 @@ fn compute_page_stats(
                     }
                     return st;
                 }
-                lo = Some(lo.map_or(s, |c| c.min(s)));
-                hi = Some(hi.map_or(s, |c| c.max(s)));
+                (lo, hi) = (lo.min(s), hi.max(s));
             }
-            if let (Some(l), Some(h)) = (lo, hi) {
-                st.set(l, h);
-            }
+            st.set(lo, hi);
         }
     }
     st
@@ -910,10 +952,13 @@ impl ColAccumulator {
 
 // Dictionary builder for RLE_DICTIONARY encoding (specialized open-addressed hash tables).
 
+type VarRank = (Vec<u32>, Vec<(u32, u32)>);
+
 struct BuiltDict {
     plain_dict_bytes: Vec<u8>,
     num_entries: usize,
     indices: Vec<u32>,
+    var_rank: Option<VarRank>,
 }
 
 fn build_dict<K: Copy>(
@@ -924,13 +969,21 @@ fn build_dict<K: Copy>(
     eq: impl Fn(K, K) -> bool,
     emit: impl Fn(K, &mut Vec<u8>),
 ) -> Option<BuiltDict> {
-    let mut slots = vec![u32::MAX; (total.min(4096) * 2).next_power_of_two().max(64)];
+    const PROBE_ROWS: usize = 256;
+    let init_slots = (total.min(256) * 2).next_power_of_two().max(64);
+    let mut slots = vec![u32::MAX; init_slots];
     let (mut uniq, mut indices, mut bytes) = (
-        Vec::with_capacity(total.min(1024)),
-        Vec::with_capacity(total),
+        Vec::with_capacity(total.min(256)),
+        Vec::with_capacity(total.min(PROBE_ROWS)),
         0usize,
     );
     for i in 0..total {
+        if i == PROBE_ROWS {
+            if uniq.len() * 4 > PROBE_ROWS * 3 {
+                return None;
+            }
+            indices.reserve(total - PROBE_ROWS);
+        }
         let (k, mask) = (at(i), slots.len() - 1);
         let mut p = (hash(k) as usize) & mask;
         let code = loop {
@@ -972,6 +1025,7 @@ fn build_dict<K: Copy>(
         plain_dict_bytes,
         num_entries: uniq.len(),
         indices,
+        var_rank: None,
     })
 }
 
@@ -996,18 +1050,68 @@ fn try_build_dictionary(buf: &ColBuffer, kind: ColKind) -> Option<BuiltDict> {
         ColBuffer::VarBytes {
             data: d,
             offsets: o,
-        } => build_dict(
-            n,
-            |i| (o[i], o[i + 1]),
-            |(s, e)| (e - s) as usize + 4,
-            |(s, e)| hash_bytes(&d[s as usize..e as usize], DICT_HASH_SEED),
-            |(a, b), (c, e)| d[a as usize..b as usize] == d[c as usize..e as usize],
-            |(s, e), out| {
-                let raw = &d[s as usize..e as usize];
-                out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                out.extend_from_slice(raw);
-            },
-        ),
+        } => {
+            let ld4 = |b: &[u8]| u64::from(u32::from_le_bytes(b.try_into().unwrap()));
+            let ld8 = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+            let mut bd = build_dict(
+                n,
+                |i| {
+                    let (s, e) = (o[i], o[i + 1]);
+                    let b = &d[s as usize..e as usize];
+                    let n = b.len();
+                    let tag = if n > 16 {
+                        ld8(&b[..8])
+                            ^ ld8(&b[n - 8..]).rotate_left(17)
+                            ^ ld8(&b[(n >> 1) - 4..(n >> 1) + 4]).rotate_left(33)
+                    } else if n > 8 {
+                        ld8(&b[..8]) ^ ld8(&b[n - 8..]).rotate_left(17)
+                    } else if n >= 4 {
+                        ld4(&b[..4]) | (ld4(&b[n - 4..]) << 32)
+                    } else {
+                        b.iter()
+                            .enumerate()
+                            .fold(0u64, |a, (k, &c)| a | (u64::from(c) << (k * 8)))
+                    };
+                    (s, e, tag)
+                },
+                |(s, e, _)| (e - s) as usize + 4,
+                |(s, e, tag)| {
+                    (tag.rotate_left(32) ^ tag ^ u64::from(e - s)).wrapping_mul(FIB) >> 32
+                },
+                |(a, b, ta), (c, e, tc)| {
+                    ta == tc
+                        && (b - a) == (e - c)
+                        && ((b - a) <= 8 || d[a as usize..b as usize] == d[c as usize..e as usize])
+                },
+                |(s, e, _), out| {
+                    let raw = &d[s as usize..e as usize];
+                    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                    out.extend_from_slice(raw);
+                },
+            )?;
+            let (mut spans, mut off, mut all_short) =
+                (Vec::with_capacity(bd.num_entries), 0usize, true);
+            while off + 4 <= bd.plain_dict_bytes.len() {
+                let l = ld4(&bd.plain_dict_bytes[off..off + 4]) as usize;
+                all_short &= l <= MAX_STAT_BYTES;
+                spans.push(((off + 4) as u32, (off + 4 + l) as u32));
+                off += 4 + l;
+            }
+            if all_short && spans.len() == bd.num_entries {
+                let mut order: Vec<u32> = (0..bd.num_entries as u32).collect();
+                order.sort_unstable_by(|&a, &b| {
+                    let ((sa, ea), (sb, eb)) = (spans[a as usize], spans[b as usize]);
+                    bd.plain_dict_bytes[sa as usize..ea as usize]
+                        .cmp(&bd.plain_dict_bytes[sb as usize..eb as usize])
+                });
+                let mut rank = vec![0u32; bd.num_entries];
+                for (r, &c) in order.iter().enumerate() {
+                    rank[c as usize] = r as u32;
+                }
+                bd.var_rank = Some((rank, order.iter().map(|&c| spans[c as usize]).collect()));
+            }
+            Some(bd)
+        }
         ColBuffer::Fixed { width: w, data: d } => build_dict(
             n,
             |i| i,
@@ -1039,8 +1143,8 @@ fn encode_plain_values(buf: &ColBuffer, start: usize, count: usize, out: &mut Ve
         }
         ColBuffer::VarBytes { data, offsets } => {
             out.reserve((offsets[start + count] - offsets[start]) as usize + count * 4);
-            for i in start..start + count {
-                let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
+            for w in offsets[start..=start + count].windows(2) {
+                let s = &data[w[0] as usize..w[1] as usize];
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s);
             }
@@ -1308,7 +1412,30 @@ fn encode_column_into(
                 (Some(s), s.iter().filter(|&&d| d != 0).count())
             }
         };
-        let ps = compute_page_stats(&col.values, kind, nn, nv, (cnt - nv) as i64);
+        let ps = if nv > 0
+            && let Some(d) = &dict
+            && let Some((rank, by_rank)) = &d.var_rank
+        {
+            let (lo_r, hi_r) =
+                d.indices[nn..nn + nv]
+                    .iter()
+                    .fold((u32::MAX, 0u32), |(lo, hi), &c| {
+                        let r = rank[c as usize];
+                        (lo.min(r), hi.max(r))
+                    });
+            let ((ls, le), (hs, he)) = (by_rank[lo_r as usize], by_rank[hi_r as usize]);
+            let mut st = StatTracker {
+                null_count: (cnt - nv) as i64,
+                ..Default::default()
+            };
+            st.set(
+                &d.plain_dict_bytes[ls as usize..le as usize],
+                &d.plain_dict_bytes[hs as usize..he as usize],
+            );
+            st
+        } else {
+            compute_page_stats(&col.values, kind, nn, nv, (cnt - nv) as i64)
+        };
         stats.merge_from(kind, &ps);
         valid_page_stats &= !ps.bounds_invalid;
         page_buf.clear();

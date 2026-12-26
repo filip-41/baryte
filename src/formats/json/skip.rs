@@ -16,7 +16,7 @@ use crate::model::{INLINE_DEPTH, MAX_SCALAR_LEN, ParseError, ParseErrorKind};
 
 /// Non-generic strict RFC 8259 validate-only string scanner for `SkipSubtree`/`SkipRestOfContainer`.
 #[inline(always)]
-unsafe fn skip_string_only<T: ParserTier>(
+pub(super) unsafe fn skip_string_only<T: ParserTier>(
     quote_p: *const u8,
     base: *const u8,
     end: *const u8,
@@ -48,6 +48,59 @@ unsafe fn skip_string_only<T: ParserTier>(
             ));
         }
         Ok(sr.ptr.add(1))
+    }
+}
+
+#[inline(always)]
+unsafe fn skip_scalar_inline<T: ParserTier>(
+    p: *const u8,
+    base: *const u8,
+    end: *const u8,
+) -> Option<Result<*const u8, ParseError>> {
+    // SAFETY: Caller guarantees `base <= p < end` and `T`'s ISA tier is supported.
+    unsafe {
+        match *p {
+            b'"' => Some(skip_string_only::<T>(p, base, end)),
+            b'-' | b'0'..=b'9' => {
+                let nr = scan_number_ptr(p, end);
+                Some(if nr.is_err() {
+                    Err(nr.into_err(base))
+                } else if nr.ptr.offset_from(p) as usize > MAX_SCALAR_LEN {
+                    Err(ParseError::new(
+                        p.offset_from(base) as usize,
+                        ParseErrorKind::NodeLimitExceeded,
+                    ))
+                } else {
+                    Ok(nr.ptr)
+                })
+            }
+            b't' | b'f' | b'n' => Some(
+                scan_literal_ptr(p, end)
+                    .map(|(np, _)| np)
+                    .map_err(|(ep, k)| ParseError::new(ep.offset_from(base) as usize, k)),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Fast inline scalar skipper; falls back to out-of-line `T::skip_json_value` for containers/EOF.
+#[inline(always)]
+pub(super) unsafe fn skip_scalar_or_value<T: ParserTier>(
+    p: *const u8,
+    base: *const u8,
+    end: *const u8,
+    dk: usize,
+    max_depth: usize,
+) -> Result<*const u8, ParseError> {
+    // SAFETY: Caller guarantees `base <= p <= end` and `T`'s ISA tier is supported.
+    unsafe {
+        if p < end
+            && let Some(res) = skip_scalar_inline::<T>(p, base, end)
+        {
+            return res;
+        }
+        T::skip_json_value(p, base, end, dk, max_depth)
     }
 }
 
@@ -90,73 +143,57 @@ pub(super) unsafe fn skip_json_value_impl<T: ParserTier>(
                     ParseErrorKind::UnexpectedEof,
                 ));
             }
-            match *p {
-                b'"' => {
-                    p = skip_string_only::<T>(p, base, end)?;
+            if let Some(res) = skip_scalar_inline::<T>(p, base, end) {
+                p = res?;
+            } else if matches!(*p, b'{' | b'[') {
+                let is_obj = *p == b'{';
+                let rel = dk_depth(rel_dk);
+                if base_depth + rel >= max_depth {
+                    return Err(ParseError::new(
+                        p.offset_from(base) as usize,
+                        ParseErrorKind::DepthExceeded,
+                    ));
                 }
-                b'-' | b'0'..=b'9' => {
-                    let nr = scan_number_ptr(p, end);
-                    if nr.is_err() {
-                        return Err(nr.into_err(base));
-                    }
-                    if nr.ptr.offset_from(p) as usize > MAX_SCALAR_LEN {
+                let parent_byte = dk_close_byte(rel_dk);
+                if rel < INLINE_DEPTH {
+                    stack.get_unchecked_mut(rel).write(parent_byte);
+                } else {
+                    push_overflow(&mut overflow, parent_byte, p.offset_from(base) as usize)?;
+                }
+                rel_dk = pack_dk(rel + 1, is_obj);
+                (p, ind) = skip_ws_indent::<T, INDENT_OPEN>(p.add(1), end, ind);
+                if p >= end {
+                    return Err(ParseError::new(
+                        end.offset_from(base) as usize,
+                        ParseErrorKind::UnexpectedEof,
+                    ));
+                }
+                let close_b = if is_obj { b'}' } else { b']' };
+                if *p == close_b {
+                    let pc = if rel < INLINE_DEPTH {
+                        stack.get_unchecked(rel).assume_init()
+                    } else {
+                        overflow.pop().unwrap_or(0)
+                    };
+                    rel_dk = dk_from_parent(rel, pc);
+                    p = p.add(1);
+                } else if is_obj {
+                    if *p != b'"' {
                         return Err(ParseError::new(
                             p.offset_from(base) as usize,
-                            ParseErrorKind::NodeLimitExceeded,
+                            ParseErrorKind::UnexpectedByte,
                         ));
                     }
-                    p = nr.ptr;
+                    p = skip_key_colon::<T>(p, base, end)?;
+                    continue 'val;
+                } else {
+                    continue 'val;
                 }
-                b @ (b'{' | b'[') => {
-                    let is_obj = b == b'{';
-                    let rel = dk_depth(rel_dk);
-                    if base_depth + rel >= max_depth {
-                        return Err(ParseError::new(
-                            p.offset_from(base) as usize,
-                            ParseErrorKind::DepthExceeded,
-                        ));
-                    }
-                    let parent_byte = dk_close_byte(rel_dk);
-                    if rel < INLINE_DEPTH {
-                        stack.get_unchecked_mut(rel).write(parent_byte);
-                    } else {
-                        push_overflow(&mut overflow, parent_byte, p.offset_from(base) as usize)?;
-                    }
-                    rel_dk = pack_dk(rel + 1, is_obj);
-                    (p, ind) = skip_ws_indent::<T, INDENT_OPEN>(p.add(1), end, ind);
-                    if p >= end {
-                        return Err(ParseError::new(
-                            end.offset_from(base) as usize,
-                            ParseErrorKind::UnexpectedEof,
-                        ));
-                    }
-                    let close_b = if is_obj { b'}' } else { b']' };
-                    if *p == close_b {
-                        let pc = if rel < INLINE_DEPTH {
-                            stack.get_unchecked(rel).assume_init()
-                        } else {
-                            overflow.pop().unwrap_or(0)
-                        };
-                        rel_dk = dk_from_parent(rel, pc);
-                        p = p.add(1);
-                    } else if is_obj {
-                        if *p != b'"' {
-                            return Err(ParseError::new(
-                                p.offset_from(base) as usize,
-                                ParseErrorKind::UnexpectedByte,
-                            ));
-                        }
-                        p = skip_key_colon::<T>(p, base, end)?;
-                        continue 'val;
-                    } else {
-                        continue 'val;
-                    }
-                }
-                _ => {
-                    let (np, _) = scan_literal_ptr(p, end)
-                        .map_err(|(ep, k)| ParseError::new(ep.offset_from(base) as usize, k))?;
-                    p = np;
-                }
+            } else {
+                return Err(ParseError::new(
+                    p.offset_from(base) as usize,
+                    ParseErrorKind::UnexpectedByte,
+                ));
             }
 
             loop {

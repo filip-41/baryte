@@ -22,6 +22,10 @@ use crate::model::columnar::{
 };
 use crate::model::{ParseError, ParseErrorKind, SourceError, SourceErrorKind};
 
+/// Tail overhang read alongside each non-final `ReadAt` chunk so typical NDJSON lines terminate
+/// inside the initial `pread` without a second syscall or buffer reallocation.
+const READ_AT_TAIL_OVERHANG: usize = 4096;
+
 /// Maximum buffered bytes for one snapped NDJSON / RFC 7464 stream chunk (`64 MiB`).
 pub(crate) const MAX_STREAM_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
@@ -454,9 +458,9 @@ impl NdjsonReadAtSource {
         let common = NdjsonCommon::new(plan, opts)?;
         let file_len = reader.len();
         let chunk_bytes = if opts.chunk_size == DEFAULT_STREAM_CHUNK_SIZE && file_len > 128 * 1024 {
-            // Keep default chunks at 128 KiB on medium files so multi-core scans stay
+            // Keep default chunks + overhang strictly <= 128 KiB so multi-core scans stay
             // well-balanced and allocations stay below OS large-mmap/vm_allocate thresholds.
-            (file_len / 180).clamp(64 * 1024, 128 * 1024)
+            (file_len / 180).clamp(64 * 1024, 124 * 1024 - 1)
         } else {
             opts.chunk_size.clamp(4096, MAX_BUFFER_CHUNK_BYTES) as u64
         };
@@ -466,9 +470,12 @@ impl NdjsonReadAtSource {
                 Some(needles.iter().map(|n| Box::<[u8]>::from(*n)).collect())
             }
         };
+        let overhang = usize::from(chunk_bytes >= 64 * 1024) * READ_AT_TAIL_OVERHANG;
         let slab_pool = SlabPool::new(
             4,
-            (chunk_bytes.min(file_len.max(64)) as usize).max(64),
+            (chunk_bytes.min(file_len.max(64)) as usize)
+                .saturating_add(overhang + 1)
+                .max(64),
             budget.clone(),
         );
         let num_chunks = usize::try_from(file_len.div_ceil(chunk_bytes)).map_err(|_| {
@@ -517,7 +524,7 @@ impl NdjsonReadAtSource {
     fn load_snapped_chunk(
         &self,
         m: &NdjsonReadAtMorsel,
-    ) -> Result<Option<(Arc<TrackedBuf>, u64)>, SourceError> {
+    ) -> Result<Option<(Arc<TrackedBuf>, u64, usize)>, SourceError> {
         if m.raw_start >= self.file_len {
             return Ok(None);
         }
@@ -537,7 +544,7 @@ impl NdjsonReadAtSource {
             usize::try_from(m.raw_end.saturating_sub(m.raw_start)).unwrap_or(usize::MAX),
             usize::try_from(self.file_len.saturating_sub(read_base)).unwrap_or(usize::MAX),
         );
-        let mut step = 65536usize;
+        let mut step = 8192usize;
         let mut grow = |g: &mut SlabGuard<'_>,
                         target: Option<usize>|
          -> Result<bool, SourceError> {
@@ -586,7 +593,12 @@ impl NdjsonReadAtSource {
                 SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), false)?,
             )
         } else {
-            let init_len = lead.saturating_add(want).min(max_avail);
+            let overhang =
+                usize::from(m.raw_end < self.file_len && want >= 64 * 1024) * READ_AT_TAIL_OVERHANG;
+            let init_len = lead
+                .saturating_add(want)
+                .saturating_add(overhang)
+                .min(max_avail);
             let use_pool = self.budget.is_none() || init_len >= self.slab_pool.slab_size();
             let mut g = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), use_pool)?;
             grow(&mut g, Some(init_len))?;
@@ -644,13 +656,11 @@ impl NdjsonReadAtSource {
                 .try_reserve_exact(s.len())
                 .map_err(|_| SourceError::new("json", SourceErrorKind::OutOfMemory, "OOM"))?;
             guard.buf.extend_from_slice(s);
+            Ok(Some((guard.commit(), read_base + start_in as u64, 0)))
         } else {
-            if start_in > 0 {
-                guard.buf.copy_within(start_in..end_in, 0);
-            }
-            guard.buf.truncate(end_in - start_in);
+            guard.buf.truncate(end_in);
+            Ok(Some((guard.commit(), read_base, start_in)))
         }
-        Ok(Some((guard.commit(), read_base + start_in as u64)))
     }
 
     /// Produces the next non-empty owned [`VectorBatch<'static>`] from `morsel`.
@@ -674,11 +684,11 @@ impl NdjsonReadAtSource {
                     "cancelled",
                 ));
             }
-            let Some((chunk, abs_start)) = self.load_snapped_chunk(morsel)? else {
+            let Some((chunk, abs_base, start_pos)) = self.load_snapped_chunk(morsel)? else {
                 morsel.exhausted = true;
                 return Ok(false);
             };
-            (morsel.file_off, morsel.pos) = (abs_start, 0);
+            (morsel.file_off, morsel.pos) = (abs_base, start_pos);
             state.gaps.reset();
             morsel.loaded = Some(Arc::clone(&chunk));
             chunk
