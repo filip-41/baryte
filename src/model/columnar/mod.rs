@@ -824,6 +824,100 @@ pub(crate) fn frame_variant_into(metadata: &[u8], value: &[u8], out: &mut Vec<u8
     out.extend_from_slice(value);
 }
 
+/// Widens two [`LogicalType`]s into their common supertype across heterogeneous rows/files.
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub fn widen_logical_type(cur: &LogicalType, next: &LogicalType) -> LogicalType {
+    use LogicalType as L;
+    const D20: L = L::Decimal {
+        precision: 20,
+        scale: 0,
+    };
+    const D38: L = L::Decimal {
+        precision: 38,
+        scale: 0,
+    };
+    let (a, b) = (cur.unwrap_dict(), next.unwrap_dict());
+    if *a == L::Null {
+        return b.clone();
+    }
+    if *b == L::Null || a == b {
+        return a.clone();
+    }
+    let is_int = |t: &L| matches!(t, L::Int32 | L::Int64 | L::UInt64);
+    let is_num = |t: &L| is_int(t) || matches!(t, L::Decimal { .. });
+    match (a, b) {
+        (L::Int32, L::Int64) | (L::Int64, L::Int32) => L::Int64,
+        _ if (*a == L::Float64 && is_num(b)) || (*b == L::Float64 && is_num(a)) => L::Float64,
+        _ if (is_int(a) || *a == D20) && (is_int(b) || *b == D20) => D20,
+        _ if (is_int(a) || matches!(a, L::Decimal { scale: 0, .. }))
+            && (is_int(b) || matches!(b, L::Decimal { scale: 0, .. })) =>
+        {
+            D38
+        }
+        _ => L::Variant,
+    }
+}
+
+/// Coerces `val` to match a widened target [`LogicalType`] produced by [`widen_logical_type`].
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub fn coerce_scalar_to_type(ty: &LogicalType, val: ScalarValue) -> ScalarValue {
+    use LogicalType as L;
+    use ScalarValue as S;
+    let iv = match val {
+        S::Int32(n) => Some(i128::from(n)),
+        S::Int64(n) => Some(i128::from(n)),
+        S::UInt64(n) => Some(i128::from(n)),
+        S::Decimal128 {
+            value, scale: 0, ..
+        } => Some(value),
+        _ => None,
+    };
+    match (ty, iv) {
+        (L::Int64, Some(n)) if matches!(val, S::Int32(_)) => S::Int64(n as i64),
+        (L::Float64, Some(n)) if !matches!(val, S::Decimal128 { .. }) => S::Float64(n as f64),
+        (
+            &L::Decimal {
+                precision,
+                scale: 0,
+            },
+            Some(value),
+        ) => S::Decimal128 {
+            value,
+            precision,
+            scale: 0,
+        },
+        _ => val,
+    }
+}
+
+/// Maps a [`LogicalType`] to a [`ColSpec`] for JSON/NDJSON columnar projection.
+#[cfg(all(feature = "__columnar", feature = "fmt-json"))]
+pub(crate) fn col_spec_for_logical_type(ty: &LogicalType, adaptive_ints: bool) -> ColSpec {
+    use LogicalType as L;
+    match ty.unwrap_dict() {
+        L::Bool => ColSpec::Bool,
+        L::Int32 | L::Int64 => {
+            if adaptive_ints {
+                ColSpec::AdaptiveNumeric
+            } else {
+                ColSpec::Int64
+            }
+        }
+        L::UInt64 if !adaptive_ints => ColSpec::Decimal128 {
+            precision: 20,
+            scale: 0,
+        },
+        &L::Decimal { precision, scale } if !adaptive_ints => {
+            ColSpec::Decimal128 { precision, scale }
+        }
+        L::Float64 => ColSpec::Float64,
+        L::Utf8 => ColSpec::Utf8,
+        _ => ColSpec::Dynamic,
+    }
+}
+
 #[cfg(all(test, feature = "__columnar"))]
 mod tests {
     use super::*;

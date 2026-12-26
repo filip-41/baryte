@@ -302,7 +302,7 @@ impl<'a> XmlProjector<'a> {
     #[inline]
     fn emit_token_key(&mut self, tok_id: TokenId, ns: u8, h16: u16) -> Result<(), EE> {
         let tok = *self.tree.token(tok_id).ok_or(EE::InvalidTarget)?;
-        let off = (!tok.span.is_synth()).then(|| u64::from(tok.span.offset()));
+        let off = (!tok.span.is_synth()).then_some(u64::from(tok.span.offset()));
         let idx = self.emit_slice(
             ChildId::token(tok_id)?,
             off,

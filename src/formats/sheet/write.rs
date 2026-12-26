@@ -13,7 +13,7 @@ use core::fmt::Write as _;
 use crate::host::ByteWrite;
 use crate::io::zip::{ZipArchive, ZipError, ZipStreamWriter, ZipWriter};
 use crate::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, TimeUnit, VectorBatch,
+    ColumnVector, LogicalType, OwnedBatch, ScalarValue, TimeUnit, VectorBatch,
 };
 use crate::model::facts::FactMask;
 use crate::model::format::FormatId;
@@ -1607,41 +1607,9 @@ fn scalar_to_cell(value: &ScalarValue) -> CellValue {
     }
 }
 
+#[inline]
 fn column_cell_at(col: &ColumnVector<'_>, row: usize) -> CellValue {
-    if !col.is_valid(row) {
-        return CellValue::Empty;
-    }
-    match &col.data {
-        ColumnData::FlatBool(v) => CellValue::Bool(v[row] != 0),
-        ColumnData::FlatI32(v) => match col.logical_type {
-            LogicalType::Date32 => CellValue::Date(v[row]),
-            LogicalType::Decimal { scale, .. } => decimal_cell(i128::from(v[row]), scale),
-            _ => CellValue::Int(i64::from(v[row])),
-        },
-        ColumnData::FlatI64(v) => match col.logical_type {
-            LogicalType::Timestamp64 { unit, .. } => {
-                CellValue::Timestamp(ticks_to_micros(v[row], unit))
-            }
-            LogicalType::Decimal { scale, .. } => decimal_cell(i128::from(v[row]), scale),
-            _ => CellValue::Int(v[row]),
-        },
-        ColumnData::FlatU64(v) => i64::try_from(v[row])
-            .map(CellValue::Int)
-            .unwrap_or(CellValue::Float(v[row] as f64)),
-        ColumnData::FlatF64(v) => CellValue::Float(v[row]),
-        ColumnData::FlatI128(v) => match col.logical_type {
-            LogicalType::Decimal { scale, .. } => decimal_cell(v[row], scale),
-            _ => i64::try_from(v[row])
-                .map(CellValue::Int)
-                .unwrap_or(CellValue::Float(v[row] as f64)),
-        },
-        ColumnData::StringView { views, buffers } => CellValue::Str(
-            String::from_utf8_lossy(views[row].as_bytes(buffers.as_slice())).into_owned(),
-        ),
-        ColumnData::Dictionary { keys, values } => column_cell_at(values, keys.get(row)),
-        ColumnData::Constant { value, .. } => scalar_to_cell(value),
-        _ => scalar_to_cell(&col.slice_row_typed_scalar(row)),
-    }
+    scalar_to_cell(&col.slice_row_typed_scalar(row))
 }
 
 fn write_sheet_batches(
@@ -1969,7 +1937,7 @@ impl FormatBatchWriter for SheetBatchWriter {
 mod tests {
     use super::*;
     use crate::formats::sheet::{SheetReadOptions, SheetReader, make_batch};
-    use crate::model::columnar::{BufferBackingList, StringView, ValidityBitmap};
+    use crate::model::columnar::{BufferBackingList, ColumnData, StringView, ValidityBitmap};
 
     #[test]
     fn sheet_batch_writer_roundtrips_xlsx_and_ods() {

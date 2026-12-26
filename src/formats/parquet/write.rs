@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::host::ByteWrite;
+use crate::model::columnar::encoding::{encode_rle_hybrid, write_uleb128, write_zigzag_i64};
 use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VectorBatch, frame_variant_into,
@@ -92,7 +93,7 @@ struct Cw(Vec<u8>, i16);
 
 impl Cw {
     fn zz(&mut self, v: i64) {
-        uleb(((v << 1) ^ (v >> 63)) as u64, &mut self.0);
+        write_zigzag_i64(v, &mut self.0);
     }
     fn hdr(&mut self, fid: i16, ct: u8) {
         let d = fid - self.1;
@@ -115,7 +116,7 @@ impl Cw {
         self.fi(fid, CT_I64, v);
     }
     fn bin(&mut self, b: &[u8]) {
-        uleb(b.len() as u64, &mut self.0);
+        write_uleb128(b.len() as u64, &mut self.0);
         self.0.extend_from_slice(b);
     }
     fn fbin(&mut self, fid: i16, b: &[u8]) {
@@ -127,7 +128,7 @@ impl Cw {
         self.0
             .push((if n < 15 { (n as u8) << 4 } else { 0xF0 }) | ct);
         if n >= 15 {
-            uleb(n as u64, &mut self.0);
+            write_uleb128(n as u64, &mut self.0);
         }
     }
     fn elem(&mut self, f: impl FnOnce(&mut Self)) {
@@ -143,106 +144,6 @@ impl Cw {
     fn finish(mut self) -> Vec<u8> {
         self.0.push(0);
         self.0
-    }
-}
-
-// Hybrid RLE / Bit-Packed encoder (definition levels + dictionary indices).
-
-fn uleb(mut v: u64, out: &mut Vec<u8>) {
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        out.push(if v != 0 { b | 0x80 } else { b });
-        if v == 0 {
-            break;
-        }
-    }
-}
-
-/// Encodes `values` (`1 <= bw <= 16`) using Parquet Hybrid RLE / Bit-Packed encoding.
-fn encode_rle_hybrid(values: &[u32], bw_u8: u8, out: &mut Vec<u8>) {
-    debug_assert!((1..=16).contains(&bw_u8));
-    let (bw, byte_w, n) = (
-        usize::from(bw_u8),
-        usize::from(bw_u8).div_ceil(8),
-        values.len(),
-    );
-    macro_rules! pack_w {
-        ($t:ty, $w:expr, $sl:expr, $buf:expr) => {{
-            let (chunks, rem) = $sl.as_chunks::<8>();
-            let mut p = 0usize;
-            for g in chunks {
-                let acc = <$t>::from(g[0])
-                    | (<$t>::from(g[1]) << bw)
-                    | (<$t>::from(g[2]) << (bw * 2))
-                    | (<$t>::from(g[3]) << (bw * 3))
-                    | (<$t>::from(g[4]) << (bw * 4))
-                    | (<$t>::from(g[5]) << (bw * 5))
-                    | (<$t>::from(g[6]) << (bw * 6))
-                    | (<$t>::from(g[7]) << (bw * 7));
-                $buf[p..p + $w].copy_from_slice(&acc.to_le_bytes());
-                p += bw;
-            }
-            if !rem.is_empty() {
-                let mut acc: $t = 0;
-                for (k, &v) in rem.iter().enumerate() {
-                    acc |= <$t>::from(v) << (bw * k);
-                }
-                $buf[p..p + $w].copy_from_slice(&acc.to_le_bytes());
-            }
-        }};
-    }
-    let pack = |sl: &[u32], dst: &mut Vec<u8>| {
-        if sl.is_empty() {
-            return;
-        }
-        let groups = sl.len().div_ceil(8);
-        uleb(((groups as u64) << 1) | 1, dst);
-        let mut buf = [0u8; 1024];
-        if bw <= 8 {
-            pack_w!(u64, 8, sl, buf);
-        } else {
-            pack_w!(u128, 16, sl, buf);
-        }
-        dst.extend_from_slice(&buf[..groups * bw]);
-    };
-    let (chunks8, tail) = values.as_chunks::<8>();
-    let (n8, mut g, mut bp_start) = (chunks8.len(), 0usize, 0usize);
-    while g < n8 {
-        let v = chunks8[g][0];
-        if chunks8[g] == [v; 8] {
-            if bp_start < g {
-                pack(&values[bp_start * 8..g * 8], out);
-            }
-            let mut run_g = 1usize;
-            while g + run_g < n8 && chunks8[g + run_g] == [v; 8] {
-                run_g += 1;
-            }
-            let (mut run, mut pos) = (run_g * 8, (g + run_g) * 8);
-            if g + run_g == n8 {
-                while pos < n && values[pos] == v {
-                    (run, pos) = (run + 1, pos + 1);
-                }
-            }
-            uleb((run as u64) << 1, out);
-            out.extend_from_slice(&v.to_le_bytes()[..byte_w]);
-            if g + run_g == n8 {
-                if pos < n {
-                    pack(&values[pos..n], out);
-                }
-                return;
-            }
-            (g, bp_start) = (g + run_g, g + run_g);
-            continue;
-        }
-        g += 1;
-        if g - bp_start == 63 {
-            pack(&values[bp_start * 8..g * 8], out);
-            bp_start = g;
-        }
-    }
-    if bp_start < n8 || !tail.is_empty() {
-        pack(&values[bp_start * 8..n], out);
     }
 }
 
@@ -369,9 +270,6 @@ fn compress_snappy_chunk<const STRIDE: usize>(
     }
     *table_dirty = true;
     let limit = len - 16;
-    if STRIDE > 1 {
-        table[(ld32(blk, 0).wrapping_mul(SNAPPY_HM) >> SNAPPY_SHIFT) as usize] = 0;
-    }
     let (mut next_emit, mut ip) = (0usize, STRIDE);
     if ip > limit {
         emit_snappy_lit(blk, 0, len, dst, op);
@@ -442,8 +340,8 @@ fn compress_snappy_parts<const BODY_STRIDE: usize>(
 
 /// Fast-path Snappy compressor for 8-byte integer slices whose values share the high 32 bits.
 fn compress_snappy_fixed8(hdr: &[u8], body: &[u8], out: &mut Vec<u8>) -> usize {
+    debug_assert!(body.len().is_multiple_of(8));
     let (dst, mut op) = snappy_prep(hdr.len() + body.len(), out);
-    let max_len = dst.len();
     if !hdr.is_empty() {
         emit_snappy_lit(hdr, 0, hdr.len(), dst, &mut op);
     }
@@ -465,7 +363,7 @@ fn compress_snappy_fixed8(hdr: &[u8], body: &[u8], out: &mut Vec<u8>) -> usize {
             op += 2;
         } else {
             let m = (diff.leading_zeros() >> 3) as usize;
-            if m >= 4 && op + 8 <= max_len {
+            if m >= 4 {
                 let l = 8 - m;
                 let mask = (1u64 << (l * 8)) - 1;
                 let lit = ((l as u64 - 1) << 2) | ((cur & mask) << 8);
@@ -619,6 +517,7 @@ fn compress_page<'a>(
     src: &'a [u8],
     out: &'a mut Vec<u8>,
 ) -> Result<&'a [u8], WriteError> {
+    to_i32(src.len(), "Parquet page > 2 GiB")?;
     match codec {
         CompressionCodec::Uncompressed => return Ok(src),
         CompressionCodec::Snappy => {
@@ -1771,7 +1670,7 @@ fn encode_column_into(
             let tmp: Vec<u32> = vals.iter().map(|&b| u32::from(b)).collect();
             encode_rle_hybrid(&tmp, 1, page_buf);
         } else {
-            uleb((cnt as u64) << 1, page_buf);
+            write_uleb128((cnt as u64) << 1, page_buf);
             page_buf.push(1);
         }
         let dl = u32::try_from(page_buf.len() - 4)
@@ -1790,6 +1689,11 @@ fn encode_column_into(
         } else if codec == CompressionCodec::Snappy
             && let Some(plain) = plain_slice(&col.values, nn, nv)
         {
+            let raw_len = page_buf
+                .len()
+                .checked_add(plain.len())
+                .ok_or(WriteError::UnsupportedValue("Parquet page > 2 GiB"))?;
+            to_i32(raw_len, "Parquet page > 2 GiB")?;
             let n = match &col.values {
                 ColBuffer::Fixed { width, .. } if *width >= 4 => {
                     let fast8 = *width == 8
@@ -1820,11 +1724,7 @@ fn encode_column_into(
                 }
                 _ => compress_snappy_parts::<1>(page_buf, plain, comp_buf),
             };
-            (
-                Encoding::Plain,
-                page_buf.len() + plain.len(),
-                &comp_buf[..n],
-            )
+            (Encoding::Plain, raw_len, &comp_buf[..n])
         } else {
             encode_plain_values(&col.values, nn, nv, page_buf);
             (
@@ -2204,5 +2104,201 @@ impl FormatBatchWriter for ParquetBatchWriter {
         }
         self.flush_buffered_rg(out)?;
         self.commit_rg(chunk, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::parquet::{ParquetReadOptions, ParquetSource};
+    use crate::host::OwnedReadAt;
+    use crate::io::compress::decompress_snappy;
+    use crate::model::columnar::{BufferBacking, BufferBackingList, StringView, TrackedBuf};
+    use alloc::sync::Arc;
+
+    #[test]
+    fn snappy_fixed8_roundtrips_all_branches() {
+        let vals: &[u64] = &[
+            0x1234_5678_9ABC_0000,
+            0x1234_5678_9ABC_0000, // diff == 0
+            0x1234_5678_9ABC_00FF, // m == 7
+            0x1234_5678_9ABC_55FF, // m == 6
+            0x1234_5678_9A11_55FF, // m == 5
+            0x1234_5678_2211_55FF, // m == 4
+            0x1234_5699_2211_55FF, // m == 3 (< 4)
+            0x1234_AA99_2211_55FF, // m == 2 (< 4)
+            0x8834_AA99_2211_55FF, // m == 0 (< 4)
+            0x8834_AA99_2211_55FF, // diff == 0 again
+        ];
+        let mut body = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        for (hdr, slice) in [
+            (&b""[..], &body[..]),
+            (&b"\x04\x00\x00\x00\x14\x01"[..], &body[..]),
+            (&b"\x01\x02\x03"[..], &b""[..]),
+        ] {
+            let mut comp = Vec::new();
+            let n = compress_snappy_fixed8(hdr, slice, &mut comp);
+            let mut expected = Vec::with_capacity(hdr.len() + slice.len());
+            expected.extend_from_slice(hdr);
+            expected.extend_from_slice(slice);
+            let mut dec = Vec::new();
+            decompress_snappy(&comp[..n], &mut dec, expected.len()).unwrap();
+            assert_eq!(dec, expected);
+        }
+    }
+
+    #[test]
+    fn snappy_varbytes_roundtrips_prefixes_short_long_and_multipage() {
+        let mut data = Vec::new();
+        let mut offsets = vec![0u32];
+        let mut push_rec = |s: &[u8]| {
+            data.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            data.extend_from_slice(s);
+            offsets.push(data.len() as u32);
+        };
+        // Page 1 (offsets[0] == 0): shared prefixes (ext_off >= 3), 0/1..=3B strings, >65536B record.
+        // Keep average record size <= 52B so the prefix compressor's size heuristic triggers.
+        for i in 0..2400usize {
+            let s = alloc::format!("pfx_us_east_{i:04}");
+            push_rec(s.as_bytes());
+        }
+        for short in [&b""[..], b"a", b"ab", b"abc"] {
+            push_rec(short);
+        }
+        let huge = vec![b'Z'; 70_000];
+        push_rec(&huge);
+        let p1_count = 2400 + 4 + 1;
+
+        // Page 2 (offsets[0] > 0): second page with shorter shared prefix.
+        for i in 0..72usize {
+            let s = alloc::format!("item_{i:03}_tail");
+            push_rec(s.as_bytes());
+        }
+
+        let hdr = b"\x02\x00\x00\x00\xA0\x01";
+        for (slice_offs, label) in [(&offsets[..=p1_count], "p1"), (&offsets[p1_count..], "p2")] {
+            let mut comp = Vec::new();
+            let n = compress_snappy_varbytes(hdr, &data, slice_offs, &mut comp)
+                .expect("varbytes compressor must trigger for shared prefixes");
+            let mut expected = Vec::from(&hdr[..]);
+            let (base, end) = (slice_offs[0] as usize, *slice_offs.last().unwrap() as usize);
+            expected.extend_from_slice(&data[base..end]);
+            let mut dec = Vec::new();
+            decompress_snappy(&comp[..n], &mut dec, expected.len()).unwrap();
+            assert_eq!(dec, expected, "mismatch on {label}");
+        }
+    }
+
+    #[test]
+    fn string_view_outline_13_to_16_staging_single_tail_and_multi_buf() {
+        // Single-buffer batch with inline (0..=12B), 13..=16B fast-copy, 13B exact-tail
+        // (off + 16 > raw.len()), and >1024B string.
+        let mut raw0 = Vec::new();
+        let s_fast13 = b"thirteen_char"; // 13B
+        let s_fast16 = b"sixteen_char_str"; // 16B
+        let s_long = vec![b'L'; 1200];
+        let s_tail13 = b"tail_thirteen"; // 13B at very end of raw0 => off + 16 > raw0.len()
+        let off_fast13 = raw0.len() as u32;
+        raw0.extend_from_slice(s_fast13);
+        let off_fast16 = raw0.len() as u32;
+        raw0.extend_from_slice(s_fast16);
+        let off_long = raw0.len() as u32;
+        raw0.extend_from_slice(&s_long);
+        let off_tail13 = raw0.len() as u32;
+        raw0.extend_from_slice(s_tail13);
+        assert!(off_tail13 as usize + 16 > raw0.len());
+
+        let views0 = vec![
+            StringView::new_inline(b""),
+            StringView::new_inline(b"inline_12_by"),
+            StringView::new_outline(s_fast13, 0, off_fast13),
+            StringView::new_outline(s_fast16, 0, off_fast16),
+            StringView::new_outline(&s_long, 0, off_long),
+            StringView::new_outline(s_tail13, 0, off_tail13),
+        ];
+        let b0 = VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::StringView {
+                    views: views0,
+                    buffers: BufferBackingList::One(BufferBacking::from_tracked(Arc::new(
+                        TrackedBuf::new(raw0),
+                    ))),
+                },
+            )],
+            6,
+            0,
+        );
+
+        // Multi-buffer batch with 14B and 16B outline strings across 2 buffers.
+        let raw_a = b"fourteen_bytes".to_vec();
+        let raw_b = b"sixteen_bytes_b2".to_vec();
+        let views1 = vec![
+            StringView::new_outline(&raw_a, 0, 0),
+            StringView::new_outline(&raw_b, 1, 0),
+        ];
+        let b1 = VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::StringView {
+                    views: views1,
+                    buffers: BufferBackingList::Many(vec![
+                        BufferBacking::from_tracked(Arc::new(TrackedBuf::new(raw_a.clone()))),
+                        BufferBacking::from_tracked(Arc::new(TrackedBuf::new(raw_b.clone()))),
+                    ]),
+                },
+            )],
+            2,
+            1,
+        );
+
+        let expected: Vec<String> = vec![
+            String::new(),
+            String::from("inline_12_by"),
+            String::from_utf8(s_fast13.to_vec()).unwrap(),
+            String::from_utf8(s_fast16.to_vec()).unwrap(),
+            String::from_utf8(s_long).unwrap(),
+            String::from_utf8(s_tail13.to_vec()).unwrap(),
+            String::from_utf8(raw_a).unwrap(),
+            String::from_utf8(raw_b).unwrap(),
+        ];
+
+        for dict_enc in [false, true] {
+            let mut out = Vec::new();
+            let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
+                compression: CompressionCodec::Snappy,
+                dictionary_encoding: dict_enc,
+                ..ParquetWriteOptions::default()
+            })
+            .unwrap();
+            w.begin(&["s"], &[LogicalType::Utf8], &mut out).unwrap();
+            w.write_batch(&b0, &mut out).unwrap();
+            w.write_batch(&b1, &mut out).unwrap();
+            w.finish(&mut out).unwrap();
+
+            let src = ParquetSource::with_options(
+                Arc::new(OwnedReadAt::from_vec(out)),
+                ParquetReadOptions::default(),
+            )
+            .unwrap();
+            let mut got = Vec::new();
+            let mut st = src.new_worker_state();
+            while let Some(mut m) = src.claim_morsel() {
+                let mut batch = VectorBatch::new_with_schema(&[LogicalType::Utf8], 0);
+                while src.next_batch(&mut m, &mut st, &mut batch).unwrap() {
+                    for r in 0..batch.len() {
+                        let ScalarValue::Utf8(s) = batch.columns[0].slice_row_typed_scalar(r)
+                        else {
+                            panic!("expected Utf8");
+                        };
+                        got.push(s);
+                    }
+                }
+            }
+            assert_eq!(got, expected, "mismatch with dict_enc={dict_enc}");
+        }
     }
 }

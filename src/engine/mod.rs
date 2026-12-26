@@ -110,6 +110,9 @@ pub use profile::{OperatorProfile, QueryProfile};
 pub use project::{apply_project_arena, project_schema_arena};
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]
+pub(crate) use radix_partition::{RadixBucket, RadixPartitionStore};
+#[cfg(feature = "query-core")]
+#[allow(unused_imports)]
 pub(crate) use row_store::{ROW_BLOCK_BYTES, RowBlockStore, RowId, RowLayout};
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]

@@ -51,36 +51,25 @@ impl HandleFormatter {
         display_table: bool,
         table_color: bool,
     ) -> Result<Self, WriteError> {
-        if display_table {
-            return Ok(Self {
-                format,
-                opts,
-                writer: None,
-                tabular: Some(Vec::new()),
-                display_table: true,
-                table_color,
-                fast: false,
-                scratch: String::new(),
-                tmp: Vec::new(),
-            });
-        }
         let is_j = matches!(
             format,
             FormatId::Json | FormatId::Ndjson | FormatId::Rfc7464
         );
-        let fast = is_j && opts.compact && !opts.sort_keys && !opts.ascii && !opts.color;
-        let (writer, tabular) = if is_batch_only(format) {
+        let (writer, tabular, fast) = if display_table {
+            (None, Some(Vec::new()), false)
+        } else if is_batch_only(format) {
             let _ = make_batch_writer(format, opts.clone())?;
-            (None, Some(Vec::new()))
+            (None, Some(Vec::new()), false)
         } else {
-            (Some(make_tree_writer(format, opts.clone())?), None)
+            let fast = is_j && opts.compact && !opts.sort_keys && !opts.ascii && !opts.color;
+            (Some(make_tree_writer(format, opts.clone())?), None, fast)
         };
         Ok(Self {
             format,
             opts,
             writer,
             tabular,
-            display_table: false,
+            display_table,
             table_color,
             fast,
             scratch: String::new(),
@@ -225,6 +214,19 @@ pub(crate) fn write_nav_result(
             return Ok((em, Some(b)));
         }
     };
+    fn emit_line(
+        text: &str,
+        out: &mut OutWriter,
+        em: &mut u64,
+        tr: &mut Option<bool>,
+    ) -> Result<(), WriteError> {
+        out.write_all(text.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.maybe_flush()?;
+        *em += 1;
+        *tr = Some(true);
+        Ok(())
+    }
     let is_tree = matches!(sink, SqValueSink::Tree(_));
     let (mut em, mut tr) = (0u64, None);
     for &h in handles {
@@ -245,11 +247,7 @@ pub(crate) fn write_nav_result(
                     continue;
                 };
                 if is_tree {
-                    out.write_all(text.as_bytes())?;
-                    out.write_all(b"\n")?;
-                    out.maybe_flush()?;
-                    em += 1;
-                    tr = Some(true);
+                    emit_line(&text, out, &mut em, &mut tr)?;
                 } else {
                     sink.emit_values(&[ScalarValue::Utf8(text)], out, &mut em, &mut tr)?;
                 }
@@ -266,11 +264,7 @@ pub(crate) fn write_nav_result(
                         && !opts.join_output
                         && matches!(fmt, FormatId::Json | FormatId::Ndjson)
                     {
-                        out.write_all(txt.as_bytes())?;
-                        out.write_all(b"\n")?;
-                        out.maybe_flush()?;
-                        em += 1;
-                        tr = Some(true);
+                        emit_line(&txt, out, &mut em, &mut tr)?;
                     } else {
                         sink.emit_values(&[ScalarValue::Utf8(txt)], out, &mut em, &mut tr)?;
                     }
@@ -394,55 +388,15 @@ pub(crate) fn write_scalars_as_table(
 }
 
 fn infer_scalar_column_types(trows: &mut [Vec<ScalarValue>], ncols: usize) -> Vec<LogicalType> {
+    use stury::model::columnar::{coerce_scalar_to_type, widen_logical_type};
     let mut tys = vec![LogicalType::Null; ncols];
     for row in trows.iter() {
-        for (ci, val) in row.iter().enumerate() {
+        for (ty, val) in tys.iter_mut().zip(row) {
             let vty = match val.logical_type() {
                 LogicalType::List(_) | LogicalType::Struct(_) => LogicalType::Variant,
                 other => other,
             };
-            tys[ci] = match (&tys[ci], &vty) {
-                (LogicalType::Null, t) | (t, LogicalType::Null) => t.clone(),
-                (a, b) if a == b => a.clone(),
-                (LogicalType::Int32, LogicalType::Int64)
-                | (LogicalType::Int64, LogicalType::Int32) => LogicalType::Int64,
-                (LogicalType::Int32 | LogicalType::Int64, LogicalType::UInt64)
-                | (LogicalType::UInt64, LogicalType::Int32 | LogicalType::Int64) => {
-                    LogicalType::Decimal {
-                        precision: 20,
-                        scale: 0,
-                    }
-                }
-                (
-                    LogicalType::Int32
-                    | LogicalType::Int64
-                    | LogicalType::UInt64
-                    | LogicalType::Decimal { .. },
-                    LogicalType::Float64,
-                )
-                | (
-                    LogicalType::Float64,
-                    LogicalType::Int32
-                    | LogicalType::Int64
-                    | LogicalType::UInt64
-                    | LogicalType::Decimal { .. },
-                ) => LogicalType::Float64,
-                (
-                    LogicalType::Int32
-                    | LogicalType::Int64
-                    | LogicalType::UInt64
-                    | LogicalType::Decimal { .. },
-                    LogicalType::Decimal { .. },
-                )
-                | (
-                    LogicalType::Decimal { .. },
-                    LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64,
-                ) => LogicalType::Decimal {
-                    precision: 38,
-                    scale: 0,
-                },
-                _ => LogicalType::Variant,
-            };
+            *ty = widen_logical_type(ty, &vty);
         }
     }
     for ty in &mut tys {
@@ -451,43 +405,9 @@ fn infer_scalar_column_types(trows: &mut [Vec<ScalarValue>], ncols: usize) -> Ve
         }
     }
     for row in trows.iter_mut() {
-        for (ci, val) in row.iter_mut().enumerate() {
-            match (&tys[ci], &*val) {
-                (LogicalType::Int64, &ScalarValue::Int32(n)) => {
-                    *val = ScalarValue::Int64(i64::from(n));
-                }
-                (LogicalType::Float64, &ScalarValue::Int32(n)) => {
-                    *val = ScalarValue::Float64(f64::from(n));
-                }
-                (LogicalType::Float64, &ScalarValue::Int64(n)) => {
-                    *val = ScalarValue::Float64(n as f64);
-                }
-                (LogicalType::Float64, &ScalarValue::UInt64(n)) => {
-                    *val = ScalarValue::Float64(n as f64);
-                }
-                (
-                    &LogicalType::Decimal {
-                        precision,
-                        scale: 0,
-                    },
-                    v,
-                ) => {
-                    let raw = match *v {
-                        ScalarValue::Int32(n) => Some(i128::from(n)),
-                        ScalarValue::Int64(n) => Some(i128::from(n)),
-                        ScalarValue::UInt64(n) => Some(i128::from(n)),
-                        _ => None,
-                    };
-                    if let Some(value) = raw {
-                        *val = ScalarValue::Decimal128 {
-                            value,
-                            precision,
-                            scale: 0,
-                        };
-                    }
-                }
-                _ => {}
-            }
+        for (val, ty) in row.iter_mut().zip(&tys) {
+            let v = core::mem::replace(val, ScalarValue::Null);
+            *val = coerce_scalar_to_type(ty, v);
         }
     }
     tys
@@ -752,22 +672,23 @@ impl BatchSink for CliBatchSink {
         }
     }
     fn finish(&mut self) -> Result<(), EngineError> {
-        match self {
+        let out = match self {
             Self::Tree { writer, out, .. } => {
                 let _ = writer.finish(out)?;
-                Ok(out.flush_final().map_err(WriteError::Io)?)
+                out
             }
             Self::Table { inner, .. } => {
                 inner.finish()?;
-                Ok(inner.out_mut().flush_final().map_err(WriteError::Io)?)
+                inner.out_mut()
             }
             Self::DisplayTable { renderer, out, .. } => {
                 if let Some(ren) = renderer.take() {
                     ren.finish(out).map_err(WriteError::Io)?;
                 }
-                Ok(out.flush_final().map_err(WriteError::Io)?)
+                out
             }
-            Self::RawTsv { out, .. } => Ok(out.flush_final().map_err(WriteError::Io)?),
-        }
+            Self::RawTsv { out, .. } => out,
+        };
+        Ok(out.flush_final().map_err(WriteError::Io)?)
     }
 }

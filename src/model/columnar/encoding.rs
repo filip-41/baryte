@@ -551,68 +551,107 @@ pub(crate) fn encode_rle_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>
     if values.is_empty() || bit_width == 0 {
         return;
     }
-    let bw = usize::from(bit_width);
-    let byte_w = bw.div_ceil(8);
-    let mask = if bit_width == 32 {
-        u64::from(u32::MAX)
-    } else {
-        (1u64 << bit_width) - 1
-    };
-    let n = values.len();
-    let (mut i, mut bp, mut bp_len) = (0usize, [0u32; 512], 0usize);
-    let flush = |bp: &mut [u32; 512], len: &mut usize, dst: &mut Vec<u8>| {
-        if *len == 0 {
+    let (bw, byte_w, n) = (
+        usize::from(bit_width),
+        usize::from(bit_width).div_ceil(8),
+        values.len(),
+    );
+    macro_rules! pack_w {
+        ($t:ty, $w:expr, $sl:expr, $buf:expr) => {{
+            let ((chunks, rem), mut p) = ($sl.as_chunks::<8>(), 0usize);
+            for g in chunks {
+                let acc = <$t>::from(g[0])
+                    | (<$t>::from(g[1]) << bw)
+                    | (<$t>::from(g[2]) << (bw * 2))
+                    | (<$t>::from(g[3]) << (bw * 3))
+                    | (<$t>::from(g[4]) << (bw * 4))
+                    | (<$t>::from(g[5]) << (bw * 5))
+                    | (<$t>::from(g[6]) << (bw * 6))
+                    | (<$t>::from(g[7]) << (bw * 7));
+                $buf[p..p + $w].copy_from_slice(&acc.to_le_bytes());
+                p += bw;
+            }
+            if !rem.is_empty() {
+                let acc = rem
+                    .iter()
+                    .enumerate()
+                    .fold(0 as $t, |a, (k, &v)| a | (<$t>::from(v) << (bw * k)));
+                $buf[p..p + $w].copy_from_slice(&acc.to_le_bytes());
+            }
+        }};
+    }
+    let pack = |sl: &[u32], dst: &mut Vec<u8>| {
+        if sl.is_empty() {
             return;
         }
-        let rem = *len & 7;
-        if rem != 0 {
-            bp[*len..*len + (8 - rem)].fill(0);
-            *len += 8 - rem;
+        let groups = sl.len().div_ceil(8);
+        write_uleb128(((groups as u64) << 1) | 1, dst);
+        if bw <= 16 {
+            let mut buf = [0u8; 1024];
+            if bw <= 8 {
+                pack_w!(u64, 8, sl, buf);
+            } else {
+                pack_w!(u128, 16, sl, buf);
+            }
+            dst.extend_from_slice(&buf[..groups * bw]);
+            return;
         }
-        write_uleb128((((*len >> 3) as u64) << 1) | 1, dst);
-        dst.reserve((*len >> 3) * bw);
-        let (groups, _) = bp[..*len].as_chunks::<8>();
-        for grp in groups {
-            let (mut acc, mut bits) = (0u64, 0u32);
-            for &v in grp {
-                acc |= (u64::from(v) & mask) << bits;
+        let mask = if bit_width == 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << bit_width) - 1
+        };
+        dst.reserve(groups * bw);
+        let (mut acc, mut bits) = (0u64, 0u32);
+        for grp in sl.chunks(8) {
+            for k in 0..8 {
+                acc |= (u64::from(grp.get(k).copied().unwrap_or(0)) & mask) << bits;
                 bits += u32::from(bit_width);
                 while bits >= 8 {
                     dst.push(acc as u8);
-                    acc >>= 8;
-                    bits -= 8;
+                    (acc, bits) = (acc >> 8, bits - 8);
                 }
             }
         }
-        *len = 0;
     };
-    while i < n {
-        let (v, mut run) = (values[i], 1usize);
-        while i + run < n && values[i + run] == v {
-            run += 1;
-        }
-        let need = (8 - (bp_len & 7)) & 7;
-        if run >= 8 + need {
-            bp[bp_len..bp_len + need].fill(v);
-            bp_len += need;
-            flush(&mut bp, &mut bp_len, out);
-            write_uleb128(((run - need) as u64) << 1, out);
-            out.extend_from_slice(&v.to_le_bytes()[..byte_w]);
-        } else {
-            let mut off = 0usize;
-            while off < run {
-                let take = (run - off).min(512 - bp_len);
-                bp[bp_len..bp_len + take].copy_from_slice(&values[i + off..i + off + take]);
-                bp_len += take;
-                off += take;
-                if bp_len == 512 {
-                    flush(&mut bp, &mut bp_len, out);
+    let (chunks8, tail) = values.as_chunks::<8>();
+    let (n8, mut g, mut bp_start) = (chunks8.len(), 0usize, 0usize);
+    while g < n8 {
+        let v = chunks8[g][0];
+        if chunks8[g] == [v; 8] {
+            if bp_start < g {
+                pack(&values[bp_start * 8..g * 8], out);
+            }
+            let mut run_g = 1usize;
+            while g + run_g < n8 && chunks8[g + run_g] == [v; 8] {
+                run_g += 1;
+            }
+            let (mut run, mut pos) = (run_g * 8, (g + run_g) * 8);
+            if g + run_g == n8 {
+                while pos < n && values[pos] == v {
+                    (run, pos) = (run + 1, pos + 1);
                 }
             }
+            write_uleb128((run as u64) << 1, out);
+            out.extend_from_slice(&v.to_le_bytes()[..byte_w]);
+            if g + run_g == n8 {
+                if pos < n {
+                    pack(&values[pos..n], out);
+                }
+                return;
+            }
+            (g, bp_start) = (g + run_g, g + run_g);
+            continue;
         }
-        i += run;
+        g += 1;
+        if g - bp_start == 63 {
+            pack(&values[bp_start * 8..g * 8], out);
+            bp_start = g;
+        }
     }
-    flush(&mut bp, &mut bp_len, out);
+    if bp_start < n8 || !tail.is_empty() {
+        pack(&values[bp_start * 8..n], out);
+    }
 }
 
 /// Streaming `DELTA_BINARY_PACKED` decoder for signed 64-bit integer sequences.

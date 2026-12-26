@@ -17,9 +17,9 @@ use crate::engine::{
     EngineError, FilterOp, HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource,
     JoinBuildArtifact, LimitSink, MemoryReservation, OpFactory, OpStatus, OperatorProfile,
     OrdScalar, PipelineGraph, PipelineSink, PipelineStage, ProjectOp, PushOperator, QueryProfile,
-    Sink, SinkContext, SpillBatchReader, SpillBatchWriter, SpillSegment, StageArtifact, StageId,
-    VmPushOp, WorkerSink, aggregate_batches, estimate_batch_untracked_bytes, eval_expr_arena,
-    hash_batch_key_cols, hash_join_batches, hash_join_batches_into_sink,
+    RadixBucket, RadixPartitionStore, Sink, SinkContext, StageArtifact, StageId, VmPushOp,
+    WorkerSink, aggregate_batches, eval_expr_arena, hash_batch_key_cols, hash_join_batches,
+    hash_join_batches_into_sink,
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, SyncLock};
 use crate::ir::{
@@ -548,74 +548,14 @@ pub(super) fn is_pure_jq_vm_program(program: &JqProgram) -> bool {
 // Columnar gather & vectorized `UnnestOp` + streaming `NullDefaultsOp`
 // ---------------------------------------------------------------------------
 
-/// Gathers `sel` (which may repeat indices) from `col` directly into a dense owned
-/// [`ColumnVector`] without `ScalarValue` boxing or cloning full flat source buffers.
-fn gather_col_by_sel(col: &ColumnVector<'static>, sel: &[u32]) -> ColumnVector<'static> {
-    let val = col
-        .validity()
-        .map(|bm| bm.compact_by_sel(sel))
-        .filter(|c| !c.all_are_valid());
-    let abs = col
-        .absent()
-        .map(|bm| bm.compact_by_sel(sel))
-        .filter(|c| c.count_valid() > 0)
-        .map(Box::new);
-
-    macro_rules! gather_flat {
-        ($var:ident, $v:expr) => {{
-            let mut out = Vec::with_capacity(sel.len());
-            for &r in sel {
-                out.push($v[r as usize]);
-            }
-            return ColumnVector::with_validity_and_absent(
-                col.logical_type.clone(),
-                ColumnData::$var(out),
-                val,
-                abs,
-            );
-        }};
-    }
-
-    match &col.data {
-        ColumnData::FlatBool(v) => gather_flat!(FlatBool, v),
-        ColumnData::FlatI32(v) => gather_flat!(FlatI32, v),
-        ColumnData::FlatI64(v) => gather_flat!(FlatI64, v),
-        ColumnData::FlatU64(v) => gather_flat!(FlatU64, v),
-        ColumnData::FlatF64(v) => gather_flat!(FlatF64, v),
-        ColumnData::FlatI128(v) => gather_flat!(FlatI128, v),
-        ColumnData::StringView { views, buffers } => {
-            let mut out = Vec::with_capacity(sel.len());
-            for &r in sel {
-                out.push(views[r as usize]);
-            }
-            ColumnVector::with_validity_and_absent(
-                col.logical_type.clone(),
-                ColumnData::StringView {
-                    views: out,
-                    buffers: buffers.clone(),
-                },
-                val,
-                abs,
-            )
-        }
-        ColumnData::Constant { value, .. } => ColumnVector::with_validity_and_absent(
-            col.logical_type.clone(),
-            ColumnData::Constant {
-                value: value.clone(),
-                len: sel.len(),
-            },
-            val,
-            abs,
-        ),
-        _ => {
-            let mut c = col.clone();
-            c.compact_by_sel(sel);
-            c
-        }
-    }
+/// Gathers `sel` (which may repeat indices) from `col` into a dense owned [`ColumnVector`].
+fn gather_col_by_sel(col: &ColumnVector<'_>, sel: &[u32]) -> ColumnVector<'static> {
+    let mut c = col.clone();
+    c.compact_by_sel(sel);
+    c.into_owned()
 }
 
-fn gather_batch_by_sel(batch: &OwnedBatch, sel: &[u32]) -> OwnedBatch {
+fn gather_batch_by_sel(batch: &VectorBatch<'_>, sel: &[u32]) -> OwnedBatch {
     let cols = batch
         .columns
         .iter()
@@ -638,16 +578,59 @@ struct UnnestOp {
 
 impl UnnestOp {
     fn build_ord_col(ord_vals: Vec<i64>, null_rows: &[usize]) -> ColumnVector<'static> {
-        let val = if null_rows.is_empty() {
-            None
-        } else {
+        let val = (!null_rows.is_empty()).then(|| {
             let mut bm = ValidityBitmap::all_valid(ord_vals.len());
             for &r in null_rows {
                 bm.set_null(r);
             }
-            Some(bm)
-        };
+            bm
+        });
         ColumnVector::with_validity(LogicalType::Int64, ColumnData::FlatI64(ord_vals), val)
+    }
+
+    fn elem_type(&self, batch: &OwnedBatch, fallback: LogicalType) -> LogicalType {
+        self.out_schema
+            .get(if self.standalone {
+                0
+            } else {
+                batch.columns.len()
+            })
+            .cloned()
+            .unwrap_or(fallback)
+    }
+
+    fn finish_batch(
+        &mut self,
+        batch: &OwnedBatch,
+        parent_sel: &[u32],
+        elem_col: ColumnVector<'static>,
+        ord_vals: Vec<i64>,
+        ord_nulls: &[usize],
+        emitted: usize,
+    ) -> OwnedBatch {
+        let parent_n = if self.standalone {
+            0
+        } else {
+            batch.columns.len()
+        };
+        let mut out_cols = Vec::with_capacity(parent_n + 1 + usize::from(self.with_ordinality));
+        if !self.standalone {
+            out_cols.extend(
+                batch
+                    .columns
+                    .iter()
+                    .map(|c| gather_col_by_sel(c, parent_sel)),
+            );
+        }
+        out_cols.push(elem_col);
+        if self.with_ordinality {
+            out_cols.push(Self::build_ord_col(ord_vals, ord_nulls));
+        }
+        let mut out = make_batch(out_cols, emitted);
+        out.batch_seq = batch.batch_seq;
+        out.batch_sub_seq = self.next_sub_seq;
+        self.next_sub_seq = self.next_sub_seq.saturating_add(1);
+        out
     }
 
     fn execute_list_fast(
@@ -656,22 +639,11 @@ impl UnnestOp {
         offsets: &[u32],
         values: &ColumnVector<'static>,
     ) -> Result<(Option<OwnedBatch>, bool), EngineError> {
-        let in_len = batch.len();
-        let src_seq = batch.batch_seq;
-        let sel = batch.sel.as_deref();
-        let list_col = &batch.columns[self.col];
-        let mut parent_sel = Vec::with_capacity(if self.standalone {
-            0
-        } else {
-            BATCH_SIZE.min(256)
-        });
-        let mut elem_sel = Vec::with_capacity(BATCH_SIZE.min(256));
+        let (in_len, sel, list_col) = (batch.len(), batch.sel.as_deref(), &batch.columns[self.col]);
+        let mut parent_sel = Vec::with_capacity(if self.standalone { 0 } else { 256 });
+        let mut elem_sel = Vec::with_capacity(256);
         let mut elem_nulls = Vec::new();
-        let mut ord_vals = Vec::with_capacity(if self.with_ordinality {
-            BATCH_SIZE.min(256)
-        } else {
-            0
-        });
+        let mut ord_vals = Vec::with_capacity(if self.with_ordinality { 256 } else { 0 });
         let mut ord_nulls = Vec::new();
         let mut emitted = 0usize;
 
@@ -723,28 +695,7 @@ impl UnnestOp {
             return Ok((None, done));
         }
 
-        let elem_ty = self
-            .out_schema
-            .get(if self.standalone {
-                0
-            } else {
-                batch.columns.len()
-            })
-            .cloned()
-            .unwrap_or_else(|| values.logical_type.clone());
-        let mut out_cols = Vec::with_capacity(
-            (if self.standalone {
-                0
-            } else {
-                batch.columns.len()
-            }) + 1
-                + usize::from(self.with_ordinality),
-        );
-        if !self.standalone {
-            for col in &batch.columns {
-                out_cols.push(gather_col_by_sel(col, &parent_sel));
-            }
-        }
+        let elem_ty = self.elem_type(batch, values.logical_type.clone());
         let elem_col = if values.is_empty() {
             ColumnVector::with_validity(
                 elem_ty,
@@ -772,28 +723,19 @@ impl UnnestOp {
             }
             gathered
         };
-        out_cols.push(elem_col);
-        if self.with_ordinality {
-            out_cols.push(Self::build_ord_col(ord_vals, &ord_nulls));
-        }
-        let mut out = make_batch(out_cols, emitted);
-        out.batch_seq = src_seq;
-        out.batch_sub_seq = self.next_sub_seq;
-        self.next_sub_seq = self.next_sub_seq.saturating_add(1);
-        Ok((Some(out), done))
+        Ok((
+            Some(self.finish_batch(batch, &parent_sel, elem_col, ord_vals, &ord_nulls, emitted)),
+            done,
+        ))
     }
 
     fn execute_generic(
         &mut self,
         batch: &OwnedBatch,
     ) -> Result<(Option<OwnedBatch>, bool), EngineError> {
-        let in_len = batch.len();
-        let src_seq = batch.batch_seq;
-        let sel = batch.sel.as_deref();
-        let mut parent_sel = Vec::new();
-        let mut out_items = Vec::new();
-        let mut ord_vals = Vec::new();
-        let mut ord_nulls = Vec::new();
+        let (in_len, sel) = (batch.len(), batch.sel.as_deref());
+        let (mut parent_sel, mut out_items, mut ord_vals, mut ord_nulls) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
         while self.cur_row < in_len && out_items.len() < BATCH_SIZE {
             let phys = sel.map_or(self.cur_row, |s| s[self.cur_row] as usize);
@@ -842,37 +784,11 @@ impl UnnestOp {
             return Ok((None, done));
         }
         let emitted = out_items.len();
-        let elem_ty = self
-            .out_schema
-            .get(if self.standalone {
-                0
-            } else {
-                batch.columns.len()
-            })
-            .cloned()
-            .unwrap_or(LogicalType::Variant);
-        let mut out_cols = Vec::with_capacity(
-            (if self.standalone {
-                0
-            } else {
-                batch.columns.len()
-            }) + 1
-                + usize::from(self.with_ordinality),
-        );
-        if !self.standalone {
-            for col in &batch.columns {
-                out_cols.push(gather_col_by_sel(col, &parent_sel));
-            }
-        }
-        out_cols.push(scalars_to_column(elem_ty, &out_items)?);
-        if self.with_ordinality {
-            out_cols.push(Self::build_ord_col(ord_vals, &ord_nulls));
-        }
-        let mut out = make_batch(out_cols, emitted);
-        out.batch_seq = src_seq;
-        out.batch_sub_seq = self.next_sub_seq;
-        self.next_sub_seq = self.next_sub_seq.saturating_add(1);
-        Ok((Some(out), done))
+        let elem_col = scalars_to_column(self.elem_type(batch, LogicalType::Variant), &out_items)?;
+        Ok((
+            Some(self.finish_batch(batch, &parent_sel, elem_col, ord_vals, &ord_nulls, emitted)),
+            done,
+        ))
     }
 }
 
@@ -946,62 +862,12 @@ impl PushOperator for NullDefaultsOp {
 }
 
 // ---------------------------------------------------------------------------
-// Streaming Grace `HashJoin` over spillable `BatchSpool`s inside `PipelineGraph`
+// Streaming Grace `HashJoin` backed by shared `RadixPartitionStore`
 // ---------------------------------------------------------------------------
 
-/// Per-worker per-partition staging threshold before acquiring `shared_file` to write a
-/// multi-batch [`SpillSegment`].
-const GRACE_SPILL_BUF_BYTES: usize = 256 * 1024;
-
-struct GracePartitionSpill {
-    segs: Vec<SpillSegment>,
-    in_mem: Vec<OwnedBatch>,
-}
-
-impl GracePartitionSpill {
-    const fn new() -> Self {
-        Self {
-            segs: Vec::new(),
-            in_mem: Vec::new(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.segs.is_empty() && self.in_mem.is_empty()
-    }
-
-    fn for_each_batch(
-        &self,
-        mut f: impl FnMut(OwnedBatch) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
-        for seg in &self.segs {
-            let mut r = SpillBatchReader::from_segment(seg)?;
-            while let Some(b) = r.next_batch()? {
-                if !b.is_empty() {
-                    f(b)?;
-                }
-            }
-        }
-        for b in &self.in_mem {
-            if !b.is_empty() {
-                f(b.clone())?;
-            }
-        }
-        Ok(())
-    }
-
-    fn materialize(&self) -> Result<Vec<OwnedBatch>, EngineError> {
-        let mut out = Vec::new();
-        self.for_each_batch(|b| {
-            out.push(b);
-            Ok(())
-        })?;
-        Ok(out)
-    }
-}
-
 struct GracePartitionArtifact {
-    parts: SyncLock<Vec<Option<GracePartitionSpill>>>,
+    schema: Vec<LogicalType>,
+    parts: SyncLock<Vec<Vec<RadixBucket>>>,
     first_null_row: Option<OwnedBatch>,
     first_any_row: Option<OwnedBatch>,
     in_mem_reservations: SyncLock<Vec<MemoryReservation>>,
@@ -1013,7 +879,6 @@ struct GracePartitionSink {
     seed: u64,
     record_mark_rows: bool,
     single_partition: bool,
-    shared_file: SyncLock<Option<(Arc<dyn crate::host::SpillFile>, u64)>>,
 }
 
 struct GracePartitionWorker {
@@ -1022,93 +887,10 @@ struct GracePartitionWorker {
     seed: u64,
     record_mark_rows: bool,
     single_partition: bool,
-    parts: Vec<GracePartitionSpill>,
-    pending: Vec<Vec<OwnedBatch>>,
-    pending_bytes: Vec<usize>,
-    part_rows: Vec<Vec<u32>>,
+    store: RadixPartitionStore,
+    hashes_buf: Vec<u64>,
     first_null_row: Option<OwnedBatch>,
     first_any_row: Option<OwnedBatch>,
-    reservation: MemoryReservation,
-    sink: Arc<GracePartitionSink>,
-}
-
-impl GracePartitionSink {
-    fn new(
-        key_cols: Vec<usize>,
-        null_eq: Vec<bool>,
-        seed: u64,
-        record_mark_rows: bool,
-        single_partition: bool,
-    ) -> Self {
-        Self {
-            key_cols,
-            null_eq,
-            seed,
-            record_mark_rows,
-            single_partition,
-            shared_file: SyncLock::new(None),
-        }
-    }
-
-    fn write_batches_segment(
-        &self,
-        batches: &[OwnedBatch],
-        ctx: &SinkContext<'_>,
-    ) -> Result<Option<SpillSegment>, EngineError> {
-        if batches.is_empty() {
-            return Ok(None);
-        }
-        let Some(sio) = ctx.budget.spill_io() else {
-            return Ok(None);
-        };
-        self.shared_file.with(|slot| {
-            let (file, offset) = match slot.take() {
-                Some(fo) => fo,
-                None => (Arc::from(sio.create_file()?), 0u64),
-            };
-            let mut w = SpillBatchWriter::from_shared(Arc::clone(&file), offset);
-            for batch in batches {
-                w.write_batch(batch)?;
-            }
-            let (file, end) = w.finish_shared(Some(ctx.spilled_bytes))?;
-            let len = end.saturating_sub(offset);
-            *slot = Some((Arc::clone(&file), end));
-            Ok((len > 0).then_some(SpillSegment { file, offset, len }))
-        })
-    }
-}
-
-impl GracePartitionWorker {
-    fn flush_partition(&mut self, p: usize, ctx: &SinkContext<'_>) -> Result<(), EngineError> {
-        if self.pending[p].is_empty() {
-            return Ok(());
-        }
-        let batches = core::mem::take(&mut self.pending[p]);
-        let bytes = core::mem::replace(&mut self.pending_bytes[p], 0);
-        if let Some(seg) = self.sink.write_batches_segment(&batches, ctx)? {
-            self.parts[p].segs.push(seg);
-            self.reservation.release(bytes);
-        } else {
-            self.parts[p].in_mem.extend(batches);
-        }
-        Ok(())
-    }
-
-    fn spill_largest_pending(&mut self, ctx: &SinkContext<'_>) -> Result<bool, EngineError> {
-        let Some((p, &max_b)) = self
-            .pending_bytes
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, b)| **b)
-        else {
-            return Ok(false);
-        };
-        if max_b == 0 {
-            return Ok(false);
-        }
-        self.flush_partition(p, ctx)?;
-        Ok(true)
-    }
 }
 
 impl WorkerSink for GracePartitionWorker {
@@ -1117,74 +899,48 @@ impl WorkerSink for GracePartitionWorker {
         batch: &VectorBatch<'_>,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, EngineError> {
-        if batch.is_empty() {
+        let active = batch.len();
+        if active == 0 {
             return Ok(false);
         }
-        for v in &mut self.part_rows {
-            v.clear();
-        }
-        let owned = batch.clone().into_owned();
-        let sel = owned.sel.as_deref();
+        let sel = batch.sel.as_deref();
+        self.hashes_buf.clear();
+        self.hashes_buf.reserve(active);
         if self.single_partition {
             if self.record_mark_rows && self.first_any_row.is_none() {
                 let phys0 = sel.map_or(0, |s| s[0] as usize);
-                self.first_any_row = Some(gather_batch_by_sel(&owned, &[phys0 as u32]));
+                self.first_any_row = Some(gather_batch_by_sel(batch, &[phys0 as u32]));
             }
-            for r in 0..owned.len() {
-                let phys = sel.map_or(r, |s| s[r] as usize);
-                self.part_rows[0].push(phys as u32);
-            }
+            self.hashes_buf.resize(active, 0);
         } else {
-            for r in 0..owned.len() {
+            for r in 0..active {
                 let phys = sel.map_or(r, |s| s[r] as usize);
                 if self.record_mark_rows && self.first_any_row.is_none() {
-                    self.first_any_row = Some(gather_batch_by_sel(&owned, &[phys as u32]));
+                    self.first_any_row = Some(gather_batch_by_sel(batch, &[phys as u32]));
                 }
                 let any_null = self.key_cols.iter().enumerate().any(|(ki, &kc)| {
                     !self.null_eq.get(ki).copied().unwrap_or(false) && {
-                        let col = &owned.columns[kc];
+                        let col = &batch.columns[kc];
                         !col.is_valid(phys) || col.is_absent(phys)
                     }
                 });
                 if any_null {
                     if self.record_mark_rows && self.first_null_row.is_none() {
-                        self.first_null_row = Some(gather_batch_by_sel(&owned, &[phys as u32]));
+                        self.first_null_row = Some(gather_batch_by_sel(batch, &[phys as u32]));
                     }
-                    self.part_rows[0].push(phys as u32);
+                    self.hashes_buf.push(0);
                 } else {
-                    let h = hash_batch_key_cols(&owned, phys, &self.key_cols, self.seed);
-                    let p = ((h >> 60) as usize) & (GRACE_PARTITIONS - 1);
-                    self.part_rows[p].push(phys as u32);
+                    self.hashes_buf.push(hash_batch_key_cols(
+                        batch,
+                        phys,
+                        &self.key_cols,
+                        self.seed,
+                    ));
                 }
             }
         }
-        let has_spill = ctx.budget.spill_io().is_some();
-        for p in 0..GRACE_PARTITIONS {
-            if self.part_rows[p].is_empty() {
-                continue;
-            }
-            let sub = gather_batch_by_sel(&owned, &self.part_rows[p]);
-            let sub_bytes = estimate_batch_untracked_bytes(&sub).max(64);
-            if self.reservation.track_add(sub_bytes).is_err() {
-                if has_spill {
-                    while self.spill_largest_pending(ctx)? {
-                        if self.reservation.track_add(sub_bytes).is_ok() {
-                            break;
-                        }
-                    }
-                } else {
-                    return Err(EngineError::OutOfMemory);
-                }
-            }
-            self.pending[p].push(sub);
-            self.pending_bytes[p] = self.pending_bytes[p].saturating_add(sub_bytes);
-            if has_spill
-                && (self.pending_bytes[p] >= GRACE_SPILL_BUF_BYTES
-                    || self.reservation.should_spill())
-            {
-                self.flush_partition(p, ctx)?;
-            }
-        }
+        self.store
+            .push_batch_with_hashes(batch, &self.hashes_buf, Some(ctx.spilled_bytes))?;
         Ok(false)
     }
 
@@ -1193,54 +949,49 @@ impl WorkerSink for GracePartitionWorker {
     }
 }
 
-struct GracePartitionSinkWrap(Arc<GracePartitionSink>);
-
-impl PipelineSink for GracePartitionSinkWrap {
+impl PipelineSink for GracePartitionSink {
     fn name(&self) -> &'static str {
         "GracePartition"
     }
     fn new_worker(
         &self,
-        _: &[LogicalType],
+        schema: &[LogicalType],
         ctx: &SinkContext<'_>,
     ) -> Result<Box<dyn WorkerSink>, EngineError> {
         Ok(Box::new(GracePartitionWorker {
-            key_cols: self.0.key_cols.clone(),
-            null_eq: self.0.null_eq.clone(),
-            seed: self.0.seed,
-            record_mark_rows: self.0.record_mark_rows,
-            single_partition: self.0.single_partition,
-            parts: (0..GRACE_PARTITIONS)
-                .map(|_| GracePartitionSpill::new())
-                .collect(),
-            pending: (0..GRACE_PARTITIONS).map(|_| Vec::new()).collect(),
-            pending_bytes: vec![0usize; GRACE_PARTITIONS],
-            part_rows: (0..GRACE_PARTITIONS).map(|_| Vec::new()).collect(),
+            key_cols: self.key_cols.clone(),
+            null_eq: self.null_eq.clone(),
+            seed: self.seed,
+            record_mark_rows: self.record_mark_rows,
+            single_partition: self.single_partition,
+            store: RadixPartitionStore::new(
+                schema,
+                GRACE_PARTITIONS,
+                ctx.budget.register_default_reservation(),
+            ),
+            hashes_buf: Vec::with_capacity(BATCH_SIZE),
             first_null_row: None,
             first_any_row: None,
-            reservation: ctx.budget.register_default_reservation(),
-            sink: Arc::clone(&self.0),
         }))
     }
     fn finalize(
         &self,
         workers: Vec<Box<dyn WorkerSink>>,
-        _: &[LogicalType],
+        schema: &[LogicalType],
         ctx: &SinkContext<'_>,
         _: &dyn Executor,
         _: &dyn CancelToken,
         _: &mut dyn BatchSink,
     ) -> Result<Option<StageArtifact>, EngineError> {
-        let mut merged: Vec<GracePartitionSpill> = (0..GRACE_PARTITIONS)
-            .map(|_| GracePartitionSpill::new())
-            .collect();
-        let mut first_null = None;
-        let mut first_any = None;
+        let mut merged: Vec<Vec<RadixBucket>> = (0..GRACE_PARTITIONS).map(|_| Vec::new()).collect();
+        let (mut first_null, mut first_any) = (None, None);
         let mut in_mem_reservations = Vec::new();
+        let mut flat_schema = schema.to_vec();
+        let has_spill = ctx.budget.spill_io().is_some();
         for w in workers {
             if let Ok(mut gw) = w.into_any().downcast::<GracePartitionWorker>() {
-                for p in 0..GRACE_PARTITIONS {
-                    gw.flush_partition(p, ctx)?;
+                if has_spill {
+                    gw.store.flush_in_memory_to_spill(Some(ctx.spilled_bytes))?;
                 }
                 if first_null.is_none() {
                     first_null = gw.first_null_row;
@@ -1248,18 +999,22 @@ impl PipelineSink for GracePartitionSinkWrap {
                 if first_any.is_none() {
                     first_any = gw.first_any_row;
                 }
-                for (dst, src) in merged.iter_mut().zip(gw.parts) {
-                    dst.segs.extend(src.segs);
-                    dst.in_mem.extend(src.in_mem);
+                flat_schema = gw.store.schema().to_vec();
+                let (buckets, res) = gw.store.into_parts();
+                for (dst, b) in merged.iter_mut().zip(buckets) {
+                    if b.total_rows() > 0 {
+                        dst.push(b);
+                    }
                 }
-                if gw.reservation.used() > 0 {
-                    in_mem_reservations.push(gw.reservation);
+                if res.used() > 0 {
+                    in_mem_reservations.push(res);
                 }
             }
         }
         Ok(Some(StageArtifact::Custom(Arc::new(
             GracePartitionArtifact {
-                parts: SyncLock::new(merged.into_iter().map(Some).collect()),
+                schema: flat_schema,
+                parts: SyncLock::new(merged),
                 first_null_row: first_null,
                 first_any_row: first_any,
                 in_mem_reservations: SyncLock::new(in_mem_reservations),
@@ -1279,8 +1034,10 @@ impl BatchSink for VecBatchSink<'_> {
 }
 
 struct GraceJoinState {
-    left_parts: Vec<Option<GracePartitionSpill>>,
-    right_parts: Vec<Option<GracePartitionSpill>>,
+    left_parts: Vec<Vec<RadixBucket>>,
+    right_parts: Vec<Vec<RadixBucket>>,
+    mark_extra_null: Option<OwnedBatch>,
+    mark_extra_p0_any: Option<OwnedBatch>,
     _in_mem_reservations: Vec<MemoryReservation>,
     next_part: usize,
     ready: VecDeque<OwnedBatch>,
@@ -1298,11 +1055,45 @@ struct GraceHashJoinSource {
     state: SyncLock<GraceJoinState>,
 }
 
+fn drain_buckets(
+    buckets: Vec<RadixBucket>,
+    schema: &[LogicalType],
+    acct: &Arc<dyn BudgetAccount>,
+) -> Result<Vec<OwnedBatch>, EngineError> {
+    let mut out = Vec::new();
+    for b in buckets {
+        b.drain_batches_into(schema, Some(acct), |batch| {
+            out.push(batch);
+            Ok(())
+        })?;
+    }
+    Ok(out)
+}
+
+fn drain_probe(
+    mut step: impl FnMut(&mut Option<OwnedBatch>) -> Result<OpStatus, EngineError>,
+    out: &mut VecDeque<OwnedBatch>,
+) -> Result<(), EngineError> {
+    loop {
+        let mut produced = None;
+        let st = step(&mut produced)?;
+        if let Some(b) = produced
+            && !b.is_empty()
+        {
+            out.push_back(b);
+        }
+        if st != OpStatus::HaveMoreOutput {
+            return Ok(());
+        }
+    }
+}
+
 impl GraceHashJoinSource {
     fn drain_one_partition(
         &self,
-        lp: GracePartitionSpill,
-        rp: GracePartitionSpill,
+        lp: Vec<RadixBucket>,
+        rp: Vec<RadixBucket>,
+        extra_right: Option<OwnedBatch>,
         out: &mut VecDeque<OwnedBatch>,
         cancel: &dyn CancelToken,
     ) -> Result<(), EngineError> {
@@ -1312,6 +1103,7 @@ impl GraceHashJoinSource {
         let mut spec_no_df = self.spec.clone();
         spec_no_df.dynamic_filter.enabled = false;
         if rp.is_empty()
+            && extra_right.is_none()
             && matches!(
                 spec_no_df.kind,
                 JoinKind::Inner | JoinKind::Semi | JoinKind::Right | JoinKind::RightDelim
@@ -1319,8 +1111,10 @@ impl GraceHashJoinSource {
         {
             return Ok(());
         }
-        let rp_batches = rp.materialize()?;
-        drop(rp);
+        let mut rp_batches = drain_buckets(rp, &self.right_schema, &self.budget_acct)?;
+        if let Some(extra) = extra_right {
+            rp_batches.push(extra);
+        }
         if spec_no_df.kind != JoinKind::Mark {
             match JoinBuildArtifact::build_from_batches(
                 &rp_batches,
@@ -1335,39 +1129,19 @@ impl GraceHashJoinSource {
                     let art = Arc::new(art);
                     let mut probe = HashJoinProbeOp::new(Arc::clone(&art))
                         .with_budget(Arc::clone(&self.budget_acct));
-                    lp.for_each_batch(|lb| {
-                        if cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        let mut cur_in = Some(lb);
-                        loop {
-                            let mut produced = None;
-                            let st =
-                                probe.execute_with_cancel(cur_in.take(), &mut produced, cancel)?;
-                            if let Some(b) = produced
-                                && !b.is_empty()
-                            {
-                                out.push_back(b);
+                    for b in lp {
+                        b.drain_batches_into(&self.left_schema, Some(&self.budget_acct), |lb| {
+                            if cancel.is_cancelled() {
+                                return Err(EngineError::Cancelled);
                             }
-                            if st != OpStatus::HaveMoreOutput {
-                                break;
-                            }
-                        }
-                        Ok(())
-                    })?;
-                    drop(lp);
-                    loop {
-                        let mut produced = None;
-                        let st = probe.finish(&mut produced)?;
-                        if let Some(b) = produced
-                            && !b.is_empty()
-                        {
-                            out.push_back(b);
-                        }
-                        if st != OpStatus::HaveMoreOutput {
-                            break;
-                        }
+                            let mut cur_in = Some(lb);
+                            drain_probe(
+                                |p| probe.execute_with_cancel(cur_in.take(), p, cancel),
+                                out,
+                            )
+                        })?;
                     }
+                    drain_probe(|p| probe.finish(p), out)?;
                     if matches!(spec_no_df.kind, JoinKind::Right | JoinKind::Full) {
                         let emit_src = HashJoinRightEmitSource::new(art, self.left_schema.clone())
                             .with_budget(Arc::clone(&self.budget_acct));
@@ -1389,8 +1163,7 @@ impl GraceHashJoinSource {
             }
         }
         // Skewed or Mark partition: fall back to engine's horizontal chunk-sliced Grace join.
-        let lp_batches = lp.materialize()?;
-        drop(lp);
+        let lp_batches = drain_buckets(lp, &self.left_schema, &self.budget_acct)?;
         let mut sink = VecBatchSink(out);
         let _ = hash_join_batches_into_sink(
             &lp_batches,
@@ -1425,35 +1198,45 @@ impl DynMorselCursor<'static> for GraceHashJoinCursor<'_> {
                 "join cancelled",
             ));
         }
+        enum Next {
+            Batch(OwnedBatch),
+            Drain(Vec<RadixBucket>, Vec<RadixBucket>, Option<OwnedBatch>),
+            Done,
+        }
         loop {
             let next_work = self.parent.state.with(|st| {
                 if let Some(mut b) = st.ready.pop_front() {
                     b.batch_seq = st.next_seq;
                     b.batch_sub_seq = 0;
                     st.next_seq += 1;
-                    return Ok(Some(b));
+                    return Next::Batch(b);
                 }
                 while st.next_part < GRACE_PARTITIONS {
                     let p = st.next_part;
                     st.next_part += 1;
-                    let lp = st.left_parts[p].take();
-                    let rp = st.right_parts[p].take();
-                    if let (Some(l), Some(r)) = (lp, rp) {
-                        return Err((l, r));
+                    let lp = core::mem::take(&mut st.left_parts[p]);
+                    let rp = core::mem::take(&mut st.right_parts[p]);
+                    let extra_r = if p == 0 {
+                        st.mark_extra_p0_any.take()
+                    } else {
+                        st.mark_extra_null.clone()
+                    };
+                    if !lp.is_empty() || !rp.is_empty() || extra_r.is_some() {
+                        return Next::Drain(lp, rp, extra_r);
                     }
                 }
-                Ok(None)
+                Next::Done
             });
             match next_work {
-                Ok(Some(b)) => {
+                Next::Batch(b) => {
                     *out = b;
                     return Ok(true);
                 }
-                Ok(None) => return Ok(false),
-                Err((lp, rp)) => {
+                Next::Done => return Ok(false),
+                Next::Drain(lp, rp, extra_r) => {
                     let mut produced = VecDeque::new();
                     self.parent
-                        .drain_one_partition(lp, rp, &mut produced, cancel)
+                        .drain_one_partition(lp, rp, extra_r, &mut produced, cancel)
                         .map_err(|e| match e {
                             EngineError::Cancelled => SourceError::new(
                                 "grace_join",
@@ -1807,6 +1590,57 @@ impl ExecState<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn finish_hash_join_stage(
+        dag: &mut DagBuilder,
+        mut probe_st: OpenStage,
+        build_sid: StageId,
+        left_schema: Vec<LogicalType>,
+        kind: JoinKind,
+        dialect: EvalDialect,
+        out_names: Vec<String>,
+        out_schema: Vec<LogicalType>,
+    ) -> OpenStage {
+        if !probe_st.deps.contains(&build_sid) {
+            probe_st.deps.push(build_sid);
+        }
+        probe_st
+            .ops
+            .push(OpenOp::Artifact(Arc::new(move |arts, bud| {
+                Ok(Box::new(
+                    HashJoinProbeOp::new(join_artifact(arts, build_sid)?)
+                        .with_budget(Arc::clone(bud)),
+                ))
+            })));
+        (probe_st.names, probe_st.schema) = (out_names.clone(), out_schema.clone());
+        if !matches!(kind, JoinKind::Right | JoinKind::Full) {
+            return probe_st;
+        }
+        let probe_sid = dag.commit_open(probe_st, Sink::Collect);
+        let right_emit_sid = dag.graph.add_artifact_source_stage(
+            vec![build_sid, probe_sid],
+            Arc::new(move |arts, bud| {
+                Ok(Box::new(
+                    HashJoinRightEmitSource::new(
+                        join_artifact(arts, build_sid)?,
+                        left_schema.clone(),
+                    )
+                    .with_budget(Arc::clone(bud)),
+                ))
+            }),
+            PipelineStage::new()
+                .with_dialect(dialect)
+                .with_output_schema(out_schema.clone()),
+        );
+        OpenStage::new(
+            OpenInput::UpstreamBatches(vec![probe_sid, right_emit_sid]),
+            Vec::new(),
+            dialect,
+            out_names,
+            out_schema,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn lower_grace_join_stage(
         &self,
         dag: &mut DagBuilder,
@@ -1825,20 +1659,20 @@ impl ExecState<'_> {
         // hash-splitting partial NULLs across partitions.
         let single_partition =
             spec.kind == JoinKind::Mark && (spec.left_keys.len() > 1 || spec.has_residual());
-        let l_sink = Arc::new(GracePartitionSinkWrap(Arc::new(GracePartitionSink::new(
-            spec.left_keys.clone(),
-            spec.null_eq.clone(),
+        let l_sink = Arc::new(GracePartitionSink {
+            key_cols: spec.left_keys.clone(),
+            null_eq: spec.null_eq.clone(),
             seed,
-            false,
+            record_mark_rows: false,
             single_partition,
-        ))));
-        let r_sink = Arc::new(GracePartitionSinkWrap(Arc::new(GracePartitionSink::new(
-            spec.right_keys.clone(),
-            spec.null_eq.clone(),
+        });
+        let r_sink = Arc::new(GracePartitionSink {
+            key_cols: spec.right_keys.clone(),
+            null_eq: spec.null_eq.clone(),
             seed,
-            spec.kind == JoinKind::Mark,
+            record_mark_rows: spec.kind == JoinKind::Mark,
             single_partition,
-        ))));
+        });
         let left_sid = dag.commit_open(left_open, Sink::Custom(l_sink));
         let right_sid = dag.commit_open(right_open, Sink::Custom(r_sink));
         let spec_c = spec.clone();
@@ -1852,27 +1686,30 @@ impl ExecState<'_> {
                 EngineError::InvalidPlan("missing grace join right artifact"),
             )?;
             let left_parts = la.parts.with(core::mem::take);
-            let mut right_parts = ra.parts.with(core::mem::take);
+            let right_parts = ra.parts.with(core::mem::take);
             let mut in_mem_reservations = la.in_mem_reservations.with(core::mem::take);
             in_mem_reservations.extend(ra.in_mem_reservations.with(core::mem::take));
-            if spec_c.kind == JoinKind::Mark && !single_partition {
-                if let Some(ref null_b) = ra.first_null_row {
-                    for rp in right_parts.iter_mut().skip(1).flatten() {
-                        rp.in_mem.push(null_b.clone());
-                    }
-                } else if let Some(ref any_b) = ra.first_any_row
-                    && let Some(rp0) = right_parts.first_mut().and_then(Option::as_mut)
-                    && rp0.is_empty()
-                {
-                    // Propagate `global_build_non_empty` into partition 0 so `NULL IN (non-empty)`
-                    // evaluates to `NULL` even when all build keys hashed to partitions `1..15`.
-                    rp0.in_mem.push(any_b.clone());
-                }
-            }
+            let mark_split = spec_c.kind == JoinKind::Mark && !single_partition;
+            let mark_extra_null = mark_split.then(|| ra.first_null_row.clone()).flatten();
+            // Propagate `global_build_non_empty` into partition 0 so `NULL IN (non-empty)`
+            // evaluates to `NULL` even when all build keys hashed to partitions `1..15`.
+            let mark_extra_p0_any = (mark_split
+                && mark_extra_null.is_none()
+                && right_parts.first().is_some_and(Vec::is_empty))
+            .then(|| ra.first_any_row.clone())
+            .flatten();
             Ok(Box::new(GraceHashJoinSource {
                 spec: spec_c.clone(),
-                left_schema: left_schema.clone(),
-                right_schema: right_schema.clone(),
+                left_schema: if la.schema.is_empty() {
+                    left_schema.clone()
+                } else {
+                    la.schema.clone()
+                },
+                right_schema: if ra.schema.is_empty() {
+                    right_schema.clone()
+                } else {
+                    ra.schema.clone()
+                },
                 out_schema: out_sc_c.clone(),
                 seed,
                 budget: Arc::clone(&budget),
@@ -1880,6 +1717,8 @@ impl ExecState<'_> {
                 state: SyncLock::new(GraceJoinState {
                     left_parts,
                     right_parts,
+                    mark_extra_null,
+                    mark_extra_p0_any,
                     _in_mem_reservations: in_mem_reservations,
                     next_part: 0,
                     ready: VecDeque::new(),
@@ -2367,47 +2206,17 @@ impl ExecState<'_> {
                 }
                 let l_low = self.lower_dag_node(plan, *left, dag, left_dfs, false)?;
                 let left_schema = l_low.schema().to_vec();
-                let mut probe_st = l_low.into_open(dialect);
-                if !probe_st.deps.contains(&build_sid) {
-                    probe_st.deps.push(build_sid);
-                }
-                probe_st
-                    .ops
-                    .push(OpenOp::Artifact(Arc::new(move |arts, bud| {
-                        Ok(Box::new(
-                            HashJoinProbeOp::new(join_artifact(arts, build_sid)?)
-                                .with_budget(Arc::clone(bud)),
-                        ))
-                    })));
-                (probe_st.names, probe_st.schema) =
-                    (node.output_names.clone(), node.output_schema.clone());
-                if matches!(spec.kind, JoinKind::Right | JoinKind::Full) {
-                    let probe_sid = dag.commit_open(probe_st, Sink::Collect);
-                    let right_emit_sid = dag.graph.add_artifact_source_stage(
-                        vec![build_sid, probe_sid],
-                        Arc::new(move |arts, bud| {
-                            Ok(Box::new(
-                                HashJoinRightEmitSource::new(
-                                    join_artifact(arts, build_sid)?,
-                                    left_schema.clone(),
-                                )
-                                .with_budget(Arc::clone(bud)),
-                            ))
-                        }),
-                        PipelineStage::new()
-                            .with_dialect(dialect)
-                            .with_output_schema(node.output_schema.clone()),
-                    );
-                    Ok(Lowered::Open(OpenStage::new(
-                        OpenInput::UpstreamBatches(vec![probe_sid, right_emit_sid]),
-                        Vec::new(),
-                        dialect,
-                        node.output_names.clone(),
-                        node.output_schema.clone(),
-                    )))
-                } else {
-                    Ok(Lowered::Open(probe_st))
-                }
+                let probe_st = l_low.into_open(dialect);
+                Ok(Lowered::Open(Self::finish_hash_join_stage(
+                    dag,
+                    probe_st,
+                    build_sid,
+                    left_schema,
+                    spec.kind,
+                    dialect,
+                    node.output_names.clone(),
+                    node.output_schema.clone(),
+                )))
             }
             PlanOp::DelimJoin {
                 left,
@@ -2455,15 +2264,15 @@ impl ExecState<'_> {
                 let r_low = r_low_res?;
 
                 // Stage 4: Join `left_sid` (probe) with `right` (build).
+                let l_open = OpenStage::new(
+                    OpenInput::UpstreamBatches(vec![left_sid]),
+                    Vec::new(),
+                    dialect,
+                    Vec::new(),
+                    left_schema.clone(),
+                );
+                let r_open = r_low.into_open(dialect);
                 let mut out_stage = if self.force_grace_join {
-                    let l_open = OpenStage::new(
-                        OpenInput::UpstreamBatches(vec![left_sid]),
-                        Vec::new(),
-                        dialect,
-                        Vec::new(),
-                        left_schema.clone(),
-                    );
-                    let r_open = r_low.into_open(dialect);
                     self.lower_grace_join_stage(
                         dag,
                         l_open,
@@ -2475,52 +2284,20 @@ impl ExecState<'_> {
                     )
                     .into_open(dialect)
                 } else {
-                    let r_st = r_low.into_open(dialect);
-                    let build_sink = HashJoinBuildSink::new(spec.clone());
-                    let build_sid = dag.commit_open(r_st, Sink::Custom(Arc::new(build_sink)));
-                    let mut probe_st = OpenStage::new(
-                        OpenInput::UpstreamBatches(vec![left_sid]),
-                        vec![build_sid],
+                    let build_sid = dag.commit_open(
+                        r_open,
+                        Sink::Custom(Arc::new(HashJoinBuildSink::new(spec.clone()))),
+                    );
+                    Self::finish_hash_join_stage(
+                        dag,
+                        l_open,
+                        build_sid,
+                        left_schema.clone(),
+                        spec.kind,
                         dialect,
                         node.output_names.clone(),
                         node.output_schema.clone(),
-                    );
-                    probe_st
-                        .ops
-                        .push(OpenOp::Artifact(Arc::new(move |arts, bud| {
-                            Ok(Box::new(
-                                HashJoinProbeOp::new(join_artifact(arts, build_sid)?)
-                                    .with_budget(Arc::clone(bud)),
-                            ))
-                        })));
-                    if matches!(spec.kind, JoinKind::Right | JoinKind::Full) {
-                        let probe_sid = dag.commit_open(probe_st, Sink::Collect);
-                        let ls_c = left_schema.clone();
-                        let right_emit_sid = dag.graph.add_artifact_source_stage(
-                            vec![build_sid, probe_sid],
-                            Arc::new(move |arts, bud| {
-                                Ok(Box::new(
-                                    HashJoinRightEmitSource::new(
-                                        join_artifact(arts, build_sid)?,
-                                        ls_c.clone(),
-                                    )
-                                    .with_budget(Arc::clone(bud)),
-                                ))
-                            }),
-                            PipelineStage::new()
-                                .with_dialect(dialect)
-                                .with_output_schema(node.output_schema.clone()),
-                        );
-                        OpenStage::new(
-                            OpenInput::UpstreamBatches(vec![probe_sid, right_emit_sid]),
-                            Vec::new(),
-                            dialect,
-                            node.output_names.clone(),
-                            node.output_schema.clone(),
-                        )
-                    } else {
-                        probe_st
-                    }
+                    )
                 };
 
                 // Stage 5: Optional streaming `agg_null_defaults` replacement for unmatched groups.

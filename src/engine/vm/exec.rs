@@ -705,7 +705,7 @@ pub(super) fn cmp_values_jq_with_work(
             let (fa, fb) = (a.as_f64().unwrap(), b.as_f64().unwrap());
             return Ok(fa
                 .partial_cmp(&fb)
-                .or_else(|| (!nan_neq).then(|| fb.is_nan().cmp(&fa.is_nan()))));
+                .or_else(|| (!nan_neq).then_some(fb.is_nan().cmp(&fa.is_nan()))));
         }
         _ if a == b
             && !matches!(
