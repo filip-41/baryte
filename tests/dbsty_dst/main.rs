@@ -1011,3 +1011,9 @@ fn vopr_mvcc_si_fcw_and_space_leak_stress() {
 fn vopr_p0_p1_acid_fault_and_rollover_regressions() {
     campaigns::run_p0_p1_acid_and_fault_regressions();
 }
+
+#[cfg(feature = "dbsty")]
+#[test]
+fn vopr_secidx_unique_concurrency_and_mvcc_gc() {
+    campaigns::run_secidx_concurrency_and_unique_campaign();
+}

@@ -10,10 +10,11 @@ use crate::io::compress::BlockDecompressor;
 
 use super::vlog::{VLOG_PTR_LEN, VLogPtr};
 use super::wire::{
-    LeCursor, copy_vec, decode_table_def, decompress_lz4_checked, encode_table_def, push_le,
-    try_compress_lz4, try_reserve_exact_checked, verify_masked_crc, wire_usize,
+    LeCursor, copy_vec, decode_index_def, decode_table_def, decompress_lz4_checked,
+    encode_index_def, encode_table_def, push_le, try_compress_lz4, try_reserve_exact_checked,
+    verify_masked_crc, wire_usize,
 };
-use super::{CommitSeq, DbError, SegmentId, TableDef, TableId, TxId, ensure};
+use super::{CommitSeq, DbError, IndexDef, IndexId, SegmentId, TableDef, TableId, TxId, ensure};
 
 pub(crate) const WAL_BLOCK_SIZE: usize = 32_768;
 pub(crate) const WAL_HEADER_LEN: usize = 16;
@@ -30,6 +31,8 @@ const WAL_OP_DDL: u8 = 4;
 const WAL_OP_IGNORABLE_BIT: u8 = 0x80;
 const WAL_DDL_CREATE_TABLE: u8 = 1;
 const WAL_DDL_DROP_TABLE: u8 = 2;
+const WAL_DDL_CREATE_INDEX: u8 = 3;
+const WAL_DDL_DROP_INDEX: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -563,6 +566,11 @@ pub(crate) enum WalOp {
     DeleteKey(TableId, Vec<u8>),
     CreateTable(TableDef),
     DropTable(TableId),
+    CreateIndex(IndexDef),
+    DropIndex {
+        table_id: TableId,
+        index_id: IndexId,
+    },
 }
 
 /// Atomic transaction commit batch serialized as a single logical WAL record.
@@ -621,6 +629,18 @@ impl WalCommitBatch {
                     ddl.push(WAL_DDL_DROP_TABLE);
                     push_le!(ddl, *tid);
                     write_wal_op_envelope(out, WAL_OP_DDL, *tid, &[], &ddl)?;
+                }
+                WalOp::CreateIndex(def) => {
+                    ddl.clear();
+                    ddl.push(WAL_DDL_CREATE_INDEX);
+                    encode_index_def(def, &mut ddl)?;
+                    write_wal_op_envelope(out, WAL_OP_DDL, def.table_id, &[], &ddl)?;
+                }
+                WalOp::DropIndex { table_id, index_id } => {
+                    ddl.clear();
+                    ddl.push(WAL_DDL_DROP_INDEX);
+                    push_le!(ddl, *index_id);
+                    write_wal_op_envelope(out, WAL_OP_DDL, *table_id, &[], &ddl)?;
                 }
             }
         }
@@ -682,6 +702,22 @@ impl WalCommitBatch {
                                 DbError::CorruptWalInterior("DropTable")
                             );
                             ops.push(WalOp::DropTable(tid));
+                        }
+                        WAL_DDL_CREATE_INDEX => {
+                            let d = decode_index_def(&mut dc)?;
+                            ensure!(
+                                dc.is_empty() && d.table_id == tid,
+                                DbError::CorruptWalInterior("CreateIndex")
+                            );
+                            ops.push(WalOp::CreateIndex(d));
+                        }
+                        WAL_DDL_DROP_INDEX => {
+                            let index_id = dc.u32("iid")?;
+                            ensure!(dc.is_empty(), DbError::CorruptWalInterior("DropIndex"));
+                            ops.push(WalOp::DropIndex {
+                                table_id: tid,
+                                index_id,
+                            });
                         }
                         _ => return Err(DbError::CorruptWalInterior("unknown WAL DDL subtag")),
                     }
@@ -948,5 +984,40 @@ mod tests {
             WalCommitBatch::decode(&scanned.records[0].0).unwrap(),
             batch
         );
+    }
+
+    #[test]
+    fn wal_create_and_drop_index_ddl_roundtrip() {
+        use crate::ops::store::{IndexDef, IndexKind};
+        let batch = WalCommitBatch {
+            tx_id: 7,
+            commit_seq: 12,
+            prev_commit_seq_low32: 11,
+            ops: alloc::vec![
+                WalOp::CreateIndex(IndexDef {
+                    index_id: 3,
+                    table_id: 1,
+                    name: String::from("u_email"),
+                    cols: alloc::vec![1, 2],
+                    kind: IndexKind::Unique,
+                    col_weights: Vec::new(),
+                }),
+                WalOp::CreateIndex(IndexDef {
+                    index_id: 4,
+                    table_id: 1,
+                    name: String::from("fts_body"),
+                    cols: alloc::vec![2],
+                    kind: IndexKind::Search,
+                    col_weights: alloc::vec![32],
+                }),
+                WalOp::DropIndex {
+                    table_id: 1,
+                    index_id: 3,
+                },
+            ],
+        };
+        let mut enc = Vec::new();
+        batch.encode(&mut enc).unwrap();
+        assert_eq!(WalCommitBatch::decode(&enc).unwrap(), batch);
     }
 }

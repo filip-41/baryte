@@ -15,7 +15,8 @@ use std::sync::Arc;
 use stury::host::{Clock, IoError, StoreVfs};
 use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::ops::store::{
-    ColumnSpec, CommitSeq, DbEngine, DbError, DbOptions, Durability, EngineState, ReadTx, TxError,
+    ColumnSpec, CommitSeq, DbEngine, DbError, DbOptions, Durability, EngineState, IndexKind,
+    ReadTx, TxError,
 };
 
 use crate::oracle::{ModelOp, ShadowOracle};
@@ -126,6 +127,17 @@ fn apply_model_ops_to_write_tx(
             ModelOp::DropTable { name } => {
                 tx.drop_table(name)?;
             }
+            ModelOp::CreateIndex {
+                table,
+                name,
+                cols,
+                kind,
+            } => {
+                let _ = tx.create_index(table, name, cols.clone(), *kind)?;
+            }
+            ModelOp::DropIndex { name } => {
+                tx.drop_index(name)?;
+            }
             ModelOp::Put { table, row } => {
                 tx.put(table, row.clone())?;
             }
@@ -198,6 +210,18 @@ fn run_crash_prefix_workload(
             columns: blobs_cols(),
             pk_cols: vec![0],
         },
+        ModelOp::CreateIndex {
+            table: String::from("users"),
+            name: String::from("idx_users_name_uniq"),
+            cols: vec![1],
+            kind: IndexKind::Unique,
+        },
+        ModelOp::CreateIndex {
+            table: String::from("blobs"),
+            name: String::from("idx_blobs_tag"),
+            cols: vec![1],
+            kind: IndexKind::Secondary,
+        },
         ModelOp::Put {
             table: String::from("users"),
             row: user_row(1, Some("alice"), Some(10.5)),
@@ -209,6 +233,10 @@ fn run_crash_prefix_workload(
         ModelOp::Put {
             table: String::from("users"),
             row: user_row(3, None, Some(-0.0)),
+        },
+        ModelOp::Put {
+            table: String::from("users"),
+            row: user_row(6, None, Some(6.0)),
         },
         ModelOp::Put {
             table: String::from("blobs"),
@@ -248,17 +276,18 @@ fn run_crash_prefix_workload(
         return false;
     }
 
-    // Flush #1 -> SEG-*.sty (L0), CoW B+Tree update, WAL roll, CURRENT flip.
+    // Flush #1 -> SEG-*.sty (L0), CoW B+Tree (Pk + SecIdx) atomic update, WAL roll, CURRENT flip.
     if db.flush_and_checkpoint().is_err() {
         return false;
     }
     oracle.mark_durable_up_to(oracle.head_seq());
 
-    // Commit 3: overwrite blob 100 & delete blob 200 (generating >50% dead VLog bytes) + inline put.
+    // Commit 3: overwrite blob 100 & delete blob 200 (generating >50% dead VLog bytes) + inline put
+    // reusing "alice" freed by Commit 2 + DropIndex on secondary index!
     let c3 = vec![
         ModelOp::Put {
             table: String::from("users"),
-            row: user_row(4, Some("dave"), Some(44.0)),
+            row: user_row(4, Some("alice"), Some(44.0)),
         },
         ModelOp::Put {
             table: String::from("blobs"),
@@ -267,6 +296,9 @@ fn run_crash_prefix_workload(
         ModelOp::Delete {
             table: String::from("blobs"),
             pk: vec![ScalarValue::Int64(200)],
+        },
+        ModelOp::DropIndex {
+            name: String::from("idx_blobs_tag"),
         },
     ];
     if exec_tracked_write(&db, oracle, opts.durability, c3, None).is_err() {
@@ -1834,4 +1866,335 @@ pub fn run_p0_p1_acid_and_fault_regressions() {
         ShadowOracle::assert_zero_leaks(&db, &vfs, true, "rollover_final");
         db.close().unwrap();
     }
+}
+
+// ============================================================================
+// Campaign 6: Secondary Unique & Non-Unique Index Concurrency, SQL & MVCC GC
+// ============================================================================
+
+/// Stresses `PageDomain::SecIdx` across:
+/// 1. SQL NULL-distinct uniqueness, self-upsert, key-change freeing, delete-then-reinsert,
+///    savepoint rollback after `UniqueViolation`, and `CreateIndex` backfill collision rejection.
+/// 2. Concurrent `OptimisticTx` unique-constraint races (disjoint PKs, update skew, delete-vs-insert)
+///    across MemTable, flush, and compaction boundaries.
+/// 3. MVCC Snapshot Isolation for `get_by_index` & SQL `WHERE` across `DropIndex` + `compact_all`,
+///    plus zero leaked `SecIdx` pages after snapshot release + purge + reopen.
+pub fn run_secidx_concurrency_and_unique_campaign() {
+    let vfs = Arc::new(SimVfs::new(0x5EC1_0001));
+    let opts = compact_opts(0x5EC1_0001, Durability::Immediate);
+    let mut oracle = ShadowOracle::new();
+    let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+
+    // 1. Create table with composite & single-col columns, insert initial rows with duplicate
+    //    email to verify CreateIndex(Unique) aborts cleanly before WAL write.
+    let emp_cols = vec![
+        ColumnSpec {
+            name: String::from("id"),
+            logical_type: LogicalType::Int64,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: String::from("email"),
+            logical_type: LogicalType::Utf8,
+            nullable: true,
+        },
+        ColumnSpec {
+            name: String::from("dept"),
+            logical_type: LogicalType::Utf8,
+            nullable: true,
+        },
+        ColumnSpec {
+            name: String::from("rank"),
+            logical_type: LogicalType::Int64,
+            nullable: true,
+        },
+    ];
+    let emp = |id: i64, email: Option<&str>, dept: Option<&str>, rank: Option<i64>| {
+        vec![
+            ScalarValue::Int64(id),
+            email.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(String::from(s))),
+            dept.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(String::from(s))),
+            rank.map_or(ScalarValue::Null, ScalarValue::Int64),
+        ]
+    };
+
+    exec_tracked_write(
+        &db,
+        &mut oracle,
+        Durability::Immediate,
+        vec![
+            ModelOp::CreateTable {
+                name: String::from("emp"),
+                columns: emp_cols,
+                pk_cols: vec![0],
+            },
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: emp(1, Some("dup@x.com"), Some("eng"), Some(1)),
+            },
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: emp(2, Some("dup@x.com"), Some("eng"), Some(2)),
+            },
+        ],
+        None,
+    )
+    .unwrap();
+
+    // Populated-table CreateIndex(Unique) with duplicate -> UniqueViolation, zero WAL side effects.
+    assert_eq!(
+        db.create_index("emp", "uq_email", vec![1], IndexKind::Unique),
+        Err(TxError::UniqueViolation {
+            index: String::from("uq_email")
+        })
+    );
+    assert_eq!(db.status().published_commit_seq, 1);
+
+    // Fix duplicate, add multiple NULLs (SQL NULL-distinct), then create Unique + Secondary + Composite Unique.
+    exec_tracked_write(
+        &db,
+        &mut oracle,
+        Durability::Immediate,
+        vec![
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: emp(2, Some("bob@x.com"), Some("eng"), Some(2)),
+            },
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: emp(3, None, Some("ops"), None),
+            },
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: emp(4, None, Some("ops"), None),
+            },
+            ModelOp::CreateIndex {
+                table: String::from("emp"),
+                name: String::from("uq_email"),
+                cols: vec![1],
+                kind: IndexKind::Unique,
+            },
+            ModelOp::CreateIndex {
+                table: String::from("emp"),
+                name: String::from("idx_dept"),
+                cols: vec![2],
+                kind: IndexKind::Secondary,
+            },
+            ModelOp::CreateIndex {
+                table: String::from("emp"),
+                name: String::from("uq_dept_rank"),
+                cols: vec![2, 3],
+                kind: IndexKind::Unique,
+            },
+        ],
+        None,
+    )
+    .unwrap();
+
+    // Eager WriteTx::put UniqueViolation + savepoint cleanliness + self-upsert + key-change reuse.
+    {
+        let mut w = db.begin_write().unwrap();
+        let bad_row = emp(5, Some("bob@x.com"), Some("sales"), Some(1));
+        assert_eq!(
+            oracle.latest_snapshot().check_unique_put("emp", &bad_row),
+            Some(String::from("uq_email"))
+        );
+        assert_eq!(
+            w.put("emp", bad_row),
+            Err(TxError::UniqueViolation {
+                index: String::from("uq_email")
+            })
+        );
+        // Self-upsert keeping same email & changing dept/rank succeeds.
+        let r1 = emp(1, Some("dup@x.com"), Some("eng"), Some(10));
+        w.put("emp", r1.clone()).unwrap();
+        // Savepoint -> change PK=2 email to "bob2@x.com", reuse "bob@x.com" on PK=5 -> rollback!
+        let sp = w.savepoint();
+        w.put("emp", emp(2, Some("bob2@x.com"), Some("eng"), Some(2)))
+            .unwrap();
+        w.put("emp", emp(5, Some("bob@x.com"), Some("sales"), Some(1)))
+            .unwrap();
+        w.rollback_to(sp);
+        // After rollback, "bob@x.com" is owned by PK=2 again!
+        assert_eq!(
+            w.put("emp", emp(5, Some("bob@x.com"), Some("sales"), Some(1))),
+            Err(TxError::UniqueViolation {
+                index: String::from("uq_email")
+            })
+        );
+        // Composite unique with one NULL column (SQL NULL-distinct) succeeds twice!
+        let r5 = emp(5, Some("erin@x.com"), Some("eng"), None);
+        let r6 = emp(6, Some("frank@x.com"), Some("eng"), None);
+        w.put("emp", r5.clone()).unwrap();
+        w.put("emp", r6.clone()).unwrap();
+        oracle.stage_commit(vec![
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: r1,
+            },
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: r5,
+            },
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: r6,
+            },
+        ]);
+        let seq = w.commit().unwrap();
+        oracle.confirm_staged(seq, Durability::Immediate);
+    }
+
+    let snap_pre_race = Arc::new(db.begin_read().unwrap());
+    let snap_pre_seq = snap_pre_race.read_seq();
+    oracle.assert_snapshot_matches(&snap_pre_race, snap_pre_seq, "secidx_pre_race_mem");
+
+    // 2. Concurrent OptimisticTx Race A (MemTable): disjoint PKs inserting same unique key!
+    {
+        let mut t1 = db.begin_optimistic_tx().unwrap();
+        let mut t2 = db.begin_optimistic_tx().unwrap();
+        let row_t1 = emp(101, Some("race_mem@x.com"), Some("eng"), Some(101));
+        let row_t2 = emp(102, Some("race_mem@x.com"), Some("ops"), Some(102));
+        t1.put("emp", row_t1.clone()).unwrap();
+        t2.put("emp", row_t2).unwrap();
+
+        oracle.stage_commit(vec![ModelOp::Put {
+            table: String::from("emp"),
+            row: row_t1,
+        }]);
+        let s1 = t1.commit().expect("first optimistic unique insert wins");
+        oracle.confirm_staged(s1, Durability::Immediate);
+
+        assert_eq!(
+            t2.commit(),
+            Err(TxError::UniqueViolation {
+                index: String::from("uq_email")
+            }),
+            "second overlapping OptimisticTx with disjoint PK & same unique key must fail with UniqueViolation"
+        );
+    }
+
+    // Flush to PageDomain::SecIdx B+Tree + SEG-*.sty, then run Races B & C across flushed B+Tree!
+    db.flush_and_checkpoint().unwrap();
+    oracle.mark_durable_up_to(oracle.head_seq());
+
+    // Race B (flushed B+Tree): update skew where two disjoint PKs move onto the same unique key.
+    {
+        let mut t1 = db.begin_optimistic_tx().unwrap();
+        let mut t2 = db.begin_optimistic_tx().unwrap();
+        let r1 = emp(5, Some("moved@x.com"), Some("eng"), Some(50));
+        let r2 = emp(6, Some("moved@x.com"), Some("eng"), Some(60));
+        t1.put("emp", r1.clone()).unwrap();
+        t2.put("emp", r2).unwrap();
+
+        oracle.stage_commit(vec![ModelOp::Put {
+            table: String::from("emp"),
+            row: r1,
+        }]);
+        let s1 = t1.commit().unwrap();
+        oracle.confirm_staged(s1, Durability::Immediate);
+        assert_eq!(
+            t2.commit(),
+            Err(TxError::UniqueViolation {
+                index: String::from("uq_email")
+            })
+        );
+    }
+
+    // Race C (flushed B+Tree): delete-vs-insert race on "bob@x.com" (owned by PK=2).
+    // C1: insert commits first while PK=2 still alive -> UniqueViolation.
+    {
+        let mut t_ins = db.begin_optimistic_tx().unwrap();
+        t_ins
+            .put("emp", emp(200, Some("bob@x.com"), Some("ops"), Some(200)))
+            .unwrap();
+        assert_eq!(
+            t_ins.commit(),
+            Err(TxError::UniqueViolation {
+                index: String::from("uq_email")
+            })
+        );
+    }
+    // C2: t_del deletes PK=2 and commits BEFORE t_ins (started at same S_snap) commits -> t_ins succeeds!
+    {
+        let mut t_del = db.begin_optimistic_tx().unwrap();
+        let mut t_ins = db.begin_optimistic_tx().unwrap();
+        t_del.delete("emp", &[ScalarValue::Int64(2)]).unwrap();
+        let r_ins = emp(201, Some("bob@x.com"), Some("ops"), Some(201));
+        t_ins.put("emp", r_ins.clone()).unwrap();
+
+        oracle.stage_commit(vec![ModelOp::Delete {
+            table: String::from("emp"),
+            pk: vec![ScalarValue::Int64(2)],
+        }]);
+        let s1 = t_del.commit().unwrap();
+        oracle.confirm_staged(s1, Durability::Immediate);
+
+        oracle.stage_commit(vec![ModelOp::Put {
+            table: String::from("emp"),
+            row: r_ins,
+        }]);
+        let s2 = t_ins
+            .commit()
+            .expect("insert after concurrent delete freed unique key must commit cleanly");
+        oracle.confirm_staged(s2, Durability::Immediate);
+    }
+
+    // Verify P4 WAL redo preserves SecIdx entries cleanly across crash without flush!
+    let pre_crash_rtx = Arc::new(db.begin_read().unwrap());
+    oracle.assert_snapshot_matches(&pre_crash_rtx, oracle.head_seq(), "secidx_pre_crash");
+    drop(pre_crash_rtx);
+    drop(snap_pre_race);
+
+    vfs.simulate_power_loss_with_policy(0x5EC1_C0DE, CrashPolicy::DropAllUnsynced);
+    drop(db);
+    let db2 = reopen_after_fault_or_crash(&vfs, &opts, &mut oracle, "secidx_wal_redo_reopen");
+
+    // 3. Pin snapshot before DropIndex + flush + compaction -> verify SI then purge!
+    let snap_before_drop = Arc::new(db2.begin_read().unwrap());
+    let snap_before_drop_seq = snap_before_drop.read_seq();
+    oracle.assert_snapshot_matches(
+        &snap_before_drop,
+        snap_before_drop_seq,
+        "secidx_pin_before_drop",
+    );
+
+    exec_tracked_write(
+        &db2,
+        &mut oracle,
+        Durability::Immediate,
+        vec![
+            ModelOp::DropIndex {
+                name: String::from("idx_dept"),
+            },
+            ModelOp::DropIndex {
+                name: String::from("uq_dept_rank"),
+            },
+            ModelOp::Put {
+                table: String::from("emp"),
+                row: emp(202, Some("post_drop@x.com"), Some("eng"), Some(10)),
+            },
+        ],
+        None,
+    )
+    .unwrap();
+    db2.flush_and_checkpoint().unwrap();
+    oracle.mark_durable_up_to(oracle.head_seq());
+    db2.compact_all().unwrap();
+
+    // Pinned snapshot MUST still see dropped indexes & exact rows via get_by_index + SQL!
+    oracle.assert_snapshot_matches(
+        &snap_before_drop,
+        snap_before_drop_seq,
+        "secidx_pin_after_compact",
+    );
+    drop(snap_before_drop);
+
+    // Now compact_all with 0 pinned snapshots -> purges dropped index prefixes & reclaims SecIdx pages!
+    db2.compact_all().unwrap();
+    ShadowOracle::assert_zero_leaks(&db2, &vfs, true, "secidx_final_clean");
+    let final_rtx = Arc::new(db2.begin_read().unwrap());
+    oracle.assert_snapshot_matches(&final_rtx, oracle.head_seq(), "secidx_final_verify");
+    drop(final_rtx);
+    db2.close().unwrap();
 }

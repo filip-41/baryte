@@ -16,7 +16,7 @@ use crate::formats::sty::{StyFileMeta, StyFileSource, StyReadOptions};
 use crate::host::{CancelToken, Executor, IoError, ReadAt};
 use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
-    BudgetAccount, CmpOp, ColumnStats, ColumnVector, DynamicFilterSlot, LogicalType, OwnedBatch,
+    BudgetAccount, CmpOp, ColumnStats, DynamicFilterSlot, IndexStats, LogicalType, OwnedBatch,
     PredicateOp, ScalarValue, ScanPredicate, TableStats, VectorBatch, eval_column_predicate,
 };
 use crate::model::sketches::UltraLogLog;
@@ -25,9 +25,9 @@ use crate::ops::query::{
     BatchTableSource, QueryEngine, RowCountMorselSource, RowLookup, ScanHint, TableSource,
 };
 
-use super::db::{DbEngine, ReadTx};
+use super::db::{DbEngine, ReadTx, rows_to_owned_batch};
 use super::manifest::StySegmentMeta;
-use super::{CommitSeq, DbError, TableDef};
+use super::{CommitSeq, DbError, IndexDef, IndexKind, TableDef};
 
 fn db_err_to_engine(err: DbError) -> EngineError {
     match err {
@@ -164,23 +164,29 @@ fn coerce_pk_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarVal
     }
 }
 
-fn single_row_to_batch(
-    row: &[ScalarValue],
+fn rows_to_batches(
+    rows: &[Vec<ScalarValue>],
     out_schema: &TableSchema,
-) -> Result<OwnedBatch, EngineError> {
-    let cols = out_schema
+) -> Result<Vec<OwnedBatch>, EngineError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    if out_schema.columns.is_empty() {
+        return Ok(vec![VectorBatch::dense(Vec::new(), rows.len(), 0)]);
+    }
+    let tys: Vec<_> = out_schema
         .columns
         .iter()
+        .map(|c| c.logical_type.clone())
+        .collect();
+    rows.chunks(crate::model::columnar::BATCH_SIZE)
         .enumerate()
-        .map(|(ci, cd)| {
-            ColumnVector::try_from_scalars(
-                cd.logical_type.clone(),
-                &[row.get(ci).cloned().unwrap_or(ScalarValue::Null)],
-            )
-            .ok_or(EngineError::OutOfMemory)
+        .map(|(seq, c)| {
+            let mut b = rows_to_owned_batch(c, &tys).map_err(db_err_to_engine)?;
+            b.batch_seq = seq as u64;
+            Ok(b)
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(VectorBatch::dense(cols, 1, 0))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -202,6 +208,7 @@ enum CleanMode {
 pub struct DbTableSource {
     tx: Arc<ReadTx>,
     def: TableDef,
+    indexes: Vec<IndexDef>,
     table_schema: TableSchema,
     segments: Vec<CachedSegment>,
     clean_mode: CleanMode,
@@ -270,11 +277,20 @@ impl DbTableSource {
             })
             .ok(),
         };
-        let stats = aggregate_table_stats(&def, &segments, clean_mode, seg_row_sum);
+        let indexes = tx.table_indexes(def.table_id);
+        let stats = aggregate_table_stats(
+            &def,
+            &indexes,
+            &segments,
+            clean_mode,
+            seg_row_sum,
+            live_rows_est,
+        );
 
         Ok(Self {
             tx,
             def,
+            indexes,
             table_schema,
             segments,
             clean_mode,
@@ -297,52 +313,75 @@ impl DbTableSource {
         &self.def
     }
 
-    fn extract_pk_lookup(
+    fn extract_cols_lookup(
         &self,
-        projection: Option<&[usize]>,
-        predicates: &[ScanPredicate],
+        cols: &[usize],
+        proj: Option<&[usize]>,
+        preds: &[ScanPredicate],
         hint: Option<&ScanHint>,
     ) -> Option<Vec<ScalarValue>> {
-        if self.def.pk_cols.is_empty() {
-            return None;
-        }
-        let mut pk_vals = Vec::with_capacity(self.def.pk_cols.len());
-        for &pk_col in &self.def.pk_cols {
-            let target_ty = &self.def.columns[pk_col].logical_type;
-            let matched = hint
-                .and_then(|h| h.point_lookup.as_ref())
-                .filter(|(hc, _)| *hc == pk_col)
-                .and_then(|(_, hv)| coerce_pk_scalar(hv, target_ty))
-                .or_else(|| {
-                    predicates.iter().find_map(|sp| {
-                        let orig = projection.map_or(Some(sp.col), |p| p.get(sp.col).copied());
-                        match &sp.op {
-                            PredicateOp::Cmp(CmpOp::Eq, val) if orig == Some(pk_col) => {
-                                coerce_pk_scalar(val, target_ty)
+        (!cols.is_empty()).then_some(())?;
+        cols.iter()
+            .map(|&ci| {
+                let ty = &self.def.columns[ci].logical_type;
+                hint.and_then(|h| h.point_lookup.as_ref())
+                    .filter(|(hc, _)| *hc == ci)
+                    .and_then(|(_, hv)| coerce_pk_scalar(hv, ty))
+                    .or_else(|| {
+                        preds.iter().find_map(|sp| {
+                            let orig = proj.map_or(Some(sp.col), |p| p.get(sp.col).copied());
+                            match &sp.op {
+                                PredicateOp::Cmp(CmpOp::Eq, v) if orig == Some(ci) => {
+                                    coerce_pk_scalar(v, ty)
+                                }
+                                _ => None,
                             }
-                            _ => None,
-                        }
+                        })
                     })
-                });
-            pk_vals.push(matched?);
-        }
-        Some(pk_vals)
+            })
+            .collect()
     }
 
-    fn fetch_pk_batches(
+    fn extract_sec_index_lookup(
         &self,
-        pk_vals: &[ScalarValue],
-        proj_cols: &[usize],
-        out_schema: &TableSchema,
+        proj: Option<&[usize]>,
+        preds: &[ScanPredicate],
+        hint: Option<&ScanHint>,
+    ) -> Option<(&str, Vec<ScalarValue>)> {
+        self.indexes
+            .iter()
+            .filter(|i| matches!(i.kind, IndexKind::Unique | IndexKind::Secondary))
+            .filter_map(|i| {
+                let vals = self.extract_cols_lookup(&i.cols, proj, preds, hint)?;
+                Some((
+                    (i.kind == IndexKind::Unique, i.cols.len()),
+                    (i.name.as_str(), vals),
+                ))
+            })
+            .max_by_key(|(p, _)| *p)
+            .map(|(_, r)| r)
+    }
+
+    fn fetch_lookup_batches(
+        &self,
+        idx_name: Option<&str>,
+        vals: &[ScalarValue],
+        proj: &[usize],
+        schema: &TableSchema,
     ) -> Result<Vec<OwnedBatch>, EngineError> {
-        match self
-            .tx
-            .get_projected(&self.def.name, pk_vals, Some(proj_cols))
-            .map_err(db_err_to_engine)?
-        {
-            Some(row) => Ok(vec![single_row_to_batch(&row, out_schema)?]),
-            None => Ok(Vec::new()),
-        }
+        let rows: Vec<_> = match idx_name {
+            None => self
+                .tx
+                .get_projected(&self.def.name, vals, Some(proj))
+                .map_err(db_err_to_engine)?
+                .into_iter()
+                .collect(),
+            Some(name) => self
+                .tx
+                .get_by_index_projected(&self.def.name, name, vals, Some(proj))
+                .map_err(db_err_to_engine)?,
+        };
+        rows_to_batches(&rows, schema)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -360,8 +399,6 @@ impl DbTableSource {
             return Err(EngineError::Cancelled);
         }
         let (proj_cols, out_schema) = resolve_projection(&self.def, projection)?;
-
-        // Fast path 1: zero-column `COUNT(*)` (O(1) on clean snapshots, payload-free on MVCC).
         if proj_cols.is_empty() && predicates.is_empty() && dynamic_filter.is_none() {
             let total = match self.exact_row_count() {
                 Some(rc) => rc,
@@ -375,12 +412,15 @@ impl DbTableSource {
                 .map_or(total, |l| total.min(l as u64));
             return Ok(Box::new(RowCountMorselSource::new("dbsty", rows)));
         }
-
-        // Fast paths 2–4 and MVCC fallback.
+        let lookup = self
+            .extract_cols_lookup(&self.def.pk_cols, projection, predicates, hint)
+            .map(|v| (None, v))
+            .or_else(|| {
+                self.extract_sec_index_lookup(projection, predicates, hint)
+                    .map(|(n, v)| (Some(n), v))
+            });
         if matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
-            && self
-                .extract_pk_lookup(projection, predicates, hint)
-                .is_none()
+            && lookup.is_none()
             && let Some(seg) = self.segments.first()
         {
             let opts = StyReadOptions {
@@ -395,12 +435,11 @@ impl DbTableSource {
                     .map_err(|e| EngineError::Source(SourceError::from(e)))?,
             ));
         }
-
         let (batches, preds, dyn_f) = if self.clean_mode == CleanMode::ExactEmpty {
             (Vec::new(), &[][..], None)
-        } else if let Some(pk) = self.extract_pk_lookup(projection, predicates, hint) {
+        } else if let Some((idx, vals)) = lookup {
             (
-                self.fetch_pk_batches(&pk, &proj_cols, &out_schema)?,
+                self.fetch_lookup_batches(idx, &vals, &proj_cols, &out_schema)?,
                 predicates,
                 dynamic_filter,
             )
@@ -438,11 +477,26 @@ impl RowLookup for DbTableSource {
             return Ok(Vec::new());
         }
 
-        if self.def.pk_cols.len() == 1
-            && self.def.pk_cols[0] == key_col
-            && let Some(coerced) = coerce_pk_scalar(key, &self.def.columns[key_col].logical_type)
-        {
-            return self.fetch_pk_batches(&[coerced], &proj_cols, &out_schema);
+        if let Some(coerced) = coerce_pk_scalar(key, &self.def.columns[key_col].logical_type) {
+            if self.def.pk_cols == [key_col] {
+                return self.fetch_lookup_batches(None, &[coerced], &proj_cols, &out_schema);
+            }
+            if let Some(idx) = self
+                .indexes
+                .iter()
+                .filter(|i| {
+                    matches!(i.kind, IndexKind::Unique | IndexKind::Secondary)
+                        && i.cols == [key_col]
+                })
+                .min_by_key(|i| u8::from(i.kind != IndexKind::Unique))
+            {
+                return self.fetch_lookup_batches(
+                    Some(&idx.name),
+                    &[coerced],
+                    &proj_cols,
+                    &out_schema,
+                );
+            }
         }
 
         let mut scan_cols = proj_cols.clone();
@@ -573,14 +627,30 @@ pub fn attach_db_tables(
 
 fn aggregate_table_stats(
     def: &TableDef,
+    table_indexes: &[IndexDef],
     segments: &[CachedSegment],
     mode: CleanMode,
     seg_rows: u64,
+    live_rows_est: u64,
 ) -> Option<TableStats> {
-    if mode == CleanMode::ExactEmpty {
+    let indexes: Vec<_> = table_indexes
+        .iter()
+        .filter(|i| matches!(i.kind, IndexKind::Unique | IndexKind::Secondary))
+        .map(|i| IndexStats {
+            name: i.name.clone(),
+            cols: i.cols.clone(),
+            unique: i.kind == IndexKind::Unique,
+        })
+        .collect();
+    if mode == CleanMode::ExactEmpty || (segments.is_empty() && !indexes.is_empty()) {
         return Some(TableStats {
-            row_count: 0,
+            row_count: if mode == CleanMode::ExactEmpty {
+                0
+            } else {
+                live_rows_est
+            },
             columns: vec![ColumnStats::default(); def.columns.len()],
+            indexes,
             ..TableStats::default()
         });
     }
@@ -637,6 +707,7 @@ fn aggregate_table_stats(
             _ => seg_rows,
         },
         columns,
+        indexes,
         ..TableStats::default()
     })
 }
@@ -1080,5 +1151,129 @@ mod tests {
                 scale: 0
             }
         );
+    }
+
+    #[test]
+    fn secondary_index_stats_fast_path_3b_and_row_lookup() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, DbOptions::read_write()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "emp",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("email"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                },
+                ColumnSpec {
+                    name: String::from("dept"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                },
+                ColumnSpec {
+                    name: String::from("rank"),
+                    logical_type: LogicalType::Int64,
+                    nullable: true,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.create_index("emp", "idx_email", vec![1], IndexKind::Unique)
+            .unwrap();
+        w.create_index("emp", "idx_dept_rank", vec![2, 3], IndexKind::Secondary)
+            .unwrap();
+        w.create_index("emp", "idx_dept", vec![2], IndexKind::Secondary)
+            .unwrap();
+        w.create_index("emp", "idx_fts", vec![1], IndexKind::Search)
+            .unwrap();
+        for (id, em, dept, rk) in [
+            (1, Some("a@x"), "eng", 1),
+            (2, Some("b@x"), "eng", 2),
+            (3, None, "eng", 1),
+            (4, Some("d@x"), "ops", 1),
+        ] {
+            w.put(
+                "emp",
+                vec![
+                    ScalarValue::Int64(id),
+                    em.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(String::from(s))),
+                    ScalarValue::Utf8(String::from(dept)),
+                    ScalarValue::Int64(rk),
+                ],
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+
+        for flushed in [false, true] {
+            if flushed {
+                db.flush_and_checkpoint().unwrap();
+            }
+            let src = db.table_source("emp").unwrap();
+            let stats = src.table_stats().unwrap();
+            assert_eq!(stats.indexes.len(), 3); // Search excluded from B+Tree IndexStats
+            assert!(
+                stats
+                    .indexes
+                    .iter()
+                    .any(|i| i.name == "idx_email" && i.unique && i.cols == [1])
+            );
+
+            // RowLookup on single-col Unique & Secondary indexes.
+            let rl = src.row_lookup().unwrap();
+            let u_hits = rl
+                .lookup_rows(
+                    1,
+                    &ScalarValue::Utf8(String::from("b@x")),
+                    Some(&[0]),
+                    &NeverCancel,
+                )
+                .unwrap();
+            assert_eq!(u_hits.iter().map(VectorBatch::len).sum::<usize>(), 1);
+            let s_hits = rl
+                .lookup_rows(
+                    2,
+                    &ScalarValue::Utf8(String::from("eng")),
+                    Some(&[0]),
+                    &NeverCancel,
+                )
+                .unwrap();
+            assert_eq!(s_hits.iter().map(VectorBatch::len).sum::<usize>(), 3);
+            assert!(
+                rl.lookup_rows(1, &ScalarValue::Null, Some(&[0]), &NeverCancel)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // SQL Fast Path 3b: single Unique, composite Secondary, and NULL fallback.
+            let qe = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
+            assert_eq!(
+                qe.query_sql_serial("SELECT id FROM emp WHERE email = 'a@x'")
+                    .unwrap()
+                    .rows(),
+                vec![vec![ScalarValue::Int64(1)]]
+            );
+            assert_eq!(
+                qe.query_sql_serial(
+                    "SELECT id FROM emp WHERE dept = 'eng' AND rank = 1 ORDER BY id"
+                )
+                .unwrap()
+                .rows(),
+                vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(3)]]
+            );
+            assert_eq!(
+                qe.query_sql_serial("SELECT id FROM emp WHERE email IS NULL")
+                    .unwrap()
+                    .rows(),
+                vec![vec![ScalarValue::Int64(3)]]
+            );
+        }
     }
 }

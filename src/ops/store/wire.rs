@@ -14,8 +14,8 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 
 use super::vlog::{VLOG_PTR_LEN, VLogPtr};
 use super::{
-    ColumnSpec, CommitSeq, DbError, PageId, SegmentId, TableDef, TableId, TxId, ensure,
-    validate_row_against_cols,
+    ColumnSpec, CommitSeq, DbError, IndexDef, IndexKind, PageId, SegmentId, TableDef, TableId,
+    TxId, ensure, validate_row_against_cols,
 };
 
 pub(crate) const LOCK_MAGIC: [u8; 8] = *b"DBSTYLK1";
@@ -507,7 +507,7 @@ fn push_tagged(out: &mut Vec<u8>, tag: u8, payload: &[u8]) -> Result<(), DbError
 
 pub(crate) fn encode_pk_scalar(val: &ScalarValue, out: &mut Vec<u8>) -> Result<(), DbError> {
     match val {
-        ScalarValue::Null => push_checked(out, &[KEY_TAG_NULL]),
+        ScalarValue::Null | ScalarValue::Absent => push_checked(out, &[KEY_TAG_NULL]),
         ScalarValue::Bool(b) => push_tagged(out, KEY_TAG_NON_NULL, &[u8::from(*b)]),
         ScalarValue::Int32(v) | ScalarValue::Date32(v) => push_tagged(
             out,
@@ -549,6 +549,47 @@ pub(crate) fn encode_pk_key(
     );
     push_checked(out, &table_id.to_be_bytes())?;
     pk_vals.iter().try_for_each(|v| encode_pk_scalar(v, out))
+}
+
+pub(crate) fn encode_sec_user_key(
+    def: &IndexDef,
+    row: &[ScalarValue],
+    pk_uk: &[u8],
+) -> Result<Option<Vec<u8>>, DbError> {
+    if def.kind == IndexKind::Search
+        || (def.kind == IndexKind::Unique
+            && def
+                .cols
+                .iter()
+                .any(|&c| row.get(c).is_none_or(ScalarValue::is_null_or_absent)))
+    {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    push_checked(&mut out, &def.index_id.to_be_bytes())?;
+    for &c in &def.cols {
+        encode_pk_scalar(
+            row.get(c).ok_or(DbError::InvalidArgument("col OOB"))?,
+            &mut out,
+        )?;
+    }
+    if def.kind == IndexKind::Secondary {
+        push_checked(&mut out, pk_uk)?;
+    }
+    Ok(Some(out))
+}
+
+pub(crate) fn encode_sec_put_val(pk_uk: &[u8]) -> Result<Vec<u8>, DbError> {
+    let mut out = Vec::new();
+    push_tagged(&mut out, ROW_OP_PUT, pk_uk)?;
+    Ok(out)
+}
+pub(crate) fn decode_sec_leaf(bytes: &[u8]) -> Result<Option<&[u8]>, DbError> {
+    match bytes {
+        [ROW_OP_DELETE] => Ok(None),
+        [ROW_OP_PUT, pk @ ..] if !pk.is_empty() => Ok(Some(pk)),
+        _ => Err(DbError::CorruptIndex("bad sec leaf")),
+    }
 }
 
 pub(crate) fn mvcc_key(uk: &[u8], seq: CommitSeq) -> Result<Vec<u8>, DbError> {
@@ -852,6 +893,14 @@ pub(crate) fn decode_logical_type(
     }
 }
 
+fn push_u16_idxs(out: &mut Vec<u8>, idxs: &[usize], big: DbError) -> Result<(), DbError> {
+    push_le!(out, u16::try_from(idxs.len()).map_err(|_| big.clone())?);
+    for &i in idxs {
+        push_le!(out, u16::try_from(i).map_err(|_| big.clone())?);
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_table_def(def: &TableDef, out: &mut Vec<u8>) -> Result<(), DbError> {
     def.validate()?;
     let big = DbError::InvalidArgument("TableDef wire overflow");
@@ -866,14 +915,7 @@ pub(crate) fn encode_table_def(def: &TableDef, out: &mut Vec<u8>) -> Result<(), 
         encode_logical_type(&col.logical_type, out, 0)?;
         out.push(u8::from(col.nullable));
     }
-    push_le!(
-        out,
-        u16::try_from(def.pk_cols.len()).map_err(|_| big.clone())?
-    );
-    for &idx in &def.pk_cols {
-        push_le!(out, u16::try_from(idx).map_err(|_| big.clone())?);
-    }
-    Ok(())
+    push_u16_idxs(out, &def.pk_cols, big)
 }
 
 pub(crate) fn decode_table_def(c: &mut LeCursor<'_>) -> Result<TableDef, DbError> {
@@ -882,30 +924,26 @@ pub(crate) fn decode_table_def(c: &mut LeCursor<'_>) -> Result<TableDef, DbError
         c.str_u16("tname")?,
         usize::from(c.u16("cc")?),
     );
-    if cc == 0 || cc > MAX_TABLE_COLUMNS {
-        return Err(DbError::CorruptManifest("invalid table column count"));
-    }
+    ensure!(
+        cc > 0 && cc <= MAX_TABLE_COLUMNS,
+        DbError::CorruptManifest("table cols")
+    );
     let columns = decode_vec_checked(c, cc, 4, "table cols", |c| {
-        let cname = c.str_u16("cn")?;
-        let logical_type = decode_logical_type(c, 0)?;
+        let (name, logical_type) = (c.str_u16("cn")?, decode_logical_type(c, 0)?);
         let nullable = match c.u8("nul")? {
             0 => false,
             1 => true,
-            _ => return Err(DbError::CorruptManifest("invalid nullable flag")),
+            _ => return Err(DbError::CorruptManifest("nullable")),
         };
         Ok(ColumnSpec {
-            name: cname,
+            name,
             logical_type,
             nullable,
         })
     })?;
     let pkc = usize::from(c.u16("pkc")?);
-    if pkc == 0 || pkc > cc {
-        return Err(DbError::CorruptManifest("invalid table pk_cols count"));
-    }
-    let pk_cols = decode_vec_checked(c, pkc, 2, "table pk_cols", |c| {
-        Ok(usize::from(c.u16("pk")?))
-    })?;
+    ensure!(pkc > 0 && pkc <= cc, DbError::CorruptManifest("pk_cols"));
+    let pk_cols = decode_vec_checked(c, pkc, 2, "pk_cols", |c| Ok(usize::from(c.u16("pk")?)))?;
     let def = TableDef {
         table_id,
         name,
@@ -913,8 +951,52 @@ pub(crate) fn decode_table_def(c: &mut LeCursor<'_>) -> Result<TableDef, DbError
         pk_cols,
     };
     def.validate()
-        .map_err(|_| DbError::CorruptManifest("invalid decoded TableDef"))?;
+        .map_err(|_| DbError::CorruptManifest("TableDef"))?;
     Ok(def)
+}
+
+pub(crate) fn encode_index_def(def: &IndexDef, out: &mut Vec<u8>) -> Result<(), DbError> {
+    let big = DbError::InvalidArgument("IndexDef wire overflow");
+    ensure!(
+        def.index_id > 0
+            && !def.name.is_empty()
+            && !def.cols.is_empty()
+            && (def.col_weights.is_empty() || def.col_weights.len() == def.cols.len()),
+        DbError::InvalidArgument("invalid IndexDef")
+    );
+    push_le!(out, def.index_id, def.table_id);
+    out.extend_from_slice(&[def.kind as u8, 0]);
+    push_len_bytes(out, def.name.as_bytes(), false, big.clone())?;
+    push_u16_idxs(out, &def.cols, big.clone())?;
+    push_le!(out, u16::try_from(def.col_weights.len()).map_err(|_| big)?);
+    def.col_weights.iter().for_each(|&w| push_le!(out, w));
+    Ok(())
+}
+
+pub(crate) fn decode_index_def(c: &mut LeCursor<'_>) -> Result<IndexDef, DbError> {
+    let (index_id, table_id) = (c.u32("iid")?, c.u32("tid")?);
+    let kind = IndexKind::from_u8(c.u8("ikind")?).ok_or(DbError::CorruptManifest("IndexKind"))?;
+    c.check_zeros(1, "IndexDef pad")?;
+    let (name, cc) = (c.str_u16("iname")?, usize::from(c.u16("icc")?));
+    ensure!(
+        index_id > 0 && !name.is_empty() && cc > 0 && cc <= MAX_TABLE_COLUMNS,
+        DbError::CorruptManifest("IndexDef")
+    );
+    let cols = decode_vec_checked(c, cc, 2, "index cols", |c| Ok(usize::from(c.u16("ic")?)))?;
+    let wc = usize::from(c.u16("iwc")?);
+    ensure!(
+        wc == 0 || wc == cc,
+        DbError::CorruptManifest("index weights")
+    );
+    let col_weights = decode_vec_checked(c, wc, 2, "index weights", |c| c.u16("iw"))?;
+    Ok(IndexDef {
+        index_id,
+        table_id,
+        name,
+        cols,
+        kind,
+        col_weights,
+    })
 }
 
 #[cfg(test)]

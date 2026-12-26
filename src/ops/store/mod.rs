@@ -31,6 +31,8 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 
 /// Stable 32-bit identifier for a table in the database catalog.
 pub type TableId = u32;
+/// Stable 32-bit identifier for a secondary or search index in the database catalog.
+pub type IndexId = u32;
 /// Monotonic 64-bit transaction identifier.
 pub type TxId = u64;
 /// Monotonic 64-bit MVCC commit sequence number.
@@ -72,6 +74,80 @@ pub struct ColumnSpec {
     pub logical_type: LogicalType,
     /// Whether `NULL` values are permitted in this column.
     pub nullable: bool,
+}
+
+/// Kind of secondary index maintained over a table's columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum IndexKind {
+    /// Unique B+Tree secondary index (SQL NULL-distinct).
+    Unique = 1,
+    /// Non-unique B+Tree secondary index.
+    Secondary = 2,
+    /// Immutable `.sidx` full-text / BM25F / trigram search index.
+    Search = 3,
+}
+
+impl IndexKind {
+    #[must_use]
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Unique),
+            2 => Some(Self::Secondary),
+            3 => Some(Self::Search),
+            _ => None,
+        }
+    }
+}
+
+/// Schema definition for a secondary or search index registered in the `.dbsty/` catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDef {
+    /// Stable catalog identifier assigned at index creation.
+    pub index_id: IndexId,
+    /// Owning table catalog identifier.
+    pub table_id: TableId,
+    /// Globally unique index name within the database catalog.
+    pub name: String,
+    /// Non-empty unique column indices into the owning table's columns.
+    pub cols: Vec<usize>,
+    /// Index kind (`Unique`, `Secondary`, or `Search`).
+    pub kind: IndexKind,
+    /// Optional per-column BM25F weights (`x16` fixed-point; empty for non-`Search`).
+    pub col_weights: Vec<u16>,
+}
+
+impl IndexDef {
+    /// Validates structural and type invariants of this index against its owning [`TableDef`].
+    pub fn validate(&self, table: &TableDef) -> Result<(), DbError> {
+        let is_s = self.kind == IndexKind::Search;
+        ensure!(
+            self.table_id == table.table_id
+                && !self.name.is_empty()
+                && self.name.len() <= u16::MAX as usize
+                && !self.cols.is_empty()
+                && self.cols.len() <= table.columns.len()
+                && (self.col_weights.is_empty()
+                    || (is_s && self.col_weights.len() == self.cols.len())),
+            DbError::InvalidArgument("invalid IndexDef")
+        );
+        for (i, &c) in self.cols.iter().enumerate() {
+            ensure!(
+                c < table.columns.len() && !self.cols[..i].contains(&c),
+                DbError::InvalidArgument("bad index col")
+            );
+            let ty = table.columns[c].logical_type.unwrap_dict();
+            ensure!(
+                if is_s {
+                    matches!(ty, LogicalType::Utf8 | LogicalType::Variant)
+                } else {
+                    is_pk_comparable_type(ty)
+                },
+                DbError::InvalidArgument("unsupported index column type")
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Schema definition for a table registered in the `.dbsty/` catalog.
@@ -319,6 +395,8 @@ pub enum DbError {
     CorruptVLog(&'static str),
     /// `INDEX-*.idx` CoW B+Tree page or structure is corrupt.
     CorruptIndex(&'static str),
+    /// `SRCH-*.sidx` search index header, trailer, or section is corrupt.
+    CorruptSearch(&'static str),
     /// A live segment referenced by the manifest is missing from the directory.
     MissingLiveSegment(String),
     /// Masked Castagnoli CRC32C checksum mismatch.
@@ -349,6 +427,7 @@ impl fmt::Display for DbError {
             Self::CorruptWalInterior(m) => write!(f, "dbsty corrupt WAL: {m}"),
             Self::CorruptVLog(m) => write!(f, "dbsty corrupt VLog: {m}"),
             Self::CorruptIndex(m) => write!(f, "dbsty corrupt index: {m}"),
+            Self::CorruptSearch(m) => write!(f, "dbsty corrupt search: {m}"),
             Self::MissingLiveSegment(m) => write!(f, "dbsty missing segment: {m}"),
             Self::ChecksumMismatch(m) => write!(f, "dbsty checksum mismatch: {m}"),
             Self::SchemaMismatch(m) => write!(f, "dbsty schema mismatch: {m}"),
@@ -393,6 +472,11 @@ impl From<StyError> for DbError {
 pub enum TxError {
     /// Optimistic transaction conflicted with a concurrent committed write.
     WriteConflict,
+    /// Mutation violated a unique secondary index constraint.
+    UniqueViolation {
+        /// Name of the violated unique index.
+        index: String,
+    },
     /// Engine entered [`EngineState::IoPoisoned`] after a durability failure.
     IoPoisoned,
     /// Mutation attempted on a read-only database.
@@ -405,6 +489,9 @@ impl fmt::Display for TxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WriteConflict => f.write_str("transaction write conflict"),
+            Self::UniqueViolation { index } => {
+                write!(f, "unique constraint violation on index `{index}`")
+            }
             Self::IoPoisoned => f.write_str("engine is I/O poisoned"),
             Self::ReadOnly => f.write_str("database is read-only"),
             Self::Db(e) => write!(f, "{e}"),
@@ -462,8 +549,12 @@ pub struct DbStatus {
     pub live_rows_estimate: u64,
     /// Per-table status entries.
     pub tables: Vec<TableStatus>,
+    /// Live secondary and search index definitions across all tables.
+    pub indexes: Vec<IndexDef>,
     /// Number of live `.sty` columnar segments.
     pub live_sty_segments: usize,
+    /// Number of live `.sidx` search index segments.
+    pub live_sidx_segments: usize,
     /// Number of live `.wal` log segments.
     pub live_wal_segments: usize,
     /// Number of live `.vlg` value-log segments.
@@ -498,6 +589,8 @@ pub struct VerifyReport {
     pub generation: u64,
     /// Count of verified live `.sty` segments.
     pub verified_sty_segments: usize,
+    /// Count of verified live `.sidx` search index segments.
+    pub verified_sidx_segments: usize,
     /// Count of verified live `.vlg` segments.
     pub verified_vlog_segments: usize,
     /// Count of reachable verified pages in `INDEX-*.idx`.
@@ -536,6 +629,12 @@ impl SegmentKind {
         let (p, s, _) = SEG_SPECS.iter().find(|&&(_, _, k)| k == self).unwrap();
         format!("{p}{id:016x}{s}")
     }
+}
+
+#[allow(dead_code)] // Used by M4.2b Wave 2 `.sidx` writer/verify wiring.
+#[must_use]
+pub(crate) fn seg_name_search(id: SegmentId) -> String {
+    SegmentKind::Search.file_name(id)
 }
 
 pub(crate) fn validate_segment_name(name: &str) -> Result<(), DbError> {
