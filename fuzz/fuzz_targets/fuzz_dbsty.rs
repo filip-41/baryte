@@ -544,7 +544,7 @@ fn fuzz_mutated_baseline(data: &[u8], reforge_crc: bool) {
         // mutations penetrate past checksums into inner wire, B+Tree DAG/level, and RW recovery paths.
         for (name, buf) in &mut files {
             if name.starts_with("INDEX-") && buf.len() >= 4096 {
-                for page in buf.chunks_exact_mut(4096) {
+                for page in buf.as_chunks_mut::<4096>().0 {
                     recompute_page_crc(page);
                 }
             } else if name.starts_with("VLOG-") {
