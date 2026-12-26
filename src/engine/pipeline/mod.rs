@@ -10,10 +10,11 @@ mod sinks;
 mod spool;
 
 pub use graph::{PipelineGraph, PipelineStage};
-pub use ops::{FilterOp, OpFactory, OpStatus, ProjectOp, PushOperator, VmPushOp};
+pub(crate) use ops::FilterOp;
+pub use ops::{OpFactory, OpStatus, ProjectOp, PushOperator, VmPushOp};
 pub use sinks::{LimitSink, PipelineSink, Sink, SinkContext, WorkerSink, WriterBatchSink};
-pub(crate) use spool::take_to_owned_batch;
-pub use spool::{ArtifactStore, BatchSink, BatchSpool, CollectBatchSink, StageArtifact};
+pub use spool::{ArtifactStore, BatchSink, StageArtifact};
+pub(crate) use spool::{BatchSpool, CollectBatchSink, take_to_owned_batch};
 
 /// Unique handle identifying a stage node inside a [`PipelineGraph`] DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

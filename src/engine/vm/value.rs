@@ -274,7 +274,7 @@ impl ValueHandle {
 }
 
 /// Maximum `u64` magnitude limbs permitted in [`BigIntVal`] (`4096` limbs ≈ 262,144 bits).
-pub const MAX_BIGINT_LIMBS: usize = 4096;
+pub(crate) const MAX_BIGINT_LIMBS: usize = 4096;
 
 /// Arbitrary-precision signed integer stored in [`ValueArena`] (little-endian `u64` limbs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -730,9 +730,9 @@ impl BigIntVal {
 }
 
 /// Bitflag marking an arena slot as DAG-shared (must clone on mutation).
-pub const ARENA_FLAG_SHARED: u8 = 1 << 0;
+pub(crate) const ARENA_FLAG_SHARED: u8 = 1 << 0;
 /// Bitflag marking an arena slot as allocated before the current chunk boundary.
-pub const ARENA_FLAG_OLD: u8 = 1 << 1;
+pub(crate) const ARENA_FLAG_OLD: u8 = 1 << 1;
 const ARENA_FLAG_DIRTY: u8 = 1 << 2;
 const OBJ_HASH_THRESHOLD: usize = 16;
 

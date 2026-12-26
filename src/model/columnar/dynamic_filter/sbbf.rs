@@ -65,16 +65,17 @@ type SbbfPhase1Slot<'a> = SyncLock<
 
 /// 256-bit register-blocked Split-Block Bloom Filter (`[u32; 8]` blocks, 0 B build scratch).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sbbf256 {
+pub(crate) struct Sbbf256 {
     shift: u32,
     mask: usize,
     blocks: Vec<[u32; 8]>,
 }
 
+#[allow(dead_code)]
 impl Sbbf256 {
     /// Allocates an empty [`Sbbf256`] sized for `expected_ndv` distinct keys (`>= 10 bits/key`).
     #[must_use]
-    pub fn with_ndv(expected_ndv: usize) -> Self {
+    pub(crate) fn with_ndv(expected_ndv: usize) -> Self {
         let (num_blocks, _) = Self::layout_for_ndv(expected_ndv);
         Self::from_blocks_inner(vec![[0u32; 8]; num_blocks])
     }
@@ -92,7 +93,7 @@ impl Sbbf256 {
 
     /// Builds an [`Sbbf256`] directly from 64-bit hashes with zero scratch memory.
     #[must_use]
-    pub fn from_hashes(hashes: &[u64]) -> Self {
+    pub(crate) fn from_hashes(hashes: &[u64]) -> Self {
         let mut f = Self::with_ndv(hashes.len());
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         if has_avx2() {
@@ -353,13 +354,13 @@ impl Sbbf256 {
     /// Builds an [`Sbbf256`] in parallel across `exec` workers via disjoint 128 B-aligned radix
     /// partitions (zero filter duplication, zero atomics).
     #[must_use]
-    pub fn from_hashes_parallel(hashes: &[u64], exec: Option<&dyn Executor>) -> Self {
+    pub(crate) fn from_hashes_parallel(hashes: &[u64], exec: Option<&dyn Executor>) -> Self {
         Self::build_parallel_items::<u64, false>(hashes, exec, |h| h)
     }
 
     /// Builds an [`Sbbf256`] directly from `i64` keys in parallel across `exec` workers.
     #[must_use]
-    pub fn from_i64_parallel(keys: &[i64], seed: u64, exec: Option<&dyn Executor>) -> Self {
+    pub(crate) fn from_i64_parallel(keys: &[i64], seed: u64, exec: Option<&dyn Executor>) -> Self {
         Self::build_parallel_items::<i64, true>(keys, exec, move |k| hash_numeric_i64(k, seed))
     }
 
@@ -634,7 +635,7 @@ impl Sbbf256 {
 
     /// Inserts a 64-bit hash into its 256-bit block.
     #[inline(always)]
-    pub fn insert_hash(&mut self, h: u64) {
+    pub(crate) fn insert_hash(&mut self, h: u64) {
         let idx = self.block_index(h);
         Self::insert_in_block(&mut self.blocks[idx], h);
     }
@@ -719,7 +720,7 @@ impl Sbbf256 {
     /// Tests whether a 64-bit hash may belong to the filter (zero false negatives).
     #[inline(always)]
     #[must_use]
-    pub fn contains_hash(&self, h: u64) -> bool {
+    pub(crate) fn contains_hash(&self, h: u64) -> bool {
         Self::contains_in_block(&self.blocks[self.block_index(h)], h)
     }
 
@@ -939,7 +940,7 @@ impl Sbbf256 {
     }
 
     /// Merges `other` into `self` via block-wise bitwise OR.
-    pub fn merge_or(&mut self, other: &Self) {
+    pub(crate) fn merge_or(&mut self, other: &Self) {
         debug_assert_eq!(
             (self.blocks.len(), self.shift),
             (other.blocks.len(), other.shift)
@@ -1021,22 +1022,25 @@ impl Sbbf256 {
     /// Returns the number of 256-bit blocks.
     #[inline]
     #[must_use]
-    pub fn num_blocks(&self) -> usize {
+    pub(crate) fn num_blocks(&self) -> usize {
         self.blocks.len()
     }
     /// Returns storage size in bytes.
     #[inline]
     #[must_use]
-    pub fn byte_len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         self.blocks.len() * 32
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(miri))]
     use super::*;
 
+    #[cfg(not(miri))]
     struct SkipAllExecutor;
+    #[cfg(not(miri))]
     impl Executor for SkipAllExecutor {
         fn parallelism(&self) -> usize {
             4

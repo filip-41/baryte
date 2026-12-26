@@ -1,6 +1,7 @@
 //! Trivia policies, 4-zone comment ownership classification, and interior-only layout queries.
 
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 
 use alloc::format;
 use alloc::vec;
@@ -25,7 +26,7 @@ pub enum CommentPolicy {
 
 /// Classification of an item's leading trivia (Zone 2) into detached prefix and attached suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LeadingSplit {
+pub(crate) struct LeadingSplit {
     /// Slice boundary: `leading[..detached_end]` is detached; `leading[detached_end..]` is attached.
     pub detached_end: usize,
     /// `true` if `leading[..detached_end]` contains at least one comment.
@@ -36,7 +37,7 @@ pub struct LeadingSplit {
 
 /// Classification of a token's trailing trivia (Zone 3) for separator splicing and deletion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrailingSplit {
+pub(crate) struct TrailingSplit {
     /// Index in `trailing` where a comma/separator splices (before any Zone 3 inline comment).
     pub splice_point: usize,
     /// Index of the first same-line comment piece, if any.
@@ -56,7 +57,7 @@ impl TrailingSplit {
 
 /// Classifies an item's leading trivia (Zone 2) using blank-line (`>= 2` newlines) separation.
 #[must_use]
-pub fn classify_item_leading(leading: &[TriviaPiece]) -> LeadingSplit {
+pub(crate) fn classify_item_leading(leading: &[TriviaPiece]) -> LeadingSplit {
     let (mut detached_end, mut nl_run) = (0usize, 0usize);
     for (idx, piece) in leading.iter().enumerate() {
         match piece.kind() {
@@ -89,7 +90,7 @@ pub fn classify_item_leading(leading: &[TriviaPiece]) -> LeadingSplit {
 
 /// Classifies a token's trailing trivia for Zone 3 inline comments and separator splicing.
 #[must_use]
-pub fn classify_inline_trailing(trailing: &[TriviaPiece]) -> TrailingSplit {
+pub(crate) fn classify_inline_trailing(trailing: &[TriviaPiece]) -> TrailingSplit {
     let first_newline = trailing
         .iter()
         .position(|p| p.kind() == TriviaKind::Newline)
@@ -131,7 +132,7 @@ trivia_fns!(
 
 /// Extracts the indentation bytes from the final line of a leading trivia slice.
 #[must_use]
-pub fn extract_line_indent(tree: &CstTree, leading: &[TriviaPiece]) -> Vec<u8> {
+pub(crate) fn extract_line_indent(tree: &CstTree, leading: &[TriviaPiece]) -> Vec<u8> {
     let mut indent = Vec::new();
     for &p in leading {
         if p.kind().is_horizontal_ws() {
@@ -208,7 +209,7 @@ fn find_interior_nl(
 
 /// Detects the indentation prefix used by interior children of `container`.
 #[must_use]
-pub fn detect_indent(tree: &CstTree, container: NodeId) -> Option<Vec<u8>> {
+pub(crate) fn detect_indent(tree: &CstTree, container: NodeId) -> Option<Vec<u8>> {
     let (first_tok, last_tok) = (tree.first_token(container), tree.last_token(container));
     let indent_at = |tid: TokenId, prev_nl: bool| -> Option<Vec<u8>> {
         let leading = tree.leading_trivia(tid);
@@ -254,7 +255,7 @@ pub fn detect_indent(tree: &CstTree, container: NodeId) -> Option<Vec<u8>> {
 
 /// Comment syntax descriptor parameterizing [`CommentEditor`] across formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommentStyle {
+pub(crate) struct CommentStyle {
     /// Single-line comment prefix (e.g. `Some("// ")` or `Some("# ")`), or `None` if unsupported.
     pub line_prefix: Option<&'static str>,
     /// Block comment `(open, close)` delimiters (e.g. `Some(("/* ", " */"))` or `Some(("<!--", "-->"))`).
@@ -267,21 +268,21 @@ pub struct CommentStyle {
 
 impl CommentStyle {
     /// C-style comments (`// ...` and `/* ... */`) for JSONC / JSON5.
-    pub const C_STYLE: Self = Self {
+    pub(crate) const C_STYLE: Self = Self {
         line_prefix: Some("// "),
         block_delims: Some(("/* ", " */")),
         block_forbidden: Some("*/"),
         pad_block_spaces: false,
     };
     /// Hash line comments (`# ...`) for YAML.
-    pub const HASH_LINE: Self = Self {
+    pub(crate) const HASH_LINE: Self = Self {
         line_prefix: Some("# "),
         block_delims: None,
         block_forbidden: None,
         pad_block_spaces: false,
     };
     /// XML block comments (`<!-- ... -->`).
-    pub const XML_BLOCK: Self = Self {
+    pub(crate) const XML_BLOCK: Self = Self {
         line_prefix: None,
         block_delims: Some(("<!--", "-->")),
         block_forbidden: Some("--"),
@@ -290,11 +291,11 @@ impl CommentStyle {
 }
 
 /// Format-agnostic 4-zone comment surgery helper shared across JSONC/JSON5, YAML, and XML drivers.
-pub struct CommentEditor;
+pub(crate) struct CommentEditor;
 
 impl CommentEditor {
     /// Formats a single comment [`TriviaPiece`] according to `style`.
-    pub fn make_piece(
+    pub(crate) fn make_piece(
         ed: &mut BatchEditor<'_>,
         style: CommentStyle,
         text: &str,
@@ -323,7 +324,7 @@ impl CommentEditor {
     }
 
     /// Appends one or more indented line comments (splitting `text` on `\n`) with trailing newlines.
-    pub fn push_comment_lines(
+    pub(crate) fn push_comment_lines(
         ed: &mut BatchEditor<'_>,
         style: CommentStyle,
         text: &str,
@@ -349,7 +350,7 @@ impl CommentEditor {
 
     /// Replaces or deletes a Zone 2 head comment on `(owner, tok)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mutate_head(
+    pub(crate) fn mutate_head(
         tree: &mut CstTree,
         owner: NodeId,
         tok: TokenId,
@@ -388,7 +389,7 @@ impl CommentEditor {
     }
 
     /// Replaces or deletes a Zone 3 same-line trailing inline comment on `(owner, tok)`.
-    pub fn mutate_inline(
+    pub(crate) fn mutate_inline(
         tree: &mut CstTree,
         owner: NodeId,
         tok: TokenId,
@@ -424,7 +425,7 @@ impl CommentEditor {
 
     /// Replaces or deletes a Zone 4 footer comment on a container's closing token `(owner, tok)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mutate_footer(
+    pub(crate) fn mutate_footer(
         tree: &mut CstTree,
         owner: NodeId,
         close_tok: TokenId,

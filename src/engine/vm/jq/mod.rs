@@ -24,16 +24,15 @@ use super::store::{MAX_JSON_DEPTH, VmStore};
 use super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueHandle, ValueTag as VT};
 
 pub(crate) use builtins::{BuiltinEnv, BuiltinOutcome, eval_native_builtin_id};
-pub use convert::{handle_to_scalar, handle_to_scalar_checked};
+pub use convert::handle_to_scalar;
+pub(crate) use convert::handle_to_scalar_checked;
 pub(crate) use facts::{apply_with_facts, canonical_fact_name, eval_fact_step};
 pub(crate) use format::eval_jq_format;
 pub(crate) use json_ser::{
-    NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node, write_handle_json_with_work,
+    NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node,
+    write_handle_json_bytes_checked, write_handle_json_with_work,
 };
-pub use json_ser::{
-    handle_to_json, write_handle_json_bytes_checked, write_handle_json_checked,
-    write_handle_json_into,
-};
+pub use json_ser::{handle_to_json, write_handle_json_checked, write_handle_json_into};
 pub use ops::jq_equal;
 pub(crate) use ops::{cmp_jq_checked, eval_binop_dialect, eval_jq_binop, eval_neg_dialect};
 pub(crate) use paths::{eval_delpaths, eval_getpath, eval_jq_index, eval_jq_slice, eval_setpath};
@@ -212,7 +211,7 @@ pub fn type_name_of(h: ValueHandle, store: &VmStore<'_>) -> &'static str {
 /// Returns `true` if `h` is jq-truthy (anything other than `false`, `null`, or `absent`).
 #[inline]
 #[must_use]
-pub fn is_truthy(mut h: ValueHandle, store: &VmStore<'_>) -> bool {
+pub(crate) fn is_truthy(mut h: ValueHandle, store: &VmStore<'_>) -> bool {
     if h.tag() == VT::Annotated {
         h = store.unwrap_annotated(h);
     }

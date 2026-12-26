@@ -12,15 +12,15 @@ pub(crate) const NUM_OPCODES: u8 = 63;
 /// `Op::AccStep` flag: backtrack immediately after updating accumulator (`reduce`).
 pub const ACC_STEP_BACKTRACK: u8 = 1 << 0;
 /// Optional step (`?`) flag on `Index`, `Slice`, `JqIter`, `FactStep`, `TryBegin`, `JumpIfAbsent`.
-pub const STEP_OPT: u8 = 1 << 0;
+pub(crate) const STEP_OPT: u8 = 1 << 0;
 /// `Op::FactStep` flag: attribute step (`.&attr`) rather than semantic fact (`.@fact`).
-pub const FACT_ATTR: u8 = 1 << 1;
+pub(crate) const FACT_ATTR: u8 = 1 << 1;
 /// `Op::Embed` flag: dynamic bindings argument is present on the stack.
-pub const EMBED_HAS_ARG2: u8 = 1 << 0;
+pub(crate) const EMBED_HAS_ARG2: u8 = 1 << 0;
 /// `Op::Throw` flag: static message in `key_consts[imm32]` instead of stack value.
-pub const THROW_STATIC: u8 = 1 << 0;
+pub(crate) const THROW_STATIC: u8 = 1 << 0;
 /// `Op::Halt` flag: explicit exit code (`flags & 0x7F`) or dynamic value on stack.
-pub const HALT_WITH_VALUE: u8 = 1 << 0;
+pub(crate) const HALT_WITH_VALUE: u8 = 1 << 0;
 
 macro_rules! define_jq_enum {
     (
@@ -121,7 +121,7 @@ pub enum EmbedMode {
 /// Kind of a compiled `sq` pattern or grammar literal referenced by `ValueTag::Pattern`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum SqPatternKind {
+pub(crate) enum SqPatternKind {
     /// Regular expression (`~r/.../flags`).
     Regex = 0,
     /// Glob pattern (`~g/.../`).
@@ -134,7 +134,7 @@ pub enum SqPatternKind {
 
 /// Specification of a compiled `sq` pattern literal inside [`JqProgram::patterns`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SqPatternSpec {
+pub(crate) struct SqPatternSpec {
     /// Pattern kind (`Regex`, `Glob`, `Struct`, `Peg`).
     pub kind: SqPatternKind,
     /// Expanded pattern/grammar source text (empty for `Struct`).
@@ -271,7 +271,7 @@ pub struct JqEmbedSpec {
 
 /// Compiled `def` function metadata entry inside [`JqProgram::funcs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JqFuncMeta {
+pub(crate) struct JqFuncMeta {
     /// Function name (for diagnostics and stack traces).
     pub name: String,
     /// Starting instruction index in [`JqProgram::code`].
@@ -446,7 +446,7 @@ impl Instr {
     /// Constructs an [`Op::CallBuiltin`] instruction dispatched by compact `u16` builtin ID.
     #[inline]
     #[must_use]
-    pub const fn call_builtin_id(arity: u16, id: u16) -> Self {
+    pub(crate) const fn call_builtin_id(arity: u16, id: u16) -> Self {
         Self {
             op: Op::CallBuiltin,
             flags: Op::BUILTIN_BY_ID,
@@ -467,12 +467,12 @@ macro_rules! define_builtin_ids {
 
         impl Op {
             const $names_const: &'static [&'static str] = &[$($str_name),*];
-            $(#[allow(missing_docs)] pub const $const_name: u16 = $enum_name::$const_name as u16;)*
+            $(#[allow(missing_docs, dead_code)] pub(crate) const $const_name: u16 = $enum_name::$const_name as u16;)*
 
             /// Resolves a builtin name to its compact `u16` dispatch ID.
             #[inline]
             #[must_use]
-            pub fn $id_fn(name: &str) -> Option<u16> {
+            pub(crate) fn $id_fn(name: &str) -> Option<u16> {
                 match name {
                     $($str_name => Some(Self::$const_name),)*
                     _ => None,
@@ -482,7 +482,7 @@ macro_rules! define_builtin_ids {
             /// Returns the canonical name for a compact `u16` builtin ID.
             #[inline]
             #[must_use]
-            pub const fn $name_fn(id: u16) -> Option<&'static str> {
+            pub(crate) const fn $name_fn(id: u16) -> Option<&'static str> {
                 let idx = id as usize;
                 if idx < Self::$names_const.len() {
                     Some(Self::$names_const[idx])
@@ -497,12 +497,12 @@ macro_rules! define_builtin_ids {
 impl Op {
     /// Flag on [`Op::CallBuiltin`] indicating `imm32` holds a compact `u16` builtin ID rather
     /// than a `key_consts` string index.
-    pub const BUILTIN_BY_ID: u8 = 1 << 0;
+    pub(crate) const BUILTIN_BY_ID: u8 = 1 << 0;
 
     /// Returns `true` when jq builtin `id` preserves input provenance inside `path(...)`.
     #[inline]
     #[must_use]
-    pub const fn jq_builtin_preserves_path(id: u16) -> bool {
+    pub(crate) const fn jq_builtin_preserves_path(id: u16) -> bool {
         matches!(
             id,
             Self::JQ_BI_ARRAYS
@@ -688,15 +688,15 @@ pub struct JqProgram {
     /// (empty forwards all input columns).
     pub passthrough_cols: Vec<usize>,
     /// Compiled `def` and closure-thunk metadata indexed by [`Op::CallDef`]/[`Op::MakeClosure`].
-    pub funcs: Vec<JqFuncMeta>,
+    pub(crate) funcs: Vec<JqFuncMeta>,
     /// Global variable names indexed by [`Op::LoadGlobal`].
     pub globals: Vec<String>,
     /// Static global initializers (e.g. imported module data JSON strings or raw text).
-    pub global_inits: Vec<Option<(bool, String)>>,
+    pub(crate) global_inits: Vec<Option<(bool, String)>>,
     /// Embedded `~lang{...}` / `~lang#{...}#` specifications indexed by [`Op::Embed`].
-    pub embeds: Vec<JqEmbedSpec>,
+    pub(crate) embeds: Vec<JqEmbedSpec>,
     /// Compiled `sq` pattern/grammar specifications indexed by `ValueTag::Pattern`.
-    pub patterns: Vec<SqPatternSpec>,
+    pub(crate) patterns: Vec<SqPatternSpec>,
     pub(crate) sq_specs: Option<Box<SqSpecs>>,
     /// Module metadata entries `(module_name, json_metadata)` for `modulemeta`.
     pub module_meta: Vec<(String, String)>,
@@ -781,7 +781,7 @@ impl JqProgram {
 
 /// Canonical list of `"name/arity"` jq builtins exposed by `builtins/0`.
 #[rustfmt::skip]
-pub const JQ_BUILTIN_NAMES: &[&str] = &[
+pub(crate) const JQ_BUILTIN_NAMES: &[&str] = &[
     "not/0", "IN/1", "IN/2", "INDEX/1", "INDEX/2", "JOIN/2", "JOIN/3", "JOIN/4", "abs/0",
     "acos/0", "acosh/0", "add/0", "add/1", "all/0", "all/1", "all/2", "any/0", "any/1", "any/2",
     "arrays/0", "ascii_downcase/0", "ascii_upcase/0", "asin/0", "asinh/0", "atan/0", "atan2/2",

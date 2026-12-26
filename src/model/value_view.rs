@@ -3,6 +3,7 @@
 //! fidelity (`no_std + alloc`, `#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -17,20 +18,20 @@ use crate::model::columnar::{
 /// 8-byte-aligned little-endian `i128` keeping [`ValueView`] at 24 bytes without `unsafe`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C, align(8))]
-pub struct AlignedI128(pub [u8; 16]);
+pub(crate) struct AlignedI128(pub(crate) [u8; 16]);
 
 impl AlignedI128 {
     /// Packs `v` into an 8-byte-aligned [`AlignedI128`].
     #[inline(always)]
     #[must_use]
-    pub const fn new(v: i128) -> Self {
+    pub(crate) const fn new(v: i128) -> Self {
         Self(v.to_le_bytes())
     }
 
     /// Unpacks the stored `i128`.
     #[inline(always)]
     #[must_use]
-    pub const fn get(self) -> i128 {
+    pub(crate) const fn get(self) -> i128 {
         i128::from_le_bytes(self.0)
     }
 }
@@ -38,7 +39,7 @@ impl AlignedI128 {
 /// Zero-allocation 24-byte `Copy` borrowed view over scalar and semi-structured values.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
-pub enum ValueView<'a> {
+pub(crate) enum ValueView<'a> {
     /// Explicit `null`.
     Null,
     /// Missing / absent value (`Sq` 4VL).
@@ -104,14 +105,14 @@ impl<'a> ValueView<'a> {
     /// Constructs a [`ValueView::Int128`].
     #[inline(always)]
     #[must_use]
-    pub const fn int128(v: i128) -> Self {
+    pub(crate) const fn int128(v: i128) -> Self {
         Self::Int128(AlignedI128::new(v))
     }
 
     /// Constructs a [`ValueView::Decimal128`].
     #[inline(always)]
     #[must_use]
-    pub const fn decimal128(value: i128, precision: u8, scale: i8) -> Self {
+    pub(crate) const fn decimal128(value: i128, precision: u8, scale: i8) -> Self {
         Self::Decimal128 {
             value: AlignedI128::new(value),
             precision,
@@ -122,28 +123,28 @@ impl<'a> ValueView<'a> {
     /// Returns `true` if `self` is [`ValueView::Null`].
     #[inline(always)]
     #[must_use]
-    pub const fn is_null(self) -> bool {
+    pub(crate) const fn is_null(self) -> bool {
         matches!(self, Self::Null)
     }
 
     /// Returns `true` if `self` is [`ValueView::Absent`].
     #[inline(always)]
     #[must_use]
-    pub const fn is_absent(self) -> bool {
+    pub(crate) const fn is_absent(self) -> bool {
         matches!(self, Self::Absent)
     }
 
     /// Returns `true` if `self` is [`ValueView::Null`] or [`ValueView::Absent`].
     #[inline(always)]
     #[must_use]
-    pub const fn is_null_or_absent(self) -> bool {
+    pub(crate) const fn is_null_or_absent(self) -> bool {
         matches!(self, Self::Null | Self::Absent)
     }
 
     /// Extracts an exact integer `i128` for integer or zero-scale decimal views.
     #[inline(always)]
     #[must_use]
-    pub const fn as_i128(self) -> Option<i128> {
+    pub(crate) const fn as_i128(self) -> Option<i128> {
         match self {
             Self::Int32(v) => Some(v as i128),
             Self::Int64(v) => Some(v as i128),
@@ -159,7 +160,7 @@ impl<'a> ValueView<'a> {
     /// Extracts `(unscaled, scale)` for integer or decimal views.
     #[inline(always)]
     #[must_use]
-    pub const fn as_decimal(self) -> Option<(i128, i8)> {
+    pub(crate) const fn as_decimal(self) -> Option<(i128, i8)> {
         match self {
             Self::Decimal128 { value, scale, .. } => Some((value.get(), scale)),
             _ => match self.as_i128() {
@@ -172,7 +173,7 @@ impl<'a> ValueView<'a> {
     /// Extracts an `f64` from `Float64` or losslessly widened `Int32`.
     #[inline(always)]
     #[must_use]
-    pub const fn as_f64_or_i32(self) -> Option<f64> {
+    pub(crate) const fn as_f64_or_i32(self) -> Option<f64> {
         match self {
             Self::Float64(v) => Some(v),
             Self::Int32(v) => Some(v as f64),
@@ -183,7 +184,7 @@ impl<'a> ValueView<'a> {
     /// Returns borrowed raw bytes for `Utf8` or `Binary` views.
     #[inline(always)]
     #[must_use]
-    pub const fn as_bytes(self) -> Option<&'a [u8]> {
+    pub(crate) const fn as_bytes(self) -> Option<&'a [u8]> {
         match self {
             Self::Utf8(b) | Self::Binary(b) => Some(b),
             _ => None,
@@ -193,7 +194,7 @@ impl<'a> ValueView<'a> {
     /// Returns a borrowed `&str` for valid UTF-8 `Utf8` views.
     #[inline(always)]
     #[must_use]
-    pub fn as_str(self) -> Option<&'a str> {
+    pub(crate) fn as_str(self) -> Option<&'a str> {
         match self {
             Self::Utf8(b) => core::str::from_utf8(b).ok(),
             _ => None,
@@ -203,14 +204,15 @@ impl<'a> ValueView<'a> {
     /// Returns `true` if `self` is numeric (`Float64`, integer, or `Decimal128`).
     #[inline(always)]
     #[must_use]
-    pub const fn is_numeric(self) -> bool {
+    pub(crate) const fn is_numeric(self) -> bool {
         matches!(self, Self::Float64(_)) || self.as_decimal().is_some()
     }
 
     /// Decodes a framed `Variant` view into a [`VariantRef`], if valid.
+    #[allow(dead_code)]
     #[inline]
     #[must_use]
-    pub fn as_variant_ref(self) -> Option<VariantRef<'a>> {
+    pub(crate) fn as_variant_ref(self) -> Option<VariantRef<'a>> {
         match self {
             Self::Variant(framed) => {
                 decode_variant_framed(framed).and_then(|(m, v)| VariantRef::decode(m, v))
@@ -222,7 +224,7 @@ impl<'a> ValueView<'a> {
     /// Strict same-family comparison for statistics pruning.
     #[inline(never)]
     #[must_use]
-    pub fn cmp_stats(self, other: ValueView<'_>) -> Option<Ordering> {
+    pub(crate) fn cmp_stats(self, other: ValueView<'_>) -> Option<Ordering> {
         match (self, other) {
             (Self::Bool(x), ValueView::Bool(y)) => Some(x.cmp(&y)),
             (Self::Float64(x), ValueView::Float64(y)) => x.partial_cmp(&y),
@@ -252,7 +254,7 @@ impl<'a> ValueView<'a> {
     /// Exact cross-type scalar comparison (`Float64 <-> Decimal/Int` exact).
     #[inline(never)]
     #[must_use]
-    pub fn cmp_exact(self, other: ValueView<'_>) -> Option<Ordering> {
+    pub(crate) fn cmp_exact(self, other: ValueView<'_>) -> Option<Ordering> {
         self.cmp_stats(other).or_else(|| match (self, other) {
             (Self::Float64(fa), _) => other
                 .as_decimal()
@@ -267,7 +269,7 @@ impl<'a> ValueView<'a> {
     /// Maps this borrowed view to its [`LogicalType`].
     #[inline(never)]
     #[must_use]
-    pub fn logical_type(self) -> LogicalType {
+    pub(crate) fn logical_type(self) -> LogicalType {
         match self {
             Self::Null | Self::Absent => LogicalType::Null,
             Self::Bool(_) => LogicalType::Bool,
@@ -305,7 +307,7 @@ impl<'a> ValueView<'a> {
     /// Materializes this view as an owned [`ScalarValue`].
     #[inline(never)]
     #[must_use]
-    pub fn to_owned_scalar(self) -> ScalarValue {
+    pub(crate) fn to_owned_scalar(self) -> ScalarValue {
         match self {
             Self::Null => ScalarValue::Null,
             Self::Absent => ScalarValue::Absent,

@@ -22,7 +22,7 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 
 /// Optimizes all expressions inside `plan` using the scoped acyclic e-graph (`aegraph`),
 /// returning the number of rewrites, folds, and CSE hits applied.
-pub fn optimize_exprs_aegraph(plan: &mut PlanArena) -> usize {
+pub(crate) fn optimize_exprs_aegraph(plan: &mut PlanArena) -> usize {
     let mut total = 0usize;
     for i in 0..plan.len() {
         let id = PlanId(i as u32);

@@ -59,6 +59,7 @@ fn validate_utf8_portable(bytes: &[u8]) -> bool {
     core::str::from_utf8(bytes).is_ok()
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn scan_ascii_shufti_scalar(src: &[u8], lo_lut: &[u8; 16], hi_lut: &[u8; 16]) -> usize {
     let mut i = 0usize;
@@ -220,6 +221,7 @@ pub(crate) mod neon_impl {
         }
     }
 
+    #[allow(dead_code)]
     #[cfg_attr(target_feature = "neon", inline(always))]
     #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
     pub(super) unsafe fn scan_ascii_shufti_neon(
@@ -524,6 +526,7 @@ pub(crate) mod x86_impl {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
     pub(super) unsafe fn scan_ascii_shufti_sse(
@@ -556,6 +559,7 @@ pub(crate) mod x86_impl {
         off + super::scan_ascii_shufti_scalar(&src[off..], lo_lut, hi_lut)
     }
 
+    #[allow(dead_code)]
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
     pub(super) unsafe fn scan_ascii_shufti_avx2(
@@ -721,6 +725,7 @@ mod wasm_impl {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn scan_ascii_shufti_wasm(
         src: &[u8],
@@ -800,9 +805,10 @@ pub fn validate_utf8(bytes: &[u8]) -> bool {
 /// Scans the leading prefix of `src` whose bytes satisfy `(lo_lut[b & 0x0F] & hi_lut[b >> 4]) != 0`,
 /// returning the index of the first non-matching byte (or `src.len()` if all bytes match),
 /// dispatching to the given [`IsaTier`] (clamped to CPU capabilities).
+#[allow(dead_code)]
 #[inline]
 #[must_use]
-pub fn scan_ascii_shufti_with_tier(
+fn scan_ascii_shufti_with_tier(
     src: &[u8],
     lo_lut: &[u8; 16],
     hi_lut: &[u8; 16],
@@ -839,9 +845,10 @@ pub fn scan_ascii_shufti_with_tier(
 
 /// Scans the leading prefix of `src` matching the Shufti nibble LUTs `(lo_lut, hi_lut)` using the
 /// highest CPU-supported [`IsaTier`].
+#[allow(dead_code)]
 #[inline(always)]
 #[must_use]
-pub fn scan_ascii_shufti(src: &[u8], lo_lut: &[u8; 16], hi_lut: &[u8; 16]) -> usize {
+pub(crate) fn scan_ascii_shufti(src: &[u8], lo_lut: &[u8; 16], hi_lut: &[u8; 16]) -> usize {
     if src.len() < 16 {
         return scan_ascii_shufti_scalar(src, lo_lut, hi_lut);
     }

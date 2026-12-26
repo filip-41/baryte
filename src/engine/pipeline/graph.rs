@@ -138,7 +138,7 @@ struct DagNode {
 }
 
 /// Topological multi-input DAG execution graph driving parallel stages over external
-/// [`DynMorselSource`]s and inter-stage [`ArtifactStore`] / [`BatchSpool`] barriers.
+/// [`DynMorselSource`]s and inter-stage [`ArtifactStore`] / `BatchSpool` barriers.
 pub struct PipelineGraph {
     config: EngineConfig,
     nodes: Vec<DagNode>,

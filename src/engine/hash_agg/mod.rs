@@ -56,7 +56,7 @@ pub(super) const EMPTY_GROUP_U32: u32 = u32::MAX;
 pub(super) const EMPTY_DIR_U64: u64 = u64::MAX;
 
 /// Computes the output schema of hash aggregation (`group_by` columns followed by `aggs`).
-pub fn aggregate_output_schema(
+pub(crate) fn aggregate_output_schema(
     input_schema: &[LogicalType],
     spec: &AggregateSpec,
 ) -> Result<Vec<LogicalType>, EngineError> {

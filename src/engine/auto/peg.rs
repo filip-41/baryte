@@ -31,17 +31,17 @@ use crate::model::{
 use super::regex::{CompiledRegex, RegexError, RegexOptions, RegexScratch};
 
 /// Sliding-window byte width of the fixed-size Packrat ring cache (`W = 4096`).
-pub const PACKRAT_WINDOW_BYTES: usize = 4096;
+pub(crate) const PACKRAT_WINDOW_BYTES: usize = 4096;
 /// Maximum memoized nonterminals per position in the Packrat ring cache (`8`).
-pub const PACKRAT_SLOTS_PER_POS: usize = MAX_MEMO_SLOTS;
+pub(crate) const PACKRAT_SLOTS_PER_POS: usize = MAX_MEMO_SLOTS;
 /// Exact fixed byte ceiling of the Packrat sliding-window table (`4096 * 8 * 8 B = 256 KiB`).
 pub const PACKRAT_TABLE_BYTES: usize = PACKRAT_WINDOW_BYTES * PACKRAT_SLOTS_PER_POS * 8;
 /// Default VM instruction step budget per parse call.
-pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
+pub(crate) const DEFAULT_MAX_STEPS: u64 = 10_000_000;
 /// Default maximum call-stack depth.
-pub const DEFAULT_MAX_DEPTH: usize = 4096;
+pub(crate) const DEFAULT_MAX_DEPTH: usize = 4096;
 /// Default maximum capture events per match.
-pub const DEFAULT_MAX_CAPTURES: usize = 1_048_576;
+pub(crate) const DEFAULT_MAX_CAPTURES: usize = 1_048_576;
 
 const PACKRAT_CELLS: usize = PACKRAT_WINDOW_BYTES * PACKRAT_SLOTS_PER_POS;
 
@@ -102,11 +102,11 @@ impl CapSlot {
 /// Execution resource limits for [`PegEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PegLimits {
-    /// Maximum VM instruction steps (`0` = [`DEFAULT_MAX_STEPS`]).
+    /// Maximum VM instruction steps (`0` = `DEFAULT_MAX_STEPS`).
     pub max_steps: u64,
-    /// Maximum rule call-stack depth (`0` = [`DEFAULT_MAX_DEPTH`]).
+    /// Maximum rule call-stack depth (`0` = `DEFAULT_MAX_DEPTH`).
     pub max_depth: usize,
-    /// Maximum capture slots (`0` = [`DEFAULT_MAX_CAPTURES`]).
+    /// Maximum capture slots (`0` = `DEFAULT_MAX_CAPTURES`).
     pub max_captures: usize,
 }
 impl Default for PegLimits {

@@ -344,7 +344,8 @@ impl<'a> TapeView<'a> {
 /// Zero-alloc streaming [`DemandSink`] writing strict JSON lines into [`VmStore`]'s reusable
 /// `line_nodes` / `line_frames` / `line_counts` buffers (eliminates per-line `TapeSink` allocs
 /// and 8 KB stack frame initialization across NDJSON rows).
-pub struct WarmLineSink<'a> {
+#[allow(dead_code)]
+pub(crate) struct WarmLineSink<'a> {
     nodes: &'a mut Vec<Node>,
     frames: &'a mut Vec<u64>,
     counts: &'a mut Vec<ChildCount>,
@@ -466,6 +467,7 @@ pub struct VmStore<'src> {
     tape_facts: Vec<Option<&'src crate::model::facts::TreeFacts>>,
     line_src: &'src [u8],
     line_nodes: Vec<Node>,
+    #[allow(dead_code)]
     line_frames: Vec<u64>,
     line_counts: Vec<ChildCount>,
     line_root_close: u64,
@@ -755,7 +757,8 @@ impl<'src> VmStore<'src> {
     }
 
     /// Populates `LINE_TAPE_ID` when `bytes` borrows `chunk_src` (`< 256 MiB`) using `parse_fn`.
-    pub fn parse_warm_line_with<E>(
+    #[allow(dead_code)]
+    pub(crate) fn parse_warm_line_with<E>(
         &mut self,
         bytes: &[u8],
         parse_fn: impl FnOnce(&'src [u8], usize, usize, &mut WarmLineSink<'_>) -> Result<u64, E>,

@@ -137,13 +137,18 @@ extern crate alloc;
 
 pub mod api;
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+#[doc(hidden)]
 pub mod engine;
 pub mod formats;
 pub mod host;
+#[doc(hidden)]
 pub mod io;
+#[doc(hidden)]
 pub mod ir;
+#[doc(hidden)]
 pub mod kern;
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+#[doc(hidden)]
 pub mod lang;
 pub mod model;
 #[cfg(any(feature = "cst", feature = "query-core"))]

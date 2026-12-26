@@ -15,7 +15,7 @@ use crate::model::columnar::{
 
 /// Resolved static type and nullability metadata for an [`ExprNode`] inside [`ExprArena`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExprTypeInfo {
+pub(crate) struct ExprTypeInfo {
     /// Resolved logical output type.
     pub ty: LogicalType,
     /// `true` when the expression may evaluate to `NULL`.
@@ -28,7 +28,7 @@ impl ExprTypeInfo {
     /// Creates an [`ExprTypeInfo`] with explicit nullability and absence flags.
     #[inline]
     #[must_use]
-    pub const fn new(ty: LogicalType, nullable: bool, can_absent: bool) -> Self {
+    pub(crate) const fn new(ty: LogicalType, nullable: bool, can_absent: bool) -> Self {
         Self {
             ty,
             nullable,
@@ -39,7 +39,7 @@ impl ExprTypeInfo {
 
 /// Error returned by strict static expression type inference.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExprTypeError {
+pub(crate) enum ExprTypeError {
     /// Column index out of bounds for the input schema `(index, num_columns)`.
     ColumnOutOfBounds(usize, usize),
     /// Incompatible operand types.
@@ -50,7 +50,7 @@ pub enum ExprTypeError {
 
 /// Unifies two logical types into their narrowest common supertype.
 #[must_use]
-pub fn unify_logical_types(a: &LogicalType, b: &LogicalType) -> LogicalType {
+pub(crate) fn unify_logical_types(a: &LogicalType, b: &LogicalType) -> LogicalType {
     use LogicalType as T;
     let (a, b) = (a.unwrap_dict(), b.unwrap_dict());
     if matches!(a, T::Null) {
@@ -784,11 +784,11 @@ impl ExprArena {
     /// Returns the resolved [`ExprTypeInfo`] for `id`, if populated by typechecking.
     #[inline]
     #[must_use]
-    pub fn expr_type(&self, id: ExprId) -> Option<&ExprTypeInfo> {
+    pub(crate) fn expr_type(&self, id: ExprId) -> Option<&ExprTypeInfo> {
         self.expr_types.get(id.0 as usize)
     }
     /// Stores resolved [`ExprTypeInfo`] for `id`, growing the side-table as needed.
-    pub fn set_expr_type(&mut self, id: ExprId, info: ExprTypeInfo) {
+    pub(crate) fn set_expr_type(&mut self, id: ExprId, info: ExprTypeInfo) {
         let idx = id.0 as usize;
         if idx >= self.expr_types.len() {
             self.expr_types
@@ -1294,7 +1294,7 @@ impl ExprArena {
     }
     /// Strict static type and nullability inference for `expr` against `input_schema` and
     /// `dialect`, delegating builtin, `CASE`, and decimal-arithmetic rules to caller hooks.
-    pub fn infer_expr_type_with(
+    pub(crate) fn infer_expr_type_with(
         &self,
         expr: ExprId,
         input_schema: &[LogicalType],
@@ -1548,7 +1548,7 @@ impl ExprArena {
     /// Best-effort static type inference falling back to [`LogicalType::Variant`] for unresolved
     /// or polymorphic expressions.
     #[must_use]
-    pub fn infer_expr_type(
+    pub(crate) fn infer_expr_type(
         &self,
         expr: ExprId,
         input_schema: &[LogicalType],

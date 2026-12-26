@@ -711,7 +711,7 @@ pub mod variant_enc {
     /// Encodes a borrowed [`crate::model::value_view::ValueView`] into Parquet VARIANT v1 bytes.
     /// Returns `false` for `List`/`Struct` or overflowing `BigInt`/`Timestamp64` values.
     #[inline(never)]
-    pub fn encode_value_view(
+    pub(crate) fn encode_value_view(
         out: &mut Vec<u8>,
         view: crate::model::value_view::ValueView<'_>,
     ) -> bool {

@@ -11,7 +11,7 @@ use super::encoding::url_decode_bytes;
 
 /// Parsed RFC 3986 URL components.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedUrl {
+pub(crate) struct ParsedUrl {
     /// Scheme (lowercase, e.g. `"https"`).
     pub scheme: Option<String>,
     /// Userinfo before `@` if present.
@@ -29,7 +29,7 @@ pub struct ParsedUrl {
 }
 
 /// Parses a URL string into structured components.
-pub fn parse_url(input: &str) -> Result<ParsedUrl, &'static str> {
+pub(crate) fn parse_url(input: &str) -> Result<ParsedUrl, &'static str> {
     let (rest, fragment) = match input.split_once('#') {
         Some((a, b)) => (a, Some(String::from(b))),
         None => (input, None),
@@ -118,7 +118,7 @@ fn decode_query_component(raw: &str) -> String {
 
 /// Parses a URL query string (`a=1&b=hello+world`, with optional leading `?`) into key-value pairs.
 #[must_use]
-pub fn parse_query_string(input: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_query_string(input: &str) -> Vec<(String, String)> {
     let s = input.strip_prefix('?').unwrap_or(input);
     if s.is_empty() {
         return Vec::new();
@@ -138,7 +138,7 @@ pub fn parse_query_string(input: &str) -> Vec<(String, String)> {
 }
 
 /// Parses a `key=value key2="quoted value"` logfmt line into ordered key-value pairs.
-pub fn parse_logfmt(input: &str) -> Result<Vec<(String, String)>, &'static str> {
+pub(crate) fn parse_logfmt(input: &str) -> Result<Vec<(String, String)>, &'static str> {
     let bytes = input.as_bytes();
     let (mut i, n) = (0usize, bytes.len());
     let mut out = Vec::new();
@@ -210,12 +210,12 @@ pub fn parse_logfmt(input: &str) -> Result<Vec<(String, String)>, &'static str> 
 /// Returns `true` if `s` is a valid IPv4 or IPv6 address.
 #[inline]
 #[must_use]
-pub fn ip_valid(s: &str) -> bool {
+pub(crate) fn ip_valid(s: &str) -> bool {
     s.parse::<IpAddr>().is_ok()
 }
 
 /// Returns the canonical normalized IPv4 or compressed IPv6 string representation.
-pub fn ip_canonical(s: &str) -> Result<String, &'static str> {
+pub(crate) fn ip_canonical(s: &str) -> Result<String, &'static str> {
     let ip: IpAddr = s.parse().map_err(|_| "ip_canonical: invalid IP address")?;
     Ok(alloc::format!("{ip}"))
 }
@@ -239,7 +239,7 @@ fn classify_v4(v4: Ipv4Addr) -> &'static str {
 
 /// Classifies an IPv4 or IPv6 address into `'loopback'`, `'private'`, `'link-local'`,
 /// `'multicast'`, `'unspecified'`, or `'global'` (unmapping `::ffff:a.b.c.d` to IPv4).
-pub fn ip_class(s: &str) -> Result<&'static str, &'static str> {
+pub(crate) fn ip_class(s: &str) -> Result<&'static str, &'static str> {
     let ip: IpAddr = s.parse().map_err(|_| "ip_class: invalid IP address")?;
     Ok(match ip {
         IpAddr::V4(v4) => classify_v4(v4),
@@ -267,7 +267,7 @@ pub fn ip_class(s: &str) -> Result<&'static str, &'static str> {
 
 /// Returns `true` if IP address `addr` belongs to network `cidr` (e.g. `"10.0.0.0/8"`).
 /// Treats IPv4-mapped IPv6 addresses as IPv6 (does not match IPv4 CIDRs).
-pub fn ip_in_cidr(addr: &str, cidr: &str) -> Result<bool, &'static str> {
+pub(crate) fn ip_in_cidr(addr: &str, cidr: &str) -> Result<bool, &'static str> {
     let ip: IpAddr = addr.parse().map_err(|_| "ip_in_cidr: invalid IP address")?;
     let (net_s, prefix_s) = cidr
         .split_once('/')

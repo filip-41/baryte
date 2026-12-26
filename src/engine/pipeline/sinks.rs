@@ -490,7 +490,7 @@ pub trait PipelineSink: Send + Sync {
         Ok(())
     }
     /// Returns the output schema emitted by this sink given `input_schema` (used to seed empty
-    /// downstream [`super::BatchSpool`]s when zero rows are produced).
+    /// downstream `BatchSpool`s when zero rows are produced).
     fn output_schema(&self, input_schema: &[LogicalType]) -> Option<Vec<LogicalType>> {
         Some(input_schema.to_vec())
     }

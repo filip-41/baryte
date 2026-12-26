@@ -16,11 +16,12 @@ use crate::model::cst::source::{SourceBuf, SpanRef, SyntheticArena};
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind, TokenKind};
 
 /// Child count threshold above which a container builds a lazy seeded hash side-index.
-pub const CONTAINER_INDEX_THRESHOLD: usize = 64;
+#[allow(dead_code)]
+pub(crate) const CONTAINER_INDEX_THRESHOLD: usize = 64;
 
 /// Sentinel in [`CstToken::leading_len`] or [`CstToken::trailing_len`] pointing to
 /// [`CstTree::trivia_overflow`].
-pub const TRIVIA_OVERFLOW_SENTINEL: u8 = u8::MAX;
+pub(crate) const TRIVIA_OVERFLOW_SENTINEL: u8 = u8::MAX;
 
 pub(crate) const DEFAULT_INDEX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
@@ -165,8 +166,8 @@ impl CstNode {
 pub struct CstToken {
     /// Backing source or synthetic byte span.
     pub span: SpanRef,
-    /// Starting index in the trivia slab, or index in [`CstTree::trivia_overflow`] when
-    /// `leading_len` or `trailing_len` equals [`TRIVIA_OVERFLOW_SENTINEL`].
+    /// Starting index in the trivia slab, or index in `CstTree::trivia_overflow` when
+    /// `leading_len` or `trailing_len` equals `TRIVIA_OVERFLOW_SENTINEL`.
     pub trivia_start: u32,
     /// [`TokenKind`] discriminant.
     pub kind: u8,
@@ -188,7 +189,7 @@ impl CstToken {
         fn has_flag(&self, flag: u8) -> bool = (self.flags & flag) == flag;
         /// Returns `true` when any leading or trailing trivia piece on this token is a comment.
         fn has_comment(&self) -> bool = (self.flags & token_flags::HAS_COMMENT) != 0;
-        /// Returns `true` when trivia counts are stored out of line in [`CstTree::trivia_overflow`].
+        /// Returns `true` when trivia counts are stored out of line in `CstTree::trivia_overflow`.
         fn has_trivia_overflow(&self) -> bool =
             self.leading_len == TRIVIA_OVERFLOW_SENTINEL || self.trailing_len == TRIVIA_OVERFLOW_SENTINEL;
     );
@@ -197,7 +198,7 @@ impl CstToken {
 /// Out-of-line trivia descriptor for tokens with `>= 255` leading or trailing trivia pieces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
-pub struct TriviaOverflow {
+pub(crate) struct TriviaOverflow {
     /// Starting index in the trivia slab.
     pub trivia_start: u32,
     /// Leading trivia piece count.
@@ -326,7 +327,7 @@ impl TriviaPiece {
     }
 
     const_getters!(
-        /// `true` if backed by [`SyntheticArena`].
+        /// `true` if backed by `SyntheticArena`.
         fn is_synth(self) -> bool = (self.0 & Self::SYNTH_BIT) != 0;
         /// Trivia classification.
         fn kind(self) -> TriviaKind = TriviaKind::from_u8(((self.0 >> Self::KIND_SHIFT) & 0x7) as u8);
@@ -355,7 +356,7 @@ struct IndexSlot {
 
 /// Discriminates distinct key projections cached on the same container in [`CstTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum IndexKeyKind {
+pub(crate) enum IndexKeyKind {
     /// Raw source/synthetic lexeme bytes of a member/entry key token.
     RawKey,
     /// Decoded/unquoted logical key bytes.
@@ -365,13 +366,15 @@ pub enum IndexKeyKind {
 }
 
 /// Seeded open-addressed hash index for containers exceeding [`CONTAINER_INDEX_THRESHOLD`].
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerHashIndex {
+pub(crate) struct ContainerHashIndex {
     seed: u64,
     slots: Vec<IndexSlot>,
     len: usize,
 }
 
+#[allow(dead_code)]
 impl ContainerHashIndex {
     const EMPTY: IndexSlot = IndexSlot {
         hash: 0,
@@ -381,7 +384,7 @@ impl ContainerHashIndex {
     /// Builds an open-addressed hash index for `count` children using `seed`.
     #[inline]
     #[must_use]
-    pub fn build<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
+    pub(crate) fn build<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
         count: usize,
         seed: u64,
         key_at: F,
@@ -391,7 +394,7 @@ impl ContainerHashIndex {
 
     /// Builds an open-addressed hash index for `count` children from arbitrary byte-slice keys.
     #[must_use]
-    pub fn build_by<K: AsRef<[u8]>, F: FnMut(usize) -> Option<K>>(
+    pub(crate) fn build_by<K: AsRef<[u8]>, F: FnMut(usize) -> Option<K>>(
         count: usize,
         seed: u64,
         mut key_at: F,
@@ -424,7 +427,7 @@ impl ContainerHashIndex {
     /// Finds the first matching child index for `key`.
     #[inline]
     #[must_use]
-    pub fn find<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
+    pub(crate) fn find<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
         &self,
         key: &[u8],
         key_at: F,
@@ -434,7 +437,7 @@ impl ContainerHashIndex {
 
     /// Finds the first matching child index for `key` using arbitrary byte-slice keys.
     #[must_use]
-    pub fn find_by<K: AsRef<[u8]>, F: FnMut(usize) -> Option<K>>(
+    pub(crate) fn find_by<K: AsRef<[u8]>, F: FnMut(usize) -> Option<K>>(
         &self,
         key: &[u8],
         mut key_at: F,
@@ -456,6 +459,7 @@ impl ContainerHashIndex {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 enum ContainerIndexEntry {
     SeenOnce,
@@ -508,28 +512,32 @@ impl CstTree {
         fn format -> FormatId = |s| s.format;
         /// Immutable epoch-0 source buffer.
         fn source -> &SourceBuf = |s| &s.source;
-        /// Append-only synthetic edit arena.
-        fn synth -> &SyntheticArena = |s| &s.synth;
         /// Contiguous branch-node slab.
         fn nodes -> &[CstNode] = |s| &s.nodes;
         /// Contiguous leaf-token slab.
         fn tokens -> &[CstToken] = |s| &s.tokens;
         /// Contiguous child-reference slab.
         fn children_slab -> &[ChildId] = |s| &s.children;
-        /// Cold trivia overflow table.
-        fn trivia_overflow -> &[TriviaOverflow] = |s| &s.trivia_overflow;
         /// Root branch [`NodeId`].
         fn root -> NodeId = |s| s.root;
         /// Hash seed used for container side-indices and downstream projection hash tables.
         fn index_seed -> u64 = |s| s.index_seed;
     );
 
+    /// Cold trivia overflow table.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn trivia_overflow(&self) -> &[TriviaOverflow] {
+        &self.trivia_overflow
+    }
+
     pub_tree_fns!(
         /// Returns branch node `id`.
         fn node(&self, id: NodeId) -> Option<&CstNode> = self.nodes.get(id.0 as usize);
         /// Returns leaf token `id`.
         fn token(&self, id: TokenId) -> Option<&CstToken> = self.tokens.get(id.0 as usize);
-        /// Resolves a [`SpanRef`] against [`SourceBuf`] or [`SyntheticArena`].
+        /// Resolves a [`SpanRef`] against [`SourceBuf`] or `SyntheticArena`.
         fn span_bytes(&self, span: SpanRef) -> &[u8] = (if span.is_synth() { self.synth.slice(span) } else { self.source.slice(span) }).unwrap_or(&[]);
         /// Raw lexeme bytes for token `id`.
         fn token_bytes(&self, id: TokenId) -> &[u8] = self.token(id).map_or(&[], |t| self.span_bytes(t.span));
@@ -734,8 +742,9 @@ impl CstTree {
     }
 
     /// Looks up a child index inside `container` by key bytes with lazy hash side-indexing.
+    #[allow(dead_code)]
     #[inline]
-    pub fn find_child_indexed<F: for<'a> Fn(&'a CstTree, ChildId) -> Option<&'a [u8]>>(
+    pub(crate) fn find_child_indexed<F: for<'a> Fn(&'a CstTree, ChildId) -> Option<&'a [u8]>>(
         &mut self,
         container: NodeId,
         key_kind: IndexKeyKind,
@@ -748,7 +757,10 @@ impl CstTree {
     }
 
     /// Like [`Self::find_child_indexed`], allowing `key_of` to return borrowed or owned bytes.
-    pub fn find_child_indexed_cow<F: for<'a> Fn(&'a CstTree, ChildId) -> Option<Cow<'a, [u8]>>>(
+    #[allow(dead_code)]
+    pub(crate) fn find_child_indexed_cow<
+        F: for<'a> Fn(&'a CstTree, ChildId) -> Option<Cow<'a, [u8]>>,
+    >(
         &mut self,
         container: NodeId,
         key_kind: IndexKeyKind,
@@ -835,7 +847,7 @@ impl CstTree {
         Ok(id)
     }
 
-    /// Allocates a detached synthetic leaf token backed by [`Self::synth`].
+    /// Allocates a detached synthetic leaf token backed by the synthetic arena.
     pub fn alloc_synth_token(
         &mut self,
         kind: TokenKind,
@@ -866,7 +878,7 @@ impl CstTree {
             .0)
     }
 
-    /// Interns synthetic trivia bytes into [`Self::synth`] and returns its [`TriviaPiece`].
+    /// Interns synthetic trivia bytes into the synthetic arena and returns its [`TriviaPiece`].
     pub fn make_synth_trivia(
         &mut self,
         kind: TriviaKind,

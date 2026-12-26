@@ -122,7 +122,7 @@ fn extract_single_cutoff(
 ///
 /// Rejects worse rows directly against the heap root without allocating, keeping memory strictly
 /// `O(limit)` per worker rather than materializing all `N` input rows. Optionally embeds an RAII
-/// [`MemoryReservation`] so worker reservations remain accounted across scan-to-merge handoff.
+/// `MemoryReservation` so worker reservations remain accounted across scan-to-merge handoff.
 #[derive(Debug)]
 pub struct TopKCollector {
     schema: Vec<LogicalType>,

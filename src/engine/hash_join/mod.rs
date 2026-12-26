@@ -23,10 +23,11 @@ use super::{EngineError, check_col, unwrap_dict_type};
 
 pub use probe::{HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact};
 pub use spill::JoinStats;
-pub use table::{JoinTableKind, PERFECT_ARRAY_MAX_SPAN};
+pub use table::JoinTableKind;
+pub(crate) use table::PERFECT_ARRAY_MAX_SPAN;
 
 /// Computes the output schema for a join over `left_schema` (probe) and `right_schema` (build).
-pub fn join_output_schema(
+pub(crate) fn join_output_schema(
     left_schema: &[LogicalType],
     right_schema: &[LogicalType],
     spec: &JoinSpec,
@@ -82,7 +83,7 @@ pub fn hash_join_batches(
 
 /// Streaming variant of [`hash_join_batches`] pushing output batches directly into `sink`.
 #[allow(clippy::too_many_arguments)]
-pub fn hash_join_batches_into_sink(
+pub(crate) fn hash_join_batches_into_sink(
     left_batches: &[VectorBatch<'_>],
     left_schema: &[LogicalType],
     right_batches: &[VectorBatch<'_>],
@@ -196,7 +197,7 @@ pub fn sort_merge_join_batches(
 }
 
 /// Streaming variant of [`sort_merge_join_batches`] pushing output batches directly into `sink`.
-pub fn sort_merge_join_batches_into_sink(
+pub(crate) fn sort_merge_join_batches_into_sink(
     left_batches: &[VectorBatch<'_>],
     left_schema: &[LogicalType],
     right_batches: &[VectorBatch<'_>],

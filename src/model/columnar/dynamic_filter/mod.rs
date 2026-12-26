@@ -21,18 +21,18 @@ use super::predicate::{CmpOp, PredicateOp, ScanPredicate};
 use super::{ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef, timestamp_to_nanos};
 
 use fuse::ShardedBinaryFuse;
-pub use sbbf::Sbbf256;
+pub(crate) use sbbf::Sbbf256;
 
 /// Maximum distinct build keys using exact `InList` representation (Tier 1).
-pub const TIER1_MAX_KEYS: usize = 150;
+pub(crate) const TIER1_MAX_KEYS: usize = 150;
 /// Maximum dense integer span (`max - min < 1,024`) using an exact bitset (Tier 1).
-pub const TIER1_MAX_DENSE_SPAN: u64 = 1_024;
+pub(crate) const TIER1_MAX_DENSE_SPAN: u64 = 1_024;
 /// Upper bound of Tier 2 (`SBBF-256`) before Tier 3 sharded fuse eligibility.
-pub const TIER2_MAX_KEYS: usize = 30_000;
+pub(crate) const TIER2_MAX_KEYS: usize = 30_000;
 /// Upper bound of Tier 3 sharded fuse filters before Tier 4 (`SBBF-256`).
-pub const TIER3_MAX_KEYS: usize = 12_000_000;
+pub(crate) const TIER3_MAX_KEYS: usize = 12_000_000;
 /// Observation window (rows) for [`SelectivityGate`] adaptive bypass.
-pub const SELECTIVITY_WINDOW: u32 = 4_096;
+pub(crate) const SELECTIVITY_WINDOW: u32 = 4_096;
 
 /// Pure `no_std` natural logarithm for positive finite `f64` values.
 #[inline]
@@ -1088,7 +1088,8 @@ fn select_amq_repr(
 /// Always returns `false` for floating-point bounds/statistics because Parquet min/max statistics
 /// exclude `NaN` values, which fail `Between`.
 #[must_use]
-pub fn eval_between_is_tautology(
+#[allow(dead_code)]
+pub(crate) fn eval_between_is_tautology(
     pred: &ScanPredicate,
     min: &ScalarValue,
     max: &ScalarValue,
@@ -1158,7 +1159,8 @@ pub fn apply_dynamic_filters_to_batch(
 
 /// Intersects `df` into an existing dictionary validity bitset `dst_bits`.
 #[inline]
-pub fn intersect_dict_bitset(
+#[allow(dead_code)]
+pub(crate) fn intersect_dict_bitset(
     dst_bits: &mut [u64],
     df: &DynamicFilter,
     dict_vec: &ColumnVector<'_>,

@@ -538,7 +538,12 @@ fn match_like_slice<T: Copy + Eq>(
 
 /// Linear O(n + m) SQL `LIKE` / `ILIKE` matcher supporting `%`, `_`, and optional `ESCAPE` char.
 #[must_use]
-pub fn match_like(text: &str, pattern: &str, escape: Option<char>, case_insensitive: bool) -> bool {
+pub(crate) fn match_like(
+    text: &str,
+    pattern: &str,
+    escape: Option<char>,
+    case_insensitive: bool,
+) -> bool {
     if text.is_ascii() && pattern.is_ascii() && escape.is_none_or(|c| c.is_ascii()) {
         return match_like_slice(
             text.as_bytes(),
@@ -721,7 +726,7 @@ fn compile_similar_to(pattern: &str, esc: Option<char>) -> Option<PikeVM> {
 /// SQL `SIMILAR TO` full-string linear-time matcher supporting `%`, `_`, `|`, `*`, `+`, `?`,
 /// grouping `(...)`, character classes `[...]`, and optional `ESCAPE`.
 #[must_use]
-pub fn match_similar_to(text: &str, pattern: &str, escape: Option<char>) -> bool {
+pub(crate) fn match_similar_to(text: &str, pattern: &str, escape: Option<char>) -> bool {
     let Some(vm) = compile_similar_to(pattern, escape) else {
         return false;
     };

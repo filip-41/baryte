@@ -49,7 +49,7 @@ pub(super) const SINGLE_PART_PAR_MIN_ROWS: usize = 16_384;
 pub(super) const PARTITION_BUCKETS: usize = 256;
 
 /// Computes the output schema of [`eval_window`] (`input_schema` followed by each [`WindowOp`]).
-pub fn window_output_schema(
+pub(crate) fn window_output_schema(
     input_schema: &[LogicalType],
     spec: &WindowSpec,
 ) -> Result<Vec<LogicalType>, EngineError> {

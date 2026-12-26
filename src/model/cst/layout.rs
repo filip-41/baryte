@@ -140,7 +140,8 @@ pub enum ScalarEdit<'a> {
 }
 
 /// Shared layout operations for comma-delimited flow containers.
-pub struct DelimitedFlow;
+#[allow(dead_code)]
+pub(crate) struct DelimitedFlow;
 
 #[inline]
 fn as_item_node(tree: &CstTree, c: ChildId) -> Option<NodeId> {
@@ -154,10 +155,11 @@ macro_rules! flow_queries {
     )*};
 }
 
+#[allow(dead_code)]
 impl DelimitedFlow {
     /// Lazily iterates indices of all member/entry/item branch children in `container`.
     #[inline]
-    pub fn iter_item_indices(
+    pub(crate) fn iter_item_indices(
         tree: &CstTree,
         container: NodeId,
     ) -> impl DoubleEndedIterator<Item = usize> + '_ {
@@ -187,7 +189,7 @@ impl DelimitedFlow {
     );
 
     /// Splices `,` onto `item` strictly *before* Zone 3 inline trailing comments and newlines.
-    pub fn splice_comma_before_zone3(
+    pub(crate) fn splice_comma_before_zone3(
         ed: &mut BatchEditor<'_>,
         item: NodeId,
         multiline: bool,
@@ -212,7 +214,7 @@ impl DelimitedFlow {
     }
 
     /// Strips the trailing `,` from `item`, preserving Zone 3 comments/newlines on the preceding token.
-    pub fn strip_comma_preserving_zone3(
+    pub(crate) fn strip_comma_preserving_zone3(
         ed: &mut BatchEditor<'_>,
         item: NodeId,
         multiline: bool,
@@ -243,7 +245,7 @@ impl DelimitedFlow {
     }
 
     /// Inserts `new_item` at `insert_idx`, splicing Zone-3-safe commas as needed.
-    pub fn insert_item(
+    pub(crate) fn insert_item(
         ed: &mut BatchEditor<'_>,
         container: NodeId,
         insert_idx: usize,
@@ -265,7 +267,7 @@ impl DelimitedFlow {
     }
 
     /// Deletes the item at `child_idx`, applying [`CommentPolicy`] and preserving Zone 3 comments.
-    pub fn delete_item(
+    pub(crate) fn delete_item(
         ed: &mut BatchEditor<'_>,
         container: NodeId,
         child_idx: usize,
@@ -307,7 +309,7 @@ impl DelimitedFlow {
     }
 
     /// Reorders items according to `new_order` (permutation of `0..item_indices.len()`).
-    pub fn reorder_items(
+    pub(crate) fn reorder_items(
         ed: &mut BatchEditor<'_>,
         container: NodeId,
         new_order: &[usize],
@@ -353,8 +355,9 @@ impl DelimitedFlow {
 }
 
 /// Indentation parameters for an indented block collection (`indent_col` and item indicator offset).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockIndentInfo {
+pub(crate) struct BlockIndentInfo {
     /// Base indentation column (`n_old`).
     pub indent_col: u16,
     /// Relative column offset of sequence indicators.
@@ -380,7 +383,8 @@ impl BlockIndentInfo {
 }
 
 /// Shared layout operations for indented block collections.
-pub struct IndentedBlock;
+#[allow(dead_code)]
+pub(crate) struct IndentedBlock;
 
 enum PlannedPiece {
     Existing(TriviaPiece),
@@ -421,10 +425,11 @@ fn plan_seg(
     Ok(false)
 }
 
+#[allow(dead_code)]
 impl IndentedBlock {
     /// Reads block indent metadata from `container`, falling back to first-child indent.
     #[must_use]
-    pub fn detect_indent_info(tree: &CstTree, container: NodeId) -> BlockIndentInfo {
+    pub(crate) fn detect_indent_info(tree: &CstTree, container: NodeId) -> BlockIndentInfo {
         let Some(node) = tree.node(container) else {
             return BlockIndentInfo {
                 indent_col: 0,
@@ -447,7 +452,7 @@ impl IndentedBlock {
     }
 
     /// Empty-block guard: refuses deleting all items of a nested YAML block container.
-    pub fn check_non_empty_block(
+    pub(crate) fn check_non_empty_block(
         tree: &CstTree,
         container: NodeId,
         removing_count: usize,
@@ -461,7 +466,8 @@ impl IndentedBlock {
 
     /// Returns `true` if `subtree`'s first token begins on a new line.
     #[must_use]
-    pub fn subtree_starts_at_line_start(tree: &CstTree, mut cur: NodeId) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn subtree_starts_at_line_start(tree: &CstTree, mut cur: NodeId) -> bool {
         while !tree.parent_of(cur).is_none() {
             let parent = tree.parent_of(cur);
             let Ok(cid) = ChildId::node(cur) else {
@@ -483,7 +489,7 @@ impl IndentedBlock {
 
     /// Applies a localized `delta` indent shift across `subtree`, clamping flow continuation lines
     /// to at least `min_flow_col`. Validates all shifts before queueing any mutations.
-    pub fn shift_indent_delta(
+    pub(crate) fn shift_indent_delta(
         editor: &mut BatchEditor<'_>,
         subtree: NodeId,
         delta: isize,
@@ -600,7 +606,7 @@ impl IndentedBlock {
     }
 
     /// Deletes an entry/item from a YAML block container with empty-block guard and comment policy.
-    pub fn delete_item(
+    pub(crate) fn delete_item(
         ed: &mut BatchEditor<'_>,
         container: NodeId,
         child_idx: usize,

@@ -6,6 +6,7 @@
 //! passthrough for surgical archive writeback.
 
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
@@ -39,7 +40,7 @@ pub const METHOD_DEFLATE: u16 = 8;
 /// Error returned while reading or writing a ZIP / ZIP64 archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ZipError {
+pub(crate) enum ZipError {
     /// Malformed, truncated, checksum-failing, overlapping, or zip-slip archive.
     Invalid(&'static str),
     /// Entry count or cumulative decompression-bomb budget exceeded.
@@ -65,7 +66,7 @@ impl core::error::Error for ZipError {}
 
 /// Safety limits enforced when opening and reading a [`ZipArchive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ZipLimits {
+pub(crate) struct ZipLimits {
     /// Cumulative maximum uncompressed bytes allowed across all read entries.
     pub max_uncompressed_bytes: usize,
     /// Maximum number of entries allowed in the archive.
@@ -140,7 +141,7 @@ pub struct ZipArchive<'a> {
 
 impl<'a> ZipArchive<'a> {
     /// Opens and validates a ZIP or ZIP64 archive in `src` under `limits`.
-    pub fn open(src: &'a [u8], limits: ZipLimits) -> Result<Self, ZipError> {
+    pub(crate) fn open(src: &'a [u8], limits: ZipLimits) -> Result<Self, ZipError> {
         if src.starts_with(&OLE2_MAGIC) {
             return Err(ZipError::Unsupported(
                 "encrypted OOXML or legacy binary OLE2 (.xls) file is not supported",
@@ -299,7 +300,7 @@ impl<'a> ZipArchive<'a> {
     }
 
     /// Reads, decompresses (if deflated), verifies CRC-32, and enforces the cumulative budget.
-    pub fn read_entry(&self, entry: &ZipEntry) -> Result<Vec<u8>, ZipError> {
+    pub(crate) fn read_entry(&self, entry: &ZipEntry) -> Result<Vec<u8>, ZipError> {
         self.read_entry_bounded(entry, self.max_uncompressed_bytes)
     }
 
@@ -486,7 +487,7 @@ impl<'a> ZipArchive<'a> {
     }
 
     /// Reads an entry by path name, returning `Ok(None)` if absent.
-    pub fn read_entry_by_name(&self, name: &str) -> Result<Option<Vec<u8>>, ZipError> {
+    pub(crate) fn read_entry_by_name(&self, name: &str) -> Result<Option<Vec<u8>>, ZipError> {
         self.read_entry_by_name_bounded(name, self.max_uncompressed_bytes)
     }
 
@@ -651,7 +652,7 @@ fn deflate_raw(src: &[u8]) -> Result<Vec<u8>, ZipError> {
 
 /// Streaming ZIP / ZIP64 archive writer supporting fresh entries and verbatim raw passthrough copy.
 #[derive(Default)]
-pub struct ZipWriter {
+pub(crate) struct ZipWriter {
     buf: Vec<u8>,
     entries: Vec<ZipEntry>,
 }
@@ -665,13 +666,13 @@ macro_rules! push_le {
 impl ZipWriter {
     /// Creates a new empty [`ZipWriter`].
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Creates a new [`ZipWriter`] with pre-allocated output capacity.
     #[must_use]
-    pub fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
             entries: Vec::new(),
@@ -703,17 +704,17 @@ impl ZipWriter {
     }
 
     /// Appends an uncompressed (`STORED`) entry.
-    pub fn add_stored(&mut self, name: &str, data: &[u8]) -> Result<(), ZipError> {
+    pub(crate) fn add_stored(&mut self, name: &str, data: &[u8]) -> Result<(), ZipError> {
         self.add_entry(name, data, false)
     }
 
     /// Appends a raw-DEFLATE compressed entry (automatically falling back to STORED if empty).
-    pub fn add_deflated(&mut self, name: &str, data: &[u8]) -> Result<(), ZipError> {
+    pub(crate) fn add_deflated(&mut self, name: &str, data: &[u8]) -> Result<(), ZipError> {
         self.add_entry(name, data, true)
     }
 
     /// Copies an untouched entry from `archive` byte-for-byte without decompressing or recompressing.
-    pub fn copy_raw_entry(
+    pub(crate) fn copy_raw_entry(
         &mut self,
         archive: &ZipArchive<'_>,
         e: &ZipEntry,
@@ -769,7 +770,7 @@ impl ZipWriter {
     }
 
     /// Finalizes the Central Directory (and ZIP64 EOCD if needed) and returns the finished ZIP bytes.
-    pub fn finish(mut self) -> Result<Vec<u8>, ZipError> {
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, ZipError> {
         let cd_offset = self.buf.len() as u64;
         for e in &self.entries {
             let z64 = [e.uncomp_size, e.comp_size, e.local_offset];

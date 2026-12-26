@@ -8,10 +8,10 @@ use core::mem::{align_of, offset_of, size_of};
 use super::{BufferBacking, BufferBackingList};
 
 /// Maximum byte length of a single backing buffer chunk (`1 GiB`, `< i32::MAX`).
-pub const MAX_BUFFER_CHUNK_BYTES: usize = 1 << 30;
+pub(crate) const MAX_BUFFER_CHUNK_BYTES: usize = 1 << 30;
 
 /// Maximum byte length stored inline inside a [`StringView`] without referencing a backing buffer.
-pub const INLINE_LIMIT: usize = 12;
+pub(crate) const INLINE_LIMIT: usize = 12;
 
 /// Compact inline `u32` buffer-index remapping table (`[u32; 4]` inline, `Vec<u32>` overflow).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

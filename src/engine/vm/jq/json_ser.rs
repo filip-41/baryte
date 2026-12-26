@@ -70,7 +70,7 @@ pub fn write_handle_json_into(root: ValueHandle, store: &VmStore<'_>, out: &mut 
 
 /// Appends canonical jq JSON for `root` directly into `out` while enforcing byte, work, and
 /// cancellation ceilings.
-pub fn write_handle_json_bytes_checked(
+pub(crate) fn write_handle_json_bytes_checked(
     root: ValueHandle,
     store: &VmStore<'_>,
     out: &mut Vec<u8>,

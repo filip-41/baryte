@@ -30,7 +30,7 @@ use super::super::unwrap_dict_type;
 use super::probe::{eval_residual_3vl, materialize_join_chunk};
 
 /// Maximum integer key span eligible for [`JoinTableKind::PerfectArray`] (`1 << 20`).
-pub const PERFECT_ARRAY_MAX_SPAN: u64 = 1_048_576;
+pub(crate) const PERFECT_ARRAY_MAX_SPAN: u64 = 1_048_576;
 
 /// Compile-time 2,048-entry 16-bit Bloom tag lookup table (`4` set bits per entry, ~0.56% FPR).
 const TAG_LUT: [u16; 2048] = {

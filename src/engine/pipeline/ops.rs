@@ -80,7 +80,7 @@ pub type OpFactory = Arc<dyn Fn() -> Box<dyn PushOperator> + Send + Sync>;
 
 /// Thread-safe factory constructing one worker-local [`PushOperator`] per parallel worker with
 /// read-only access to upstream [`ArtifactStore`] entries and the stage [`BudgetAccount`].
-pub type ArtifactOpFactory = Arc<
+pub(crate) type ArtifactOpFactory = Arc<
     dyn Fn(&ArtifactStore, &Arc<dyn BudgetAccount>) -> Result<Box<dyn PushOperator>, EngineError>
         + Send
         + Sync,
@@ -88,7 +88,7 @@ pub type ArtifactOpFactory = Arc<
 
 /// Thread-safe factory constructing a [`DynMorselSource`] lazily from upstream [`ArtifactStore`]
 /// entries and the stage [`BudgetAccount`].
-pub type ArtifactSourceFactory = Arc<
+pub(crate) type ArtifactSourceFactory = Arc<
     dyn Fn(
             &ArtifactStore,
             &Arc<dyn BudgetAccount>,
@@ -98,7 +98,7 @@ pub type ArtifactSourceFactory = Arc<
 >;
 
 /// Vectorized filter [`PushOperator`].
-pub struct FilterOp {
+pub(crate) struct FilterOp {
     arena: ExprArena,
     root: ExprId,
     dialect: EvalDialect,
@@ -110,7 +110,7 @@ impl FilterOp {
     /// Creates a new [`FilterOp`] directly from a canonical [`ExprArena`] and [`ExprId`].
     #[inline]
     #[must_use]
-    pub fn from_arena(arena: ExprArena, root: ExprId, dialect: EvalDialect) -> Self {
+    pub(crate) fn from_arena(arena: ExprArena, root: ExprId, dialect: EvalDialect) -> Self {
         Self {
             arena,
             root,

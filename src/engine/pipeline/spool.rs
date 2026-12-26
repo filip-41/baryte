@@ -32,17 +32,18 @@ pub trait BatchSink: Send {
 
 /// Default in-memory [`BatchSink`] collecting all emitted [`OwnedBatch`]es into a `Vec`.
 #[derive(Debug, Default)]
-pub struct CollectBatchSink {
+pub(crate) struct CollectBatchSink {
     batches: Vec<OwnedBatch>,
     rows: u64,
     reservation: Option<MemoryReservation>,
 }
 
+#[allow(dead_code)]
 impl CollectBatchSink {
     /// Creates an empty [`CollectBatchSink`].
     #[inline]
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             batches: Vec::new(),
             rows: 0,
@@ -52,7 +53,7 @@ impl CollectBatchSink {
     /// Creates an empty [`CollectBatchSink`] charging buffered batch bytes to `reservation`.
     #[inline]
     #[must_use]
-    pub const fn with_reservation(reservation: MemoryReservation) -> Self {
+    pub(crate) const fn with_reservation(reservation: MemoryReservation) -> Self {
         Self {
             batches: Vec::new(),
             rows: 0,
@@ -68,7 +69,7 @@ impl CollectBatchSink {
     /// Consumes the sink and returns all collected output batches.
     #[inline]
     #[must_use]
-    pub fn into_batches(self) -> Vec<OwnedBatch> {
+    pub(crate) fn into_batches(self) -> Vec<OwnedBatch> {
         self.batches
     }
 }
@@ -165,6 +166,7 @@ impl BatchSpool {
     /// Returns `true` if any portion of this spool spilled to external storage.
     #[inline]
     #[must_use]
+    #[allow(dead_code)]
     pub fn is_spilled(&self) -> bool {
         !self.spilled.is_empty()
     }

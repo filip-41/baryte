@@ -82,14 +82,14 @@ pub(crate) const fn days_from_civil_i64(year: i64, month: i64, day: i64) -> i64 
 /// (saturating to `i32::MIN..=i32::MAX` for out-of-range years).
 #[inline]
 #[must_use]
-pub const fn days_from_civil(year: i64, month: u32, day: u32) -> i32 {
+pub(crate) const fn days_from_civil(year: i64, month: u32, day: u32) -> i32 {
     clamp_i32(days_from_civil_i128(year, month as i64, day as i64))
 }
 
 /// Howard Hinnant `civil_from_days`: converts days since `1970-01-01` into `(year, month, day)`.
 #[inline]
 #[must_use]
-pub const fn civil_from_days(z: i32) -> (i64, u32, u32) {
+pub(crate) const fn civil_from_days(z: i32) -> (i64, u32, u32) {
     civil_from_days_i64(z as i64)
 }
 
@@ -103,7 +103,7 @@ pub(crate) const fn weekday_from_days_i64(z: i64) -> u32 {
 /// Day of week (`0 = Sun ..= 6 = Sat`) from days since `1970-01-01`.
 #[inline]
 #[must_use]
-pub const fn weekday_from_days(z: i32) -> u32 {
+pub(crate) const fn weekday_from_days(z: i32) -> u32 {
     weekday_from_days_i64(z as i64)
 }
 
@@ -123,7 +123,7 @@ pub(crate) const fn days_in_month(y: i64, m: u32) -> u32 {
 /// 1-based day of year (`1..=366`).
 #[inline]
 #[must_use]
-pub const fn day_of_year(year: i64, month: u32, day: u32) -> u32 {
+pub(crate) const fn day_of_year(year: i64, month: u32, day: u32) -> u32 {
     const CUM: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     if month < 1 || month > 12 {
         return 0;
@@ -146,7 +146,7 @@ pub(crate) const fn iso_week_i64(days: i64) -> (i64, u32) {
 
 /// ISO-8601 week number (`1..=53`).
 #[must_use]
-pub const fn iso_week(days: i32) -> u32 {
+pub(crate) const fn iso_week(days: i32) -> u32 {
     iso_week_i64(days as i64).1
 }
 
@@ -227,7 +227,7 @@ const fn valid_ymd(y: i64, m: i64, d: i64) -> Option<(u32, u32)> {
 
 /// Parses ISO-8601 `YYYY-MM-DD` into `Date32` days since `1970-01-01`.
 #[must_use]
-pub fn parse_iso_date32(s: &str) -> Option<i32> {
+pub(crate) fn parse_iso_date32(s: &str) -> Option<i32> {
     let s = s.trim();
     if let Some(d) = parse_date32_ymd(s.as_bytes()) {
         return Some(d);
@@ -246,7 +246,7 @@ pub fn parse_iso_date32(s: &str) -> Option<i32> {
 
 /// Parses ISO-8601 date or timestamp into UTC microseconds since epoch.
 #[must_use]
-pub fn parse_iso_timestamp_us(s: &str) -> Option<i64> {
+pub(crate) fn parse_iso_timestamp_us(s: &str) -> Option<i64> {
     let s = s.trim();
     if let Some(us) = parse_timestamp64_iso8601(s.as_bytes(), TimeUnit::Microsecond, false) {
         return Some(us);
@@ -293,7 +293,7 @@ pub fn parse_iso_timestamp_us(s: &str) -> Option<i64> {
 
 /// Adds a [`FrameInterval`] to a UTC microsecond `Timestamp64`.
 #[must_use]
-pub fn add_interval_timestamp_us(us: i64, iv: FrameInterval) -> i64 {
+pub(crate) fn add_interval_timestamp_us(us: i64, iv: FrameInterval) -> i64 {
     let (days, h, mi, s, micro) = split_us(us);
     let (y, m, d) = civil_from_days(days);
     let tm = y

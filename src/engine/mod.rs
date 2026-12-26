@@ -43,7 +43,7 @@ mod sort;
 #[cfg(feature = "query-core")]
 mod spill;
 #[cfg(feature = "query-core")]
-pub mod stdlib;
+pub(crate) mod stdlib;
 #[cfg(feature = "query-core")]
 pub mod vm;
 #[cfg(feature = "query-core")]
@@ -64,9 +64,10 @@ pub use crate::model::columnar::{
     BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource,
 };
 #[cfg(feature = "query-core")]
-pub use budget::{
-    BUDGET_CHUNK_BYTES, BudgetPool, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation, StageCancel,
-};
+#[allow(unused_imports)]
+pub(crate) use budget::{BUDGET_CHUNK_BYTES, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation};
+#[cfg(feature = "query-core")]
+pub use budget::{BudgetPool, StageCancel};
 #[cfg(feature = "query-core")]
 pub use coalesce::CoalesceBatches;
 #[cfg(feature = "query-core")]
@@ -77,34 +78,49 @@ pub use filter::{
     eval_expr_arena_capturing,
 };
 #[cfg(feature = "query-core")]
-pub use hash_agg::{aggregate_batches, aggregate_output_schema};
+pub use hash_agg::aggregate_batches;
+#[cfg(feature = "query-core")]
+pub(crate) use hash_agg::aggregate_output_schema;
 #[cfg(feature = "query-core")]
 pub use hash_join::{
     HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact, JoinStats,
-    JoinTableKind, PERFECT_ARRAY_MAX_SPAN, hash_join_batches, hash_join_batches_into_sink,
-    join_output_schema, sort_merge_join_batches, sort_merge_join_batches_into_sink,
+    JoinTableKind, hash_join_batches, sort_merge_join_batches,
+};
+#[cfg(feature = "query-core")]
+#[allow(unused_imports)]
+pub(crate) use hash_join::{
+    PERFECT_ARRAY_MAX_SPAN, hash_join_batches_into_sink, join_output_schema,
+    sort_merge_join_batches_into_sink,
 };
 #[cfg(feature = "query-core")]
 pub use pipeline::{
-    ArtifactStore, BatchSink, BatchSpool, CollectBatchSink, FilterOp, LimitSink, OpFactory,
-    OpStatus, PipelineGraph, PipelineSink, PipelineStage, ProjectOp, PushOperator, Sink,
-    SinkContext, StageArtifact, StageId, VmPushOp, WorkerSink, WriterBatchSink,
+    ArtifactStore, BatchSink, LimitSink, OpFactory, OpStatus, PipelineGraph, PipelineSink,
+    PipelineStage, ProjectOp, PushOperator, Sink, SinkContext, StageArtifact, StageId, VmPushOp,
+    WorkerSink, WriterBatchSink,
 };
+#[cfg(feature = "query-core")]
+#[allow(unused_imports)]
+pub(crate) use pipeline::{BatchSpool, CollectBatchSink, FilterOp};
 #[cfg(feature = "query-core")]
 pub use profile::{OperatorProfile, QueryProfile};
 #[cfg(feature = "query-core")]
 pub use project::{apply_project_arena, project_schema_arena};
 #[cfg(feature = "query-core")]
-pub use row_store::{ROW_BLOCK_BYTES, RowBlockStore, RowId, RowLayout};
+#[allow(unused_imports)]
+pub(crate) use row_store::{ROW_BLOCK_BYTES, RowBlockStore, RowId, RowLayout};
 #[cfg(feature = "query-core")]
-pub use sort::{SortCollector, TopKCollector, sort_batches, topk_batches};
+#[allow(unused_imports)]
+pub(crate) use sort::SortCollector;
 #[cfg(feature = "query-core")]
-pub use spill::{
+pub use sort::{TopKCollector, sort_batches, topk_batches};
+#[cfg(feature = "query-core")]
+#[allow(unused_imports)]
+pub(crate) use spill::{
     BufferedSpillReader, BufferedSpillWriter, SPILL_BLOCK_BYTES, SpillBatchReader,
     SpillBatchWriter, SpillSegment,
 };
 #[cfg(feature = "query-core")]
-pub use window::{eval_window, window_output_schema};
+pub use window::eval_window;
 
 /// Error returned during vectorized query planning or execution.
 #[cfg(feature = "query-core")]

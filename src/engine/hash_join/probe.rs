@@ -1595,7 +1595,7 @@ pub(crate) fn build_null_left_batch(
 // PipelineGraph Integration: HashJoinBuildSink, HashJoinProbeOp, RightEmitSource
 // ============================================================================
 
-/// [`PipelineSink`] building a [`JoinBuildArtifact`] (backed by [`RowBlockStore`] +
+/// [`PipelineSink`] building a [`JoinBuildArtifact`] (backed by `RowBlockStore` +
 /// `JoinHashTable`) and optionally publishing a 4-tier [`DynamicFilter`] into a
 /// [`DynamicFilterSlot`] before probe stages start.
 pub struct HashJoinBuildSink {

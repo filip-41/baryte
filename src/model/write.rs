@@ -34,7 +34,8 @@ use crate::model::columnar::{
 use crate::model::value_view::ValueView;
 
 /// Default maximum row-group byte budget for columnar streaming writers (`64 MiB`).
-pub const DEFAULT_MAX_ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
+#[allow(dead_code)]
+pub(crate) const DEFAULT_MAX_ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Error returned by a streaming format writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,7 +168,8 @@ impl Default for WriteOptions {
 /// Howard Hinnant `civil_from_days` in pure `no_std` for ISO-8601 date/timestamp rendering.
 #[inline]
 #[must_use]
-pub const fn civil_from_days_i64(z: i64) -> (i64, u32, u32) {
+#[allow(dead_code)]
+pub(crate) const fn civil_from_days_i64(z: i64) -> (i64, u32, u32) {
     let z = z as i128 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -449,7 +451,8 @@ pub(crate) fn write_date32_bytes<S: AsciiSink>(days: i32, out: &mut S) {
 }
 
 /// Formats a `Date32` day offset since `1970-01-01` as ISO-8601 `YYYY-MM-DD`.
-pub fn format_date32(days: i32, out: &mut String) {
+#[allow(dead_code)]
+pub(crate) fn format_date32(days: i32, out: &mut String) {
     write_date32_bytes(days, out);
 }
 
@@ -526,7 +529,8 @@ pub(crate) fn write_timestamp64_bytes<S: AsciiSink>(
 
 /// Formats a `Timestamp64` tick count as ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]`.
 #[cfg(feature = "__columnar")]
-pub fn format_timestamp64(ticks: i64, unit: TimeUnit, tz_id: u16, out: &mut String) {
+#[allow(dead_code)]
+pub(crate) fn format_timestamp64(ticks: i64, unit: TimeUnit, tz_id: u16, out: &mut String) {
     write_timestamp64_bytes(ticks, unit, tz_id, out);
 }
 
@@ -668,12 +672,14 @@ pub(crate) fn write_f64_display_bytes(f: f64, out: &mut Vec<u8>) {
 }
 
 /// Formats an IEEE-754 `f64` in canonical JSON/jq notation (`null` for non-finite values).
-pub fn format_f64_json(f: f64, out: &mut String) {
+#[cfg(test)]
+fn format_f64_json(f: f64, out: &mut String) {
     write_f64_json_bytes(f, out);
 }
 
 /// Encodes `input` bytes using standard RFC 4648 Base64 into `out`.
-pub fn encode_base64_std(input: &[u8], out: &mut String) {
+#[allow(dead_code)]
+pub(crate) fn encode_base64_std(input: &[u8], out: &mut String) {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let (chunks, rem) = input.as_chunks::<3>();
     for c in chunks {
@@ -698,7 +704,8 @@ pub fn encode_base64_std(input: &[u8], out: &mut String) {
 /// Writes UTF-8 bytes `s` as a quoted string delimited by `quote` (`b'"'` or `b'\''`),
 /// escaping control characters (`< 0x20`, `0x7F`), backslashes, and optionally non-ASCII
 /// code points as `\uXXXX` / UTF-16 surrogate pairs when `ascii` is `true`.
-pub fn write_quoted_escaped_str(s: &[u8], quote: u8, ascii: bool, out: &mut Vec<u8>) {
+#[allow(dead_code)]
+pub(crate) fn write_quoted_escaped_str(s: &[u8], quote: u8, ascii: bool, out: &mut Vec<u8>) {
     write_quoted_escaped_str_sink(s, quote, ascii, out);
 }
 
@@ -2457,7 +2464,8 @@ pub(crate) fn write_scalar_json(
 
 /// Formats a [`ScalarValue`] as compact RFC 8259 JSON into `out`.
 #[cfg(feature = "__columnar")]
-pub fn format_scalar_json(val: &ScalarValue, out: &mut String) {
+#[allow(dead_code)]
+pub(crate) fn format_scalar_json(val: &ScalarValue, out: &mut String) {
     let mut bytes = Vec::new();
     let mut sink = JsonSink::compact_to(&mut bytes, false);
     if write_scalar_json(val, 0, &mut sink).is_ok()
@@ -2470,7 +2478,8 @@ pub fn format_scalar_json(val: &ScalarValue, out: &mut String) {
 
 /// Computes the exact [`FactMask`] of semantic facts present across `tape` and optional `facts`.
 #[must_use]
-pub fn present_facts(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> FactMask {
+#[allow(dead_code)]
+pub(crate) fn present_facts(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> FactMask {
     let mut mask = facts.map_or(FactMask::NONE, TreeFacts::mask);
     if tape.ns_scopes().is_some_and(|ns| !ns.is_empty()) {
         mask.insert(FactMask::XML_NAMESPACE);

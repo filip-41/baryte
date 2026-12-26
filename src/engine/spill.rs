@@ -22,7 +22,7 @@ use super::EngineError;
 use super::budget::{MemoryReservation, estimate_batch_untracked_bytes};
 
 /// Default block buffer size (`256 KiB`) for sequential spill reads and writes.
-pub const SPILL_BLOCK_BYTES: usize = 256 * 1024;
+pub(crate) const SPILL_BLOCK_BYTES: usize = 256 * 1024;
 
 /// Maximum nesting depth accepted when decoding spilled columns or logical types.
 const MAX_NEST_DEPTH: usize = 32;
@@ -76,7 +76,7 @@ fn try_vec_checked<T>(
 /// (one OS file descriptor per flush), and the underlying spill file is reclaimed automatically
 /// once the last referencing segment is dropped.
 #[derive(Clone)]
-pub struct SpillSegment {
+pub(crate) struct SpillSegment {
     /// Underlying shared spill file.
     pub file: Arc<dyn SpillFile>,
     /// Starting byte offset within [`Self::file`].
@@ -94,11 +94,12 @@ impl fmt::Debug for SpillSegment {
     }
 }
 
+#[allow(dead_code)]
 impl SpillSegment {
     /// Creates a segment covering the full contents of `file`.
     #[inline]
     #[must_use]
-    pub fn whole(file: Arc<dyn SpillFile>) -> Self {
+    pub(crate) fn whole(file: Arc<dyn SpillFile>) -> Self {
         let len = file.len();
         Self {
             file,
@@ -109,7 +110,7 @@ impl SpillSegment {
 }
 
 /// Block-buffered sequential writer over a lock-free [`SpillFile`].
-pub struct BufferedSpillWriter {
+pub(crate) struct BufferedSpillWriter {
     file: Arc<dyn SpillFile>,
     offset: u64,
     start_offset: u64,
@@ -121,21 +122,25 @@ impl BufferedSpillWriter {
     /// Creates a new writer backed by `file` using the default [`SPILL_BLOCK_BYTES`] block size.
     #[inline]
     #[must_use]
-    pub fn new(file: Box<dyn SpillFile>) -> Self {
+    pub(crate) fn new(file: Box<dyn SpillFile>) -> Self {
         Self::with_block_size(file, SPILL_BLOCK_BYTES)
     }
 
     /// Creates a new writer backed by `file` using an explicit `block_size` (`>= 1024`).
     #[inline]
     #[must_use]
-    pub fn with_block_size(file: Box<dyn SpillFile>, block_size: usize) -> Self {
+    pub(crate) fn with_block_size(file: Box<dyn SpillFile>, block_size: usize) -> Self {
         Self::from_shared(Arc::from(file), 0, block_size)
     }
 
     /// Creates a new writer appending to a shared `Arc<dyn SpillFile>` starting at `start_offset`.
     #[inline]
     #[must_use]
-    pub fn from_shared(file: Arc<dyn SpillFile>, start_offset: u64, block_size: usize) -> Self {
+    pub(crate) fn from_shared(
+        file: Arc<dyn SpillFile>,
+        start_offset: u64,
+        block_size: usize,
+    ) -> Self {
         Self {
             file,
             offset: start_offset,
@@ -148,12 +153,12 @@ impl BufferedSpillWriter {
     /// Returns total logical byte position in the file (including buffered bytes not yet flushed).
     #[inline]
     #[must_use]
-    pub fn bytes_written(&self) -> u64 {
+    pub(crate) fn bytes_written(&self) -> u64 {
         self.offset + self.buf.len() as u64
     }
 
     /// Appends `data` into the block buffer, flushing full blocks to the underlying [`SpillFile`].
-    pub fn write_all(&mut self, mut data: &[u8]) -> Result<(), EngineError> {
+    pub(crate) fn write_all(&mut self, mut data: &[u8]) -> Result<(), EngineError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -179,22 +184,22 @@ impl BufferedSpillWriter {
 
     /// Writes a single byte.
     #[inline]
-    pub fn write_u8(&mut self, v: u8) -> Result<(), EngineError> {
+    pub(crate) fn write_u8(&mut self, v: u8) -> Result<(), EngineError> {
         self.write_all(&[v])
     }
     /// Writes a little-endian `u16`.
     #[inline]
-    pub fn write_u16(&mut self, v: u16) -> Result<(), EngineError> {
+    pub(crate) fn write_u16(&mut self, v: u16) -> Result<(), EngineError> {
         self.write_all(&v.to_le_bytes())
     }
     /// Writes a little-endian `u32`.
     #[inline]
-    pub fn write_u32(&mut self, v: u32) -> Result<(), EngineError> {
+    pub(crate) fn write_u32(&mut self, v: u32) -> Result<(), EngineError> {
         self.write_all(&v.to_le_bytes())
     }
     /// Writes a little-endian `u64`.
     #[inline]
-    pub fn write_u64(&mut self, v: u64) -> Result<(), EngineError> {
+    pub(crate) fn write_u64(&mut self, v: u64) -> Result<(), EngineError> {
         self.write_all(&v.to_le_bytes())
     }
 
@@ -218,7 +223,7 @@ impl BufferedSpillWriter {
     }
 
     /// Flushes all buffered bytes to the underlying [`SpillFile`].
-    pub fn flush(&mut self) -> Result<(), EngineError> {
+    pub(crate) fn flush(&mut self) -> Result<(), EngineError> {
         if !self.buf.is_empty() {
             self.file.write_at(self.offset, &self.buf)?;
             self.offset += self.buf.len() as u64;
@@ -229,7 +234,7 @@ impl BufferedSpillWriter {
 
     /// Flushes remaining buffered bytes, optionally increments `spilled_counter` by bytes written
     /// since this writer was created, and returns the finalized shared [`SpillFile`].
-    pub fn finish(
+    pub(crate) fn finish(
         self,
         spilled_counter: Option<&AtomicU64>,
     ) -> Result<Arc<dyn SpillFile>, EngineError> {
@@ -237,7 +242,7 @@ impl BufferedSpillWriter {
     }
 
     /// Flushes remaining buffered bytes, updates `spilled_counter`, and returns `(file, end_offset)`.
-    pub fn finish_shared(
+    pub(crate) fn finish_shared(
         mut self,
         spilled_counter: Option<&AtomicU64>,
     ) -> Result<(Arc<dyn SpillFile>, u64), EngineError> {
@@ -253,7 +258,7 @@ impl BufferedSpillWriter {
 }
 
 /// Block-buffered sequential reader borrowing a lock-free [`SpillFile`].
-pub struct BufferedSpillReader<'a> {
+pub(crate) struct BufferedSpillReader<'a> {
     file: &'a dyn SpillFile,
     file_len: u64,
     file_pos: u64,
@@ -263,18 +268,19 @@ pub struct BufferedSpillReader<'a> {
     block_size: usize,
 }
 
+#[allow(dead_code)]
 impl<'a> BufferedSpillReader<'a> {
     /// Creates a new reader over `file` using the default [`SPILL_BLOCK_BYTES`] block size.
     #[inline]
     #[must_use]
-    pub fn new(file: &'a dyn SpillFile) -> Self {
+    pub(crate) fn new(file: &'a dyn SpillFile) -> Self {
         Self::with_block_size(file, SPILL_BLOCK_BYTES)
     }
 
     /// Creates a new reader over `file` using an explicit `block_size` (`>= 1024`).
     #[inline]
     #[must_use]
-    pub fn with_block_size(file: &'a dyn SpillFile, block_size: usize) -> Self {
+    pub(crate) fn with_block_size(file: &'a dyn SpillFile, block_size: usize) -> Self {
         let len = file.len();
         Self {
             file,
@@ -290,7 +296,7 @@ impl<'a> BufferedSpillReader<'a> {
     /// Creates a new reader bounded to the byte range `offset..offset + len` of `file`, returning
     /// [`IoError::UnexpectedEof`] if `offset + len` overflows or exceeds `file.len()`.
     #[inline]
-    pub fn from_segment(
+    pub(crate) fn from_segment(
         file: &'a dyn SpillFile,
         offset: u64,
         len: u64,
@@ -316,14 +322,14 @@ impl<'a> BufferedSpillReader<'a> {
     /// Returns remaining unread bytes in this reader (buffered + underlying segment).
     #[inline]
     #[must_use]
-    pub const fn remaining(&self) -> u64 {
+    pub(crate) const fn remaining(&self) -> u64 {
         (self.buf_len - self.buf_pos) as u64 + self.file_len.saturating_sub(self.file_pos)
     }
 
     /// Returns `true` when every byte of the underlying spill segment has been consumed.
     #[inline]
     #[must_use]
-    pub const fn is_eof(&self) -> bool {
+    pub(crate) const fn is_eof(&self) -> bool {
         self.buf_pos == self.buf_len && self.file_pos >= self.file_len
     }
 
@@ -351,7 +357,7 @@ impl<'a> BufferedSpillReader<'a> {
 
     /// Reads exactly `dst.len()` bytes, serving from the internal block buffer and refilling in
     /// [`SPILL_BLOCK_BYTES`] transfers.
-    pub fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), EngineError> {
+    pub(crate) fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), EngineError> {
         while !dst.is_empty() {
             let avail = self.buf_len - self.buf_pos;
             if avail > 0 {
@@ -386,7 +392,7 @@ impl<'a> BufferedSpillReader<'a> {
 
     /// Reads a single byte.
     #[inline]
-    pub fn read_u8(&mut self) -> Result<u8, EngineError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, EngineError> {
         if self.buf_pos < self.buf_len {
             let b = self.buf[self.buf_pos];
             self.buf_pos += 1;
@@ -396,22 +402,22 @@ impl<'a> BufferedSpillReader<'a> {
     }
     /// Reads a little-endian `u16`.
     #[inline]
-    pub fn read_u16(&mut self) -> Result<u16, EngineError> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, EngineError> {
         Ok(u16::from_le_bytes(self.read_arr()?))
     }
     /// Reads a little-endian `u32`.
     #[inline]
-    pub fn read_u32(&mut self) -> Result<u32, EngineError> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, EngineError> {
         Ok(u32::from_le_bytes(self.read_arr()?))
     }
     /// Reads a little-endian `u64`.
     #[inline]
-    pub fn read_u64(&mut self) -> Result<u64, EngineError> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, EngineError> {
         Ok(u64::from_le_bytes(self.read_arr()?))
     }
 
     /// Reads `len` bytes into a freshly allocated `Vec<u8>`.
-    pub fn read_vec(&mut self, len: usize) -> Result<Vec<u8>, EngineError> {
+    pub(crate) fn read_vec(&mut self, len: usize) -> Result<Vec<u8>, EngineError> {
         ensure_valid!((len as u64) <= self.remaining() && len <= MAX_SPILL_ALLOC_BYTES);
         let mut out = Vec::new();
         out.try_reserve_exact(len)
@@ -450,16 +456,17 @@ impl<'a> BufferedSpillReader<'a> {
 /// Block-buffered writer serializing a sequence of [`VectorBatch`]es (all [`ColumnData`] variants
 /// including `Variant` + metadata, `Dictionary`, `Constant`, `validity`, `absent`, `sel`,
 /// `outlier_mask`, `outlier_rows`, and `buffers`) into a single lock-free [`SpillFile`].
-pub struct SpillBatchWriter {
+pub(crate) struct SpillBatchWriter {
     writer: BufferedSpillWriter,
     batches_written: u64,
 }
 
+#[allow(dead_code)]
 impl SpillBatchWriter {
     /// Creates a new [`SpillBatchWriter`] backed by `file`.
     #[inline]
     #[must_use]
-    pub fn new(file: Box<dyn SpillFile>) -> Self {
+    pub(crate) fn new(file: Box<dyn SpillFile>) -> Self {
         Self {
             writer: BufferedSpillWriter::new(file),
             batches_written: 0,
@@ -469,7 +476,7 @@ impl SpillBatchWriter {
     /// Creates a [`SpillBatchWriter`] appending into a shared [`SpillFile`] at `start_offset`.
     #[inline]
     #[must_use]
-    pub fn from_shared(file: Arc<dyn SpillFile>, start_offset: u64) -> Self {
+    pub(crate) fn from_shared(file: Arc<dyn SpillFile>, start_offset: u64) -> Self {
         Self {
             writer: BufferedSpillWriter::from_shared(file, start_offset, SPILL_BLOCK_BYTES),
             batches_written: 0,
@@ -479,19 +486,19 @@ impl SpillBatchWriter {
     /// Returns the number of batches written so far.
     #[inline]
     #[must_use]
-    pub const fn batches_written(&self) -> u64 {
+    pub(crate) const fn batches_written(&self) -> u64 {
         self.batches_written
     }
 
     /// Returns total bytes written so far (including buffered bytes).
     #[inline]
     #[must_use]
-    pub fn bytes_written(&self) -> u64 {
+    pub(crate) fn bytes_written(&self) -> u64 {
         self.writer.bytes_written()
     }
 
     /// Serializes `batch` into the block-buffered spill stream.
-    pub fn write_batch(&mut self, batch: &VectorBatch<'_>) -> Result<(), EngineError> {
+    pub(crate) fn write_batch(&mut self, batch: &VectorBatch<'_>) -> Result<(), EngineError> {
         self.writer.write_u32(to_u32(batch.raw_len)?)?;
         self.writer.write_u64(batch.batch_seq)?;
         self.writer.write_u32(batch.batch_sub_seq)?;
@@ -530,7 +537,7 @@ impl SpillBatchWriter {
     }
 
     /// Flushes and returns the completed shared [`SpillFile`].
-    pub fn finish(
+    pub(crate) fn finish(
         self,
         spilled_counter: Option<&AtomicU64>,
     ) -> Result<Arc<dyn SpillFile>, EngineError> {
@@ -538,7 +545,7 @@ impl SpillBatchWriter {
     }
 
     /// Flushes and returns `(shared_file, end_offset)`.
-    pub fn finish_shared(
+    pub(crate) fn finish_shared(
         self,
         spilled_counter: Option<&AtomicU64>,
     ) -> Result<(Arc<dyn SpillFile>, u64), EngineError> {
@@ -547,16 +554,17 @@ impl SpillBatchWriter {
 }
 
 /// Block-buffered reader deserializing [`OwnedBatch`]es written by [`SpillBatchWriter`].
-pub struct SpillBatchReader<'a> {
+pub(crate) struct SpillBatchReader<'a> {
     reader: BufferedSpillReader<'a>,
     budget: Option<Arc<dyn BudgetAccount>>,
 }
 
+#[allow(dead_code)]
 impl<'a> SpillBatchReader<'a> {
     /// Creates a new [`SpillBatchReader`] over `file`.
     #[inline]
     #[must_use]
-    pub fn new(file: &'a dyn SpillFile) -> Self {
+    pub(crate) fn new(file: &'a dyn SpillFile) -> Self {
         Self {
             reader: BufferedSpillReader::new(file),
             budget: None,
@@ -565,13 +573,13 @@ impl<'a> SpillBatchReader<'a> {
 
     /// Creates a new [`SpillBatchReader`] over a [`SpillSegment`] using default block size.
     #[inline]
-    pub fn from_segment(seg: &'a SpillSegment) -> Result<Self, EngineError> {
+    pub(crate) fn from_segment(seg: &'a SpillSegment) -> Result<Self, EngineError> {
         Self::from_segment_with_block_size(seg, SPILL_BLOCK_BYTES)
     }
 
     /// Creates a new [`SpillBatchReader`] over a [`SpillSegment`] with an explicit `block_size`.
     #[inline]
-    pub fn from_segment_with_block_size(
+    pub(crate) fn from_segment_with_block_size(
         seg: &'a SpillSegment,
         block_size: usize,
     ) -> Result<Self, EngineError> {
@@ -589,14 +597,14 @@ impl<'a> SpillBatchReader<'a> {
     /// Attaches an optional [`BudgetAccount`] for tracking deserialized backing buffers.
     #[inline]
     #[must_use]
-    pub fn with_budget(mut self, budget: Option<Arc<dyn BudgetAccount>>) -> Self {
+    pub(crate) fn with_budget(mut self, budget: Option<Arc<dyn BudgetAccount>>) -> Self {
         self.budget = budget;
         self
     }
 
     /// Reads the next [`OwnedBatch`] from the spill stream and charges its untracked column-vector
     /// bytes to `reservation`, returning `Ok(None)` at EOF.
-    pub fn next_batch_reserved(
+    pub(crate) fn next_batch_reserved(
         &mut self,
         reservation: &mut MemoryReservation,
     ) -> Result<Option<OwnedBatch>, EngineError> {
@@ -609,7 +617,7 @@ impl<'a> SpillBatchReader<'a> {
     }
 
     /// Reads the next [`OwnedBatch`] from the spill stream, or `Ok(None)` at EOF.
-    pub fn next_batch(&mut self) -> Result<Option<OwnedBatch>, EngineError> {
+    pub(crate) fn next_batch(&mut self) -> Result<Option<OwnedBatch>, EngineError> {
         if self.reader.is_eof() {
             return Ok(None);
         }

@@ -30,23 +30,23 @@ use super::spill::{
 use super::unwrap_dict_type;
 
 /// Target fixed-stride row block size (`64 KiB`) and variable-width heap block size.
-pub const ROW_BLOCK_BYTES: usize = 64 * 1024;
+pub(crate) const ROW_BLOCK_BYTES: usize = 64 * 1024;
 
 /// Compact 32-bit handle identifying a row inside a [`RowBlockStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RowId(pub u32);
+pub struct RowId(pub(crate) u32);
 
 impl RowId {
     /// Returns the fixed-stride block index containing this row.
     #[inline]
     #[must_use]
-    pub const fn block_idx(self, layout: &RowLayout) -> usize {
+    pub(crate) const fn block_idx(self, layout: &RowLayout) -> usize {
         (self.0 as usize) >> layout.slot_shift
     }
     /// Returns the slot index within its fixed-stride block.
     #[inline]
     #[must_use]
-    pub const fn slot_in_block(self, layout: &RowLayout) -> usize {
+    pub(crate) const fn slot_in_block(self, layout: &RowLayout) -> usize {
         (self.0 as usize) & layout.slot_mask
     }
 }
@@ -170,7 +170,7 @@ fn write_sv(dst: &mut [u8], off: usize, sv: StringView) {
 /// Fixed-stride binary row schema layout mapping every column to a constant byte offset within a
 /// fixed-size row slot (2-bit header per column: `0` valid, `1` null, `2` absent).
 #[derive(Debug, Clone)]
-pub struct RowLayout {
+pub(crate) struct RowLayout {
     types: Vec<LogicalType>,
     slots: Vec<SlotKind>,
     offsets: Vec<usize>,
@@ -183,7 +183,7 @@ pub struct RowLayout {
 impl RowLayout {
     /// Builds a fixed-stride [`RowLayout`] for `schema`, unwrapping dictionary types.
     #[must_use]
-    pub fn new(schema: &[LogicalType]) -> Self {
+    pub(crate) fn new(schema: &[LogicalType]) -> Self {
         Self::with_block_bytes(schema, ROW_BLOCK_BYTES)
     }
 
@@ -218,9 +218,10 @@ impl RowLayout {
     }
 
     /// Returns the power-of-two number of rows stored in each 64 KiB fixed-stride block.
+    #[allow(dead_code)]
     #[inline]
     #[must_use]
-    pub const fn slots_per_block(&self) -> usize {
+    pub(crate) const fn slots_per_block(&self) -> usize {
         self.slots_per_block
     }
 
@@ -251,7 +252,7 @@ impl RowLayout {
 
 /// Fixed-stride 64 KiB block-chunked row store with separate 64 KiB variable-width heap blocks
 /// and shared per-column [`VariantMeta`] dictionaries.
-pub struct RowBlockStore {
+pub(crate) struct RowBlockStore {
     layout: RowLayout,
     blocks: Vec<Vec<u8>>,
     heap_blocks: Vec<Vec<u8>>,
@@ -266,7 +267,7 @@ pub struct RowBlockStore {
 impl RowBlockStore {
     /// Creates an empty [`RowBlockStore`] governed by `layout`.
     #[must_use]
-    pub fn new(layout: RowLayout) -> Self {
+    pub(crate) fn new(layout: RowLayout) -> Self {
         Self::with_heap_block_bytes(layout, ROW_BLOCK_BYTES)
     }
 
@@ -454,13 +455,13 @@ impl RowBlockStore {
     /// Returns total rows currently stored.
     #[inline]
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.len
     }
     /// Returns `true` if zero rows are stored.
     #[inline]
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.len == 0
     }
     crate::model::ref_getters! {
@@ -477,12 +478,12 @@ impl RowBlockStore {
     #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn num_blocks(&self) -> usize {
+    pub(crate) fn num_blocks(&self) -> usize {
         self.blocks.len()
     }
 
     /// Clears all stored rows and variable-width heap blocks.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.blocks.clear();
         self.heap_blocks.clear();
         self.nested_scratch.clear();
@@ -569,7 +570,7 @@ impl RowBlockStore {
     /// Appends physical row `phys` of `batch`, returning its [`RowId`].
     ///
     /// Leaves store state unchanged if encoding any column fails.
-    pub fn append_row(
+    pub(crate) fn append_row(
         &mut self,
         batch: &VectorBatch<'_>,
         phys: usize,
@@ -628,7 +629,7 @@ impl RowBlockStore {
 
     /// Appends the specified physical `phys_rows` of `batch`, returning the first [`RowId`].
     #[cfg(test)]
-    pub fn append_rows(
+    pub(crate) fn append_rows(
         &mut self,
         batch: &VectorBatch<'_>,
         phys_rows: &[u32],
@@ -642,7 +643,7 @@ impl RowBlockStore {
 
     /// Appends every active row of `batch`, returning the first [`RowId`].
     #[cfg(test)]
-    pub fn append_batch(&mut self, batch: &VectorBatch<'_>) -> Result<RowId, EngineError> {
+    pub(crate) fn append_batch(&mut self, batch: &VectorBatch<'_>) -> Result<RowId, EngineError> {
         let first = RowId(u32::try_from(self.len).map_err(|_| EngineError::Overflow)?);
         match batch.sel.as_deref() {
             Some(sel) => {
@@ -1078,7 +1079,7 @@ impl RowBlockStore {
     /// Probes key equality between stored row `row_id` and physical row `phys` of `batch` across
     /// `key_cols` without decoding a full row.
     #[must_use]
-    pub fn eq_row_vs_batch(
+    pub(crate) fn eq_row_vs_batch(
         &self,
         row_id: RowId,
         batch: &VectorBatch<'_>,
@@ -1268,7 +1269,13 @@ impl RowBlockStore {
     #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn cmp_rows(&self, a: RowId, b: RowId, keys: &[SortKey], cmp_mode: CmpMode) -> Ordering {
+    pub(crate) fn cmp_rows(
+        &self,
+        a: RowId,
+        b: RowId,
+        keys: &[SortKey],
+        cmp_mode: CmpMode,
+    ) -> Ordering {
         let (ra, rb) = (self.row_slice(a), self.row_slice(b));
         for k in keys {
             let c = k.col;
@@ -1377,7 +1384,7 @@ impl RowBlockStore {
     }
 
     /// Vectorized column-at-a-time gather of `ids` into a dense, budget-tracked [`OwnedBatch`].
-    pub fn gather_to_batch(
+    pub(crate) fn gather_to_batch(
         &self,
         ids: &[RowId],
         batch_seq: u64,
@@ -1588,7 +1595,7 @@ impl RowBlockStore {
     }
 
     /// Gathers all stored rows in insertion order into an [`OwnedBatch`] and clears the store.
-    pub fn drain_to_batch(
+    pub(crate) fn drain_to_batch(
         &mut self,
         batch_seq: u64,
         budget: Option<&Arc<dyn BudgetAccount>>,

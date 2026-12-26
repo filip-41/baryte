@@ -3789,6 +3789,11 @@ mod tests {
     #[test]
     fn memory_and_dag_bombs_and_delpaths_slice_nested() {
         let mut store = VmStore::new(b"");
+        let (oom_iters, oom_limit) = if cfg!(miri) {
+            (16i64, 8 * 1024usize)
+        } else {
+            (28i64, 4 * 1024 * 1024usize)
+        };
         let mut prog_oom = JqProgram::new(
             vec![
                 Instr::new(Op::PushConst, 0),
@@ -3806,7 +3811,7 @@ mod tests {
             ],
             vec![
                 ScalarValue::List(vec![ScalarValue::Int64(1)]),
-                ScalarValue::Int64(28),
+                ScalarValue::Int64(oom_iters),
             ],
             vec![String::from("range")],
             EvalDialect::Jq2vl,
@@ -3817,7 +3822,7 @@ mod tests {
             ValueHandle::NULL,
             &mut store,
             JqRunConfig {
-                max_mem_bytes: 4 * 1024 * 1024,
+                max_mem_bytes: oom_limit,
                 ..JqRunConfig::default()
             },
         );
@@ -3826,8 +3831,9 @@ mod tests {
             Some(&JqEvalErrorKind::Memory)
         );
 
+        let dag_depth = if cfg!(miri) { 14 } else { 30 };
         let mut dag = store.alloc_array(vec![ValueHandle::from_i64(1)]);
-        for _ in 0..30 {
+        for _ in 0..dag_depth {
             dag = store.alloc_array(vec![dag, dag]);
         }
         let prog_flat = JqProgram::new(
@@ -3841,25 +3847,35 @@ mod tests {
             vec![String::from("_flatten")],
             EvalDialect::Jq2vl,
         );
+        let flat_cfg = if cfg!(miri) {
+            JqRunConfig {
+                max_mem_bytes: 8 * 1024,
+                ..JqRunConfig::default()
+            }
+        } else {
+            JqRunConfig::default()
+        };
         assert!(
-            run_prog(&prog_flat, dag, &mut store, JqRunConfig::default())
+            run_prog(&prog_flat, dag, &mut store, flat_cfg)
                 .1
                 .error
                 .is_some()
         );
 
-        let mut bi = BigIntVal::parse_decimal_ascii("1000000000000000000000").unwrap();
-        let mut hit_cap = false;
-        for _ in 0..25 {
-            match bi.try_mul_exact(&bi) {
-                Ok(n) => bi = n,
-                Err(_) => {
-                    hit_cap = true;
-                    break;
+        if !cfg!(miri) {
+            let mut bi = BigIntVal::parse_decimal_ascii("1000000000000000000000").unwrap();
+            let mut hit_cap = false;
+            for _ in 0..25 {
+                match bi.try_mul_exact(&bi) {
+                    Ok(n) => bi = n,
+                    Err(_) => {
+                        hit_cap = true;
+                        break;
+                    }
                 }
             }
+            assert!(hit_cap);
         }
-        assert!(hit_cap);
 
         let (a1, a2) = (
             store.alloc_array(vec![ValueHandle::from_i64(1)]),

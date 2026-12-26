@@ -774,7 +774,7 @@ impl<'src> ColumnVector<'src> {
     /// Borrows this column as a zero-copy [`super::DecodedSlice`].
     #[inline]
     #[must_use]
-    pub fn decode(&self) -> super::DecodedSlice<'_> {
+    pub(crate) fn decode(&self) -> super::DecodedSlice<'_> {
         super::DecodedSlice::decode(self)
     }
 
@@ -782,7 +782,7 @@ impl<'src> ColumnVector<'src> {
     /// returning `None` only for nested `Struct`/`List` or container `Variant` values.
     #[inline]
     #[must_use]
-    pub fn row_view(&self, row: usize) -> Option<crate::model::value_view::ValueView<'_>> {
+    pub(crate) fn row_view(&self, row: usize) -> Option<crate::model::value_view::ValueView<'_>> {
         self.decode().row_view(row)
     }
 

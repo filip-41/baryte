@@ -6,6 +6,7 @@
 //! reuse across Parquet, `.sty`, and other Layer-5 columnar formats.
 
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -15,7 +16,7 @@ const MAX_DELTA_BLOCK_SIZE: usize = 1 << 20;
 
 /// Error returned while decoding bit-packed, varint, RLE, or delta-encoded streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EncodingError {
+pub(crate) enum EncodingError {
     /// Input stream ended before a complete varint, header, or block was read.
     UnexpectedEof(&'static str),
     /// Encoded bit width, varint, or block geometry was invalid or overflowed.
@@ -39,48 +40,48 @@ impl core::error::Error for EncodingError {}
 /// Returns the minimum number of bits required to represent `max_val` (`0..=64`).
 #[inline]
 #[must_use]
-pub const fn bit_width(max_val: u64) -> u8 {
+pub(crate) const fn bit_width(max_val: u64) -> u8 {
     (64 - max_val.leading_zeros()) as u8
 }
 
 /// Returns the minimum number of bits required to represent a 32-bit unsigned `max_val` (`0..=32`).
 #[inline]
 #[must_use]
-pub const fn bit_width_u32(max_val: u32) -> u8 {
+pub(crate) const fn bit_width_u32(max_val: u32) -> u8 {
     (32 - max_val.leading_zeros()) as u8
 }
 
 /// Encodes a signed 64-bit integer into an unsigned 64-bit integer using ZigZag coding.
 #[inline]
 #[must_use]
-pub const fn zigzag_encode(v: i64) -> u64 {
+pub(crate) const fn zigzag_encode(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
 /// Decodes a ZigZag-encoded unsigned 64-bit integer back into a signed 64-bit integer.
 #[inline]
 #[must_use]
-pub const fn zigzag_decode(n: u64) -> i64 {
+pub(crate) const fn zigzag_decode(n: u64) -> i64 {
     ((n >> 1) as i64) ^ -((n & 1) as i64)
 }
 
 /// Encodes a signed 32-bit integer into an unsigned 32-bit integer using ZigZag coding.
 #[inline]
 #[must_use]
-pub const fn zigzag_encode_i32(v: i32) -> u32 {
+pub(crate) const fn zigzag_encode_i32(v: i32) -> u32 {
     ((v << 1) ^ (v >> 31)) as u32
 }
 
 /// Decodes a ZigZag-encoded unsigned 32-bit integer back into a signed 32-bit integer.
 #[inline]
 #[must_use]
-pub const fn zigzag_decode_i32(n: u32) -> i32 {
+pub(crate) const fn zigzag_decode_i32(n: u32) -> i32 {
     ((n >> 1) as i32) ^ -((n & 1) as i32)
 }
 
 /// Writes an unsigned 64-bit integer in ULEB128 varint encoding to `out`.
 #[inline]
-pub fn write_uleb128(mut v: u64, out: &mut Vec<u8>) {
+pub(crate) fn write_uleb128(mut v: u64, out: &mut Vec<u8>) {
     loop {
         let b = (v & 0x7F) as u8;
         v >>= 7;
@@ -93,7 +94,7 @@ pub fn write_uleb128(mut v: u64, out: &mut Vec<u8>) {
 
 /// Reads an unsigned LEB128 varint (`u64`) from `src` starting at `*pos`.
 #[inline]
-pub fn read_uleb128(src: &[u8], pos: &mut usize) -> Result<u64, EncodingError> {
+pub(crate) fn read_uleb128(src: &[u8], pos: &mut usize) -> Result<u64, EncodingError> {
     let mut out = 0u64;
     let mut shift = 0u32;
     loop {
@@ -117,13 +118,13 @@ pub fn read_uleb128(src: &[u8], pos: &mut usize) -> Result<u64, EncodingError> {
 
 /// Writes a ZigZag-encoded signed 64-bit varint to `out`.
 #[inline]
-pub fn write_zigzag_i64(v: i64, out: &mut Vec<u8>) {
+pub(crate) fn write_zigzag_i64(v: i64, out: &mut Vec<u8>) {
     write_uleb128(zigzag_encode(v), out);
 }
 
 /// Reads a ZigZag-encoded signed 64-bit varint from `src` starting at `*pos`.
 #[inline]
-pub fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, EncodingError> {
+pub(crate) fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, EncodingError> {
     Ok(zigzag_decode(read_uleb128(src, pos)?))
 }
 
@@ -194,7 +195,7 @@ macro_rules! dispatch_unpack32 {
 /// # Panics
 /// Panics if `bit_width > 32` or `src.len() < (bit_width as usize) * 4`.
 #[inline]
-pub fn unpack32_u32(src: &[u8], bit_width: u8, out: &mut [u32; 32]) {
+pub(crate) fn unpack32_u32(src: &[u8], bit_width: u8, out: &mut [u32; 32]) {
     debug_assert!(bit_width <= 32);
     debug_assert!(src.len() >= (bit_width as usize) * 4);
     dispatch_unpack32!(
@@ -210,7 +211,7 @@ pub fn unpack32_u32(src: &[u8], bit_width: u8, out: &mut [u32; 32]) {
 /// # Panics
 /// Panics if `bit_width > 32` or `out.len() < (bit_width as usize) * 4`.
 #[inline]
-pub fn pack32_u32(vals: &[u32; 32], bit_width: u8, out: &mut [u8]) {
+pub(crate) fn pack32_u32(vals: &[u32; 32], bit_width: u8, out: &mut [u8]) {
     assert!(bit_width <= 32, "bit_width > 32");
     let bytes = usize::from(bit_width) * 4;
     assert!(out.len() >= bytes, "pack32_u32 output buffer too small");
@@ -244,7 +245,7 @@ pub fn pack32_u32(vals: &[u32; 32], bit_width: u8, out: &mut [u8]) {
 /// # Panics
 /// Panics if `bit_width > 64` or `src.len() < (bit_width as usize) * 4`.
 #[inline]
-pub fn unpack32_u64(src: &[u8], bit_width: u8, out: &mut [u64; 32]) {
+pub(crate) fn unpack32_u64(src: &[u8], bit_width: u8, out: &mut [u64; 32]) {
     if bit_width <= 32 {
         let mut tmp = [0u32; 32];
         unpack32_u32(src, bit_width, &mut tmp);
@@ -286,7 +287,7 @@ pub fn unpack32_u64(src: &[u8], bit_width: u8, out: &mut [u64; 32]) {
 /// # Panics
 /// Panics if `bit_width > 64` or `out.len() < (bit_width as usize) * 4`.
 #[inline]
-pub fn pack32_u64(vals: &[u64; 32], bit_width: u8, out: &mut [u8]) {
+pub(crate) fn pack32_u64(vals: &[u64; 32], bit_width: u8, out: &mut [u8]) {
     assert!(bit_width <= 64, "bit_width > 64");
     let bytes = usize::from(bit_width) * 4;
     assert!(out.len() >= bytes, "pack32_u64 output buffer too small");
@@ -328,7 +329,7 @@ enum RleRun {
 /// Lifetime-free streaming Hybrid RLE / Bit-Packed decoder cursor (`bit_width <= 32`) that borrows
 /// its backing slice per call, enabling bounded-chunk streaming decode and `O(runs)` skips.
 #[derive(Debug, Clone, Default)]
-pub struct RleStreamState {
+pub(crate) struct RleStreamState {
     pos: usize,
     bit_width: u8,
     run: RleRun,
@@ -341,7 +342,7 @@ impl RleStreamState {
     /// Creates a new Hybrid RLE / Bit-Packed decoder state for element width `bit_width`
     /// (`0..=32`).
     #[inline]
-    pub fn new(bit_width: u8) -> Result<Self, EncodingError> {
+    pub(crate) fn new(bit_width: u8) -> Result<Self, EncodingError> {
         if bit_width > 32 {
             return Err(EncodingError::Corrupt("RLE bit_width exceeds 32"));
         }
@@ -438,7 +439,7 @@ impl RleStreamState {
 
     /// If a single RLE repeat run covers all `n` requested values, consumes `n` and returns
     /// `Some(value)` so callers can take constant / all-valid / all-null fast paths.
-    pub fn try_take_constant(
+    pub(crate) fn try_take_constant(
         &mut self,
         data: &[u8],
         n: usize,
@@ -465,7 +466,7 @@ impl RleStreamState {
     }
 
     /// Decodes exactly `dst.len()` values from `data` into `dst`.
-    pub fn read_u32(&mut self, data: &[u8], dst: &mut [u32]) -> Result<(), EncodingError> {
+    pub(crate) fn read_u32(&mut self, data: &[u8], dst: &mut [u32]) -> Result<(), EncodingError> {
         if self.bit_width == 0 {
             dst.fill(0);
             return Ok(());
@@ -514,7 +515,7 @@ impl RleStreamState {
 
     /// Advances past `n` values in `data` in `O(runs)` time without unpacking full bit-packed
     /// groups.
-    pub fn skip(&mut self, data: &[u8], mut n: usize) -> Result<(), EncodingError> {
+    pub(crate) fn skip(&mut self, data: &[u8], mut n: usize) -> Result<(), EncodingError> {
         if self.bit_width == 0 || n == 0 {
             return Ok(());
         }
@@ -552,7 +553,7 @@ impl RleStreamState {
 ///
 /// # Panics
 /// Panics if `bit_width > 32`.
-pub fn encode_rle_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>) {
+pub(crate) fn encode_rle_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>) {
     assert!(bit_width <= 32, "RLE bit_width > 32");
     if values.is_empty() || bit_width == 0 {
         return;
@@ -623,7 +624,7 @@ pub fn encode_rle_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>) {
 
 /// Streaming `DELTA_BINARY_PACKED` decoder for signed 64-bit integer sequences.
 #[derive(Debug, Clone)]
-pub struct DeltaBinaryPackedDecoder<'a> {
+pub(crate) struct DeltaBinaryPackedDecoder<'a> {
     data: &'a [u8],
     pos: usize,
     miniblocks_per_block: usize,
@@ -642,7 +643,7 @@ pub struct DeltaBinaryPackedDecoder<'a> {
 
 impl<'a> DeltaBinaryPackedDecoder<'a> {
     /// Initializes a `DELTA_BINARY_PACKED` decoder from its encoded header.
-    pub fn new(data: &'a [u8]) -> Result<Self, EncodingError> {
+    pub(crate) fn new(data: &'a [u8]) -> Result<Self, EncodingError> {
         let mut pos = 0usize;
         let block_size = usize::try_from(read_uleb128(data, &mut pos)?)
             .map_err(|_| EncodingError::Corrupt("DELTA_BINARY_PACKED block_size overflow"))?;
@@ -717,14 +718,14 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
     /// Returns total encoded values remaining in this stream.
     #[inline]
     #[must_use]
-    pub const fn remaining_values(&self) -> usize {
+    pub(crate) const fn remaining_values(&self) -> usize {
         self.remaining_values
     }
 
     /// Returns total bytes consumed from the backing slice so far.
     #[inline]
     #[must_use]
-    pub const fn consumed_bytes(&self) -> usize {
+    pub(crate) const fn consumed_bytes(&self) -> usize {
         self.pos
     }
 
@@ -788,7 +789,7 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
 
     /// Decodes the next signed 64-bit integer from the stream.
     #[inline]
-    pub fn next_i64(&mut self) -> Result<i64, EncodingError> {
+    pub(crate) fn next_i64(&mut self) -> Result<i64, EncodingError> {
         if self.remaining_values == 0 {
             return Err(EncodingError::UnexpectedEof(
                 "DELTA_BINARY_PACKED exhausted",
@@ -816,7 +817,7 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
     }
 
     /// Decodes `n` signed 64-bit integers and appends them to `out`.
-    pub fn read_i64(&mut self, n: usize, out: &mut Vec<i64>) -> Result<(), EncodingError> {
+    pub(crate) fn read_i64(&mut self, n: usize, out: &mut Vec<i64>) -> Result<(), EncodingError> {
         out.try_reserve(n.min(4096))
             .map_err(|_| EncodingError::OutOfMemory)?;
         for _ in 0..n {
@@ -828,7 +829,7 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
 
 /// Encodes `values` in `DELTA_BINARY_PACKED` wire format (128-value blocks, 4 miniblocks of 32)
 /// into `out`.
-pub fn encode_delta_binary_packed(values: &[i64], out: &mut Vec<u8>) {
+pub(crate) fn encode_delta_binary_packed(values: &[i64], out: &mut Vec<u8>) {
     const BLOCK_SIZE: usize = 128;
     const MINIBLOCKS: usize = 4;
     const MINI_SIZE: usize = 32;

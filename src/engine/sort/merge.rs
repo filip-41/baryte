@@ -103,7 +103,7 @@ fn sort_and_emit_in_memory(
 /// Stateful external-memory sort collector with embedded [`MemoryReservation`], 1-FD
 /// multiplexed 256 KiB block-buffered sorted run spilling, and streaming multi-pass k-way merge
 /// into [`BatchSink`].
-pub struct SortCollector {
+pub(crate) struct SortCollector {
     schema: Vec<LogicalType>,
     keys: Arc<[SortKey]>,
     cmp_mode: CmpMode,
@@ -117,7 +117,7 @@ pub struct SortCollector {
 
 impl SortCollector {
     /// Creates a new [`SortCollector`] backed by `reservation`.
-    pub fn new(
+    pub(crate) fn new(
         schema: Vec<LogicalType>,
         keys: Vec<SortKey>,
         cmp_mode: CmpMode,
@@ -140,7 +140,7 @@ impl SortCollector {
     /// Consumes a batch into this collector, spilling a sorted run into the shared single-FD
     /// [`SpillFile`] whenever the embedded [`MemoryReservation`] exceeds its limit or requests
     /// cooperative spill (accounting for both untracked column arrays and `TrackedBuf` buffers).
-    pub fn push_batch(
+    pub(crate) fn push_batch(
         &mut self,
         batch: &VectorBatch<'_>,
         budget_acct: Option<&Arc<dyn BudgetAccount>>,
@@ -186,7 +186,7 @@ impl SortCollector {
     /// Sorts all currently buffered in-memory batches and appends them as one sorted 256 KiB
     /// block-buffered [`SpillSegment`] run into this collector's single shared [`SpillFile`],
     /// reclaiming RAM immediately without allocating additional OS file descriptors.
-    pub fn spill_in_memory_run(
+    pub(crate) fn spill_in_memory_run(
         &mut self,
         spilled_counter: Option<&AtomicU64>,
     ) -> Result<(), EngineError> {
@@ -225,7 +225,7 @@ impl SortCollector {
     /// `sink`, using in-memory bit-skipping radix sort when unspilled or multi-pass k-way external
     /// merge when any worker spilled (or when final sort overhead exceeds the memory budget with
     /// `SpillIo`).
-    pub fn merge_and_finish_into_sink(
+    pub(crate) fn merge_and_finish_into_sink(
         mut collectors: Vec<Self>,
         spilled_counter: Option<&AtomicU64>,
         exec: &dyn Executor,

@@ -193,7 +193,7 @@ fn words_to_bytes<const N: usize, const B: usize>(
 /// Computes the 64-bit FNV-1a hash of `data`.
 #[inline]
 #[must_use]
-pub const fn fnv1a64_bytes(data: &[u8]) -> u64 {
+pub(crate) const fn fnv1a64_bytes(data: &[u8]) -> u64 {
     let (mut h, mut i) = (0xcbf2_9ce4_8422_2325_u64, 0);
     while i < data.len() {
         h = (h ^ data[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
@@ -204,7 +204,7 @@ pub const fn fnv1a64_bytes(data: &[u8]) -> u64 {
 
 /// Computes the FIPS 180-4 SHA-256 digest of `data` in pure `no_std`.
 #[must_use]
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,
@@ -314,7 +314,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 /// Computes the RFC 1321 MD5 digest of `data` in pure `no_std`.
 #[must_use]
-pub fn md5_bytes(data: &[u8]) -> [u8; 16] {
+pub(crate) fn md5_bytes(data: &[u8]) -> [u8; 16] {
     const S: [[u32; 4]; 4] = [
         [7, 12, 17, 22],
         [5, 9, 14, 20],
@@ -425,7 +425,7 @@ const B32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /// Encodes `data` into standard RFC 4648 Base32 with `=` padding.
 #[must_use]
-pub fn base32_encode_bytes(data: &[u8]) -> String {
+pub(crate) fn base32_encode_bytes(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
     for chunk in data.chunks(5) {
         let mut buf = [0u8; 5];
@@ -450,7 +450,7 @@ pub fn base32_encode_bytes(data: &[u8]) -> String {
 }
 
 /// Decodes a standard RFC 4648 Base32 string (optional `=` padding, case-insensitive).
-pub fn base32_decode_str(s: &str) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn base32_decode_str(s: &str) -> Result<Vec<u8>, &'static str> {
     let trimmed = s.trim_end_matches('=');
     let mut out = Vec::with_capacity(trimmed.len() * 5 / 8);
     let (mut acc, mut bits) = (0u32, 0u32);
@@ -479,7 +479,7 @@ const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmn
 
 /// Encodes `data` into Bitcoin-alphabet Base58 preserving leading zero bytes as `'1'`.
 #[must_use]
-pub fn base58_encode_bytes(data: &[u8]) -> String {
+pub(crate) fn base58_encode_bytes(data: &[u8]) -> String {
     let leading_zeros = data.iter().take_while(|&&b| b == 0).count();
     let mut digits: Vec<u8> = Vec::with_capacity(data.len() * 138 / 100 + 1);
     for &byte in &data[leading_zeros..] {
@@ -505,7 +505,7 @@ pub fn base58_encode_bytes(data: &[u8]) -> String {
 }
 
 /// Decodes a Bitcoin-alphabet Base58 string into raw bytes.
-pub fn base58_decode_str(s: &str) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn base58_decode_str(s: &str) -> Result<Vec<u8>, &'static str> {
     let leading_ones = s.bytes().take_while(|&b| b == b'1').count();
     let mut bytes: Vec<u8> = Vec::with_capacity(s.len() * 733 / 1000 + 1);
     for b in s.bytes().skip(leading_ones) {
@@ -532,7 +532,7 @@ pub fn base58_decode_str(s: &str) -> Result<Vec<u8>, &'static str> {
 
 /// Computes the FIPS 180-4 SHA-1 digest of `data` in pure `no_std`.
 #[must_use]
-pub fn sha1_bytes(data: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1_bytes(data: &[u8]) -> [u8; 20] {
     let mut h = [
         0x6745_2301u32,
         0xefcd_ab89,
@@ -573,7 +573,7 @@ pub fn sha1_bytes(data: &[u8]) -> [u8; 20] {
 
 /// Computes the FIPS 180-4 SHA-512 digest of `data` in pure `no_std`.
 #[must_use]
-pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
+pub(crate) fn sha512_bytes(data: &[u8]) -> [u8; 64] {
     const K: [u64; 80] = [
         0x428a_2f98_d728_ae22,
         0x7137_4491_23ef_65cd,
@@ -743,17 +743,17 @@ fn hmac<const B: usize, const D: usize>(
 
 /// Computes the RFC 2104 HMAC-SHA256 digest of `data` using `key`.
 #[must_use]
-pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
     hmac::<64, 32>(key, data, sha256_bytes)
 }
 
 /// Computes the RFC 2104 HMAC-SHA512 digest of `data` using `key`.
 #[must_use]
-pub fn hmac_sha512_bytes(key: &[u8], data: &[u8]) -> [u8; 64] {
+pub(crate) fn hmac_sha512_bytes(key: &[u8], data: &[u8]) -> [u8; 64] {
     hmac::<128, 64>(key, data, sha512_bytes)
 }
 
-pub use crate::io::checksum::crc32_ieee;
+pub(crate) use crate::io::checksum::crc32_ieee;
 
 /// Formats 16 raw UUID bytes as a canonical lowercase hyphenated RFC 9562 UUID string.
 #[must_use]
@@ -772,7 +772,7 @@ pub(crate) fn format_uuid_bytes(bytes: [u8; 16]) -> String {
 /// Formats an RFC 9562 UUIDv7 string from a 48-bit Unix epoch millisecond timestamp and 10 random
 /// bytes (deterministic via explicit host clock/RNG capabilities).
 #[must_use]
-pub fn uuid_v7_string(unix_ms: u64, rand_bytes: [u8; 10]) -> String {
+pub(crate) fn uuid_v7_string(unix_ms: u64, rand_bytes: [u8; 10]) -> String {
     let mut b = [0u8; 16];
     let ms = unix_ms & 0x0000_ffff_ffff_ffff;
     b[0] = (ms >> 40) as u8;

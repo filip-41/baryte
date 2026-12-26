@@ -385,7 +385,8 @@ fn prefix_exclusive_upper(prefix: &[u8]) -> Option<Vec<u8>> {
 
 /// Sound SQL three-valued logic (3VL) row-group / page-index statistics pruning test.
 #[must_use]
-pub fn eval_stats_may_match(
+#[allow(dead_code)]
+pub(crate) fn eval_stats_may_match(
     pred: &ScanPredicate,
     min: &ScalarValue,
     max: &ScalarValue,

@@ -1,19 +1,19 @@
 //! Three-stage deterministic multi-dialect query optimizer (~1 ms compile time, zero Volcano/
 //! Cascades search overhead):
 //!
-//! 1. **Stage 1 ([`decorrelate`])**: Top-down Neumann–Kemper LCA subquery unnesting into
+//! 1. **Stage 1 (`decorrelate`)**: Top-down Neumann–Kemper LCA subquery unnesting into
 //!    `DelimJoin` + `DelimGet` with Lemma 4.2 `Deliminator` and empty-group `COUNT` null guards.
 //! 2. **Stage 2 ([`aegraph`])**: Cranelift-style scoped acyclic e-graph (`aegraph`) for O(n)
 //!    GVN/CSE, DCE, constant folding, path fusion, and dialect-guarded algebraic rewrites.
-//! 3. **Stage 3 ([`passes`])**: Relational nanopasses (predicate pushdown, Union-Find predicate
+//! 3. **Stage 3 (`passes`)**: Relational nanopasses (predicate pushdown, Union-Find predicate
 //!    transfer, column pruning, `PIVOT` lowering, top-N window elimination, DPhyp / AdaptiveLinDP
 //!    join ordering, and cost-based `DynamicFilterPushdown` selection).
 
 #![forbid(unsafe_code)]
 
 pub mod aegraph;
-pub mod decorrelate;
-pub mod passes;
+pub(crate) mod decorrelate;
+pub(crate) mod passes;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -30,9 +30,11 @@ use crate::model::write::format_scalar_json;
 
 use super::EngineError;
 
-pub use aegraph::optimize_exprs_aegraph;
+#[allow(unused_imports)]
+pub(crate) use aegraph::optimize_exprs_aegraph;
 pub use decorrelate::decorrelate_plan;
-pub use passes::run_relational_passes;
+#[allow(unused_imports)]
+pub(crate) use passes::run_relational_passes;
 
 /// Configuration knobs for the 3-stage optimizer.
 #[derive(Debug, Clone)]
@@ -102,7 +104,7 @@ pub struct OptimizedPlan {
 
 /// Populates resolved [`ExprTypeInfo`] entries on `plan`'s [`ExprArena`] (and join residual
 /// arenas) for every reachable expression subtree.
-pub fn typecheck_plan(plan: &mut PlanArena) {
+pub(crate) fn typecheck_plan(plan: &mut PlanArena) {
     fn tc(arena: &mut ExprArena, root: ExprId, schema: &[LogicalType], dialect: EvalDialect) {
         let mut order = Vec::new();
         arena.visit_expr(root, &mut |eid, _| order.push(eid));
@@ -186,7 +188,7 @@ pub fn optimize_plan(
 
 /// Formats the plan subtree rooted at `root` as an indented human-readable tree for `EXPLAIN`.
 #[must_use]
-pub fn format_plan_subtree(plan: &PlanArena, root: PlanId) -> String {
+pub(crate) fn format_plan_subtree(plan: &PlanArena, root: PlanId) -> String {
     let mut out = String::new();
     fmt_node(plan, root, 0, &mut out);
     out
@@ -202,7 +204,8 @@ pub fn format_plan_tree(plan: &PlanArena) -> String {
 /// Formats an [`OptimizedPlan`] as an indented physical plan tree followed by a compact
 /// optimizer statistics summary line.
 #[must_use]
-pub fn format_optimized_plan(opt: &OptimizedPlan) -> String {
+#[cfg(test)]
+pub(crate) fn format_optimized_plan(opt: &OptimizedPlan) -> String {
     let (mut out, s) = (format_plan_tree(&opt.plan), &opt.stats);
     let pairs = [
         ("subqueries_unnested", s.subqueries_unnested),

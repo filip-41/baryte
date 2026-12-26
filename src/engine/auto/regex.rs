@@ -24,15 +24,15 @@ use crate::ir::auto::{
 };
 
 /// Default dense DFA memory ceiling (`128 KiB`) before falling back to lazy `hybrid::dfa::DFA`.
-pub const DEFAULT_DENSE_DFA_LIMIT: usize = 128 * 1024;
+pub(crate) const DEFAULT_DENSE_DFA_LIMIT: usize = 128 * 1024;
 /// Default lazy hybrid DFA cache capacity (`256 KiB`) per caller-owned [`RegexScratch`].
-pub const DEFAULT_HYBRID_CACHE_CAPACITY: usize = 256 * 1024;
+pub(crate) const DEFAULT_HYBRID_CACHE_CAPACITY: usize = 256 * 1024;
 /// Default one-pass capture DFA memory ceiling (`128 KiB`).
-pub const DEFAULT_ONEPASS_LIMIT: usize = 128 * 1024;
+pub(crate) const DEFAULT_ONEPASS_LIMIT: usize = 128 * 1024;
 /// Default Thompson NFA memory ceiling (`2 MiB`).
-pub const DEFAULT_NFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const DEFAULT_NFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 /// Default capacity of [`RegexCache`] (`100` compiled patterns).
-pub const DEFAULT_REGEX_CACHE_CAPACITY: usize = 100;
+pub(crate) const DEFAULT_REGEX_CACHE_CAPACITY: usize = 100;
 
 /// Compilation and memory-cap options for [`CompiledRegex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,7 +76,7 @@ impl Default for RegexOptions {
 impl RegexOptions {
     /// Builds [`RegexOptions`] from a [`RegexSpec`] embedded in a [`crate::ir::auto::PegProgram`].
     #[must_use]
-    pub fn from_spec(s: &RegexSpec) -> Self {
+    pub(crate) fn from_spec(s: &RegexSpec) -> Self {
         Self {
             unicode: s.unicode,
             case_insensitive: s.case_insensitive,
@@ -950,7 +950,7 @@ fn parse_iregexp_inner(pattern: &str, enforce_quant_cap: bool) -> Result<String,
 }
 
 /// Validates `pattern` against RFC 9485 I-Regexp ABNF and translates it to `regex-automata` syntax.
-pub fn validate_and_translate_iregexp(pattern: &str) -> Result<String, RegexError> {
+pub(crate) fn validate_and_translate_iregexp(pattern: &str) -> Result<String, RegexError> {
     parse_iregexp_inner(pattern, true)
 }
 
@@ -1132,13 +1132,15 @@ mod tests {
             (r"(?i)foo\x20bar", RegexOptions::default()),
             (r"(?i)foo(?-i)bar", RegexOptions::default()),
         ];
-        for (pat, opts) in specs {
+        let active_specs = if cfg!(miri) { &specs[1..3] } else { specs };
+        let active_corpora = if cfg!(miri) { &corpora[..4] } else { corpora };
+        for (pat, opts) in active_specs {
             if cfg!(miri) && opts.unicode {
                 continue;
             }
             let re = CompiledRegex::compile(pat, opts).unwrap();
             let mut sc = re.new_scratch();
-            for &buf in corpora {
+            for &buf in active_corpora {
                 let got = re.count_matching_lines(buf, &mut sc);
                 let want = line_by_line_count(&re, buf);
                 assert_eq!(got, want, "parity mismatch for pat={pat:?}, buf={buf:?}");
@@ -1203,7 +1205,8 @@ mod tests {
                 2,
             ),
         ];
-        for (pat, opts, buf, want) in cases {
+        let active_cases = if cfg!(miri) { &cases[..2] } else { cases };
+        for (pat, opts, buf, want) in active_cases {
             if cfg!(miri) && opts.unicode {
                 continue;
             }

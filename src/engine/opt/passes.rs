@@ -17,7 +17,7 @@ use super::{OptStats, OptimizerConfig};
 use crate::engine::EngineError;
 
 /// Runs all Stage 3 relational nanopasses over `plan`.
-pub fn run_relational_passes(
+pub(crate) fn run_relational_passes(
     plan: &mut PlanArena,
     config: &OptimizerConfig,
     stats: &mut OptStats,

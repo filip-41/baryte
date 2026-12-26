@@ -638,7 +638,7 @@ impl<'a> VariantRef<'a> {
     /// container `Array`/`Object` cursors).
     #[inline]
     #[must_use]
-    pub const fn as_value_view(self) -> Option<ValueView<'a>> {
+    pub(crate) const fn as_value_view(self) -> Option<ValueView<'a>> {
         Some(match self {
             Self::Null => ValueView::Null,
             Self::Bool(b) => ValueView::Bool(b),

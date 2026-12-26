@@ -126,7 +126,7 @@ pub fn apply_project_arena<'src>(
 
 /// Evaluates arena-indexed projection `exprs` over an owned `batch`, moving passthrough columns
 /// directly without cloning whenever each source column is referenced at most once.
-pub fn apply_project_arena_owned<'src>(
+pub(crate) fn apply_project_arena_owned<'src>(
     mut batch: VectorBatch<'src>,
     arena: &ExprArena,
     exprs: &[ExprId],

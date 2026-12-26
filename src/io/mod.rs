@@ -1,11 +1,12 @@
-//! Layer-4 `no_std + alloc` streaming I/O primitives: reusable [`SlabPool`], chunk boundary
-//! snapping ([`snap_chunk_end`]), IEEE CRC-32 ([`checksum`]), block decompression ([`compress`]),
-//! pull-based chunked text transcoding ([`stream`]), and streaming ZIP/ZIP64 ([`zip`]).
+//! Layer-4 `no_std + alloc` streaming I/O primitives: reusable `SlabPool`, chunk boundary
+//! snapping (`snap_chunk_end`), IEEE CRC-32 ([`checksum`]), block decompression ([`compress`]),
+//! pull-based chunked text transcoding ([`stream`]), and streaming ZIP/ZIP64 (`zip`).
 
 pub mod checksum;
 pub mod compress;
 pub mod stream;
 #[cfg(feature = "io-gzip")]
+#[doc(hidden)]
 pub mod zip;
 
 use alloc::sync::Arc;
@@ -15,11 +16,13 @@ use crate::host::{IoError, SyncLock};
 use crate::model::columnar::BudgetAccount;
 
 /// RFC 7464 JSON Text Sequences record separator byte (`0x1E`).
-pub const RECORD_SEPARATOR: u8 = 0x1E;
+#[allow(dead_code)]
+const RECORD_SEPARATOR: u8 = 0x1E;
 
 /// Reusable fixed-size byte slab pool (`2W + 2` slabs by default) with optional [`BudgetAccount`]
 /// tracking (`Send + Sync`).
-pub struct SlabPool {
+#[allow(dead_code)]
+pub(crate) struct SlabPool {
     slab_size: usize,
     max_slabs: usize,
     budget: Option<Arc<dyn BudgetAccount>>,
@@ -41,12 +44,17 @@ impl core::fmt::Debug for SlabPool {
     }
 }
 
+#[allow(dead_code)]
 impl SlabPool {
     /// Creates a [`SlabPool`] retaining up to `2 * workers.max(1) + 2` reusable slabs of
     /// `slab_size` bytes.
     #[inline]
     #[must_use]
-    pub fn new(workers: usize, slab_size: usize, budget: Option<Arc<dyn BudgetAccount>>) -> Self {
+    pub(crate) fn new(
+        workers: usize,
+        slab_size: usize,
+        budget: Option<Arc<dyn BudgetAccount>>,
+    ) -> Self {
         Self {
             slab_size: slab_size.max(64),
             max_slabs: workers.max(1).saturating_mul(2).saturating_add(2),
@@ -58,20 +66,20 @@ impl SlabPool {
     /// Returns the target byte size per slab.
     #[inline]
     #[must_use]
-    pub const fn slab_size(&self) -> usize {
+    pub(crate) const fn slab_size(&self) -> usize {
         self.slab_size
     }
 
     /// Returns the maximum number of idle slabs retained in the pool (`2W + 2`).
     #[inline]
     #[must_use]
-    pub const fn max_slabs(&self) -> usize {
+    pub(crate) const fn max_slabs(&self) -> usize {
         self.max_slabs
     }
 
     /// Acquires a cleared reusable `(Vec<u8>, reserved_bytes)` slab. Callers must return it via
     /// [`Self::release_raw`].
-    pub fn acquire_raw(&self) -> Result<(Vec<u8>, usize), IoError> {
+    pub(crate) fn acquire_raw(&self) -> Result<(Vec<u8>, usize), IoError> {
         if let Some((mut buf, reserved)) = self.free.with(Vec::pop) {
             buf.clear();
             return Ok((buf, reserved));
@@ -98,7 +106,7 @@ impl SlabPool {
     }
 
     /// Returns a slab previously obtained from [`Self::acquire_raw`] to the pool.
-    pub fn release_raw(&self, mut buf: Vec<u8>, reserved: usize) {
+    pub(crate) fn release_raw(&self, mut buf: Vec<u8>, reserved: usize) {
         buf.clear();
         let cap = buf.capacity();
         let keep = cap >= self.slab_size && cap <= self.slab_size.saturating_mul(2);
@@ -131,13 +139,14 @@ impl Drop for SlabPool {
     }
 }
 
-pub use crate::model::format::RecordFraming;
+pub(crate) use crate::model::format::RecordFraming;
 
 /// Snaps a candidate chunk boundary `target` forward to the next record boundary in `buf` using
 /// SIMD `memchr`.
+#[allow(dead_code)]
 #[inline]
 #[must_use]
-pub fn snap_chunk_end(buf: &[u8], target: usize, framing: RecordFraming) -> usize {
+pub(crate) fn snap_chunk_end(buf: &[u8], target: usize, framing: RecordFraming) -> usize {
     if target >= buf.len() {
         return buf.len();
     }

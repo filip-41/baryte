@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 
 /// Sorts a copy of finite numeric values ascending using total IEEE-754 order.
 #[must_use]
-pub fn sorted_f64(vals: &[f64]) -> Vec<f64> {
+pub(crate) fn sorted_f64(vals: &[f64]) -> Vec<f64> {
     let mut v: Vec<f64> = vals.iter().copied().filter(|x| !x.is_nan()).collect();
     v.sort_by(f64::total_cmp);
     v
@@ -17,7 +17,7 @@ pub fn sorted_f64(vals: &[f64]) -> Vec<f64> {
 /// Computes linear-interpolated quantile `p` in `[0.0, 1.0]` over `vals`, returning `None` if empty
 /// or `p` is outside `[0.0, 1.0]`.
 #[must_use]
-pub fn percentile(vals: &[f64], p: f64) -> Option<f64> {
+pub(crate) fn percentile(vals: &[f64], p: f64) -> Option<f64> {
     if vals.is_empty() || !(0.0..=1.0).contains(&p) || p.is_nan() {
         return None;
     }
@@ -38,13 +38,13 @@ pub fn percentile(vals: &[f64], p: f64) -> Option<f64> {
 /// Computes the median (`percentile(vals, 0.5)`).
 #[inline]
 #[must_use]
-pub fn median(vals: &[f64]) -> Option<f64> {
+pub(crate) fn median(vals: &[f64]) -> Option<f64> {
     percentile(vals, 0.5)
 }
 
 /// Computes arithmetic mean using compensated summation.
 #[must_use]
-pub fn mean(vals: &[f64]) -> Option<f64> {
+pub(crate) fn mean(vals: &[f64]) -> Option<f64> {
     if vals.is_empty() {
         return None;
     }
@@ -61,7 +61,7 @@ pub fn mean(vals: &[f64]) -> Option<f64> {
 /// Computes population (`sample = false`) or Bessel-corrected sample (`sample = true`) variance
 /// via Welford's one-pass algorithm.
 #[must_use]
-pub fn variance(vals: &[f64], sample: bool) -> Option<f64> {
+pub(crate) fn variance(vals: &[f64], sample: bool) -> Option<f64> {
     let n = vals.len();
     if n == 0 || (sample && n < 2) {
         return None;
@@ -80,19 +80,19 @@ pub fn variance(vals: &[f64], sample: bool) -> Option<f64> {
 /// Computes population (`sample = false`) or sample (`sample = true`) standard deviation.
 #[inline]
 #[must_use]
-pub fn stddev(vals: &[f64], sample: bool) -> Option<f64> {
+pub(crate) fn stddev(vals: &[f64], sample: bool) -> Option<f64> {
     variance(vals, sample).map(libm::sqrt)
 }
 
 /// Computes interquartile range (`Q3 - Q1`).
 #[must_use]
-pub fn iqr(vals: &[f64]) -> Option<f64> {
+pub(crate) fn iqr(vals: &[f64]) -> Option<f64> {
     Some(percentile(vals, 0.75)? - percentile(vals, 0.25)?)
 }
 
 /// Computes median absolute deviation (`median(|x - median(x)|)`).
 #[must_use]
-pub fn mad(vals: &[f64]) -> Option<f64> {
+pub(crate) fn mad(vals: &[f64]) -> Option<f64> {
     let med = median(vals)?;
     let devs: Vec<f64> = vals.iter().map(|&x| libm::fabs(x - med)).collect();
     median(&devs)
@@ -129,14 +129,14 @@ fn minmax(vals: &[f64]) -> Option<(f64, f64)> {
 
 /// Computes population covariance between equal-length slices `xs` and `ys`.
 #[must_use]
-pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<f64> {
+pub(crate) fn covariance(xs: &[f64], ys: &[f64]) -> Option<f64> {
     let (_, _, sxy, _, _) = bivariate_moments(xs, ys)?;
     Some(sxy / xs.len() as f64)
 }
 
 /// Computes Pearson correlation coefficient between equal-length slices `xs` and `ys`.
 #[must_use]
-pub fn correlation(xs: &[f64], ys: &[f64]) -> Option<f64> {
+pub(crate) fn correlation(xs: &[f64], ys: &[f64]) -> Option<f64> {
     let (_, _, sxy, sxx, syy) = bivariate_moments(xs, ys)?;
     let denom = libm::sqrt(sxx * syy);
     (denom != 0.0).then_some(sxy / denom)
@@ -144,7 +144,7 @@ pub fn correlation(xs: &[f64], ys: &[f64]) -> Option<f64> {
 
 /// Ordinary least-squares linear regression result (`y = slope * x + intercept`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LinRegResult {
+pub(crate) struct LinRegResult {
     /// Regression slope.
     pub slope: f64,
     /// Regression y-intercept.
@@ -155,7 +155,7 @@ pub struct LinRegResult {
 
 /// Computes ordinary least-squares linear regression over equal-length `xs` and `ys`.
 #[must_use]
-pub fn linreg(xs: &[f64], ys: &[f64]) -> Option<LinRegResult> {
+pub(crate) fn linreg(xs: &[f64], ys: &[f64]) -> Option<LinRegResult> {
     if xs.len() < 2 {
         return None;
     }
@@ -179,7 +179,7 @@ pub fn linreg(xs: &[f64], ys: &[f64]) -> Option<LinRegResult> {
 
 /// Computes z-score standardized series `(x - mean) / stddev` (`None` elements if `stddev == 0`).
 #[must_use]
-pub fn zscore(vals: &[f64]) -> Vec<Option<f64>> {
+pub(crate) fn zscore(vals: &[f64]) -> Vec<Option<f64>> {
     let (Some(m), Some(sd)) = (mean(vals), stddev(vals, false)) else {
         return Vec::new();
     };
@@ -192,7 +192,7 @@ pub fn zscore(vals: &[f64]) -> Vec<Option<f64>> {
 
 /// Scales values to `[0.0, 1.0]` using `(x - min) / (max - min)`.
 #[must_use]
-pub fn minmax_scale(vals: &[f64]) -> Vec<f64> {
+pub(crate) fn minmax_scale(vals: &[f64]) -> Vec<f64> {
     let Some((lo, hi)) = minmax(vals) else {
         return Vec::new();
     };
@@ -206,7 +206,7 @@ pub fn minmax_scale(vals: &[f64]) -> Vec<f64> {
 
 /// Computes proportional fractions `x / sum(vals)` (`None` elements when sum is zero).
 #[must_use]
-pub fn fractions(vals: &[f64]) -> Vec<Option<f64>> {
+pub(crate) fn fractions(vals: &[f64]) -> Vec<Option<f64>> {
     let total: f64 = vals.iter().sum();
     if total == 0.0 {
         vec![None; vals.len()]
@@ -217,7 +217,7 @@ pub fn fractions(vals: &[f64]) -> Vec<Option<f64>> {
 
 /// Fixed-width histogram bin `(low, high, count)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HistBin {
+pub(crate) struct HistBin {
     /// Lower bin edge (inclusive).
     pub low: f64,
     /// Upper bin edge (exclusive except last bin).
@@ -228,7 +228,7 @@ pub struct HistBin {
 
 /// Computes a fixed-bin histogram over `vals` with `bins >= 1`.
 #[must_use]
-pub fn histogram(vals: &[f64], bins: usize) -> Vec<HistBin> {
+pub(crate) fn histogram(vals: &[f64], bins: usize) -> Vec<HistBin> {
     let Some((lo, hi)) = (bins > 0).then(|| minmax(vals)).flatten() else {
         return Vec::new();
     };
@@ -261,7 +261,7 @@ pub fn histogram(vals: &[f64], bins: usize) -> Vec<HistBin> {
 
 /// Computes the final exponentially weighted moving average scalar with smoothing factor `alpha`.
 #[must_use]
-pub fn ewma(vals: &[f64], alpha: f64) -> Option<f64> {
+pub(crate) fn ewma(vals: &[f64], alpha: f64) -> Option<f64> {
     if vals.is_empty() || !(0.0..=1.0).contains(&alpha) || alpha.is_nan() {
         return None;
     }
@@ -274,7 +274,7 @@ pub fn ewma(vals: &[f64], alpha: f64) -> Option<f64> {
 
 /// Descriptive statistics summary over a numeric series.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SummaryStats {
+pub(crate) struct SummaryStats {
     /// Number of numeric observations.
     pub count: u64,
     /// Sum of observations.
@@ -297,7 +297,7 @@ pub struct SummaryStats {
 
 /// Computes descriptive summary statistics over `vals`, returning `None` if empty.
 #[must_use]
-pub fn summary(vals: &[f64]) -> Option<SummaryStats> {
+pub(crate) fn summary(vals: &[f64]) -> Option<SummaryStats> {
     let s = sorted_f64(vals);
     if s.is_empty() {
         return None;
@@ -318,7 +318,7 @@ pub fn summary(vals: &[f64]) -> Option<SummaryStats> {
 
 /// Cumulative running sum of `vals`.
 #[must_use]
-pub fn cumsum(vals: &[f64]) -> Vec<f64> {
+pub(crate) fn cumsum(vals: &[f64]) -> Vec<f64> {
     let mut acc = 0.0;
     vals.iter()
         .map(|&x| {
@@ -342,25 +342,25 @@ fn cum_by(vals: &[f64], take_new: fn(f64, f64) -> bool) -> Vec<f64> {
 
 /// Cumulative running minimum of `vals`.
 #[must_use]
-pub fn cummin(vals: &[f64]) -> Vec<f64> {
+pub(crate) fn cummin(vals: &[f64]) -> Vec<f64> {
     cum_by(vals, |x, prev| x < prev)
 }
 
 /// Cumulative running maximum of `vals`.
 #[must_use]
-pub fn cummax(vals: &[f64]) -> Vec<f64> {
+pub(crate) fn cummax(vals: &[f64]) -> Vec<f64> {
     cum_by(vals, |x, prev| x > prev)
 }
 
 /// First differences `vals[i] - vals[i - 1]`.
 #[must_use]
-pub fn deltas(vals: &[f64]) -> Vec<f64> {
+pub(crate) fn deltas(vals: &[f64]) -> Vec<f64> {
     vals.windows(2).map(|w| w[1] - w[0]).collect()
 }
 
 /// Simple sliding moving average over window size `window >= 1`.
 #[must_use]
-pub fn moving_avg(vals: &[f64], window: usize) -> Vec<f64> {
+pub(crate) fn moving_avg(vals: &[f64], window: usize) -> Vec<f64> {
     if window == 0 || vals.len() < window {
         return Vec::new();
     }
@@ -376,7 +376,7 @@ pub fn moving_avg(vals: &[f64], window: usize) -> Vec<f64> {
 
 /// Step-to-step relative change `(x[i] - x[i - 1]) / x[i - 1]` (`None` when `x[i - 1] == 0.0`).
 #[must_use]
-pub fn pct_change(vals: &[f64]) -> Vec<Option<f64>> {
+pub(crate) fn pct_change(vals: &[f64]) -> Vec<Option<f64>> {
     vals.windows(2)
         .map(|w| (w[0] != 0.0).then_some((w[1] - w[0]) / w[0]))
         .collect()

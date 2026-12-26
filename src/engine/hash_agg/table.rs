@@ -1802,14 +1802,15 @@ mod tests {
                 .unwrap();
         let mut gids = Vec::new();
 
-        // Insert 3,200 distinct keys (exceeds 4,096 slot threshold -> engages 3-stage MLP!)
+        // Insert 3,200 distinct keys natively (exceeds 4,096 slot threshold -> engages 3-stage MLP!)
         // mixing inline (<= 12 B), short outline (13..=16 B), long outline (> 16 B), and NULL.
+        let n_keys = if cfg!(miri) { 64usize } else { 3_200usize };
         let mut arena = Vec::new();
         let mut views = Vec::new();
         let mut vals = Vec::new();
-        let mut bm = ValidityBitmap::all_valid(6_402);
+        let mut bm = ValidityBitmap::all_valid(2 * (n_keys + 1));
         for pass in 0..2usize {
-            for k in 0..3_200usize {
+            for k in 0..n_keys {
                 let s = match k % 3 {
                     0 => alloc::format!("k{k:05}"),
                     1 => alloc::format!("mid_key_{k:06}"),
@@ -1846,15 +1847,16 @@ mod tests {
         );
         t1.consume_batch_with_hashes(&batch, None, &mut gids)
             .unwrap();
-        assert_eq!(t1.num_groups(), 3_201);
+        assert_eq!(t1.num_groups(), n_keys + 1);
         t2.consume_batch_with_hashes(&batch, None, &mut gids)
             .unwrap();
         let partial = t1.into_partial_batch().unwrap();
         t2.merge_partial_batch(&partial, &mut gids).unwrap();
-        assert_eq!(t2.num_groups(), 3_201);
+        assert_eq!(t2.num_groups(), n_keys + 1);
 
-        // Exercise reusable dict_cache with 4,096 dictionary entries (> old 2,048 stack limit).
-        let dict_n = 4_096usize;
+        // Exercise reusable dict_cache with 4,096 dictionary entries natively (> old 2,048 stack limit).
+        let (dict_chunks, chunk_rows): (u16, usize) = if cfg!(miri) { (1, 128) } else { (2, 2048) };
+        let dict_n = (dict_chunks as usize) * chunk_rows;
         let mut d_views = Vec::with_capacity(dict_n);
         for i in 0..dict_n {
             let s = alloc::format!("d{i:05}");
@@ -1877,8 +1879,10 @@ mod tests {
         let mut td =
             StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &dict_schema, 99, 256)
                 .unwrap();
-        for chunk in 0..2u16 {
-            let keys: Vec<u16> = (0..2048u16).map(|i| chunk * 2048 + i).collect();
+        for chunk in 0..dict_chunks {
+            let keys: Vec<u16> = (0..chunk_rows as u16)
+                .map(|i| chunk * (chunk_rows as u16) + i)
+                .collect();
             let db = VectorBatch::dense(
                 vec![
                     ColumnVector::new(
@@ -1888,9 +1892,9 @@ mod tests {
                             values: Arc::clone(&dict_vals),
                         },
                     ),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1; 2048])),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1; chunk_rows])),
                 ],
-                2048,
+                chunk_rows,
                 0,
             );
             td.consume_batch_with_hashes(&db, None, &mut gids).unwrap();

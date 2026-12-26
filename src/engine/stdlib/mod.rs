@@ -18,9 +18,9 @@ mod datetime;
 mod encoding;
 mod math;
 /// Shared `no_std + alloc` URL, query-string, logfmt, IP, and CIDR kernels (`std/net`).
-pub mod net;
+pub(crate) mod net;
 /// Shared `no_std + alloc` statistical and time-series kernels (`std/stats`).
-pub mod stats;
+pub(crate) mod stats;
 mod string;
 
 use alloc::boxed::Box;
@@ -48,11 +48,9 @@ pub(crate) use datetime::{
     CivilTm, days_from_civil_i64, days_in_month, epoch_secs_to_tm, extract_date_part,
     extract_date_part_from_parts, format_strftime_tm, parse_digits_i64, parse_strptime_tm,
 };
-pub use datetime::{
-    add_interval_timestamp_us, civil_from_days, day_of_year, days_from_civil, iso_week,
-    parse_iso_date32, parse_iso_timestamp_us, weekday_from_days,
-};
-pub use encoding::{
+#[allow(unused_imports)]
+pub(crate) use datetime::{civil_from_days, day_of_year, parse_iso_date32, parse_iso_timestamp_us};
+pub(crate) use encoding::{
     base32_decode_str, base32_encode_bytes, base58_decode_str, base58_encode_bytes, crc32_ieee,
     fnv1a64_bytes, hmac_sha256_bytes, hmac_sha512_bytes, md5_bytes, sha1_bytes, sha256_bytes,
     sha512_bytes, uuid_v7_string,
@@ -60,11 +58,12 @@ pub use encoding::{
 pub(crate) use encoding::{
     bytes_to_hex, format_uuid_bytes, html_escape_str, url_decode_bytes, url_encode_bytes,
 };
-pub use string::{match_like, match_similar_to};
+#[allow(unused_imports)]
+pub(crate) use string::{match_like, match_similar_to};
 
 /// Transient evaluation context passed to every batch built-in kernel.
 #[derive(Debug)]
-pub struct EvalContext<'a> {
+pub(crate) struct EvalContext<'a> {
     /// Active evaluation dialect (`Sql3vl`, `Jq2vl`, `Sq`).
     pub dialect: EvalDialect,
     /// Number of logical rows in the current batch.
@@ -76,7 +75,7 @@ pub struct EvalContext<'a> {
 }
 
 /// Uniform batch function pointer for all built-in scalar kernels.
-pub type BuiltinFn = fn(
+pub(crate) type BuiltinFn = fn(
     &[ColumnVector<'_>],
     &EvalContext<'_>,
     &mut ErrorPolicy<'_>,
@@ -84,7 +83,7 @@ pub type BuiltinFn = fn(
 
 /// Metadata + batch kernel entry inside [`STDLIB_TABLE`].
 #[derive(Clone, Copy)]
-pub struct BuiltinEntry {
+pub(crate) struct BuiltinEntry {
     /// Built-in identifier matching its index in [`STDLIB_TABLE`].
     pub id: BuiltinId,
     /// Minimum accepted argument count.
@@ -108,7 +107,7 @@ macro_rules! e {
 
 /// Static flat dispatch table indexed directly by `BuiltinId as usize`.
 #[rustfmt::skip]
-pub const STDLIB_TABLE: [BuiltinEntry; BuiltinId::COUNT] = [
+pub(crate) const STDLIB_TABLE: [BuiltinEntry; BuiltinId::COUNT] = [
     e!(StrLen, 1, 1, string::eval_str_len),         e!(Lower, 1, 1, string::eval_lower),
     e!(Upper, 1, 1, string::eval_upper),            e!(Abs, 1, 1, math::eval_abs),
     e!(Coalesce, 1, 255, eval_coalesce_vec),        e!(OctetLen, 1, 1, string::eval_octet_len),
@@ -160,7 +159,7 @@ pub const STDLIB_TABLE: [BuiltinEntry; BuiltinId::COUNT] = [
 ];
 
 /// Dispatches `builtin` over evaluated `args` through [`STDLIB_TABLE`].
-pub fn dispatch_builtin(
+pub(crate) fn dispatch_builtin(
     builtin: BuiltinId,
     args: &[ColumnVector<'_>],
     ctx: &EvalContext<'_>,
@@ -188,7 +187,7 @@ const fn is_num_int(ty: &LogicalType) -> bool {
 }
 
 /// Infers the output [`LogicalType`] of a [`BuiltinId`] call from its argument types.
-pub fn infer_builtin_type(
+pub(crate) fn infer_builtin_type(
     builtin: BuiltinId,
     arg_types: &[LogicalType],
     arena: &ExprArena,
@@ -895,7 +894,7 @@ builtin_fns! {
 
 /// Evaluates a single constant-argument built-in call for compile-time constant folding.
 #[must_use]
-pub fn fold_const_builtin(
+pub(crate) fn fold_const_builtin(
     builtin: BuiltinId,
     args: &[ScalarValue],
     dialect: EvalDialect,

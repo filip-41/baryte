@@ -32,7 +32,8 @@ pub(crate) use gather::{
     push_default_slot, push_scalar_into_col_data, record_null_absent, spill_chunk_rows_for_budget,
     split_dense_owned_batch,
 };
-pub use merge::{SortCollector, sort_batches};
+pub(crate) use merge::SortCollector;
+pub use merge::sort_batches;
 pub(crate) use merge::{open_sorted_run_merge, reduce_spill_runs_multipass};
 pub(crate) use radix::{is_dense_sorted_parallel, sort_dense_indices};
 pub use topk::{TopKCollector, topk_batches};

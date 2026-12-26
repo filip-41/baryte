@@ -395,6 +395,7 @@ pub fn convert(
 }
 
 /// Internal conversion entrypoint accepting explicit [`ReadOptions`] (depth/node/facts controls).
+#[doc(hidden)]
 pub fn convert_with_read_options(
     bytes: &[u8],
     from: FormatId,

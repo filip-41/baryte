@@ -67,7 +67,7 @@ pub fn handle_to_scalar(root: ValueHandle, store: &VmStore<'_>) -> ScalarValue {
 
 /// Converts a [`ValueHandle`] into an owned [`ScalarValue`] iteratively while enforcing byte,
 /// work, and cancellation ceilings (preventing DAG-bomb OOM/hang).
-pub fn handle_to_scalar_checked(
+pub(crate) fn handle_to_scalar_checked(
     root: ValueHandle,
     store: &VmStore<'_>,
     max_bytes: usize,

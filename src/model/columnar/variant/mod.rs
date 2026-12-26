@@ -153,7 +153,7 @@ pub enum NumericDriftMode {
 
 /// Zero-allocation parsed view over Parquet VARIANT v1 metadata bytes.
 #[derive(Debug, Clone, Copy)]
-pub struct VariantMetadata<'a> {
+pub(crate) struct VariantMetadata<'a> {
     raw: &'a [u8],
     sorted: bool,
     off_size: u8,
@@ -162,11 +162,12 @@ pub struct VariantMetadata<'a> {
     bytes_start: usize,
 }
 
+#[allow(dead_code)]
 impl<'a> VariantMetadata<'a> {
     /// Parses Parquet VARIANT v1 metadata bytes without allocating.
     #[inline]
     #[must_use]
-    pub fn parse(raw: &'a [u8]) -> Option<Self> {
+    pub(crate) fn parse(raw: &'a [u8]) -> Option<Self> {
         let hdr = *raw.first()?;
         if (hdr & 0x0F) != 1 {
             return None;
@@ -193,28 +194,29 @@ impl<'a> VariantMetadata<'a> {
     /// Returns the number of field names stored in the metadata dictionary.
     #[inline]
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.dict_size as usize
     }
 
     /// Returns `true` if the metadata dictionary has zero entries.
     #[inline]
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    #[allow(dead_code)]
+    pub(crate) const fn is_empty(&self) -> bool {
         self.dict_size == 0
     }
 
     /// Returns `true` if dictionary entries are sorted lexicographically.
     #[inline]
     #[must_use]
-    pub const fn is_sorted(&self) -> bool {
+    pub(crate) const fn is_sorted(&self) -> bool {
         self.sorted
     }
 
     /// Returns the UTF-8 field name bytes for `field_id` in O(1), or `None` if out of bounds.
     #[inline]
     #[must_use]
-    pub fn get_key(&self, field_id: u32) -> Option<&'a [u8]> {
+    pub(crate) fn get_key(&self, field_id: u32) -> Option<&'a [u8]> {
         (field_id < self.dict_size).then_some(())?;
         read_offset_slice(
             self.raw,
@@ -227,7 +229,7 @@ impl<'a> VariantMetadata<'a> {
 
     /// Looks up `name` in the dictionary, using binary search when `is_sorted()`.
     #[must_use]
-    pub fn find_key(&self, name: &[u8]) -> Option<u32> {
+    pub(crate) fn find_key(&self, name: &[u8]) -> Option<u32> {
         if self.sorted {
             let (mut lo, mut hi) = (0u32, self.dict_size);
             while lo < hi {

@@ -90,7 +90,7 @@ impl CoerceKind {
 
 /// 256-bit leading-byte `FIRST` set plus nullability flag for LL(1) cut synthesis and safety checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FirstSet {
+pub(crate) struct FirstSet {
     /// Bit `b` is set iff byte `b` (`0..=255`) can begin a match of the expression.
     pub bits: [u64; 4],
     /// `true` iff the expression can match the empty string.
@@ -154,7 +154,7 @@ impl FirstSet {
 
 /// Compiled PEG character class supporting fast 128-bit ASCII checks plus Unicode ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CharClass {
+pub(crate) struct CharClass {
     /// 128-bit bitmap for ASCII bytes `0..=127` (before applying `negated`).
     pub ascii: [u64; 2],
     /// Inclusive non-ASCII Unicode scalar ranges (`>= '\u{80}'`, before applying `negated`).
@@ -224,7 +224,7 @@ pub struct CapField {
 
 /// Constant value emitted by a `field = literal` constructor inside a `~peg` object rule.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ConstVal {
+pub(crate) enum ConstVal {
     /// `null` constant.
     Null,
     /// Boolean constant.
@@ -239,7 +239,7 @@ pub enum ConstVal {
 
 /// Deferred anchored regex specification stored in a [`PegProgram`] constant pool.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct RegexSpec {
+pub(crate) struct RegexSpec {
     /// Pattern source string.
     pub pattern: String,
     /// Case-insensitive flag (`i`).
@@ -268,7 +268,7 @@ pub struct PegRuleInfo {
     /// `true` if executing this rule (or any callee) may emit capture events.
     pub emits_captures: bool,
     /// Computed `FIRST` byte set and nullability of this rule.
-    pub first: FirstSet,
+    pub(crate) first: FirstSet,
 }
 
 /// Compact LPEG-style bytecode instruction for the cut-bounded `~peg` VM.
@@ -290,7 +290,7 @@ pub enum PegInstr {
     Literal(u32, u32),
     /// Matches and consumes any single valid UTF-8 codepoint.
     Any,
-    /// Matches an anchored forward-DFA regex from [`PegProgram::regexes`]`[idx]`.
+    /// Matches an anchored forward-DFA regex from `PegProgram::regexes[idx]`.
     RegexMatch(u32),
     /// Pushes a backtrack choice frame `(alt_pc, suppress)` (`0` normal, `1` `&e`, `2` `!e`).
     Choice(u32, u8),
@@ -336,13 +336,13 @@ pub struct PegProgram {
     /// Interned literal byte pool indexed by [`PegInstr::Literal`].
     pub bytes: Vec<u8>,
     /// Character class pool indexed by `Charset`/`TestCharset`/`Span`/`SimdSpan`.
-    pub classes: Vec<CharClass>,
+    pub(crate) classes: Vec<CharClass>,
     /// Anchored regex specifications indexed by [`PegInstr::RegexMatch`].
-    pub regexes: Vec<RegexSpec>,
+    pub(crate) regexes: Vec<RegexSpec>,
     /// Distinct named/typed capture fields in deterministic declaration order.
     pub fields: Vec<CapField>,
     /// Constant values indexed by [`PegInstr::EmitConst`].
-    pub consts: Vec<ConstVal>,
+    pub(crate) consts: Vec<ConstVal>,
     /// Compiled nonterminal rules.
     pub rules: Vec<PegRuleInfo>,
     /// Entry rule index in [`Self::rules`].

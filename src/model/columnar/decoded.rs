@@ -3,6 +3,8 @@
 //! `DictKeys` (`U16` and `U32`), BOTH `validity` and `absent` bitmaps (`Sq4vl`), and shared
 //! branchless 64-lane selection compaction kernels.
 
+#![allow(dead_code)]
+
 use alloc::borrow::Cow;
 #[allow(unused_imports)]
 use alloc::boxed::Box;
@@ -18,7 +20,7 @@ use super::{
 
 /// Native physical slice borrowed from a [`ColumnVector`] without width widening.
 #[derive(Clone, Copy)]
-pub enum PhysData<'a> {
+pub(crate) enum PhysData<'a> {
     /// Contiguous `i32` array (`Int32`, `Date32`, `Decimal(p <= 9)`).
     I32(&'a [i32]),
     /// Contiguous `i64` array (`Int64`, `Timestamp64`, `Decimal(p <= 18)`).
@@ -48,7 +50,7 @@ pub enum PhysData<'a> {
 
 /// Logical-row to physical-slot indirection map preserving native `u16` and `u32` dict keys.
 #[derive(Clone, Copy)]
-pub enum EncodingMap<'a> {
+pub(crate) enum EncodingMap<'a> {
     /// Direct 1:1 row indexing (`phys = row`).
     Flat,
     /// Constant broadcast (`phys = 0`).
@@ -63,7 +65,7 @@ impl EncodingMap<'_> {
     /// Maps logical `row` to its physical slot index.
     #[inline(always)]
     #[must_use]
-    pub fn map_row(self, row: usize) -> usize {
+    pub(crate) fn map_row(self, row: usize) -> usize {
         match self {
             Self::Flat => row,
             Self::Const => 0,
@@ -75,7 +77,7 @@ impl EncodingMap<'_> {
     /// Returns `true` when rows are stored contiguously with 1:1 indexing.
     #[inline(always)]
     #[must_use]
-    pub const fn is_flat(self) -> bool {
+    pub(crate) const fn is_flat(self) -> bool {
         matches!(self, Self::Flat)
     }
 }
@@ -83,7 +85,7 @@ impl EncodingMap<'_> {
 /// Zero-copy decoded view over any [`ColumnVector`] keeping native widths, `U16`/`U32` dict keys,
 /// and BOTH `validity` and `absent` bitmaps.
 #[derive(Clone, Copy)]
-pub struct DecodedSlice<'a> {
+pub(crate) struct DecodedSlice<'a> {
     /// Unwrapped base [`LogicalType`].
     pub logical_type: &'a LogicalType,
     /// Borrowed native physical payload.
@@ -95,6 +97,7 @@ pub struct DecodedSlice<'a> {
     /// Optional `Sq4vl` absence bitmap (`1` = absent).
     pub absent: Option<&'a ValidityBitmap>,
     /// Logical row count.
+    #[allow(dead_code)]
     pub len: usize,
 }
 
@@ -103,7 +106,7 @@ macro_rules! impl_as_num_cow {
         /// Borrows flat storage zero-copy or materializes/widens numeric values into `Vec`.
         #[inline(never)]
         #[must_use]
-        pub fn $name(self, len: usize) -> Cow<'a, [$ty]> {
+        pub(crate) fn $name(self, len: usize) -> Cow<'a, [$ty]> {
             if self.encoding.is_flat()
                 && let PhysData::$phys(v) = self.data
             {
@@ -142,7 +145,7 @@ impl<'a> DecodedSlice<'a> {
     /// Borrows `col` as a zero-copy [`DecodedSlice`], unwrapping `Dictionary` indirection in O(1).
     #[inline]
     #[must_use]
-    pub fn decode(col: &'a ColumnVector<'a>) -> Self {
+    pub(crate) fn decode(col: &'a ColumnVector<'a>) -> Self {
         let (encoding, inner): (EncodingMap<'a>, &'a ColumnVector<'a>) = match &col.data {
             ColumnData::Dictionary { keys, values } => match keys {
                 DictKeys::U16(k) => (EncodingMap::IndexedU16(k), values.as_ref()),
@@ -181,7 +184,7 @@ impl<'a> DecodedSlice<'a> {
     /// Returns `true` if logical `row` is valid (neither `null` nor `absent`).
     #[inline(always)]
     #[must_use]
-    pub fn is_valid(self, row: usize) -> bool {
+    pub(crate) fn is_valid(self, row: usize) -> bool {
         !matches!(self.data, PhysData::Constant(v) if v.is_null_or_absent())
             && self.validity.is_none_or(|bm| bm.is_valid(row))
     }
@@ -189,7 +192,7 @@ impl<'a> DecodedSlice<'a> {
     /// Returns `true` if logical `row` is explicitly `absent`.
     #[inline(always)]
     #[must_use]
-    pub fn is_absent(self, row: usize) -> bool {
+    pub(crate) fn is_absent(self, row: usize) -> bool {
         matches!(self.data, PhysData::Constant(ScalarValue::Absent))
             || self
                 .absent
@@ -199,7 +202,7 @@ impl<'a> DecodedSlice<'a> {
     /// Borrows logical `row` as a zero-allocation [`ValueView`] (`None` for nested/container rows).
     #[inline(never)]
     #[must_use]
-    pub fn row_view(self, row: usize) -> Option<ValueView<'a>> {
+    pub(crate) fn row_view(self, row: usize) -> Option<ValueView<'a>> {
         if !self.is_valid(row) {
             return Some(if self.is_absent(row) {
                 ValueView::Absent
@@ -256,7 +259,7 @@ impl<'a> DecodedSlice<'a> {
     /// Borrows raw bytes for logical `row` of a `Utf8`/`Binary` column.
     #[inline]
     #[must_use]
-    pub fn row_bytes(self, row: usize) -> Option<&'a [u8]> {
+    pub(crate) fn row_bytes(self, row: usize) -> Option<&'a [u8]> {
         let idx = self.encoding.map_row(row);
         match self.data {
             PhysData::StringView { views, buffers } => Some(views[idx].as_bytes(buffers)),
@@ -268,7 +271,7 @@ impl<'a> DecodedSlice<'a> {
     /// Decodes a [`VariantRef`] at logical `row` if backed by `Variant` or `Constant(Variant)`.
     #[inline]
     #[must_use]
-    pub fn row_variant_ref(self, row: usize) -> Option<VariantRef<'a>> {
+    pub(crate) fn row_variant_ref(self, row: usize) -> Option<VariantRef<'a>> {
         let idx = self.encoding.map_row(row);
         match self.data {
             PhysData::Variant(vc) => vc.value_ref(idx),

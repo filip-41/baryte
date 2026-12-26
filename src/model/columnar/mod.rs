@@ -13,7 +13,8 @@ mod bitmap;
 pub(crate) mod decoded;
 #[cfg(feature = "__columnar")]
 mod dynamic_filter;
-pub mod encoding;
+pub(crate) mod encoding;
+#[doc(hidden)]
 pub mod hash;
 #[cfg(feature = "__columnar")]
 mod morsel;
@@ -49,21 +50,28 @@ pub use batch::{BatchSeq, OutlierRows, OwnedBatch, VectorBatch};
 #[cfg(feature = "__columnar")]
 pub use bitmap::ValidityBitmap;
 #[cfg(feature = "__columnar")]
-pub use decoded::{DecodedSlice, EncodingMap, PhysData};
-#[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
-pub(crate) use dynamic_filter::ln_f64;
+pub(crate) use decoded::{DecodedSlice, EncodingMap, PhysData};
 #[cfg(feature = "__columnar")]
 pub use dynamic_filter::{
-    DynamicFilter, DynamicFilterConfig, DynamicFilterTier, SELECTIVITY_WINDOW, Sbbf256,
-    SelectivityGate, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS, TIER3_MAX_KEYS,
-    apply_dynamic_filters_to_batch, eval_between_is_tautology, intersect_dict_bitset,
-};
-pub use hash::{
-    DEFAULT_HASH_SEED, MERSENNE_P, cmp_i64_f64, cmp_u64_f64, mersenne_residue_decimal128,
-    mersenne_residue_f64, mersenne_residue_i64, mersenne_residue_u64,
+    DynamicFilter, DynamicFilterConfig, DynamicFilterTier, SelectivityGate,
+    apply_dynamic_filters_to_batch,
 };
 #[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use dynamic_filter::{
+    SELECTIVITY_WINDOW, Sbbf256, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS,
+    TIER3_MAX_KEYS, eval_between_is_tautology, intersect_dict_bitset, ln_f64,
+};
+#[allow(unused_imports)]
+pub(crate) use hash::{DEFAULT_HASH_SEED, mersenne_residue_u64};
+#[doc(hidden)]
+pub use hash::{
+    MERSENNE_P, cmp_i64_f64, cmp_u64_f64, mersenne_residue_decimal128, mersenne_residue_f64,
+    mersenne_residue_i64,
+};
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub use hash::{hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash_numeric_u64};
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
@@ -73,17 +81,20 @@ pub use morsel::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSourc
 #[cfg(feature = "__columnar")]
 pub use predicate::{
     CmpOp, ColumnPredicate, ColumnStats, DynamicFilterSlot, IndexStats, PredicateOp, ScanPredicate,
-    TableStats, eval_column_predicate, eval_stats_may_match,
+    TableStats, eval_column_predicate,
 };
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
-pub(crate) use predicate::{cmp_decimal_vs_f64, cmp_decimal128_exact};
+pub(crate) use predicate::{cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match};
 #[cfg(feature = "__columnar")]
 pub use project_sink::{
     ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
 };
 #[cfg(feature = "__columnar")]
-pub use string_view::{BufIdxRemap, MAX_BUFFER_CHUNK_BYTES, StringView};
+#[allow(unused_imports)]
+pub(crate) use string_view::MAX_BUFFER_CHUNK_BYTES;
+#[cfg(feature = "__columnar")]
+pub use string_view::{BufIdxRemap, StringView};
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
 pub use variant::encode_variant_metadata;
@@ -93,8 +104,8 @@ pub(crate) use variant::*;
 #[cfg(feature = "__columnar")]
 pub use variant::{
     NumericDriftMode, VARIANT_EMPTY_METADATA, VariantArrayRef, VariantColumn, VariantMeta,
-    VariantMetadata, VariantMetadataBuilder, VariantObjectRef, VariantRef, VariantSubtreeEncoder,
-    merge_and_promote, variant_enc,
+    VariantMetadataBuilder, VariantObjectRef, VariantRef, VariantSubtreeEncoder, merge_and_promote,
+    variant_enc,
 };
 #[cfg(feature = "__columnar")]
 pub use vector::{ColumnData, ColumnVector, DictKeys};
@@ -761,7 +772,7 @@ impl ScalarValue {
 
     /// Borrows this scalar as a zero-allocation 24-byte `Copy` [`crate::model::value_view::ValueView`].
     #[must_use]
-    pub fn as_view(&self) -> crate::model::value_view::ValueView<'_> {
+    pub(crate) fn as_view(&self) -> crate::model::value_view::ValueView<'_> {
         use crate::model::value_view::ValueView;
         match self {
             Self::Null => ValueView::Null,

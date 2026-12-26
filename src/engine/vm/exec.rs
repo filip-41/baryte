@@ -21,9 +21,9 @@ use super::value::{
 };
 
 /// Default maximum bytecode steps executed per VM run.
-pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
+pub(crate) const DEFAULT_MAX_STEPS: u64 = 10_000_000;
 /// Sentinel indicating an empty arena-linked stack chain in the VM.
-pub const STACK_EMPTY: u32 = u32::MAX;
+pub(crate) const STACK_EMPTY: u32 = u32::MAX;
 
 /// Snapshot descriptor for fork-stack backtrack points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

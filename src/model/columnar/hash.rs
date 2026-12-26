@@ -25,7 +25,8 @@ fn read_u64_le(bytes: &[u8]) -> u64 {
 /// Full-avalanche 64-bit bijective bit mixer (SplitMix64 finalizer).
 #[inline]
 #[must_use]
-pub const fn mix64(mut x: u64) -> u64 {
+#[allow(dead_code)]
+pub(crate) const fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
@@ -34,14 +35,16 @@ pub const fn mix64(mut x: u64) -> u64 {
 /// Fast canonical 64-bit hash of an inline `StringView`'s two `u64` words (`len <= 12`).
 #[inline(always)]
 #[must_use]
-pub const fn hash_inline_words(lo: u64, hi: u64, seed: u64) -> u64 {
+#[allow(dead_code)]
+pub(crate) const fn hash_inline_words(lo: u64, hi: u64, seed: u64) -> u64 {
     wymix(lo ^ WY_K0, hi ^ (seed ^ WY_K1))
 }
 
 /// Fast word-at-a-time seeded 64-bit hash for byte slices strictly longer than 12 bytes.
 #[inline]
 #[must_use]
-pub fn hash_bytes_long(bytes: &[u8], seed: u64) -> u64 {
+#[allow(dead_code)]
+pub(crate) fn hash_bytes_long(bytes: &[u8], seed: u64) -> u64 {
     let len = bytes.len();
     if len <= 16 {
         let w0 = read_u64_le(&bytes[0..8]);
@@ -85,7 +88,8 @@ pub fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
 }
 
 /// Default deterministic 64-bit hash seed used when callers do not supply an explicit seed.
-pub const DEFAULT_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
+#[allow(dead_code)]
+pub(crate) const DEFAULT_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Mersenne prime `P = 2^61 - 1` used for exact rational cross-type numeric hashing.
 pub const MERSENNE_P: u64 = (1u64 << 61) - 1;
@@ -134,7 +138,8 @@ const _: () = {
 /// Exact canonical residue of a `u64` modulo `P = 2^61 - 1` (`0..P`).
 #[inline(always)]
 #[must_use]
-pub const fn mersenne_residue_u64(v: u64) -> u64 {
+#[allow(dead_code)]
+pub(crate) const fn mersenne_residue_u64(v: u64) -> u64 {
     let r = (v & MERSENNE_P) + (v >> 61);
     if r >= MERSENNE_P { r - MERSENNE_P } else { r }
 }
@@ -438,7 +443,8 @@ mod columnar {
     /// Mersenne `P = 2^61 - 1` cross-type hash space.
     #[inline]
     #[must_use]
-    pub fn hash_value_view(val: crate::model::value_view::ValueView<'_>, seed: u64) -> u64 {
+    #[allow(dead_code)]
+    pub(crate) fn hash_value_view(val: crate::model::value_view::ValueView<'_>, seed: u64) -> u64 {
         hash_value_view_depth(val, seed, 0)
     }
 

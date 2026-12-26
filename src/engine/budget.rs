@@ -10,10 +10,10 @@ use crate::model::columnar::{BudgetAccount, ColumnVector, LogicalType, VectorBat
 use super::EngineError;
 
 /// Default coarse reservation chunk size (`64 KiB`) keeping hot loops off atomic instructions.
-pub const BUDGET_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const BUDGET_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Default per-consumer spill floor (`256 KiB`) preventing micro-spills by small operators.
-pub const DEFAULT_SPILL_FLOOR_BYTES: usize = 256 * 1024;
+pub(crate) const DEFAULT_SPILL_FLOOR_BYTES: usize = 256 * 1024;
 
 /// Cooperative per-stage cancellation flag triggered on first worker error or global limit
 /// saturation so sibling workers stop reading new morsels promptly.

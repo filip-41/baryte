@@ -92,7 +92,7 @@ impl SpanRef {
     }
 
     span_getters!(
-        /// `true` when backed by [`SyntheticArena`].
+        /// `true` when backed by `SyntheticArena`.
         fn is_synth -> bool = |s| (s.0 & Self::SYNTH_BIT) != 0;
         /// Starting byte offset.
         fn offset -> u32 = |s| ((s.0 & !Self::SYNTH_BIT) >> Self::OFFSET_SHIFT) as u32;
@@ -415,20 +415,21 @@ fn decode_utf16(raw: &[u8], is_le: bool, has_bom: bool) -> Result<SourceBuf, Cst
 
 /// Append-only byte arena storing synthesized token and trivia bytes from edits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SyntheticArena {
+pub(crate) struct SyntheticArena {
     bytes: Vec<u8>,
 }
 
+#[allow(dead_code)]
 impl SyntheticArena {
     /// Creates an empty arena with zero heap allocations.
     #[inline]
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { bytes: Vec::new() }
     }
 
     /// Appends `data` and returns a checked synthetic [`SpanRef`].
-    pub fn push(&mut self, data: &[u8]) -> Result<SpanRef, CstLimitError> {
+    pub(crate) fn push(&mut self, data: &[u8]) -> Result<SpanRef, CstLimitError> {
         let span = SpanRef::synth(self.bytes.len(), data.len())?;
         self.bytes.extend_from_slice(data);
         Ok(span)
@@ -436,14 +437,14 @@ impl SyntheticArena {
 
     /// Appends a UTF-8 `&str` and returns its synthetic [`SpanRef`].
     #[inline]
-    pub fn push_str(&mut self, s: &str) -> Result<SpanRef, CstLimitError> {
+    pub(crate) fn push_str(&mut self, s: &str) -> Result<SpanRef, CstLimitError> {
         self.push(s.as_bytes())
     }
 
     /// Resolves a synthetic [`SpanRef`].
     #[inline]
     #[must_use]
-    pub fn slice(&self, span: SpanRef) -> Option<&[u8]> {
+    pub(crate) fn slice(&self, span: SpanRef) -> Option<&[u8]> {
         span.is_synth()
             .then(|| self.bytes.get(span.range()))
             .flatten()

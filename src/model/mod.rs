@@ -8,9 +8,10 @@ pub mod cst;
 pub mod facts;
 pub mod format;
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub mod stream;
 #[cfg(feature = "__columnar")]
-pub mod value_view;
+pub(crate) mod value_view;
 pub mod write;
 
 macro_rules! ref_getters {
@@ -56,7 +57,8 @@ pub(crate) const INLINE_DEPTH: usize = 1024;
 pub const DEFAULT_MAX_DEPTH: usize = 10_000;
 
 /// Maximum byte length of a single scalar value (`i32::MAX`).
-pub const MAX_SCALAR_LEN: usize = i32::MAX as usize;
+#[allow(dead_code)]
+pub(crate) const MAX_SCALAR_LEN: usize = i32::MAX as usize;
 
 macro_rules! u8_enum {
     (
@@ -239,6 +241,7 @@ pub(crate) const SPAN_OFFSET_MASK: u64 = (1u64 << 40) - 1;
 /// Computes a fast, constant-time ASCII-case-folded 16-bit screening hash for an element local
 /// name, attribute local name, or object key. Always returns `1..=65535` so `0` unambiguously
 /// means unhashed. Callers performing case-sensitive matching must still verify exact bytes on hit.
+#[doc(hidden)]
 #[inline(always)]
 #[must_use]
 pub const fn hash_name16(name: &[u8]) -> u16 {
@@ -318,7 +321,7 @@ u8_enum! {
         InvalidUtf8 = 9,
         /// Container nesting depth exceeded the configured `max_depth`.
         DepthExceeded = 10,
-        /// Scalar byte length exceeded [`MAX_SCALAR_LEN`] or tape node count exceeded `u32::MAX`.
+        /// Scalar byte length exceeded `MAX_SCALAR_LEN` or tape node count exceeded `u32::MAX`.
         NodeLimitExceeded = 11,
         /// Duplicate key rejected by policy.
         DuplicateKey = 12,
@@ -397,18 +400,20 @@ impl core::error::Error for ParseError {}
 ///
 /// Matches [`offset_to_line_col`] identically across LF, CRLF, UTF-8, and clamped offsets,
 /// computing column numbers in O(1) when the indexed buffer is pure ASCII.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
-pub struct LineIndex {
+pub(crate) struct LineIndex {
     /// Byte offset immediately following each `\n` byte (so 1-based line `i + 2` starts at `line_starts[i]`).
     line_starts: Vec<usize>,
     /// True when the entire indexed buffer is valid 7-bit ASCII (columns = byte offset delta + 1).
     is_ascii: bool,
 }
 
+#[allow(dead_code)]
 impl LineIndex {
     /// Builds a [`LineIndex`] over `src` in a single SIMD pass.
     #[must_use]
-    pub fn new(src: &[u8]) -> Self {
+    pub(crate) fn new(src: &[u8]) -> Self {
         let line_starts = memchr::memchr_iter(b'\n', src).map(|p| p + 1).collect();
         let is_ascii = src.is_ascii();
         Self {
@@ -421,7 +426,7 @@ impl LineIndex {
     /// 1-based `(line, col)` pair, matching [`offset_to_line_col`] identically.
     #[inline]
     #[must_use]
-    pub fn line_col(&self, src: &[u8], offset: usize) -> (usize, usize) {
+    pub(crate) fn line_col(&self, src: &[u8], offset: usize) -> (usize, usize) {
         let end = offset.min(src.len());
         let idx = self.line_starts.partition_point(|&start| start <= end);
         let line = idx + 1;

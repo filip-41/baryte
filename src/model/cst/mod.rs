@@ -4,17 +4,23 @@
 #![forbid(unsafe_code)]
 
 /// Format-neutral edit driver trait and edit specification types.
+#[doc(hidden)]
 pub mod driver;
 /// Batched CST mutation engine, provenance handles, and minimal-diff renderer.
+#[doc(hidden)]
 pub mod editor;
 pub(crate) mod helpers;
 /// Shared structural edit errors and container layout engines.
+#[doc(hidden)]
 pub mod layout;
 /// Encoding-preserving source buffers, UTF-16/BOM offset maps, and synthetic arenas.
+#[doc(hidden)]
 pub mod source;
 /// Compact flat-slab Concrete Syntax Tree representation and linear builder.
+#[doc(hidden)]
 pub mod tree;
 /// Four-zone comment ownership classification and interior-only layout queries.
+#[doc(hidden)]
 pub mod trivia;
 
 use core::fmt;
@@ -22,19 +28,27 @@ use core::fmt;
 pub use editor::{
     BatchEditor, CommitStats, ProvenanceHandle, TapeProvenance, TextEdit, apply_edits,
 };
-pub use layout::{
-    BlockIndentInfo, DelimitedFlow, EditError, IndentedBlock, QuoteStyle, RefusalGroup, ScalarEdit,
+#[allow(unused_imports)]
+pub(crate) use layout::{BlockIndentInfo, DelimitedFlow, IndentedBlock};
+pub use layout::{EditError, QuoteStyle, RefusalGroup, ScalarEdit};
+#[allow(unused_imports)]
+pub(crate) use source::SyntheticArena;
+pub use source::{OffsetMap, SourceBuf, SourceEncoding, SpanRef};
+#[allow(unused_imports)]
+pub(crate) use tree::{
+    CONTAINER_INDEX_THRESHOLD, ContainerHashIndex, IndexKeyKind, TRIVIA_OVERFLOW_SENTINEL,
+    TriviaOverflow,
 };
-pub use source::{OffsetMap, SourceBuf, SourceEncoding, SpanRef, SyntheticArena};
 pub use tree::{
-    CONTAINER_INDEX_THRESHOLD, ChildId, ContainerHashIndex, CstBuilder, CstNode, CstToken, CstTree,
-    IndexKeyKind, NodeId, TRIVIA_OVERFLOW_SENTINEL, TokenId, TriviaKind, TriviaOverflow,
-    TriviaPiece, node_flags, token_flags,
+    ChildId, CstBuilder, CstNode, CstToken, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece,
+    node_flags, token_flags,
 };
-pub use trivia::{
-    CommentEditor, CommentPolicy, CommentStyle, LeadingSplit, TrailingSplit,
-    classify_inline_trailing, classify_item_leading, detect_indent, detect_newline_style,
-    detect_newline_style_opt, is_multiline_interior,
+pub use trivia::CommentPolicy;
+#[allow(unused_imports)]
+pub(crate) use trivia::{
+    CommentEditor, CommentStyle, LeadingSplit, TrailingSplit, classify_inline_trailing,
+    classify_item_leading, detect_indent, detect_newline_style, detect_newline_style_opt,
+    is_multiline_interior,
 };
 
 pub use crate::model::format::FormatId;
@@ -162,7 +176,7 @@ impl TokenKind {
 pub enum CstLimitError {
     /// Source buffer exceeds 4 GiB (`u32::MAX`).
     SourceTooLarge,
-    /// Token length exceeds [`crate::model::MAX_SCALAR_LEN`] (`2 GiB - 1`).
+    /// Token length exceeds `MAX_SCALAR_LEN` (`2 GiB - 1`).
     TokenTooLarge,
     /// Synthetic edit arena exceeds 4 GiB (`u32::MAX`).
     SyntheticArenaTooLarge,

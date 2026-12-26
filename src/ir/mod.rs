@@ -16,22 +16,24 @@ mod plan;
 
 #[cfg(feature = "query-core")]
 pub use bytecode::{
-    ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, EmbedMode, FACT_ATTR, HALT_WITH_VALUE, Instr,
-    JQ_BUILTIN_NAMES, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqFuncMeta, JqProgram, Op,
-    STEP_OPT, SqPatternKind, SqPatternSpec, THROW_STATIC, on_backtrack,
+    ACC_STEP_BACKTRACK, EmbedMode, Instr, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind,
+    JqProgram, Op, on_backtrack,
 };
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]
 pub(crate) use bytecode::{
-    SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPrimType, SqSortDir, SqSpecs, SqStructPat,
-    SqTypeSpec, SqWindowSpec,
+    EMBED_HAS_ARG2, FACT_ATTR, HALT_WITH_VALUE, JQ_BUILTIN_NAMES, JqFuncMeta, STEP_OPT,
+    SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec, SqPrimType,
+    SqSortDir, SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec, THROW_STATIC,
 };
 #[cfg(feature = "query-core")]
-pub(crate) use expr::try_lower_arena_conjunct_with;
-#[cfg(feature = "query-core")]
 pub use expr::{
-    BinaryOp, BuiltinId, ColId, ExprArena, ExprId, ExprNode, ExprTypeError, ExprTypeInfo,
-    SubqueryExpr, SubqueryKind, SymId, UnaryOp, unify_logical_types,
+    BinaryOp, BuiltinId, ColId, ExprArena, ExprId, ExprNode, SubqueryExpr, SubqueryKind, SymId,
+    UnaryOp,
+};
+#[cfg(feature = "query-core")]
+pub(crate) use expr::{
+    ExprTypeError, ExprTypeInfo, try_lower_arena_conjunct_with, unify_logical_types,
 };
 #[cfg(feature = "query-core")]
 pub use plan::{

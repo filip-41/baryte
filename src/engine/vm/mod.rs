@@ -30,22 +30,30 @@ use crate::model::columnar::{
 };
 use crate::model::value_view::ValueView;
 
-pub use exec::{DEFAULT_MAX_STEPS, ForkFrame, STACK_EMPTY};
+pub use exec::ForkFrame;
 #[allow(unused_imports)]
-pub(crate) use jq::canonical_fact_name;
+pub(crate) use exec::{DEFAULT_MAX_STEPS, STACK_EMPTY};
+#[allow(unused_imports)]
+pub(crate) use jq::{
+    canonical_fact_name, handle_to_scalar_checked, is_truthy, write_handle_json_bytes_checked,
+};
 pub use jq::{
-    handle_to_json, handle_to_scalar, handle_to_scalar_checked, is_truthy, jq_equal, type_name_of,
-    write_handle_json_bytes_checked, write_handle_json_checked, write_handle_json_into,
+    handle_to_json, handle_to_scalar, jq_equal, type_name_of, write_handle_json_checked,
+    write_handle_json_into,
 };
 pub use jq_exec::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRunOutcome, JqRuntimeHooks,
     JqSession, ModuleMetaHook, YieldStop, eval_jq_program,
 };
 pub use sq::SqHostHook;
-pub use store::{JsonParseHook, VmConstWatermark, VmStore, WarmLineSink};
+#[allow(unused_imports)]
+pub(crate) use store::WarmLineSink;
+pub use store::{JsonParseHook, VmConstWatermark, VmStore};
+#[allow(unused_imports)]
+pub(crate) use value::{ARENA_FLAG_OLD, ARENA_FLAG_SHARED};
 pub use value::{
-    ARENA_FLAG_OLD, ARENA_FLAG_SHARED, ArenaObject, ArenaSlot, ArenaSlotKind, BigIntVal,
-    FactOverlay, ValueArena, ValueHandle, ValueTag,
+    ArenaObject, ArenaSlot, ArenaSlotKind, BigIntVal, FactOverlay, ValueArena, ValueHandle,
+    ValueTag,
 };
 
 /// Zero-allocation [`ValueHandle`] -> [`ValueView`] borrow for scalar VM values (returns `None`
@@ -279,7 +287,7 @@ struct CurBatch<'src> {
 
 /// Resumable `VectorBatch <-> JqVm` operator driven by the unified [`JqSession`] with mid-row
 /// [`BATCH_SIZE`] suspension, zero-clone `Arc<ColumnVector>` `Dictionary` pass-through, pinned
-/// output typing, and [`MemoryReservation`] / [`BudgetAccount`] hooks.
+/// output typing, and `MemoryReservation` / [`BudgetAccount`] hooks.
 pub struct VectorVmOperator<'src> {
     session: JqSession<'static>,
     output_type: Option<LogicalType>,
@@ -288,7 +296,7 @@ pub struct VectorVmOperator<'src> {
     output_budget: Option<Arc<dyn BudgetAccount>>,
     /// Persistent VM store.
     pub store: VmStore<'src>,
-    /// Per-step bytecode execution limit (defaults to [`DEFAULT_MAX_STEPS`]).
+    /// Per-step bytecode execution limit (defaults to `DEFAULT_MAX_STEPS`).
     pub max_steps: u64,
     cur: CurBatch<'src>,
     cur_inputs: Vec<ValueHandle>,
