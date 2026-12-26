@@ -3,7 +3,7 @@
 //! (`StyFileSource`, `read_sty_batches`) (`#![forbid(unsafe_code)]`, `no_std + alloc`).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -1672,6 +1672,67 @@ fn read_aux_slab_raw(
     )?))
 }
 
+/// Bounds of a reader's [`FetchCache`].
+const FETCH_CACHE_PAGES: usize = 64;
+const FETCH_CACHE_BYTES: usize = 8 << 20;
+
+/// Decoded data and dictionary pages, keyed by footer page index, plus reusable decode scratch for
+/// [`StyReader::fetch_rows`]. Only CRC-verified decodes enter it; scans and `validate` never read
+/// it. LRU-evicted to [`FETCH_CACHE_PAGES`] entries and [`FETCH_CACHE_BYTES`] estimated bytes.
+#[derive(Default)]
+struct FetchCache {
+    pages: VecDeque<(u32, usize, Arc<ColumnVector<'static>>)>,
+    bytes: usize,
+    scratch: Option<StyWorkerState>,
+}
+
+fn cache_get(cache: Option<&SyncLock<FetchCache>>, pi: u32) -> Option<Arc<ColumnVector<'static>>> {
+    cache?.with(|c| {
+        let idx = c.pages.iter().position(|e| e.0 == pi)?;
+        let entry = c.pages.remove(idx)?;
+        let col = Arc::clone(&entry.2);
+        c.pages.push_back(entry);
+        Some(col)
+    })
+}
+
+fn cache_put(cache: Option<&SyncLock<FetchCache>>, pi: u32, col: &Arc<ColumnVector<'static>>) {
+    let Some(lock) = cache else {
+        return;
+    };
+    let b = col.estimated_bytes();
+    if b > FETCH_CACHE_BYTES / 4 {
+        return;
+    }
+    lock.with(|c| {
+        if c.pages.iter().any(|e| e.0 == pi) {
+            return;
+        }
+        while c.pages.len() >= FETCH_CACHE_PAGES || c.bytes + b > FETCH_CACHE_BYTES {
+            let Some((_, old, _)) = c.pages.pop_front() else {
+                break;
+            };
+            c.bytes -= old;
+        }
+        c.pages.push_back((pi, b, Arc::clone(col)));
+        c.bytes += b;
+    });
+}
+
+/// Returns page `pi` from `cache`, decoding and inserting it on a miss.
+fn cached_page(
+    cache: Option<&SyncLock<FetchCache>>,
+    pi: u32,
+    decode: impl FnOnce() -> Result<Arc<ColumnVector<'static>>, StyError>,
+) -> Result<Arc<ColumnVector<'static>>, StyError> {
+    if let Some(col) = cache_get(cache, pi) {
+        return Ok(col);
+    }
+    let col = decode()?;
+    cache_put(cache, pi, &col);
+    Ok(col)
+}
+
 /// Bounded zero-panic `.sty` (`STYF v1.0`) container reader over [`ReadAt`].
 #[derive(Clone)]
 pub struct StyReader {
@@ -1679,6 +1740,7 @@ pub struct StyReader {
     meta: Arc<StyFileMeta>,
     max_page_bytes: usize,
     budget: Option<Arc<dyn BudgetAccount>>,
+    fetch: Arc<SyncLock<FetchCache>>,
 }
 
 impl StyReader {
@@ -1745,6 +1807,7 @@ impl StyReader {
             }),
             max_page_bytes: opts.max_page_bytes.min(MAX_PAGE_UNCOMPRESSED_BYTES),
             budget: opts.budget.clone(),
+            fetch: Arc::new(SyncLock::new(FetchCache::default())),
         })
     }
 
@@ -1874,6 +1937,7 @@ impl StyReader {
                 opts.verify_crc,
                 cancel,
                 None,
+                None,
             )?);
         }
         Ok(VectorBatch::dense(
@@ -1906,6 +1970,39 @@ impl StyReader {
             return Ok(VectorBatch::dense(cols, 0, 0));
         }
         let stripes = &self.meta.footer.stripes;
+        let (cap, bud) = (
+            opts.max_page_bytes.min(self.max_page_bytes),
+            opts.budget.as_ref().or(self.budget.as_ref()),
+        );
+        // Pages decoded under a smaller cap or without CRC checks never enter the cache.
+        let cache = (opts.verify_crc && cap == self.max_page_bytes).then_some(&*self.fetch);
+        let mut state = self.fetch.with(|c| c.scratch.take()).unwrap_or_default();
+        if let &[ord] = row_ordinals {
+            let si = stripes
+                .partition_point(|s| s.first_row_ordinal <= ord)
+                .saturating_sub(1);
+            let sel = [(ord - stripes[si].first_row_ordinal) as u32];
+            let mut cols = try_vec(proj.len())?;
+            for &ci in &proj {
+                cols.push(read_column_chunk_pages(
+                    &self.reader,
+                    &self.meta,
+                    si,
+                    ci,
+                    Some(&sel),
+                    None,
+                    &mut state,
+                    bud,
+                    cap,
+                    opts.verify_crc,
+                    cancel,
+                    None,
+                    cache,
+                )?);
+            }
+            self.fetch.with(|c| c.scratch = Some(state));
+            return Ok(VectorBatch::dense(cols, 1, 0));
+        }
         let mut grp: Vec<(usize, u32, usize)> = try_vec(row_ordinals.len())?;
         for (pos, &ord) in row_ordinals.iter().enumerate() {
             let si = stripes
@@ -1917,11 +2014,6 @@ impl StyReader {
         if !ordered {
             grp.sort_unstable_by_key(|&(s, r, p)| (s, r, p));
         }
-        let (cap, bud, mut state) = (
-            opts.max_page_bytes.min(self.max_page_bytes),
-            opts.budget.as_ref().or(self.budget.as_ref()),
-            StyWorkerState::default(),
-        );
         let mut parts: Vec<Vec<ColumnVector<'static>>> =
             (0..proj.len()).map(|_| Vec::new()).collect();
         let (mut opos, mut i) = (try_vec::<usize>(grp.len())?, 0usize);
@@ -1950,9 +2042,11 @@ impl StyReader {
                     opts.verify_crc,
                     cancel,
                     None,
+                    cache,
                 )?);
             }
         }
+        self.fetch.with(|c| c.scratch = Some(state));
         let perm = (!ordered).then(|| {
             let mut inv = vec![0u32; opos.len()];
             opos.iter()
@@ -2279,6 +2373,7 @@ impl StyFileSource {
                     self.verify_crc,
                     cancel,
                     Some(&self.stats),
+                    None,
                 )?;
                 if page_surv.is_empty() {
                     morsel.active_rows = 0;
@@ -2339,6 +2434,7 @@ impl StyFileSource {
                     self.verify_crc,
                     cancel,
                     Some(&self.stats),
+                    None,
                 )?);
             }
             morsel.active_rows = surv.as_ref().map_or(stripe_rows, Vec::len);
@@ -2496,6 +2592,7 @@ fn read_column_chunk_pages(
     verify_crc: bool,
     cancel: &dyn CancelToken,
     stats: Option<&AtomicScanStats>,
+    cache: Option<&SyncLock<FetchCache>>,
 ) -> Result<ColumnVector<'static>, StyError> {
     let chunk = &meta.footer.col_chunks
         [(meta.footer.stripes[stripe_idx].chunk_start_idx as usize) + top_col_idx];
@@ -2507,8 +2604,15 @@ fn read_column_chunk_pages(
     if pn == 0 || surv_rows.is_some_and(<[u32]>::is_empty) {
         return Ok(ColumnVector::new_empty(ty.clone(), 0));
     }
-    let (mut dict_arc, mut decoded, mut local_sel) = (None, Vec::new(), Vec::new());
-    for pi in ps..ps + pn {
+    let (mut dict_arc, mut decoded) = (None, Vec::new());
+    let first_pi = match (surv_rows, stats) {
+        (Some(sr), None) => {
+            ps + meta.footer.pages[ps..ps + pn]
+                .partition_point(|p| p.first_row_in_stripe.saturating_add(p.row_count) <= sr[0])
+        }
+        _ => ps,
+    };
+    for pi in first_pi..ps + pn {
         if cancel.is_cancelled() {
             return Err(StyError::Cancelled);
         }
@@ -2521,6 +2625,9 @@ fn read_column_chunk_pages(
             pdesc.first_row_in_stripe.saturating_add(pdesc.row_count),
         );
         let page_sel = if let Some(sr) = surv_rows {
+            if stats.is_none() && p_lo > sr[sr.len() - 1] {
+                break;
+            }
             let lo = sr.partition_point(|&r| r < p_lo);
             let hi = lo + sr[lo..].partition_point(|&r| r < p_hi);
             if lo == hi {
@@ -2549,63 +2656,73 @@ fn read_column_chunk_pages(
             }
             continue;
         }
-        if dict_arc.is_none() && chunk.dict_page_idx != NONE_IDX {
-            let dp = &meta.footer.pages[chunk.dict_page_idx as usize];
-            let (dh, dpay) = read_page_frame_borrowed(
+        // Check data-page cache before touching the dict page so hits skip dict lookup entirely.
+        let col = if let Some(hit) = cache_get(cache, pi as u32) {
+            hit
+        } else {
+            if dict_arc.is_none() && chunk.dict_page_idx != NONE_IDX {
+                dict_arc = Some(cached_page(cache, chunk.dict_page_idx, || {
+                    let dp = &meta.footer.pages[chunk.dict_page_idx as usize];
+                    let (dh, dpay) = read_page_frame_borrowed(
+                        reader,
+                        dp,
+                        stripe_idx,
+                        chunk.physical_col_id,
+                        max_c,
+                        max_page_bytes,
+                        &mut state.io_buf,
+                    )?;
+                    decode_dict_page(
+                        &dh,
+                        dpay,
+                        ty,
+                        &mut state.decompressor,
+                        &mut state.decomp_buf,
+                        budget,
+                        max_page_bytes,
+                        verify_crc,
+                    )
+                })?);
+            }
+            let (hdr, pay) = read_page_frame_borrowed(
                 reader,
-                dp,
+                pdesc,
                 stripe_idx,
                 chunk.physical_col_id,
                 max_c,
                 max_page_bytes,
                 &mut state.io_buf,
             )?;
-            dict_arc = Some(decode_dict_page(
-                &dh,
-                dpay,
+            let col = decode_data_page(
+                &hdr,
+                pay,
                 ty,
+                dict_arc.as_ref(),
                 &mut state.decompressor,
                 &mut state.decomp_buf,
                 budget,
                 max_page_bytes,
                 verify_crc,
-            )?);
-        }
-        let (hdr, pay) = read_page_frame_borrowed(
-            reader,
-            pdesc,
-            stripe_idx,
-            chunk.physical_col_id,
-            max_c,
-            max_page_bytes,
-            &mut state.io_buf,
-        )?;
-        let col = decode_data_page(
-            &hdr,
-            pay,
-            ty,
-            dict_arc.as_ref(),
-            &mut state.decompressor,
-            &mut state.decomp_buf,
-            budget,
-            max_page_bytes,
-            verify_crc,
-        )?;
-        if col.len() != pdesc.row_count as usize {
-            return Err(StyError::CorruptFormat("decoded page len != row_count"));
-        }
+            )?;
+            if col.len() != pdesc.row_count as usize {
+                return Err(StyError::CorruptFormat("decoded page len != row_count"));
+            }
+            let col = Arc::new(col);
+            cache_put(cache, pi as u32, &col);
+            col
+        };
         if let Some((lo, hi, psel)) = page_sel {
             if let Some((_, ref mut surv_out)) = page_preds {
                 surv_out.extend(lo as u32..hi as u32);
             }
-            local_sel.clear();
-            local_sel.extend(psel.iter().map(|&r| r - p_lo));
-            decoded.push(pick_column(&col, RowPick::Sel(&local_sel)));
+            state.sel_scratch.clear();
+            state.sel_scratch.extend(psel.iter().map(|&r| r - p_lo));
+            decoded.push(pick_column(&col, RowPick::Sel(&state.sel_scratch)));
         } else {
             if let Some((_, ref mut surv_out)) = page_preds {
                 surv_out.extend(p_lo..p_hi);
             }
-            decoded.push(col);
+            decoded.push(Arc::unwrap_or_clone(col));
         }
     }
     Ok(concat_column_vectors(decoded, ty, budget))

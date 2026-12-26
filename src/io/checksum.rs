@@ -3,8 +3,9 @@
 //!
 //! IEEE CRC-32 uses `zlib-rs` hardware acceleration on native targets when `io-gzip` is enabled
 //! and falls back to a pure-Rust slicing-by-8 lookup table on WebAssembly, Miri, or builds
-//! without `io-gzip`. Castagnoli CRC-32C uses a pure-Rust slicing-by-8 lookup table (`0x82F63B78`
-//! reflected polynomial) and exposes RocksDB-style [`mask_crc32c`] / [`unmask_crc32c`] helpers.
+//! without `io-gzip`. Castagnoli CRC-32C uses the aarch64 `crc` / x86-64 SSE4.2 instructions when
+//! the CPU has them and otherwise a pure-Rust slicing-by-8 lookup table (`0x82F63B78` reflected
+//! polynomial), and exposes RocksDB-style [`mask_crc32c`] / [`unmask_crc32c`] helpers.
 //! [`Xxh32`] / [`xxh32`] / [`xxh32_seed0`] implement streaming and one-shot xxHash32 for LZ4
 //! frame headers, block checksums, and content checksums; [`xxh64`] / [`xxh64_seed0`] implement
 //! one-shot xxHash64 for Apache Parquet and `.sty` SBBF hashing and schema fingerprinting.
@@ -136,7 +137,8 @@ impl Crc32c {
     /// Feeds `data` into the running CRC-32C state.
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
-        self.0 = crc32_slice8_update(&CRC32C_SLICE8, self.0, data);
+        self.0 = crate::kern::crc32c::update(self.0, data)
+            .unwrap_or_else(|| crc32_slice8_update(&CRC32C_SLICE8, self.0, data));
     }
 
     /// Returns the finalized Castagnoli CRC-32C checksum.
@@ -468,6 +470,33 @@ mod tests {
             let masked = mask_crc32c(v);
             assert_ne!(masked, v);
             assert_eq!(unmask_crc32c(masked), v);
+        }
+    }
+
+    #[test]
+    fn crc32c_hardware_matches_slice8_across_round_boundaries() {
+        let data: Vec<u8> = (0..3 * 8192 * 2 + 3 * 256 + 77)
+            .map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for len in [
+            0,
+            1,
+            7,
+            8,
+            767,
+            768,
+            769,
+            16_320,
+            24_575,
+            24_576,
+            24_577,
+            data.len(),
+        ] {
+            for init in [0u32, 0xDEAD_BEEF] {
+                let sw = crc32_slice8_update(&CRC32C_SLICE8, init, &data[..len]);
+                let hw = crate::kern::crc32c::update(init, &data[..len]).unwrap_or(sw);
+                assert_eq!(hw, sw, "len={len} init={init:#x}");
+            }
         }
     }
 
