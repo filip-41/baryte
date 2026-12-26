@@ -107,6 +107,17 @@ mod peg_conformance;
 mod sheet_conformance;
 
 #[cfg(all(
+    feature = "cli",
+    feature = "schema",
+    feature = "cst",
+    feature = "fmt-json",
+    feature = "fmt-xml",
+    feature = "fmt-yaml",
+    feature = "fmt-csv"
+))]
+mod schema_conformance;
+
+#[cfg(all(
     feature = "query-core",
     feature = "cst",
     feature = "fmt-json",

@@ -19,7 +19,9 @@ stury - multi-format structured data query, validation, and lossless edit CLI
 USAGE:
   stury [OPTIONS] [FILTER] [FILE...]
   stury validate|check [OPTIONS] [FILE...]
+  stury check --schema SCHEMA [OPTIONS] [FILE...]
   stury check --sq [OPTIONS] FILTER [FILE...]
+  stury schema <infer|impact|migrate|codegen> [OPTIONS] ...
   stury fmt [OPTIONS] [FILE...]
   stury edit [OPTIONS] [FILTER] [FILE...]
   stury patch [OPTIONS] PATCH [FILE...]
@@ -104,6 +106,7 @@ pub(crate) enum HelpTopic {
     Merge,
     Inspect,
     Db,
+    Schema,
 }
 
 pub(crate) fn subcommand_help(topic: Option<HelpTopic>) -> &'static str {
@@ -111,21 +114,24 @@ pub(crate) fn subcommand_help(topic: Option<HelpTopic>) -> &'static str {
         None => HELP_TEXT,
         Some(HelpTopic::Validate) => {
             "\
-stury validate|check - validate syntax or run declarative sq checks
+stury validate|check - validate syntax, schemas, or declarative sq checks
 
 USAGE:
   stury validate [OPTIONS] [FILE...]
   stury check [OPTIONS] [FILE...]
+  stury check --schema SCHEMA [OPTIONS] [FILE...]
   stury check --sq [OPTIONS] FILTER [FILE...]
 
 OPTIONS:
+  --schema PATH       Validate input(s) against JSON Schema, SQL DDL, or XSD 1.0
+  --format text|json  Output format for schema validation diagnostics (default: text)
   --from FORMAT       Force input format (including toml:1.0, csv, ndjson, json-seq, ...)
-  --to json           Emit structured JSON findings (with check --sq)
+  --to json           Emit structured JSON findings (with check --sq / --schema)
   --sheet NAME|IDX    Select worksheet (XLSX/ODS)
   --eval-formulas     Re-evaluate spreadsheet formulas
   --header/--no-header, --delimiter, --quote, --all-strings, --comment, --ragged
   --max-depth N, --max-nodes N, --max-memory BYTES, --threads N
-  --max-steps N       Step budget for 'check --sq' scripts
+  --max-steps N       Step budget for 'check --sq' / 'check --schema'
   -f/--from-file FILE Load sq check script from FILE
   -C/--color-output, -M/--monochrome-output, --color auto|always|never
 "
@@ -293,7 +299,28 @@ OPTIONS:
   --table              Shorthand for --to table
 "
         }
+        Some(HelpTopic::Schema) => {
+            "\
+stury schema - schema inference, impact analysis, migration planning, and codegen
+
+USAGE:
+  stury schema infer [INPUT...] [--dialect json-schema|sql-ddl] [--two-pass] [--out PATH]
+  stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--format text|json]
+  stury schema migrate <OLD> <NEW> [--table NAME] [--format text|json]
+  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema [--name NAME] [--serde] [--python-style dataclass|typeddict]
+
+EXIT CODES: 0 compatible/ok, 1 breaking/review-required, 2 usage/schema error
+"
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchemaSubcmd {
+    Infer,
+    Impact,
+    Migrate,
+    Codegen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,6 +360,7 @@ pub(crate) enum Subcommand {
     Merge,
     Inspect,
     Db(Option<DbSubcmd>),
+    Schema(Option<SchemaSubcmd>),
     Help(Option<HelpTopic>),
 }
 
@@ -347,6 +375,7 @@ impl Subcommand {
             Self::Merge => Some(HelpTopic::Merge),
             Self::Inspect => Some(HelpTopic::Inspect),
             Self::Db(_) => Some(HelpTopic::Db),
+            Self::Schema(_) => Some(HelpTopic::Schema),
             Self::Query | Self::Help(_) => None,
         }
     }
@@ -514,6 +543,16 @@ pub(crate) struct CliOptions {
     pub(crate) index_cols: Vec<String>,
     pub(crate) index_kind: Option<DbIndexKindArg>,
     pub(crate) index_weights: Vec<f64>,
+    pub(crate) schema_path: Option<String>,
+    pub(crate) schema_dialect: Option<String>,
+    pub(crate) schema_two_pass: bool,
+    pub(crate) schema_mode: Option<String>,
+    pub(crate) schema_json: Option<bool>,
+    pub(crate) schema_table: Option<String>,
+    pub(crate) schema_target: Option<String>,
+    pub(crate) schema_name: Option<String>,
+    pub(crate) schema_serde: Option<bool>,
+    pub(crate) schema_python_style: Option<stury::ops::schema::PythonStyle>,
 }
 
 const KNOWN_FLAGS: &[&str] = &[
@@ -601,6 +640,17 @@ const KNOWN_FLAGS: &[&str] = &[
     "secondary",
     "search",
     "weights",
+    "schema",
+    "dialect",
+    "two-pass",
+    "out",
+    "mode",
+    "format",
+    "target",
+    "name",
+    "serde",
+    "no-serde",
+    "python-style",
 ];
 
 const KNOWN_FORMATS: &[&str] = &[
@@ -734,7 +784,7 @@ fn parse_fmt(raw: &str, flag: &str, caps: CapFlags) -> Result<FormatId, CliError
 }
 
 const HELP_TOPICS: &[&str] = &[
-    "validate", "check", "edit", "patch", "fmt", "diff", "merge", "inspect", "db",
+    "validate", "check", "edit", "patch", "fmt", "diff", "merge", "inspect", "db", "schema",
 ];
 
 fn parse_help_topic(s: &str) -> Option<HelpTopic> {
@@ -747,9 +797,12 @@ fn parse_help_topic(s: &str) -> Option<HelpTopic> {
         "merge" => Some(HelpTopic::Merge),
         "inspect" => Some(HelpTopic::Inspect),
         "db" => Some(HelpTopic::Db),
+        "schema" => Some(HelpTopic::Schema),
         _ => None,
     }
 }
+
+const SCHEMA_SUBCMDS: &[&str] = &["infer", "impact", "migrate", "codegen"];
 
 const DB_SUBCMDS: &[&str] = &[
     "init", "import", "export", "compact", "verify", "status", "index",
@@ -957,13 +1010,43 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                 o.to = Some(next_to);
             }
             Long("table") => {
-                if o.to.is_some_and(|t| t != OutputFormat::Table) {
-                    return Err(uerr("--table cannot be combined with --to"));
+                if matches!(o.subcommand, Subcommand::Schema(_)) {
+                    o.schema_table = Some(next_val(&mut p, "--table")?);
+                } else {
+                    if o.to.is_some_and(|t| t != OutputFormat::Table) {
+                        return Err(uerr("--table cannot be combined with --to"));
+                    }
+                    o.to = Some(OutputFormat::Table);
                 }
-                o.to = Some(OutputFormat::Table);
             }
-            Short('o') | Long("output") => {
+            Short('o') | Long("output") | Long("out") => {
                 o.output_file = Some(next_val(&mut p, "-o/--output")?);
+            }
+            Long("schema") => o.schema_path = Some(next_val(&mut p, "--schema")?),
+            Long("dialect") => o.schema_dialect = Some(next_val(&mut p, "--dialect")?),
+            Long("two-pass") => o.schema_two_pass = true,
+            Long("mode") => o.schema_mode = Some(next_val(&mut p, "--mode")?),
+            Long("format") => {
+                let v = next_val(&mut p, "--format")?;
+                o.schema_json = Some(match v.to_ascii_lowercase().as_str() {
+                    "text" => false,
+                    "json" => true,
+                    _ => return Err(uerr(format!("--format: expected text or json, got '{v}'"))),
+                });
+            }
+            Long("target") => o.schema_target = Some(next_val(&mut p, "--target")?),
+            Long("name") => o.schema_name = Some(next_val(&mut p, "--name")?),
+            Long("serde") => o.schema_serde = Some(true),
+            Long("no-serde") => o.schema_serde = Some(false),
+            Long("python-style") => {
+                let v = next_val(&mut p, "--python-style")?;
+                o.schema_python_style = Some(match v.to_ascii_lowercase().as_str() {
+                    "dataclass" => stury::ops::schema::PythonStyle::Dataclass,
+                    "typeddict" | "typed-dict" | "typed_dict" => {
+                        stury::ops::schema::PythonStyle::TypedDict
+                    }
+                    _ => return Err(uerr(format!("--python-style: invalid '{v}'"))),
+                });
             }
             Long("force") => o.force = true,
             Long("facts-policy") => {
@@ -1162,6 +1245,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                         "merge" => Some(Subcommand::Merge),
                         "inspect" => Some(Subcommand::Inspect),
                         "db" => Some(Subcommand::Db(None)),
+                        "schema" => Some(Subcommand::Schema(None)),
                         _ => None,
                     };
                     if let Some(sc) = sub {
@@ -1190,7 +1274,23 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                         };
                         o.subcommand = Subcommand::Db(Some(DbSubcmd::Index(Some(idx_sub))));
                     }
+                    Subcommand::Schema(None) => {
+                        let sc = match s.as_str() {
+                            "infer" => SchemaSubcmd::Infer,
+                            "impact" => SchemaSubcmd::Impact,
+                            "migrate" => SchemaSubcmd::Migrate,
+                            "codegen" => SchemaSubcmd::Codegen,
+                            _ => {
+                                let hint = did_you_mean(&s, SCHEMA_SUBCMDS.iter().copied())
+                                    .map(|c| format!(" (did you mean '{c}'?)"))
+                                    .unwrap_or_default();
+                                return Err(uerr(format!("unknown schema subcommand '{s}'{hint}")));
+                            }
+                        };
+                        o.subcommand = Subcommand::Schema(Some(sc));
+                    }
                     Subcommand::Db(Some(_))
+                    | Subcommand::Schema(Some(_))
                     | Subcommand::Validate
                     | Subcommand::Fmt
                     | Subcommand::Diff
@@ -1272,11 +1372,14 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
             if o.check {
                 return Err(uerr("--check is not supported with 'validate'/'check'"));
             }
-            if o.output_file.is_some() {
+            if o.output_file.is_some() && o.schema_path.is_none() {
                 return Err(uerr("--output is not supported with 'validate'/'check'"));
             }
             let sq_check = (o.filter_file.is_some() || o.explicit_lang) && o.lang == QueryLang::Sq;
-            if o.max_steps.is_some() && !sq_check {
+            if sq_check && o.schema_path.is_some() {
+                return Err(uerr("--schema cannot be combined with 'check --sq'"));
+            }
+            if o.max_steps.is_some() && !sq_check && o.schema_path.is_none() {
                 return Err(uerr("--max-steps is only supported with 'check --sq'"));
             }
         }
@@ -1344,7 +1447,33 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
                 return Err(uerr("--diff is not supported with 'db'"));
             }
         }
+        Subcommand::Schema(None) => {
+            return Err(uerr("schema requires: infer, impact, migrate, or codegen"));
+        }
+        Subcommand::Schema(Some(_)) if o.in_place || o.check || o.diff_preview => {
+            return Err(uerr(
+                "--in-place/--check/--diff not supported with 'schema'",
+            ));
+        }
         _ => {}
+    }
+    if o.schema_path.is_some() && o.subcommand != Subcommand::Validate {
+        return Err(uerr("--schema is only supported with 'check'/'validate'"));
+    }
+    let is_schema = matches!(o.subcommand, Subcommand::Schema(Some(_)));
+    let has_sf = o.schema_dialect.is_some()
+        || o.schema_two_pass
+        || o.schema_mode.is_some()
+        || o.schema_table.is_some()
+        || o.schema_target.is_some()
+        || o.schema_name.is_some()
+        || o.schema_serde.is_some()
+        || o.schema_python_style.is_some();
+    if !is_schema && has_sf {
+        return Err(uerr("schema option requires 'stury schema <subcmd>'"));
+    }
+    if o.schema_json.is_some() && !is_schema && o.schema_path.is_none() {
+        return Err(uerr("--format requires 'check --schema' or 'schema'"));
     }
     if o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact)))
     {
@@ -1406,6 +1535,10 @@ mod tests {
         assert_eq!(
             parse(&["help", "db"]).unwrap().subcommand,
             Subcommand::Help(Some(HelpTopic::Db))
+        );
+        assert_eq!(
+            parse(&["help", "schema"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::Schema))
         );
         for t in HELP_TOPICS {
             assert!(parse_help_topic(t).is_some(), "{t}");

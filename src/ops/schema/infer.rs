@@ -6,6 +6,7 @@ use super::ir::{
     ArraySpec, Decimal128, NodeKind, NumSpec, ObjectSpec, PropEntry, SchemaDoc, SchemaLiteral,
     SchemaNodeId, SchemaType as ST, StrSpec, StringFormat, WhiteSpaceMode,
 };
+use super::validate::{ValidateOptions, ValidateScratch, validate_json_bytes};
 use super::{SchemaDialect, SchemaError};
 use crate::formats::json;
 use crate::host::SplitMix64;
@@ -624,30 +625,62 @@ impl SchemaInferrer {
         let (s1, mut n) = (W_ENUM | W_FMT | W_BND, 0);
         let s2 = s1 | W_TUP | W_UNI | W_MAP | W_REQ;
         for &ptr in failing_paths {
-            let segs = parse_ptr_segs(ptr);
-            for k in &keys {
-                let hit = k.len() == segs.len()
-                    && k.iter().zip(&segs).all(|(s, t)| match s {
-                        PathSeg::Prop(p) => p == t,
-                        PathSeg::MapVal => true,
-                        PathSeg::Elem => t == "*" || t.parse::<usize>().is_ok(),
-                        PathSeg::TupleIdx(i) => t.parse::<usize>().ok() == Some(*i),
-                    });
-                if hit && let Some(st) = self.paths.get_mut(k) {
-                    let prev = st.flags;
-                    let add = if (prev & s1) != s1 {
-                        s1
-                    } else if (prev & s2) != s2 {
-                        s2
-                    } else {
-                        W_TYP
-                    };
-                    st.flags |= add;
-                    n += usize::from(st.flags != prev);
+            let mut segs = parse_ptr_segs(ptr);
+            loop {
+                let mut matched = false;
+                for k in &keys {
+                    let hit = k.len() == segs.len()
+                        && k.iter().zip(&segs).all(|(s, t)| match s {
+                            PathSeg::Prop(p) => p == t,
+                            PathSeg::MapVal => true,
+                            PathSeg::Elem => t == "*" || t.parse::<usize>().is_ok(),
+                            PathSeg::TupleIdx(i) => t.parse::<usize>().ok() == Some(*i),
+                        });
+                    if hit && let Some(st) = self.paths.get_mut(k) {
+                        matched = true;
+                        let prev = st.flags;
+                        let add = if (prev & s1) != s1 {
+                            s1
+                        } else if (prev & s2) != s2 {
+                            s2
+                        } else {
+                            W_TYP
+                        };
+                        st.flags |= add;
+                        n += usize::from(st.flags != prev);
+                    }
                 }
+                if matched || segs.is_empty() {
+                    break;
+                }
+                segs.pop();
             }
         }
         n
+    }
+    /// Runs two-pass validation-driven widening against raw JSON slices via
+    /// [`validate_json_bytes`], guaranteeing every valid observed record validates.
+    pub fn finish_two_pass_json(
+        &self,
+        inputs: &[&[u8]],
+        opts: &ValidateOptions,
+    ) -> Result<SchemaDoc, SchemaError> {
+        let (mut copy, mut sc) = (self.clone(), ValidateScratch::new());
+        copy.finish_two_pass_with(|doc| -> Result<Vec<String>, SchemaError> {
+            let mut fails = BTreeSet::new();
+            for &rec in inputs {
+                let r = validate_json_bytes(doc, rec, opts, &mut sc);
+                if r.valid || r.details.iter().any(|d| d.rule_id == "syntax") {
+                    continue;
+                }
+                if r.details.is_empty() {
+                    fails.insert(String::new());
+                } else {
+                    fails.extend(r.details.iter().map(|d| d.instance_path.clone()));
+                }
+            }
+            Ok(fails.into_iter().collect())
+        })
     }
     /// Runs the 2-pass guarantee loop using a caller-supplied validator closure returning failing
     /// RFC 6901 instance paths. Widens offending paths until validation reports zero failures.
@@ -1236,6 +1269,36 @@ pub fn infer_json(src: &[u8], opts: InferOptions) -> Result<SchemaDoc, SchemaErr
     let mut inf = SchemaInferrer::new(opts);
     inf.observe_json(src)?;
     inf.finish()
+}
+/// Infers a [`SchemaDoc`] from JSON bytes with two-pass validation widening.
+pub fn infer_json_two_pass(
+    src: &[u8],
+    opts: InferOptions,
+    val_opts: &ValidateOptions,
+) -> Result<SchemaDoc, SchemaError> {
+    let mut inf = SchemaInferrer::new(opts);
+    inf.observe_json(src)?;
+    inf.finish_two_pass_json(&[src], val_opts)
+}
+/// Infers a [`SchemaDoc`] from NDJSON records with two-pass validation widening.
+pub fn infer_ndjson_two_pass(
+    src: &[u8],
+    opts: InferOptions,
+    val_opts: &ValidateOptions,
+) -> Result<SchemaDoc, SchemaError> {
+    let (mut inf, mut recs) = (SchemaInferrer::new(opts), Vec::new());
+    for line in src
+        .split(|&b| b == b'\n')
+        .map(slice_trim_ascii)
+        .filter(|t| !t.is_empty())
+    {
+        inf.observe_json(line)?;
+        recs.push(line);
+    }
+    inf.finish_two_pass_json(&recs, val_opts)
+}
+fn slice_trim_ascii(b: &[u8]) -> &[u8] {
+    b.trim_ascii()
 }
 /// Convenience helper inferring a compiled [`SchemaDoc`] from a [`TreeTape`].
 pub fn infer_tape(tape: &TreeTape<'_>, opts: InferOptions) -> Result<SchemaDoc, SchemaError> {

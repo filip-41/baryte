@@ -45,6 +45,14 @@ pub use crate::ops::edit::{
 };
 #[cfg(feature = "query-core")]
 pub use crate::ops::query::{QueryEngine, TableSource};
+#[cfg(feature = "schema-validate")]
+pub use crate::ops::schema::{
+    EmptyResolver, MapResolver, SchemaDialect, SchemaDoc, SchemaError, SchemaLoadOptions,
+    SchemaResolver, ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport,
+    load_ddl_schema, load_json_schema, load_schema, validate_json_bytes, validate_tape,
+};
+#[cfg(all(feature = "schema-validate", feature = "fmt-xml"))]
+pub use crate::ops::schema::{load_xsd_schema, validate_xml_bytes};
 
 /// Coarse error classification returned by top-level [`crate`] facade functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

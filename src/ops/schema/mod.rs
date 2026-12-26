@@ -24,22 +24,34 @@ pub mod impact;
 pub mod infer;
 /// Frozen arena-indexed schema IR, Tarjan SCC tier classifier, peephole fusion, and regex normalizer.
 pub mod ir;
-/// SQL DDL (`CREATE TABLE` / `ALTER TABLE`) and `.sty` columnar schema loaders.
-pub mod parse_ddl;
-/// JSON Schema Draft-04, Draft-07, Draft 2019-09, and Draft 2020-12 loader.
-pub mod parse_json;
-/// W3C XML Schema (XSD) 1.0 loader with Counting Glushkov automata and compile-time UPA checking.
+// SQL DDL (`CREATE TABLE` / `ALTER TABLE`) and `.sty` columnar schema loaders.
+pub(crate) mod parse_ddl;
+// JSON Schema Draft-04, Draft-07, Draft 2019-09, and Draft 2020-12 loader.
+pub(crate) mod parse_json;
+// W3C XML Schema (XSD) 1.0 loader with Counting Glushkov automata and compile-time UPA checking.
 #[cfg(feature = "fmt-xml")]
-pub mod parse_xsd;
+pub(crate) mod parse_xsd;
 /// 0%-FP refutational bounded-DNF schema subsumption engine.
 #[cfg(feature = "schema-tools")]
 pub mod subsumption;
 /// 3-tier schema validator (Tier 1 streaming JSON, Tier 2 `TreeTape`/XSD/`VectorBatch`, Tier 3 dynamic/annotations).
 pub mod validate;
+#[cfg(feature = "schema-tools")]
+pub use codegen::{
+    CodegenDecl, CodegenField, CodegenIr, CodegenOptions, CodegenTarget, CodegenType,
+    CodegenVariant, PythonStyle, emit as codegen_emit, lower as codegen_lower,
+};
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
 pub use impact::{
     CompatMode, CompatVerdict, ImpactFinding, ImpactReport, MigrationPhase, MigrationPlan,
     analyze_impact, analyze_json_schema_impact, plan_migration,
+};
+#[cfg(all(feature = "schema-tools", feature = "__columnar"))]
+pub use infer::infer_batches;
+#[cfg(feature = "schema-tools")]
+pub use infer::{
+    DEFAULT_INFER_SEED, DEFAULT_MAX_ACTIVE_PATHS, DEFAULT_MAX_BYTES, InferOptions, PathStats,
+    SchemaInferrer, infer_json, infer_json_two_pass, infer_ndjson_two_pass, infer_tape,
 };
 pub use ir::{
     ArrSpec, ArraySpec, BinSpec, BinaryEncoding, CondSpec, Constraint, CounterBound, CounterOp,
@@ -51,6 +63,15 @@ pub use ir::{
     XsdComplexSpec, XsdContentModel, XsdElemSpec, XsdProcessContents, XsdSimpleSpec,
     XsdSimpleVariety, XsdWildcard, XsdWildcardNs, node_flags, normalize_pattern,
 };
+#[cfg(feature = "fmt-sty")]
+pub use parse_ddl::from_logical_columns;
+pub use parse_ddl::{
+    parse_ddl_schema, parse_ddl_schema_with_options, parse_ddl_tables,
+    parse_ddl_tables_with_options,
+};
+pub use parse_json::parse_json_schema;
+#[cfg(feature = "fmt-xml")]
+pub use parse_xsd::{XSD_NS, parse_xsd_schema};
 #[cfg(feature = "schema-tools")]
 pub use subsumption::{
     Counterexample, SubsumptionOptions, SubsumptionVerdict, UnknownReason, is_subschema,
