@@ -1,6 +1,6 @@
 # Stability Policy
 
-Starting with **`stury` 1.0.0**, Semantic Versioning (`MAJOR.MINOR.PATCH`) governs the `stury` CLI, the public Rust facade (`stury::*`), the versioned C99/C11 ABI (`STURY_ABI_VERSION`), and the `.sty` / `.dbsty/` on-disk wire formats.
+`stury` `0.6.x` is pre-1.0 while the Rust rewrite matures toward `1.0.0`. Starting with **`1.0.0`**, Semantic Versioning (`MAJOR.MINOR.PATCH`) will formally freeze the `stury` CLI, the public Rust facade (`stury::*`), the versioned C99/C11 ABI (`STURY_ABI_VERSION`), and the `.sty` / `.dbsty/` on-disk wire formats. The compatibility contracts below describe the target surface maintained across `0.6.x` and guaranteed in `1.0.0`.
 
 ## Versioning Guarantees (`1.x`)
 
@@ -38,5 +38,5 @@ Security fixes follow [SECURITY.md](SECURITY.md) and may tighten malformed-input
 
 ### 5. Minimum Supported Rust Version (MSRV)
 
-- `stury` 1.0 targets **Rust 1.89.0** (`edition = "2024"`), verified continuously by `make msrv` and CI.
+- `stury` targets **Rust 1.89.0** (`edition = "2024"`), verified continuously by `make msrv` and CI.
 - Raising the MSRV is treated as a minor-version change (`1.x.0`), never a patch release, and is announced clearly in [CHANGELOG.md](CHANGELOG.md).

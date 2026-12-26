@@ -88,7 +88,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             ProbeOutcome::count(len)
         }));
         entries.push(measure_lib("sonic-rs", Some("0.5"), len, cfg, || {
-            let _: sonic_rs::Value = sonic_rs::from_slice(&data).expect("sonic-rs validate");
+            let _: serde::de::IgnoredAny = sonic_rs::from_slice(&data).expect("sonic-rs validate");
             ProbeOutcome::count(len)
         }));
         entries.push(measure_lib("serde_json", Some("1"), len, cfg, || {
@@ -214,7 +214,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         entries.push(measure_lib("sonic-rs", Some("0.5"), len, cfg, || {
             let mut n = 0u64;
             for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                let _: sonic_rs::Value = sonic_rs::from_slice(line).expect("sonic-rs line");
+                let _: serde::de::IgnoredAny = sonic_rs::from_slice(line).expect("sonic-rs line");
                 n += 1;
             }
             ProbeOutcome::count(n)
@@ -240,9 +240,12 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
 
         // 4. Columnar NDJSON aggregation (SUM(bytes) WHERE status = 503)
+        let ndjson_ra: Arc<dyn stury::host::ReadAt> =
+            Arc::new(stury::host::OwnedReadAt::new(Arc::from(data.as_slice())));
         let mut entries = Vec::new();
         entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let src = NdjsonTableSource::from_bytes(data.clone()).expect("ndjson source");
+            let src =
+                NdjsonTableSource::from_read_at(Arc::clone(&ndjson_ra)).expect("ndjson source");
             let res = QueryEngine::new()
                 .with_primary(Arc::new(src))
                 .query_sql_serial("SELECT SUM(bytes) FROM input WHERE status = 503")

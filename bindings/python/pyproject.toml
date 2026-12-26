@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "stury"
-version = "0.0.1.dev0"
+version = "0.6.0"
 description = "High-performance multi-format data engine, lossless CST editor, and zero-copy Arrow query library"
 requires-python = ">=3.9"
 license = { text = "MIT" }

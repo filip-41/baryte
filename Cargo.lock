@@ -191,7 +191,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "stury"
-version = "0.0.1-dev"
+version = "0.6.0"
 dependencies = [
  "base64",
  "lexopt",
@@ -208,14 +208,14 @@ dependencies = [
 
 [[package]]
 name = "stury-c"
-version = "0.0.1-dev"
+version = "0.6.0"
 dependencies = [
  "stury",
 ]
 
 [[package]]
 name = "stury-derive"
-version = "0.0.1-dev"
+version = "0.6.0"
 
 [[package]]
 name = "syn"

@@ -86,7 +86,7 @@ jobs:
           h = sys.argv[1]
           html = open("playground/index.html", encoding="utf-8").read()
           for asset in ("playground.css", "playground.js", "header.png", "header-light.png", "icon.png", "icon-light.png"):
-              html = re.sub(rf'((?:href|src|srcset)="){re.escape(asset)}(")', rf'\1{h}/{asset}\2', html)
+              html = re.sub(rf'((?:href|src|srcset)="){re.escape(asset)}(")', rf'\g<1>{h}/{asset}\g<2>', html)
           open("dist/playground/index.html", "w", encoding="utf-8").write(html)
           PY
       - name: Verify playground examples in Node

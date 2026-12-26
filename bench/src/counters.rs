@@ -25,6 +25,7 @@ pub fn read_peak_rss_bytes() -> Option<u64> {
 
 /// Read child process peak RSS (`RUSAGE_CHILDREN`) delta/watermark helper.
 /// On Unix, `wait4` returns exact per-child `ru_maxrss`; see `measure_child_rss`.
+#[cfg(unix)]
 pub fn maxrss_to_bytes(ru_maxrss: libc::c_long) -> u64 {
     if ru_maxrss <= 0 {
         return 0;
@@ -139,8 +140,8 @@ mod platform {
     static PERF_FDS: OnceLock<Option<[libc::c_int; 2]>> = OnceLock::new();
 
     fn open_counter(config: u64) -> Option<libc::c_int> {
-        // bit 5 = exclude_kernel, bit 6 = exclude_hv
-        let flags = (1u64 << 5) | (1u64 << 6);
+        // bit 1 = inherit (include worker threads on parallel benches), bit 5 = exclude_kernel, bit 6 = exclude_hv
+        let flags = (1u64 << 1) | (1u64 << 5) | (1u64 << 6);
         let attr = PerfEventAttr {
             type_: PERF_TYPE_HARDWARE,
             size: std::mem::size_of::<PerfEventAttr>() as u32,
@@ -181,11 +182,19 @@ mod platform {
     }
 
     pub fn read_hw_counters() -> Option<HwCounters> {
-        let fds = PERF_FDS.get_or_init(|| {
-            let insn_fd = open_counter(PERF_COUNT_HW_INSTRUCTIONS)?;
-            let cyc_fd = open_counter(PERF_COUNT_HW_CPU_CYCLES)?;
-            Some([insn_fd, cyc_fd])
-        })?;
+        let fds = PERF_FDS
+            .get_or_init(|| {
+                let insn_fd = open_counter(PERF_COUNT_HW_INSTRUCTIONS)?;
+                let Some(cyc_fd) = open_counter(PERF_COUNT_HW_CYCLES) else {
+                    // SAFETY: `insn_fd` is an open file descriptor owned by this initializer.
+                    unsafe {
+                        libc::close(insn_fd);
+                    }
+                    return None;
+                };
+                Some([insn_fd, cyc_fd])
+            })
+            .as_ref()?;
         let mut vals = [0u64; 2];
         for (i, &fd) in fds.iter().enumerate() {
             // SAFETY: Reading 8 bytes into a valid u64 from an open perf_event fd.

@@ -46,8 +46,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             "edit_xml_cst",
             "edit_a.xml",
             FormatId::Xml,
-            &["catalog"],
-            "Lossless XML CST edit",
+            &["catalog", "record", "score"],
+            "Lossless XML CST edit (preserving comments and attributes)",
         ),
     ];
 
@@ -58,8 +58,17 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
             let mut session = stury::edit(&data, fmt).expect("edit open");
             if fmt == FormatId::Xml {
-                // Verify zero-loss parse + no-op/attr edit commit path for XML.
+                let steps = [
+                    EditStep::Key("catalog"),
+                    EditStep::Key("record"),
+                    EditStep::Index(0),
+                    EditStep::Key("score"),
+                ];
+                session
+                    .set(EditTarget::Path(&steps), ValueSpec::Int(999))
+                    .expect("xml edit set");
                 let res = session.commit(EditOptions::default()).expect("xml commit");
+                debug_assert!(res.bytes.windows(3).any(|w| w == b"999"));
                 ProbeOutcome::count(res.bytes.len() as u64)
             } else {
                 let steps: Vec<EditStep<'_>> = path_keys.iter().map(|k| EditStep::Key(k)).collect();

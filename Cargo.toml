@@ -4,7 +4,7 @@ exclude = ["lab", "fuzz", "bench", "bindings/python"]
 
 [package]
 name = "stury"
-version = "0.0.1-dev"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -118,7 +118,7 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "dfa-build", "dfa-search", "dfa-onepass", "hybrid", "nfa-thompson", "nfa-pikevm", "perf-literal", "unicode-case", "unicode-perl", "unicode-gencat", "unicode-script", "unicode-word-boundary"], optional = true }
 ruzstd = { version = "0.8", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["alloc"], optional = true }
-stury-derive = { version = "0.0.1-dev", path = "crates/stury-derive", optional = true }
+stury-derive = { version = "0.6.0", path = "crates/stury-derive", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 zlib-rs = { version = "0.6", default-features = false, features = ["rust-allocator"], optional = true }

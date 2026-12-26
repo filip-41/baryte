@@ -18,9 +18,22 @@
         }                                                                    \
     } while (0)
 
+static bool bytes_contains(stury_bytes_t buf, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (buf.ptr == NULL || nlen == 0 || nlen > buf.len) {
+        return false;
+    }
+    for (size_t i = 0; i + nlen <= buf.len; ++i) {
+        if (memcmp(buf.ptr + i, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int test_discovery_and_ops(void) {
     const char *ver = stury_version();
-    CHECK(ver != NULL && strlen(ver) > 0);
+    CHECK(ver != NULL && strcmp(ver, STURY_VERSION_STRING) == 0);
     CHECK(stury_abi_version() == STURY_ABI_VERSION);
 
     const char *json = "{\"name\":\"stury\",\"vals\":[10,20,30],\"ok\":true,\"ratio\":2.5}";
@@ -41,7 +54,7 @@ static int test_discovery_and_ops(void) {
     CHECK(stury_diff((const uint8_t *)json, json_len, STURY_FORMAT_JSON,
                      (const uint8_t *)json2, strlen(json2), STURY_FORMAT_JSON,
                      &patch) == STURY_OK);
-    CHECK(patch.ptr != NULL && strstr((const char *)patch.ptr, "replace") != NULL);
+    CHECK(bytes_contains(patch, "replace"));
     stury_bytes_free(patch);
 
     /* Document + StuCursorV1 traversal */
@@ -95,14 +108,9 @@ static int test_discovery_and_ops(void) {
     stury_bytes_t edited = {NULL, 0, 0};
     CHECK(stury_edit_commit(ed, STURY_FORMAT_UNKNOWN, 0, &edited) == STURY_OK);
     CHECK(edited.ptr != NULL && edited.len > 0);
-    char *edited_cstr = (char *)malloc(edited.len + 1);
-    CHECK(edited_cstr != NULL);
-    memcpy(edited_cstr, edited.ptr, edited.len);
-    edited_cstr[edited.len] = '\0';
-    CHECK(strstr(edited_cstr, "// header") != NULL);
-    CHECK(strstr(edited_cstr, "9090") != NULL);
-    CHECK(strstr(edited_cstr, "\"tls\": true") != NULL);
-    free(edited_cstr);
+    CHECK(bytes_contains(edited, "// header"));
+    CHECK(bytes_contains(edited, "9090"));
+    CHECK(bytes_contains(edited, "\"tls\": true"));
     stury_bytes_free(edited);
     stury_edit_free(ed);
 

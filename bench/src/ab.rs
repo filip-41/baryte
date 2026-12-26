@@ -26,11 +26,15 @@ pub fn judge_pair(
     cand: &ToolMeasurement,
 ) -> AbVerdict {
     let parity_ok = base.parity_digest == cand.parity_digest;
-    let paired = base.round_ns.len().min(cand.round_ns.len());
-    let mut ratios = Vec::with_capacity(paired);
-    for i in 0..paired {
-        if cand.round_ns[i] > 0.0 {
-            ratios.push(base.round_ns[i] / cand.round_ns[i]);
+    // Independent runs are unpaired: compute the Hodges-Lehmann median over all pairwise ratios
+    // `b / c` and require non-overlapping sample ranges for a decisive `faster` / `slower` call.
+    let min_samples = base.round_ns.len().min(cand.round_ns.len());
+    let mut ratios = Vec::with_capacity(base.round_ns.len() * cand.round_ns.len());
+    for &b in &base.round_ns {
+        for &c in &cand.round_ns {
+            if c > 0.0 {
+                ratios.push(b / c);
+            }
         }
     }
 
@@ -67,7 +71,7 @@ pub fn judge_pair(
     }
 
     let mut word = "noise";
-    if ratios.len() >= MIN_ROUNDS {
+    if min_samples >= MIN_ROUNDS && !ratios.is_empty() {
         if speedup < -WALL_THRESHOLD && ratios.iter().all(|&r| r < 1.0) {
             word = "slower";
         } else if speedup > WALL_THRESHOLD && ratios.iter().all(|&r| r > 1.0) {

@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := check
-.PHONY: check gate fmt test lint wasm msrv miri asan fuzz-smoke clean
+.PHONY: check gate fmt test lint wasm msrv miri asan fuzz-smoke release-check check-docs clean
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 HOST_TARGET_ENV := $(shell echo $(HOST_TARGET) | tr 'a-z-' 'A-Z_')
@@ -11,7 +11,14 @@ check: fmt
 	@if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run --workspace; else cargo test --workspace; fi
 	cargo clippy --workspace --all-targets -- -D warnings
 
-gate: fmt test lint wasm msrv
+gate: fmt test lint wasm msrv release-check
+
+release-check:
+	python3 tools/release_check.py
+
+check-docs:
+	cargo build --bin stury
+	python3 tools/check_cli_docs.py --bin target/debug/stury
 
 msrv:
 	@if rustup toolchain list | grep -q '^1\.89\.0'; then \

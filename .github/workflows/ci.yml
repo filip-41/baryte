@@ -86,6 +86,12 @@ jobs:
             -o target/debug/stury_c_smoke
           ./target/debug/stury_c_smoke /tmp/stury_ci_smoke_db
           rm -rf /tmp/stury_ci_smoke_db
+      - if: matrix.os == 'ubuntu-latest'
+        name: Check release version & C ABI symbol consistency
+        run: python3 tools/release_check.py
+      - if: matrix.os == 'ubuntu-latest'
+        name: Smoke-test documented CLI workflows
+        run: python3 tools/check_cli_docs.py --bin target/debug/stury
 
   msrv:
     runs-on: ubuntu-latest

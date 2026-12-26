@@ -56,13 +56,13 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 let (_, batches) = read_csv_batches(
                     &csv_bytes,
                     CsvOptions::default(),
-                    None,
+                    Some(&[3]),
                     Vec::new(),
                     &InlineExecutor,
                     &NeverCancel,
                 )
                 .expect("stury csv 1t");
-                let (rows, sum) = sum_i64_col(&batches, 3);
+                let (rows, sum) = sum_i64_col(&batches, 0);
                 ProbeOutcome::checksum(rows ^ (sum as u64))
             },
         ));
@@ -70,13 +70,13 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let (_, batches) = read_csv_batches(
                 &csv_bytes,
                 CsvOptions::default(),
-                None,
+                Some(&[3]),
                 Vec::new(),
                 &pool,
                 &NeverCancel,
             )
             .expect("stury csv mt");
-            let (rows, sum) = sum_i64_col(&batches, 3);
+            let (rows, sum) = sum_i64_col(&batches, 0);
             ProbeOutcome::checksum(rows ^ (sum as u64))
         }));
         entries.push(measure_lib("csv", Some("1"), csv_len, cfg, || {
@@ -112,15 +112,44 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             fs::read(fixtures_dir.join("table.tsv")).map_err(|e| format!("read table.tsv: {e}"))?;
         let tsv_len = tsv_bytes.len() as u64;
         let mut entries = Vec::new();
+        entries.push(measure_lib(
+            "stury-1t",
+            Some(stury_ver),
+            tsv_len,
+            cfg,
+            || {
+                let opts = CsvOptions {
+                    delimiter: Some(b'\t'),
+                    ..CsvOptions::default()
+                };
+                let (_, batches) = read_csv_batches(
+                    &tsv_bytes,
+                    opts,
+                    Some(&[3]),
+                    Vec::new(),
+                    &InlineExecutor,
+                    &NeverCancel,
+                )
+                .expect("stury tsv 1t");
+                let (rows, sum) = sum_i64_col(&batches, 0);
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            },
+        ));
         entries.push(measure_lib("stury", Some(stury_ver), tsv_len, cfg, || {
             let opts = CsvOptions {
                 delimiter: Some(b'\t'),
                 ..CsvOptions::default()
             };
-            let (_, batches) =
-                read_csv_batches(&tsv_bytes, opts, None, Vec::new(), &pool, &NeverCancel)
-                    .expect("stury tsv");
-            let (rows, sum) = sum_i64_col(&batches, 3);
+            let (_, batches) = read_csv_batches(
+                &tsv_bytes,
+                opts,
+                Some(&[3]),
+                Vec::new(),
+                &pool,
+                &NeverCancel,
+            )
+            .expect("stury tsv");
+            let (rows, sum) = sum_i64_col(&batches, 0);
             ProbeOutcome::checksum(rows ^ (sum as u64))
         }));
         entries.push(measure_lib("csv", Some("1"), tsv_len, cfg, || {

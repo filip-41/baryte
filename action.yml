@@ -7,7 +7,7 @@ branding:
 
 inputs:
   version:
-    description: 'stury release version to install (e.g. "1.0.0", "v1.0.0", or "latest"; defaults to the action ref tag when pinned to vX.Y.Z, otherwise "latest")'
+    description: 'stury release version to install (e.g. "0.6.0", "v0.6.0", or "latest"; defaults to the action ref tag when pinned to vX.Y.Z, otherwise "latest")'
     required: false
     default: ""
   command:

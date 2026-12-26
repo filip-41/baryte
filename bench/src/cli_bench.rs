@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+#[cfg(unix)]
 use crate::counters::maxrss_to_bytes;
 use crate::model::{CaseRecord, ToolMeasurement};
 use crate::timing::{check_case_parity, summarize_ns};
@@ -43,6 +44,8 @@ enum ParityMode {
     LineCount,
     /// Sort non-empty lines, normalize whitespace/CSV commas, and hash (for GROUP BY tables).
     SortedTableHash,
+    /// Verify stdout contains a required edited substring and is non-empty.
+    Contains(&'static str),
     /// Exit code 0 check (e.g. validation).
     ExitOk,
 }
@@ -248,8 +251,9 @@ pub fn run_cli_suites(
                 program: stury_path.clone(),
                 args: vec![
                     "--jq".into(),
-                    "-s".into(),
-                    "[.[] | select(.status == 503) | .bytes] | add".into(),
+                    "-n".into(),
+                    "reduce inputs as $r (0; if $r.status == 503 then . + $r.bytes else . end)"
+                        .into(),
                     p(&logs_ndjson),
                 ],
                 stdin_file: None,
@@ -261,8 +265,9 @@ pub fn run_cli_suites(
                 tool: "jq",
                 program: "jq".into(),
                 args: vec![
-                    "-s".into(),
-                    "[.[] | select(.status == 503) | .bytes] | add".into(),
+                    "-n".into(),
+                    "reduce inputs as $r (0; if $r.status == 503 then . + $r.bytes else . end)"
+                        .into(),
                     p(&logs_ndjson),
                 ],
                 stdin_file: None,
@@ -274,8 +279,9 @@ pub fn run_cli_suites(
                 tool: "jaq",
                 program: "jaq".into(),
                 args: vec![
-                    "-s".into(),
-                    "[.[] | select(.status == 503) | .bytes] | add".into(),
+                    "-n".into(),
+                    "reduce inputs as $r (0; if $r.status == 503 then . + $r.bytes else . end)"
+                        .into(),
                     p(&logs_ndjson),
                 ],
                 stdin_file: None,
@@ -963,7 +969,7 @@ pub fn run_cli_suites(
             program: stury_path.clone(),
             args: vec!["edit".into(), ".replicas = 99".into(), p(&edit_yaml)],
             stdin_file: None,
-            parity_mode: ParityMode::ExitOk,
+            parity_mode: ParityMode::Contains("replicas: 99"),
         }];
         if has_bin("yq") {
             cmds.push(CmdSpec {
@@ -971,7 +977,7 @@ pub fn run_cli_suites(
                 program: "yq".into(),
                 args: vec![".replicas = 99".into(), p(&edit_yaml)],
                 stdin_file: None,
-                parity_mode: ParityMode::ExitOk,
+                parity_mode: ParityMode::Contains("replicas: 99"),
             });
         }
         cases.push(run_cli_case(
@@ -988,7 +994,7 @@ pub fn run_cli_suites(
             program: stury_path.clone(),
             args: vec!["edit".into(), ".version = 99".into(), p(&edit_json)],
             stdin_file: None,
-            parity_mode: ParityMode::ExitOk,
+            parity_mode: ParityMode::Contains("99"),
         }];
         if has_bin("jq") {
             cmds.push(CmdSpec {
@@ -996,7 +1002,7 @@ pub fn run_cli_suites(
                 program: "jq".into(),
                 args: vec![".version = 99".into(), p(&edit_json)],
                 stdin_file: None,
-                parity_mode: ParityMode::ExitOk,
+                parity_mode: ParityMode::Contains("99"),
             });
         }
         cases.push(run_cli_case(
@@ -1122,10 +1128,68 @@ fn run_cli_case(
     cmds: &[CmdSpec],
     cfg: &CliBenchConfig,
 ) -> Result<CaseRecord, String> {
-    let mut entries = Vec::with_capacity(cmds.len());
+    // 1. Warm up every tool and capture canonical parity output once (with concurrent pipe drain).
+    let mut parity_digests = Vec::with_capacity(cmds.len());
+    let mut versions = Vec::with_capacity(cmds.len());
     for spec in cmds {
-        let m = measure_cli(spec, input_bytes, cfg)?;
-        entries.push(m);
+        let mut last_stdout = Vec::new();
+        for _ in 0..cfg.warmups.max(1) {
+            let (out, _) = run_once(spec, true)?;
+            last_stdout = out;
+        }
+        parity_digests.push(canonical_parity(&last_stdout, spec.parity_mode));
+        versions.push(detect_tool_version(&spec.program));
+    }
+
+    // 2. Interleave timed rounds across tools so thermal/load drift affects all peers equally,
+    //    using Stdio::null() so stdout pipe copying does not distort process timing.
+    let mut all_round_ns: Vec<Vec<f64>> = vec![Vec::with_capacity(cfg.rounds); cmds.len()];
+    let mut all_max_rss: Vec<u64> = vec![0; cmds.len()];
+    for _ in 0..cfg.rounds {
+        for (i, spec) in cmds.iter().enumerate() {
+            let t0 = Instant::now();
+            let (_, rss) = run_once(spec, false)?;
+            let dt_ns = t0.elapsed().as_nanos().max(1) as f64;
+            all_round_ns[i].push(dt_ns);
+            if let Some(r) = rss {
+                all_max_rss[i] = all_max_rss[i].max(r);
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(cmds.len());
+    for (i, spec) in cmds.iter().enumerate() {
+        let round_ns = std::mem::take(&mut all_round_ns[i]);
+        let (median_ns, min_ns, p95_ns) = summarize_ns(&round_ns);
+        let sec = median_ns * 1e-9;
+        let throughput_mib_s = if sec > 0.0 && input_bytes > 0 {
+            (input_bytes as f64) / (1024.0 * 1024.0) / sec
+        } else {
+            0.0
+        };
+        let throughput_mb_s = if sec > 0.0 && input_bytes > 0 {
+            (input_bytes as f64) / 1_000_000.0 / sec
+        } else {
+            0.0
+        };
+        entries.push(ToolMeasurement {
+            tool: spec.tool.to_owned(),
+            version: versions[i].clone(),
+            rounds: cfg.rounds,
+            iters_per_round: 1,
+            median_ns,
+            min_ns,
+            p95_ns,
+            round_ns,
+            throughput_mib_s,
+            throughput_mb_s,
+            peak_rss_bytes: (all_max_rss[i] > 0).then_some(all_max_rss[i]),
+            insns_per_iter: None,
+            insns_spread: None,
+            cycles_per_iter: None,
+            parity_digest: parity_digests[i].clone(),
+            output_bytes: None,
+        });
     }
     let parity = check_case_parity(&entries);
     Ok(CaseRecord {
@@ -1139,68 +1203,16 @@ fn run_cli_case(
     })
 }
 
-fn measure_cli(
-    spec: &CmdSpec,
-    input_bytes: u64,
-    cfg: &CliBenchConfig,
-) -> Result<ToolMeasurement, String> {
-    let mut last_stdout = Vec::new();
-    for _ in 0..cfg.warmups {
-        let (out, _) = run_once(spec)?;
-        last_stdout = out;
-    }
-
-    let mut round_ns = Vec::with_capacity(cfg.rounds);
-    let mut max_rss = 0u64;
-    for _ in 0..cfg.rounds {
-        let t0 = Instant::now();
-        let (out, rss) = run_once(spec)?;
-        let dt_ns = t0.elapsed().as_nanos().max(1) as f64;
-        round_ns.push(dt_ns);
-        if let Some(r) = rss {
-            max_rss = max_rss.max(r);
-        }
-        last_stdout = out;
-    }
-
-    let (median_ns, min_ns, p95_ns) = summarize_ns(&round_ns);
-    let sec = median_ns * 1e-9;
-    let throughput_mib_s = if sec > 0.0 && input_bytes > 0 {
-        (input_bytes as f64) / (1024.0 * 1024.0) / sec
-    } else {
-        0.0
-    };
-    let throughput_mb_s = if sec > 0.0 && input_bytes > 0 {
-        (input_bytes as f64) / 1_000_000.0 / sec
-    } else {
-        0.0
-    };
-
-    Ok(ToolMeasurement {
-        tool: spec.tool.to_owned(),
-        version: None,
-        rounds: cfg.rounds,
-        iters_per_round: 1,
-        median_ns,
-        min_ns,
-        p95_ns,
-        round_ns,
-        throughput_mib_s,
-        throughput_mb_s,
-        peak_rss_bytes: (max_rss > 0).then_some(max_rss),
-        insns_per_iter: None,
-        insns_spread: None,
-        cycles_per_iter: None,
-        parity_digest: canonical_parity(&last_stdout, spec.parity_mode),
-        output_bytes: None,
-    })
-}
-
-fn run_once(spec: &CmdSpec) -> Result<(Vec<u8>, Option<u64>), String> {
+fn run_once(spec: &CmdSpec, capture_stdout: bool) -> Result<(Vec<u8>, Option<u64>), String> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    if capture_stdout {
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::piped());
+    }
     if let Some(ref f) = spec.stdin_file {
         let file = fs::File::open(f).map_err(|e| format!("open stdin {}: {e}", f.display()))?;
         cmd.stdin(Stdio::from(file));
@@ -1212,14 +1224,24 @@ fn run_once(spec: &CmdSpec) -> Result<(Vec<u8>, Option<u64>), String> {
         .spawn()
         .map_err(|e| format!("spawn {} {:?}: {e}", spec.program, spec.args))?;
 
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut stdout_buf);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_end(&mut stderr_buf);
-    }
+    // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_buf, stderr_buf) = std::thread::scope(|s| {
+        let err_handle = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let mut out_buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut out_buf);
+        }
+        let err_buf = err_handle.join().unwrap_or_default();
+        (out_buf, err_buf)
+    });
 
     #[cfg(unix)]
     let (success, rss) = {
@@ -1253,10 +1275,36 @@ fn run_once(spec: &CmdSpec) -> Result<(Vec<u8>, Option<u64>), String> {
     Ok((stdout_buf, rss))
 }
 
+fn detect_tool_version(program: &str) -> Option<String> {
+    let out = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let raw = if out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stderr)
+    } else {
+        String::from_utf8_lossy(&out.stdout)
+    };
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.chars().take(64).collect())
+    }
+}
+
 fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
     let s = String::from_utf8_lossy(stdout);
     match mode {
         ParityMode::ExitOk => "exit=0".to_owned(),
+        ParityMode::Contains(needle) => {
+            if !s.is_empty() && s.contains(needle) {
+                format!("contains={needle}")
+            } else {
+                format!("missing={needle} len={}", stdout.len())
+            }
+        }
         ParityMode::TrimmedScalar => {
             let t = s.trim().trim_matches('"').trim_matches('\'');
             format!("val={t}")
@@ -1307,10 +1355,30 @@ fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
 }
 
 fn has_bin(name: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
-        .status()
-        .is_ok_and(|s| s.success())
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_owned())
+        .split(';')
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        for ext in &exts {
+            let cand_ext = dir.join(format!("{name}{ext}"));
+            if cand_ext.is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn file_len(path: &Path) -> Result<u64, String> {

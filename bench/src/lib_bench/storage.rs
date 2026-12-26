@@ -8,7 +8,9 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use bytes::Bytes;
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::statistics::Statistics;
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 
@@ -75,7 +77,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         .collect();
     let csv_len = csv_bytes.len() as u64;
 
-    // A1. Write speed & output size: .sty vs Parquet (Snappy) vs Arrow IPC
+    // A1. Write speed & output size: .sty (Snappy) vs Parquet (Snappy) vs Arrow IPC
     {
         let mut entries = Vec::new();
         entries.push(measure_lib(
@@ -88,7 +90,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     &col_names,
                     &logical_types,
                     &csv_batches,
-                    StyWriteOptions::default(),
+                    StyWriteOptions::default().with_snappy(),
                     &InlineExecutor,
                     &NeverCancel,
                 )
@@ -325,15 +327,32 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             pq_bytes.len() as u64,
             cfg,
             || {
-                let reader = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
-                    .expect("pq builder")
+                let builder = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
+                    .expect("pq builder");
+                let mask = ProjectionMask::roots(builder.parquet_schema(), [0, 3]);
+                let matching_rgs: Vec<usize> = builder
+                    .metadata()
+                    .row_groups()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rg)| match rg.column(0).statistics() {
+                        Some(Statistics::Int64(s)) if s.has_min_max_set() => {
+                            *s.min() <= 42_000 && 42_000 <= *s.max()
+                        }
+                        _ => true,
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let reader = builder
+                    .with_projection(mask)
+                    .with_row_groups(matching_rgs)
                     .build()
                     .expect("pq build");
                 let mut score = 0u64;
                 for b in reader {
                     let b = b.expect("pq batch");
                     let ids = b.column(0).as_primitive::<Int64Type>();
-                    let scores = b.column(3).as_primitive::<Int64Type>();
+                    let scores = b.column(1).as_primitive::<Int64Type>();
                     for i in 0..b.num_rows() {
                         if ids.value(i) == 42_000 {
                             score += scores.value(i) as u64;
@@ -485,7 +504,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             suite: "storage".into(),
             case_id: "db_batch_insert_5k".into(),
             description:
-                "Embedded DB transactional batch insert of 5,000 rows (.dbsty/ vs SQLite WAL)"
+                "Embedded DB transactional batch insert of 5,000 rows (.dbsty/ Buffered vs SQLite WAL synchronous=NORMAL)"
                     .into(),
             input_bytes: seed_len,
             parity,

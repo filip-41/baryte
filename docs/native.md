@@ -1,6 +1,6 @@
 # Native Storage Formats (`.sty` & `.dbsty/`)
 
-`stury` 1.0 defines two native `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` binary formats designed for zero-panic adversarial reading, deterministic parallel writing, selective analytical pushdown, and ACID/MVCC local persistence:
+`stury` defines two native `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` binary formats designed for zero-panic adversarial reading, deterministic parallel writing, selective analytical pushdown, and ACID/MVCC local persistence:
 
 1. **`.sty` (`STYF v1.0`)**: Single-file 64-byte-aligned columnar container (`src/formats/sty`) with two-stage Vortex-compatible encoding cascades, Apache Parquet VARIANT v1 auto-shredding, zone maps, Split Block Bloom Filters (`Sbbf256`), probabilistic sketches, and optional lossless CST/trivia slabs.
 2. **`.dbsty/` (v1.0)**: Embedded single-writer ACID/MVCC directory database (`src/ops/store`) layered over `host::StoreVfs` and immutable `.sty` segments, adding VLog value separation, recyclable 32 KiB block-framed WAL, Copy-on-Write 16 KiB B+Tree primary & secondary indexes, `.sidx` BM25F/trigram full-text search indexes, and VOPR Deterministic Simulation Testing.

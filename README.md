@@ -252,29 +252,30 @@ Measured highlights from the tracked 69-case [`bench/`](bench/README.md) peer su
 
 | Workload | `stury` | Peer tools | Speedup |
 | --- | ---: | --- | --- |
-| JSON filter & count (`logs.json`) | **3.14 ms** | `jaq` 14.25 ms · `jq` 19.57 ms · `yq` 50.75 ms | **4.5×–16.1×** |
-| NDJSON filter & sum (20k rows) | **3.04 ms** | `jaq` 29.27 ms · `jq` 33.84 ms · `duckdb` 40.74 ms · `mlr` 83.35 ms | **9.6×–27.4×** |
-| CSV `GROUP BY` sum (50k rows) | **3.63 ms** | `mlr` 33.41 ms · `duckdb` 44.95 ms | **9.2×–12.4×** |
-| Parquet `GROUP BY` / Join / Window (50k rows) | **2.28–4.81 ms** | `duckdb` 22.14–24.37 ms | **5.0×–9.7×** |
-| YAML query (`yq`) / TOML validate (`taplo`) | **3.62 / 1.87 ms** | `yq` 15.93 ms · `taplo` 21.33 ms | **4.4× / 11.4×** |
-| XML XPath / HTML CSS | **2.85 / 3.60 ms** | `xmllint` 5.56 ms · `xmlstarlet` 6.67 ms · `htmlq` 14.79 ms | **2.0×–4.1×** |
-| Regex 5xx log filter (35k lines) | **2.59 ms** (`1.28 GB/s`) | `rg` (`ripgrep 15.2.0`) 3.35 ms | **1.29×** |
-| Lossless edit (YAML / JSON) | **2.16 / 1.67 ms** | `yq` 9.03 ms · `jq` 3.66 ms | **4.2× / 2.2×** |
-| Embedded DB SQL sum (5k rows) | **1.83 ms** | `sqlite3` 3.63 ms | **1.98×** |
+| JSON filter & count (`logs.json`) | **3.17 ms** | `jaq` 13.75 ms · `jq` 18.86 ms · `yq` 47.92 ms | **4.3×–15.1×** |
+| NDJSON filter & sum (20k rows) | **3.24 ms** | `jaq -n` 20.91 ms · `jq -n` 29.94 ms · `duckdb` 38.47 ms · `mlr` 81.40 ms | **6.5×–25.1×** |
+| CSV `GROUP BY` sum (50k rows) | **3.99 ms** | `mlr` 33.16 ms · `duckdb` 42.28 ms | **8.3×–10.6×** |
+| Parquet `GROUP BY` / Join / Window (50k rows) | **2.38–5.06 ms** | `duckdb` 19.88–22.07 ms | **4.4×–8.4×** |
+| YAML query (`yq`) / TOML validate (`taplo`) | **3.45 / 1.91 ms** | `yq` 14.48 ms · `taplo` 19.11 ms | **4.2× / 10.0×** |
+| XML XPath / HTML CSS | **2.39 / 3.38 ms** | `xmllint` 5.13 ms · `xmlstarlet` 6.16 ms · `htmlq` 14.02 ms | **2.2×–4.2×** |
+| Regex 5xx log filter (35k lines) | **2.39 ms** (`1.39 GB/s`) | `rg` (`ripgrep 15.2.0`) 3.19 ms | **1.34×** |
+| Lossless edit (YAML / JSON) | **2.13 / 1.49 ms** | `yq` 10.69 ms · `jq` 3.53 ms | **5.0× / 2.4×** |
+| Embedded DB SQL sum (5k rows) | **2.01 ms** | `sqlite3` 3.41 ms | **1.69×** |
 
 ### Library Highlights (`stury-bench lib`, in-process with hardware instruction counters)
 
 | Workload | `stury` | Peer crates / engines | Speedup |
 | --- | ---: | --- | --- |
-| JSON validate (`twitter`, `citm`, `canada`) | **6.97–9.54 GB/s** | `sonic-rs` 1.73–3.27 GB/s · `serde_json` 1.87–2.29 GB/s | **2.5×–5.5×** |
-| JSON DOM build (`logs`, `twitter`, `citm`, `canada`) | **3.07–7.61 GB/s** | `sonic-rs` 1.67–3.33 GB/s · `serde_json` 0.29–0.89 GB/s | **1.5×–11.6×** |
-| Typed struct decode (`#[derive(SturyDecode)]`) | **1.40 ms** (`1.05 GB/s`) | `sonic-rs` 1.87 ms · `serde_json` 2.63 ms | **1.34× / 1.88×** |
-| Arrow IPC / Parquet 50k read | **292 µs (`13.99 GB/s`) / 1.19 ms** | `arrow-ipc` 323 µs · `parquet-rs` 2.79 ms | **1.11× / 2.35×** |
-| `.sty` selective predicate prune (50k rows) | **43.9 µs** | `parquet-rs` 2.74 ms | **62.5×** |
-| TOML / XML / YAML / CBOR / MsgPack | **183 µs – 2.16 ms** | `toml` 15.3× · `roxmltree` 3.0× · `saphyr` 1.3× · `ciborium` 6.5× · `rmp-serde` 7.1× | **1.3×–15.3×** |
-| Excel XLSX / ODS 4,000-row read | **1.79 / 4.28 ms** | `calamine` 7.24 / 7.22 ms | **4.05× / 1.69×** |
-| `~peg` log extraction / JSON Schema Tier 1 & 2 | **4.44 / 1.01 / 1.14 ms** | `regex` 8.49 ms · `jsonschema` 1.75–1.91 ms · `boon` 2.76–3.13 ms | **1.68×–2.76×** |
-| `.dbsty/` batch insert / point lookup / SQL / BM25F | **2.26 ms / 511 µs / 55.6 µs / 32.2 µs** | `sqlite3-wal` 3.51 ms / 862 µs / 99.7 µs · `sqlite3-fts5` 83.9 µs | **1.55×–2.60×** |
+| JSON validate (`twitter`, `citm`, `canada`) | **7.11–10.98 GB/s** | `serde_json` 2.37–2.55 GB/s · `sonic-rs` 1.81–2.74 GB/s | **2.8×–6.1×** |
+| JSON DOM build (`logs`, `twitter`, `citm`, `canada`) | **3.62–8.77 GB/s** | `sonic-rs` 1.97–3.55 GB/s · `serde_json` 0.33–1.00 GB/s | **1.5×–11.5×** |
+| Typed struct decode (`#[derive(SturyDecode)]`) | **1.30 ms** (`1.13 GB/s`) | `sonic-rs` 1.69 ms · `serde_json` 2.38 ms | **1.30× / 1.83×** |
+| CSV / TSV 50k scan (1-col projection) | **1.01 ms** (`3.60 GB/s`) | `csv` crate 3.30 / 3.23 ms | **3.2×–3.3×** |
+| Arrow IPC / Parquet 50k read | **299 µs (`13.68 GB/s`) / 1.13 ms** | `arrow-ipc` 311 µs · `parquet-rs` 2.79 ms | **1.04× / 2.47×** |
+| `.sty` selective predicate prune (50k rows) | **43.3 µs** | `parquet-rs` (`ProjectionMask` + stats) 463.5 µs | **10.7×** |
+| TOML / XML / YAML / CBOR / MsgPack | **166 µs – 2.12 ms** | `toml` 15.8× · `roxmltree` 2.9× · `saphyr` 1.3× · `ciborium` 6.2× · `rmp-serde` 6.4× | **1.3×–15.8×** |
+| Excel XLSX / ODS 4,000-row read | **1.56 / 3.89 ms** | `calamine` 7.31 / 7.24 ms | **4.67× / 1.86×** |
+| `~peg` log extraction / JSON Schema Tier 1 & 2 | **2.78 / 0.95 / 1.06 ms** | `regex` 7.99 ms · `jsonschema` 1.67–1.79 ms · `boon` 2.64–2.96 ms | **1.68×–2.87×** |
+| `.dbsty/` batch insert / point lookup / SQL / BM25F | **2.27 ms / 473 µs / 50.3 µs / 30.1 µs** | `sqlite3-wal` 3.30 ms / 802 µs / 92.8 µs · `sqlite3-fts5` 80.1 µs | **1.46×–2.66×** |
 
 Full 69-case tables, instruction counts, RSS, and reproduction commands live in [docs/benchmarks.md](docs/benchmarks.md). Multi-platform peer benchmarks (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`) run via [bench-peer.yml](.github/workflows/bench-peer.yml).
 
@@ -379,8 +380,8 @@ When invoked with `--jq`, `stury` tracks jq 1.8.2 answers, messages, and exit co
 | [docs/capi.md](docs/capi.md) | `stury-c` C99/C++11 ABI (`STURY_ABI_VERSION == 1`) and zero-copy Arrow C Data/Stream |
 | [docs/architecture.md](docs/architecture.md) | Layered architecture, SIMD tiers, columnar engine, and module DAG |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full 69-case CLI & library peer scorecards and reproduction steps |
-| [STABILITY.md](STABILITY.md) | 1.0 stability guarantees for CLI, Rust facade, C ABI, and `.sty`/`.dbsty/` wire formats |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes and `0.x -> 1.0` migration guide |
+| [STABILITY.md](STABILITY.md) | Stability policy for CLI, Rust facade, C ABI, and `.sty`/`.dbsty/` wire formats |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes and `0.5.x -> 0.6.0` rewrite summary |
 
 ## Development
 

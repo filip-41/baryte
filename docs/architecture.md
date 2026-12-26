@@ -1,6 +1,6 @@
 # Architecture
 
-`stury` 1.0 is a layered, `#![no_std]` + `alloc` Rust data engine, library, and CLI with zero global mutable state in library layers. Concurrency (`Executor`), I/O (`ReadAt`, `ByteRead`, `ByteWrite`, `StoreVfs`, `SpillIo`), clocks (`Clock`), random seeds (`Rng`), and cooperative cancellation (`CancelToken`) are passed explicitly through `stury::host`.
+`stury` is a layered, `#![no_std]` + `alloc` Rust data engine, library, and CLI with zero global mutable state in library layers. Concurrency (`Executor`), I/O (`ReadAt`, `ByteRead`, `ByteWrite`, `StoreVfs`, `SpillIo`), clocks (`Clock`), random seeds (`Rng`), and cooperative cancellation (`CancelToken`) are passed explicitly through `stury::host`.
 
 ## Module DAG
 

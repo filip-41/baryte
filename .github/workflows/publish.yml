@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v1.0.0); required for non-dry-run dispatch"
+        description: "Release tag to publish (e.g. v0.6.0); required for non-dry-run dispatch"
         default: ""
       dry_run:
         description: "Validate crates.io packaging with cargo publish --dry-run without publishing"
@@ -183,3 +183,80 @@ jobs:
             VERSION=${{ steps.stage.outputs.ver }}
             REVISION=${{ github.sha }}
             BINARY_DIR=dist-docker
+
+  manifests:
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Generate Homebrew formula, AUR PKGBUILD, Scoop, and Winget manifests
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -p 'stury-*' -D dist
+          python3 tools/packages.py formula dist > stury.rb
+          python3 tools/packages.py pkgbuild dist aur
+          python3 tools/packages.py scoop dist > stury.json
+          python3 tools/packages.py winget dist winget
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formula
+          path: stury.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur
+          path: aur/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scoop
+          path: stury.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget
+          path: winget/
+
+  # TAP_TOKEN may write filip-41/homebrew-tap and nothing else.
+  tap:
+    needs: manifests
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: filip-41/homebrew-tap
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+      - uses: actions/download-artifact@v4
+        with:
+          name: formula
+          path: tap/Formula
+      - name: Push updated Homebrew formula
+        working-directory: tap
+        run: |
+          set -euo pipefail
+          git add Formula/stury.rb
+          git diff --cached --quiet && exit 0
+          git -c user.name="Filip Szewczyk" -c user.email=filip-41@users.noreply.github.com commit -q -m "stury ${TAG#v}"
+          git push
+
+  brew:
+    needs: tap
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    strategy:
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Install and test from filip-41/tap/stury
+        run: |
+          set -euo pipefail
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv 2>/dev/null || brew shellenv)"
+          brew install filip-41/tap/stury
+          brew test filip-41/tap/stury

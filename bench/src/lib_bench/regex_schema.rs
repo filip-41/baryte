@@ -48,22 +48,30 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 let res = engine
                     .parse_to_tape(line, true, &lim, &mut sc)
                     .expect("peg parse");
+                let nodes = res.tape.nodes();
                 let mut status = 0u64;
                 let mut lat = 0u64;
-                if let stury::model::columnar::ScalarValue::Struct(fields) = res.tape.to_scalar(0) {
-                    for (k, v) in fields {
-                        let n = match v {
-                            stury::model::columnar::ScalarValue::Int64(x) => x as u64,
-                            stury::model::columnar::ScalarValue::UInt64(x) => x,
-                            stury::model::columnar::ScalarValue::Utf8(s) => s.parse().unwrap_or(0),
-                            _ => 0,
-                        };
-                        if &*k == "status" {
-                            status = n;
-                        } else if &*k == "lat" {
-                            lat = n;
-                        }
+                let mut i = 1usize;
+                while i + 1 < nodes.len() {
+                    let key = res.tape.raw_bytes(nodes[i]).unwrap_or_default();
+                    let val_node = nodes[i + 1];
+                    let n = match val_node.kind() {
+                        Some(stury::model::NodeKind::Int) => val_node.lo(),
+                        Some(stury::model::NodeKind::Uint) => val_node.lo(),
+                        Some(stury::model::NodeKind::Number) => res
+                            .tape
+                            .raw_bytes(val_node)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0),
+                        _ => 0,
+                    };
+                    if key == b"status" {
+                        status = n;
+                    } else if key == b"lat" {
+                        lat = n;
                     }
+                    i += 2;
                 }
                 if status >= 500 {
                     err_count += 1;

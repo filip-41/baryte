@@ -1,6 +1,6 @@
 # Installing stury
 
-`stury` 1.0 ships as a standalone native CLI binary, a Rust library crate (`crates.io`), a Python package with zero-copy Arrow PyCapsule bindings, a C99/C11 shared/static library (`libstury_c`), container images, Nix flake, and WebAssembly (`wasm32-unknown-unknown` / WASI) artifacts.
+`stury` ships as a standalone native CLI binary, a Rust library crate (`crates.io`), a Python package with zero-copy Arrow PyCapsule bindings, a C99/C11 shared/static library (`libstury_c`), container images, Nix flake, and WebAssembly (`wasm32-unknown-unknown` / WASI) artifacts.
 
 ## CLI Binary
 
@@ -10,7 +10,7 @@ Prebuilt release archives (including static Linux `musl` tarballs), `.sha256` ch
 
 ```sh
 # Example: static Linux musl tarball
-ver=1.0.0
+ver=0.6.0
 arch=x86_64 # or aarch64
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz"
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz.sha256"
@@ -156,7 +156,7 @@ Pin the action to an immutable release tag:
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v1.0.0
+  - uses: filip-41/stury@v0.6.0
     with:
       command: check
       args: "--schema schemas/deploy.schema.json deploy/"
@@ -167,7 +167,7 @@ Upload SARIF findings to GitHub Code Scanning:
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v1.0.0
+  - uses: filip-41/stury@v0.6.0
     id: stury
     with:
       command: check
@@ -184,7 +184,7 @@ steps:
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v1.0.0
+    rev: v0.6.0
     hooks:
       - id: stury-check
       - id: stury-fmt-check

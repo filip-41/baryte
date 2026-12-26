@@ -121,7 +121,7 @@ pub const fn format_from_c(fmt: SturyFormat) -> Option<FormatId> {
     }
 }
 
-/// Returns the static NUL-terminated library version string (e.g. `"0.0.1-dev"`).
+/// Returns the static NUL-terminated library version string (e.g. `"0.6.0"`).
 #[unsafe(no_mangle)]
 pub extern "C" fn stury_version() -> *const c_char {
     ffi_guard!(ret: VERSION_CSTR.as_ptr(), { VERSION_CSTR.as_ptr() })
