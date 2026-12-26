@@ -379,9 +379,10 @@ fn decode_for_diff(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
         .or_else(|| bytes.strip_prefix(b"\x00\x00\xFE\xFF").map(|r| (r, false)))
     {
         return std::borrow::Cow::Owned(
-            rest.chunks_exact(4)
-                .map(|c| {
-                    let w = [c[0], c[1], c[2], c[3]];
+            rest.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&w| {
                     char::from_u32(if le {
                         u32::from_le_bytes(w)
                     } else {
@@ -397,11 +398,11 @@ fn decode_for_diff(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
         .map(|r| (r, true))
         .or_else(|| bytes.strip_prefix(b"\xFE\xFF").map(|r| (r, false)))
     {
-        let units = rest.chunks_exact(2).map(|c| {
+        let units = rest.as_chunks::<2>().0.iter().map(|&w| {
             if le {
-                u16::from_le_bytes([c[0], c[1]])
+                u16::from_le_bytes(w)
             } else {
-                u16::from_be_bytes([c[0], c[1]])
+                u16::from_be_bytes(w)
             }
         });
         return std::borrow::Cow::Owned(
