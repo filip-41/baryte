@@ -648,6 +648,144 @@ pub(super) unsafe fn run_member_run_impl<S: DemandSink, T: ParserTier>(
     }
 }
 
+/// Scans consecutive `b'['` bytes starting at `p` (up to `limit`) while writing `b']'` into `dst`,
+/// avoiding `memset` calls and register spills in `parse_core_body` for `ValidateSink`.
+#[inline(never)]
+unsafe fn scan_and_fill_open_brackets(p: *const u8, dst: *mut u8, limit: usize) -> usize {
+    const ALL_OPEN: u64 = 0x5B5B_5B5B_5B5B_5B5B;
+    const ALL_CLOSE: u64 = 0x5D5D_5D5D_5D5D_5D5D;
+    let mut n = 0usize;
+    // SAFETY: Caller guarantees `limit` readable bytes at `p` and `limit` writable bytes at `dst`.
+    unsafe {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        {
+            use core::arch::aarch64::*;
+            let v_open = vdupq_n_u8(b'[');
+            let v_close = vdupq_n_u8(b']');
+            while n + 64 <= limit {
+                let d0 = veorq_u8(vld1q_u8(p.add(n)), v_open);
+                let d1 = veorq_u8(vld1q_u8(p.add(n + 16)), v_open);
+                let d2 = veorq_u8(vld1q_u8(p.add(n + 32)), v_open);
+                let d3 = veorq_u8(vld1q_u8(p.add(n + 48)), v_open);
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) != 0 {
+                    break;
+                }
+                vst1q_u8(dst.add(n), v_close);
+                vst1q_u8(dst.add(n + 16), v_close);
+                vst1q_u8(dst.add(n + 32), v_close);
+                vst1q_u8(dst.add(n + 48), v_close);
+                n += 64;
+            }
+            while n + 16 <= limit {
+                let d0 = veorq_u8(vld1q_u8(p.add(n)), v_open);
+                if vmaxvq_u8(d0) != 0 {
+                    break;
+                }
+                vst1q_u8(dst.add(n), v_close);
+                n += 16;
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+        {
+            const ALL_OPEN_16: u128 = 0x5B5B_5B5B_5B5B_5B5B_5B5B_5B5B_5B5B_5B5B;
+            const ALL_CLOSE_16: u128 = 0x5D5D_5D5D_5D5D_5D5D_5D5D_5D5D_5D5D_5D5D;
+            while n + 16 <= limit {
+                let diff = u128::from_le(p.add(n).cast::<u128>().read_unaligned()) ^ ALL_OPEN_16;
+                if diff != 0 {
+                    break;
+                }
+                dst.add(n).cast::<u128>().write_unaligned(ALL_CLOSE_16);
+                n += 16;
+            }
+        }
+        while n + 8 <= limit {
+            let diff = u64::from_le(p.add(n).cast::<u64>().read_unaligned()) ^ ALL_OPEN;
+            dst.add(n).cast::<u64>().write_unaligned(ALL_CLOSE);
+            if diff != 0 {
+                return n + (diff.trailing_zeros() >> 3) as usize;
+            }
+            n += 8;
+        }
+        while n < limit && *p.add(n) == b'[' {
+            *dst.add(n) = b']';
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Counts consecutive `b']'` closes for `ValidateSink` where both `p[i]` and `stack[depth - 1 - i]`
+/// equal `b']'`, so after advancing `p += n` and `depth -= n` the active `close_ch` remains `b']'`.
+#[inline(never)]
+unsafe fn count_close_brackets_noop(
+    p: *const u8,
+    stack: *const u8,
+    depth: usize,
+    rem: usize,
+) -> usize {
+    const ALL_CLOSE: u64 = 0x5D5D_5D5D_5D5D_5D5D;
+    let limit = depth.min(rem);
+    let mut n = 0usize;
+    // SAFETY: Caller guarantees `rem` readable bytes at `p` and `depth` initialized bytes at `stack`.
+    unsafe {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        {
+            use core::arch::aarch64::*;
+            let v_close = vdupq_n_u8(b']');
+            while n + 64 <= limit {
+                let sp = stack.add(depth - n - 64);
+                let p0 = veorq_u8(vld1q_u8(p.add(n)), v_close);
+                let p1 = veorq_u8(vld1q_u8(p.add(n + 16)), v_close);
+                let p2 = veorq_u8(vld1q_u8(p.add(n + 32)), v_close);
+                let p3 = veorq_u8(vld1q_u8(p.add(n + 48)), v_close);
+                let s0 = veorq_u8(vld1q_u8(sp), v_close);
+                let s1 = veorq_u8(vld1q_u8(sp.add(16)), v_close);
+                let s2 = veorq_u8(vld1q_u8(sp.add(32)), v_close);
+                let s3 = veorq_u8(vld1q_u8(sp.add(48)), v_close);
+                let dp = vorrq_u8(vorrq_u8(p0, p1), vorrq_u8(p2, p3));
+                let ds = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
+                if vmaxvq_u8(vorrq_u8(dp, ds)) != 0 {
+                    break;
+                }
+                n += 64;
+            }
+            while n + 16 <= limit {
+                let d0 = veorq_u8(vld1q_u8(p.add(n)), v_close);
+                let s0 = veorq_u8(vld1q_u8(stack.add(depth - n - 16)), v_close);
+                if vmaxvq_u8(vorrq_u8(d0, s0)) != 0 {
+                    break;
+                }
+                n += 16;
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+        {
+            const ALL_CLOSE_16: u128 = 0x5D5D_5D5D_5D5D_5D5D_5D5D_5D5D_5D5D_5D5D;
+            while n + 16 <= limit {
+                let pw = p.add(n).cast::<u128>().read_unaligned();
+                let sw = stack.add(depth - n - 16).cast::<u128>().read_unaligned();
+                if (pw ^ ALL_CLOSE_16) | (sw ^ ALL_CLOSE_16) != 0 {
+                    break;
+                }
+                n += 16;
+            }
+        }
+        while n + 8 <= limit {
+            let pw = u64::from_le(p.add(n).cast::<u64>().read_unaligned());
+            let sw = u64::from_be(stack.add(depth - n - 8).cast::<u64>().read_unaligned());
+            let diff = (pw ^ ALL_CLOSE) | (sw ^ ALL_CLOSE);
+            if diff != 0 {
+                return n + (diff.trailing_zeros() >> 3) as usize;
+            }
+            n += 8;
+        }
+        while n < limit && *p.add(n) == b']' && *stack.add(depth - n - 1) == b']' {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Counts consecutive `b'['` bytes starting at `p`, up to `limit` (using 16/8-byte SWAR).
 #[inline(always)]
 unsafe fn count_open_brackets(p: *const u8, limit: usize) -> usize {
@@ -1519,17 +1657,18 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                         depth += 1;
                         p = p.add(1);
                         if p < end && *p == b'[' && depth < fast_depth {
-                            let count = count_open_brackets(
-                                p,
-                                (fast_depth - depth).min(end.offset_from(p) as usize),
-                            );
-                            core::ptr::write_bytes(
-                                stacks.stack.as_mut_ptr().add(depth).cast::<u8>(),
-                                b']',
-                                count,
-                            );
-                            depth += count;
-                            p = p.add(count);
+                            stacks.stack.get_unchecked_mut(depth).write(b']');
+                            depth += 1;
+                            p = p.add(1);
+                            if p < end && *p == b'[' && depth < fast_depth {
+                                let count = scan_and_fill_open_brackets(
+                                    p,
+                                    stacks.stack.as_mut_ptr().add(depth).cast::<u8>(),
+                                    (fast_depth - depth).min(end.offset_from(p) as usize),
+                                );
+                                depth += count;
+                                p = p.add(count);
+                            }
                         }
                         dk = pack_dk(depth, false);
                     } else if !S::CAN_SKIP
@@ -1960,36 +2099,14 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                                 && (p.cast::<u64>().read_unaligned() ^ ALL_CLOSE) == 0
                             {
                                 if S::IS_NOOP {
-                                    const ALL_CLOSE_16: u128 =
-                                        0x5D5D_5D5D_5D5D_5D5D_5D5D_5D5D_5D5D_5D5D;
-                                    while depth >= 16 && end.offset_from(p) >= 16 {
-                                        let pw = p.cast::<u128>().read_unaligned();
-                                        let sw = stacks
-                                            .stack
-                                            .as_ptr()
-                                            .add(depth - 16)
-                                            .cast::<u128>()
-                                            .read_unaligned();
-                                        if (pw ^ ALL_CLOSE_16) | (sw ^ ALL_CLOSE_16) != 0 {
-                                            break;
-                                        }
-                                        p = p.add(16);
-                                        depth -= 16;
-                                    }
-                                    while depth >= 8 && end.offset_from(p) >= 8 {
-                                        let pw = p.cast::<u64>().read_unaligned();
-                                        let sw = stacks
-                                            .stack
-                                            .as_ptr()
-                                            .add(depth - 8)
-                                            .cast::<u64>()
-                                            .read_unaligned();
-                                        if (pw ^ ALL_CLOSE) | (sw ^ ALL_CLOSE) != 0 {
-                                            break;
-                                        }
-                                        p = p.add(8);
-                                        depth -= 8;
-                                    }
+                                    let run = count_close_brackets_noop(
+                                        p,
+                                        stacks.stack.as_ptr().cast::<u8>(),
+                                        depth,
+                                        end.offset_from(p) as usize,
+                                    );
+                                    p = p.add(run);
+                                    depth -= run;
                                     dk = dk_from_parent(depth, b']');
                                     if depth == 0 || p >= end || *p != b']' {
                                         break;
@@ -2059,6 +2176,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
 /// Returns the byte offset immediately past the root value (or the early-stop offset when `sink`
 /// returns [`SinkAction::Stop`]).
 #[doc(hidden)]
+#[inline]
 pub fn parse_with_tier<S: DemandSink>(
     src: &[u8],
     sink: &mut S,
@@ -2300,5 +2418,53 @@ mod tests {
 
         let mut sink = NonAdvancingSink;
         let _ = parse(b"[[[[[[[[[[1]]]]]]]]]]", &mut sink);
+    }
+
+    #[test]
+    fn deep_bracket_runs_validate_and_reject_boundaries() {
+        use alloc::vec::Vec;
+        for &d in &[
+            1usize, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 66, 128, 257, 1023, 1024, 1025, 1040,
+        ] {
+            let mut buf = Vec::with_capacity(d * 2 + 16);
+            buf.resize(d, b'[');
+            buf.push(b'1');
+            buf.resize(d * 2 + 1, b']');
+            assert_eq!(validate(&buf), Ok(()), "plain depth {d}");
+            assert!(build(&buf).is_ok(), "build depth {d}");
+
+            // Object-wrapped deep array exercises `stack[1] == b'}'` at SIMD/SWAR/scalar boundaries.
+            let mut wrapped = Vec::with_capacity(d * 2 + 16);
+            wrapped.extend_from_slice(br#"{"a":"#);
+            wrapped.extend_from_slice(&buf);
+            wrapped.push(b'}');
+            assert_eq!(validate(&wrapped), Ok(()), "wrapped depth {d}");
+
+            // Mismatched final close, extra close, and truncated close must fail.
+            let mut bad_close = wrapped.clone();
+            bad_close[5 + d + 1 + d - 1] = b'}';
+            assert!(validate(&bad_close).is_err(), "bad close depth {d}");
+            let mut extra_close = buf.clone();
+            extra_close.push(b']');
+            assert!(validate(&extra_close).is_err(), "extra close depth {d}");
+            assert!(
+                validate(&buf[..buf.len() - 1]).is_err(),
+                "truncated depth {d}"
+            );
+            // Strict `max_depth` enforcement right at boundary.
+            let ok_opts = ParseOptions {
+                max_depth: d,
+                ..ParseOptions::default()
+            };
+            let fail_opts = ParseOptions {
+                max_depth: d - 1,
+                ..ParseOptions::default()
+            };
+            assert_eq!(validate_with_options(&buf, ok_opts), Ok(()));
+            assert_eq!(
+                validate_with_options(&buf, fail_opts).unwrap_err().kind,
+                ParseErrorKind::DepthExceeded
+            );
+        }
     }
 }
