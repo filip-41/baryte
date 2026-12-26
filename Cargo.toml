@@ -40,6 +40,7 @@ default = [
     "fmt-parquet",
     "fmt-arrow",
     "fmt-sty",
+    "dbsty",
     "fmt-sheet",
     "fmt-yaml",
     "fmt-xml",
@@ -62,6 +63,7 @@ cli = [
     "fmt-parquet",
     "fmt-arrow",
     "fmt-sty",
+    "dbsty",
     "fmt-sheet",
     "fmt-yaml",
     "fmt-xml",
@@ -84,6 +86,7 @@ fmt-csv = ["__columnar"]
 fmt-parquet = ["__columnar", "io-gzip", "io-zstd"]
 fmt-arrow = ["__columnar", "io-zstd"]
 fmt-sty = ["__columnar", "__sketches"]
+dbsty = ["fmt-sty"]
 fmt-sheet = ["__columnar", "io-gzip", "dep:libm"]
 fmt-yaml = ["cst"]
 fmt-xml = ["cst"]

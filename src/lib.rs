@@ -151,7 +151,7 @@ pub mod kern;
 #[doc(hidden)]
 pub mod lang;
 pub mod model;
-#[cfg(any(feature = "cst", feature = "query-core"))]
+#[cfg(any(feature = "cst", feature = "query-core", feature = "dbsty"))]
 pub mod ops;
 
 pub use api::*;

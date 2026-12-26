@@ -8,3 +8,5 @@ pub mod diff;
 pub mod edit;
 #[cfg(feature = "query-core")]
 pub mod query;
+#[cfg(feature = "dbsty")]
+pub mod store;
