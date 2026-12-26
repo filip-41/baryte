@@ -43,6 +43,17 @@ pub struct ReadOptions {
     pub eval_formulas: bool,
     /// Expand `$VAR` / `${VAR}` references in Dotenv values (`Dotenv`).
     pub dotenv_expand: bool,
+    /// Optional explicit CSV header override (`Some(true)` forces header, `Some(false)` headerless,
+    /// `None` auto-sniffs).
+    pub csv_header: Option<bool>,
+    /// Optional explicit CSV quote byte override (`None` defaults to `b'"'`).
+    pub csv_quote: Option<u8>,
+    /// Disable CSV/TSV type inference and read every column as `Utf8` strings.
+    pub csv_all_strings: bool,
+    /// Optional single-byte CSV/TSV comment prefix (e.g. `Some(b'#')`).
+    pub csv_comment: Option<u8>,
+    /// Optional TOML spec minor version (`Some(0)` = TOML 1.0, `Some(1)` = TOML 1.1; `None` = 1.1).
+    pub toml_spec: Option<u8>,
 }
 
 /// Columnar tabular scan output returned by [`read_table_batches`].
@@ -68,6 +79,12 @@ fn se(fmt: F, k: K, msg: &str) -> SourceError {
     SourceError::new(fmt.name(), k, msg)
 }
 
+#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
+fn retag_src(fmt: F, mut s: SourceError) -> SourceError {
+    s.format = fmt.name();
+    s
+}
+
 #[cfg(feature = "cst")]
 fn ed(fmt: F, e: EditError) -> SourceError {
     use crate::model::cst::CstLimitError;
@@ -91,41 +108,6 @@ fn chk_w(fmt: F, cap: C, opts: &WriteOptions, msg: &'static str) -> Result<(), W
         return Err(WriteError::BadOption("--tab unsupported"));
     }
     Ok(())
-}
-
-/// Formats a non-empty [`FactMask`](crate::model::facts::FactMask) as a comma-separated list of
-/// human-readable semantic fact names.
-pub(crate) fn format_fact_mask(mask: crate::model::facts::FactMask) -> String {
-    use crate::model::facts::FactMask as FM;
-    const NAMES: &[(FM, &str)] = &[
-        (FM::XML_ATTR, "xml-attr"),
-        (FM::XML_NAMESPACE, "xml-namespace"),
-        (FM::XML_PI, "xml-pi"),
-        (FM::XML_DOCTYPE, "xml-doctype"),
-        (FM::XML_CDATA, "xml-cdata"),
-        (FM::YAML_TAG, "yaml-tag"),
-        (FM::YAML_ANCHOR, "yaml-anchor"),
-        (FM::YAML_ALIAS, "yaml-alias"),
-        (FM::STYLE, "style"),
-        (FM::COMMENT, "comment"),
-        (FM::CBOR_TAG, "cbor-tag"),
-        (FM::MSGPACK_EXT, "msgpack-ext"),
-        (FM::RAW_NUMERIC, "raw-numeric"),
-        (FM::TEMPLATE_EXPR, "template-expr"),
-    ];
-    let mut out = String::new();
-    for &(bit, name) in NAMES {
-        if mask.contains(bit) {
-            if !out.is_empty() {
-                out.push_str(", ");
-            }
-            out.push_str(name);
-        }
-    }
-    if out.is_empty() {
-        out.push_str("none");
-    }
-    out
 }
 
 fn refuse_facts_msg(dropped: crate::model::facts::FactMask) -> &'static str {
@@ -441,6 +423,7 @@ fn with_doc_tape_dyn(
                         K::Corrupt,
                         &format!("RFC 7464 must start with 0x1E at byte {}", bom_len + ws),
                     )
+                    .with_offset((bom_len + ws) as u64)
                 })?
             } else {
                 bytes
@@ -449,10 +432,8 @@ fn with_doc_tape_dyn(
                 max_depth: opts.max_depth.unwrap_or(10_000),
                 ..Default::default()
             };
-            let tape = fmts::json::build_with_options(body, po).map_err(|e| {
-                let s = SourceError::from(e);
-                se(fmt, s.kind, &s.message)
-            })?;
+            let tape = fmts::json::build_with_options(body, po)
+                .map_err(|e| retag_src(fmt, SourceError::from(e)))?;
             invoke(&tape, None)
         }
         #[cfg(feature = "fmt-xml")]
@@ -481,8 +462,32 @@ fn with_doc_tape_dyn(
         }
         #[cfg(feature = "fmt-config")]
         F::Toml if !opts.preserve_facts => {
-            let t = fmts::toml::parse_toml_tape(bytes).map_err(|e| ed(fmt, e))?;
+            let spec = if opts.toml_spec == Some(0) {
+                fmts::toml::TomlSpec::V1_0
+            } else {
+                fmts::toml::TomlSpec::V1_1
+            };
+            let t = fmts::toml::parse_toml_tape_with_options(
+                bytes,
+                &fmts::toml::TomlParseOptions {
+                    spec,
+                    limits: fmts::toml::TomlLimits {
+                        max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                        max_nodes: opts.max_nodes.unwrap_or(0),
+                    },
+                },
+            )
+            .map_err(|e| ed(fmt, e))?;
             invoke(&t, None)
+        }
+        #[cfg(all(feature = "fmt-config", feature = "cst"))]
+        F::Toml if opts.toml_spec == Some(0) => {
+            let sb =
+                SourceBuf::from_utf8(bytes.to_vec()).map_err(|e| ed(fmt, EditError::Limit(e)))?;
+            let tree = fmts::toml::parse_toml_cst_with_spec(sb, fmts::toml::TomlSpec::V1_0)
+                .map_err(|e| ed(fmt, e))?;
+            let (t, fa, _) = fmts::toml::project_toml_tape(&tree).map_err(|e| ed(fmt, e))?;
+            invoke(&t, fa.as_ref())
         }
         #[cfg(all(feature = "fmt-config", feature = "cst"))]
         F::Dotenv if opts.dotenv_expand => {
@@ -623,7 +628,8 @@ fn for_each_doc_tape_dyn(
                     fmt,
                     K::Corrupt,
                     &format!("RFC 7464 must start with 0x1E at byte {base_off}"),
-                ));
+                )
+                .with_offset(base_off as u64));
             }
             let (delim, mut pos) = (if rs { 0x1E } else { b'\n' }, 0usize);
             let po = fmts::json::ParseOptions {
@@ -654,7 +660,8 @@ fn for_each_doc_tape_dyn(
                             "RFC 7464 truncated number without trailing whitespace at byte {}",
                             s + base_off
                         ),
-                    ));
+                    )
+                    .with_offset((s + base_off) as u64));
                 }
                 let rec = raw_rec.strip_suffix(b"\r").unwrap_or(raw_rec);
                 if !rec
@@ -663,8 +670,7 @@ fn for_each_doc_tape_dyn(
                 {
                     let t = fmts::json::build_with_options(rec, po).map_err(|mut err| {
                         err.offset = err.offset.saturating_add((s + base_off) as u64);
-                        let se_err = SourceError::from(err);
-                        se(fmt, se_err.kind, &se_err.message)
+                        retag_src(fmt, SourceError::from(err))
                     })?;
                     check_tape_limits(fmt, opts, &t)?;
                     if !cb(&t, None) {
@@ -791,16 +797,18 @@ pub fn validate_bytes(
             };
             fmts::json::validate_stream(bytes, fr, so, exec, cancel)
                 .map(|_| ())
-                .map_err(|e| {
-                    let s = SourceError::from(e);
-                    se(fmt, s.kind, &s.message)
-                })
+                .map_err(|e| retag_src(fmt, SourceError::from(e)))
         }
         #[cfg(feature = "fmt-json")]
         F::Ndjson | F::Rfc7464 => for_each_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-config")]
         F::Toml if opts.max_depth.is_none() && !has_node_cap => {
-            fmts::toml::validate(bytes).map_err(|e| ed(fmt, e))
+            if opts.toml_spec == Some(0) {
+                fmts::toml::validate_with_spec(bytes, fmts::toml::TomlSpec::V1_0)
+                    .map_err(|e| ed(fmt, e))
+            } else {
+                fmts::toml::validate(bytes).map_err(|e| ed(fmt, e))
+            }
         }
         #[cfg(feature = "fmt-config")]
         F::Hcl if opts.max_depth.is_none() && !has_node_cap => {
@@ -905,13 +913,14 @@ pub(crate) fn read_table_batches(
         F::Csv | F::Tsv => {
             let co = fmts::csv::CsvOptions {
                 delimiter: opts.delimiter.or((fmt == F::Tsv).then_some(b'\t')),
+                has_header: opts.csv_header,
+                quote: opts.csv_quote.unwrap_or(b'"'),
+                all_strings: opts.csv_all_strings,
+                comment: opts.csv_comment,
                 ..Default::default()
             };
             let (sh, bs) = fmts::csv::read_csv_batches(bytes, co, None, Vec::new(), exec, cancel)
-                .map_err(|e| {
-                let s = SourceError::from(e);
-                se(fmt, s.kind, &s.message)
-            })?;
+                .map_err(|e| retag_src(fmt, SourceError::from(e)))?;
             let (n, s) = sh
                 .columns
                 .into_iter()

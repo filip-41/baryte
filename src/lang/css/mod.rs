@@ -112,8 +112,9 @@ fn split_display_suffix(src: &str) -> Result<(&str, DisplaySuffix), CompileError
         "json" if inner.is_empty() => DisplaySuffix::Json,
         "text" if inner.is_empty() => DisplaySuffix::Text,
         "html" if inner.is_empty() => DisplaySuffix::Html,
+        "table" if inner.is_empty() => DisplaySuffix::Table,
         "attr" if !inner.is_empty() => DisplaySuffix::Attr(String::from(inner)),
-        "json" | "text" | "html" | "attr" => {
+        "json" | "text" | "html" | "table" | "attr" => {
             return Err(CompileError::new(
                 open,
                 CompileErrorKind::Syntax,

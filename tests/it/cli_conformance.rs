@@ -4660,3 +4660,533 @@ fn explain_ux_polish_contracts() {
         "{ea_err}"
     );
 }
+
+#[test]
+fn cli_safety_atomic_output_color_guard_compressed_in_place_and_flag_matrix() {
+    let dir = TempDir::new("cli-safety");
+
+    // 1. Lazy atomic `-o a.json a.json` overwrites safely without 0-byte wipe.
+    let f = dir.write("a.json", "{\"b\":2,\"a\":1}\n");
+    let fs = f.to_str().unwrap();
+    let self_out = run_cli(&["fmt", "-S", "-c", "-o", fs, fs], None);
+    assert_eq!(code_of(&self_out), 0, "stderr={}", stderr_str(&self_out));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"a\":1,\"b\":2}\n");
+
+    // 2. Parse error with `-o existing.json` must NOT truncate `existing.json`.
+    let keep = dir.write("keep.json", "{\"preserved\":true}\n");
+    let bad = dir.write("bad.json", "{broken");
+    let fail_out = run_cli(
+        &["fmt", "-o", keep.to_str().unwrap(), bad.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&fail_out), 5);
+    assert_eq!(
+        std::fs::read_to_string(&keep).unwrap(),
+        "{\"preserved\":true}\n"
+    );
+
+    // 3. Strict merge conflict with `-o existing.json` must NOT truncate target.
+    let base = dir.write("base.json", "{\"x\":1}\n");
+    let ours = dir.write("ours.json", "{\"x\":2}\n");
+    let theirs = dir.write("theirs.json", "{\"x\":3}\n");
+    let m_out = run_cli(
+        &[
+            "merge",
+            "-o",
+            keep.to_str().unwrap(),
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&m_out), 1);
+    let m_err = stderr_str(&m_out);
+    assert!(m_err.contains("modify/modify"), "{m_err}");
+    assert!(
+        m_err.contains("base:") && m_err.contains("ours:") && m_err.contains("theirs:"),
+        "{m_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&keep).unwrap(),
+        "{\"preserved\":true}\n"
+    );
+
+    // 4. `fmt -i -C` and `fmt --check -C` force color=false (no ANSI written; clean exits 0).
+    let clean = dir.write("clean.json", "{\n  \"a\": 1\n}\n");
+    let chk_c = run_cli(&["fmt", "--check", "-C", clean.to_str().unwrap()], None);
+    assert_eq!(code_of(&chk_c), 0, "stderr={}", stderr_str(&chk_c));
+    let dirty = dir.write("dirty.json", "{\"a\":1}\n");
+    let chk_d = run_cli(&["fmt", "--check", "-C", dirty.to_str().unwrap()], None);
+    assert_eq!(code_of(&chk_d), 1);
+    assert!(
+        stderr_str(&chk_d).contains("would reformat:"),
+        "{}",
+        stderr_str(&chk_d)
+    );
+    let ip_c = run_cli(&["fmt", "-i", "-C", dirty.to_str().unwrap()], None);
+    assert_eq!(code_of(&ip_c), 0, "stderr={}", stderr_str(&ip_c));
+    let after = std::fs::read_to_string(&dirty).unwrap();
+    assert!(
+        !after.contains('\x1b'),
+        "ANSI leaked into -i file: {after:?}"
+    );
+    assert_eq!(after, "{\n  \"a\": 1\n}\n");
+
+    // 5. Refuse `--in-place` on compressed `.gz` files in fmt/edit/patch/merge (exit 2 + hint).
+    let gz_bytes = make_gzip(b"{\"a\":1}\n");
+    let gz_path = dir.write("comp.json.gz", &gz_bytes);
+    let gzs = gz_path.to_str().unwrap();
+    for argv in [
+        vec!["fmt", "-i", gzs],
+        vec!["edit", "-i", ".a = 2", gzs],
+        vec![
+            "patch",
+            "-i",
+            "[{\"op\":\"replace\",\"path\":\"/a\",\"value\":2}]",
+            gzs,
+        ],
+        vec!["merge", "-i", gzs, gzs, gzs],
+    ] {
+        let out = run_cli(&argv, None);
+        assert_eq!(
+            code_of(&out),
+            2,
+            "argv={argv:?} stderr={}",
+            stderr_str(&out)
+        );
+        assert!(
+            stderr_str(&out).contains("(use -o FILE)"),
+            "argv={argv:?} stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    // 6. Flag-vs-subcommand validation matrix (exit 2).
+    let csv_a = dir.write("a.csv", "id,v\n1,a\n");
+    let csv_b = dir.write("b.csv", "id,v\n1,b\n");
+    let csv_c = dir.write("c.csv", "id,v\n1,c\n");
+    for argv in [
+        vec![
+            "merge",
+            "--check",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+        vec![
+            "diff",
+            "--check",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+        ],
+        vec!["validate", "-i", base.to_str().unwrap()],
+        vec![
+            "validate",
+            "-o",
+            keep.to_str().unwrap(),
+            base.to_str().unwrap(),
+        ],
+        vec!["validate", "--check", base.to_str().unwrap()],
+        vec![
+            "fmt",
+            "--to",
+            "parquet",
+            csv_a.to_str().unwrap(),
+            csv_b.to_str().unwrap(),
+        ],
+        vec![
+            "diff",
+            "--key",
+            "a,b",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+        ],
+        vec![
+            "merge",
+            "--key",
+            "a,b",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+        vec![
+            "merge",
+            "--strategy",
+            "conflict-markers",
+            csv_a.to_str().unwrap(),
+            csv_b.to_str().unwrap(),
+            csv_c.to_str().unwrap(),
+        ],
+    ] {
+        let out = run_cli(&argv, None);
+        assert_eq!(
+            code_of(&out),
+            2,
+            "expected exit 2 for {argv:?}, got stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    // 7. Fast-fail with hints on unsupported containers (bzip2, xz, OLE2 .xls, generic ZIP).
+    let bz = dir.write("x.bz2", b"BZh91AY&SY\x00\x00\x00\x01");
+    assert_eq!(
+        code_of(&run_cli(&["validate", bz.to_str().unwrap()], None)),
+        5
+    );
+    let xz = dir.write("x.xz", b"\xFD7zXZ\x00\x00\x04\xE6\xD6\xB4F");
+    assert_eq!(
+        code_of(&run_cli(&["validate", xz.to_str().unwrap()], None)),
+        5
+    );
+    let xls = dir.write(
+        "old.xls",
+        b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00\x00\x00",
+    );
+    let xls_out = run_cli(&["validate", xls.to_str().unwrap()], None);
+    assert_eq!(code_of(&xls_out), 5);
+    assert!(
+        stderr_str(&xls_out).contains(".xls"),
+        "{}",
+        stderr_str(&xls_out)
+    );
+}
+
+#[test]
+fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
+    let dir = TempDir::new("cli-ux");
+
+    // 1. `diff --emit-patch` -> `stury patch` round-trip preserving comments on JSONC.
+    let jc_old = dir.write("cfg.jsonc", "// keep comment\n{\"a\": 1, \"b\": 2}\n");
+    let jc_new = dir.write("cfg_new.json", "{\"a\": 10, \"c\": 3}\n");
+    let dp = run_cli(
+        &[
+            "diff",
+            "--emit-patch",
+            jc_old.to_str().unwrap(),
+            jc_new.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&dp), 1, "stderr={}", stderr_str(&dp));
+    let patch_file = dir.write("changes.patch.json", &dp.stdout);
+    let patched = run_cli(
+        &[
+            "patch",
+            patch_file.to_str().unwrap(),
+            jc_old.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&patched), 0, "stderr={}", stderr_str(&patched));
+    let ps = stdout_str(&patched);
+    assert!(
+        ps.contains("// keep comment") && ps.contains("10") && ps.contains("\"c\""),
+        "{ps}"
+    );
+
+    // 2. Multi-file `--sql` with `--with-filename` and `--sql -r` 1-col scalar unwrapping.
+    let c1 = dir.write("p1.csv", "id,name\n1,alice\n");
+    let c2 = dir.write("p2.csv", "id,name\n2,bob\n");
+    let msql = run_cli(
+        &[
+            "--sql",
+            "--with-filename",
+            "-c",
+            "SELECT id, name, _filename FROM _ ORDER BY id",
+            c1.to_str().unwrap(),
+            c2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&msql), 0, "stderr={}", stderr_str(&msql));
+    let msql_s = stdout_str(&msql);
+    assert!(
+        msql_s.contains("alice") && msql_s.contains("p1.csv"),
+        "{msql_s}"
+    );
+    assert!(
+        msql_s.contains("bob") && msql_s.contains("p2.csv"),
+        "{msql_s}"
+    );
+
+    let sql_raw = run_cli(
+        &[
+            "--sql",
+            "-r",
+            "SELECT name FROM _ ORDER BY id",
+            c1.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_raw), 0, "stderr={}", stderr_str(&sql_raw));
+    assert_eq!(stdout_str(&sql_raw), "alice\n");
+
+    // 3. `--table` aligned rendering + `stury inspect` on Parquet & CSV.
+    let tbl_out = run_cli(
+        &[
+            "--sql",
+            "--table",
+            "SELECT id, name FROM _ ORDER BY id",
+            c1.to_str().unwrap(),
+            c2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&tbl_out), 0, "stderr={}", stderr_str(&tbl_out));
+    let ts = stdout_str(&tbl_out);
+    assert!(
+        ts.contains("alice") && ts.contains("bob") && ts.contains("(2 rows)"),
+        "{ts}"
+    );
+
+    let pq = dir.path("out.parquet");
+    let nd = dir.write(
+        "rows.ndjson",
+        "{\"id\":1,\"k\":\"a\"}\n{\"id\":2,\"k\":\"b\"}\n",
+    );
+    let fmt_pq = run_cli(
+        &[
+            "fmt",
+            "--to",
+            "parquet",
+            "-o",
+            pq.to_str().unwrap(),
+            nd.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&fmt_pq), 0, "stderr={}", stderr_str(&fmt_pq));
+    let insp = run_cli(&["inspect", "-c", pq.to_str().unwrap()], None);
+    assert_eq!(code_of(&insp), 0, "stderr={}", stderr_str(&insp));
+    let ins = stdout_str(&insp);
+    assert!(
+        ins.contains("\"format\":\"parquet\"")
+            && ins.contains("\"rows\":2")
+            && ins.contains("\"row_groups\":1"),
+        "{ins}"
+    );
+
+    // 4. `--sheet` and `--eval-formulas` on XLSX.
+    use stury::formats::sheet::{
+        CellData, CellValue, SheetData, SheetFormat, WorkbookData, write_xlsx_workbook,
+    };
+    let mut s1 = SheetData::new("Summary");
+    s1.set(0, 0, CellData::value(CellValue::Str("k".into())));
+    s1.set(1, 0, CellData::value(CellValue::Int(1)));
+    let mut s2 = SheetData::new("Calc");
+    s2.set(0, 0, CellData::value(CellValue::Str("val".into())));
+    s2.set(1, 0, CellData::formula("6*7", CellValue::Int(0)));
+    let wb = WorkbookData {
+        format: SheetFormat::Xlsx,
+        sheets: vec![s1, s2],
+        date_1904: false,
+    };
+    let xlsx_p = dir.write("book.xlsx", write_xlsx_workbook(&wb).unwrap());
+    let xlsx_q = run_cli(
+        &[
+            "--sql",
+            "-r",
+            "--sheet",
+            "Calc",
+            "--eval-formulas",
+            "SELECT val FROM _",
+            xlsx_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&xlsx_q), 0, "stderr={}", stderr_str(&xlsx_q));
+    assert_eq!(stdout_str(&xlsx_q).trim(), "42");
+    let xlsx_insp = run_cli(&["inspect", "-c", xlsx_p.to_str().unwrap()], None);
+    assert_eq!(code_of(&xlsx_insp), 0, "stderr={}", stderr_str(&xlsx_insp));
+    assert!(stdout_str(&xlsx_insp).contains("\"sheet_count\":2"));
+
+    // 5. `--expand-env` on Dotenv, CSV `--comment` & `--all-strings`, `--from toml:1.0`, `--to arrow:stream`.
+    let env_f = dir.write("app.env", "BASE=hello\nGREET=${BASE}_world\n");
+    let env_out = run_cli(
+        &[
+            "--jq",
+            "-r",
+            "--expand-env",
+            ".GREET",
+            env_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&env_out), 0, "stderr={}", stderr_str(&env_out));
+    assert_eq!(stdout_str(&env_out), "hello_world\n");
+
+    let csv_cm = dir.write("cm.csv", "# comment\nid,zip\n1,00123\n");
+    let csv_out = run_cli(
+        &[
+            "--sql",
+            "-c",
+            "--comment",
+            "#",
+            "--all-strings",
+            "SELECT zip FROM _",
+            csv_cm.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&csv_out), 0, "stderr={}", stderr_str(&csv_out));
+    assert!(
+        stdout_str(&csv_out).contains("\"00123\""),
+        "{}",
+        stdout_str(&csv_out)
+    );
+
+    // TOML 1.0 rejects multiline inline tables, while default 1.1 accepts them.
+    let toml11 = dir.write("t11.toml", "a = {\n  x = 1,\n}\n");
+    assert_eq!(
+        code_of(&run_cli(&["validate", toml11.to_str().unwrap()], None)),
+        0
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &["validate", "--from", "toml:1.0", toml11.to_str().unwrap()],
+            None
+        )),
+        5
+    );
+
+    let arr_s = run_cli(&["fmt", "--to", "arrow:stream", c1.to_str().unwrap()], None);
+    assert_eq!(code_of(&arr_s), 0, "stderr={}", stderr_str(&arr_s));
+    assert!(
+        !arr_s.stdout.starts_with(b"ARROW1"),
+        "stream framing must not start with ARROW1"
+    );
+
+    // 6. `--peg -R` line-by-line streaming.
+    let peg_r = run_cli(
+        &["--peg", "-R", "-c", "main <- k:[a-z]+ '=' v:[0-9]+:int"],
+        Some(b"foo=1\nbar=2\n"),
+    );
+    assert_eq!(code_of(&peg_r), 0, "stderr={}", stderr_str(&peg_r));
+    assert_eq!(
+        stdout_str(&peg_r),
+        "{\"k\":\"foo\",\"v\":1}\n{\"k\":\"bar\",\"v\":2}\n"
+    );
+
+    // 7. CSS `table{}` HTML table-to-rows extraction.
+    let html_tbl = b"<table><thead><tr><th>Name</th><th>Age</th></tr></thead><tbody><tr><td>Ada</td><td>36</td></tr><tr><td>Bob</td><td>40</td></tr></tbody></table>";
+    let css_tbl = run_cli(
+        &["--css", "--from", "html", "-c", "table table{}"],
+        Some(html_tbl),
+    );
+    assert_eq!(code_of(&css_tbl), 0, "stderr={}", stderr_str(&css_tbl));
+    let ctbl_s = stdout_str(&css_tbl);
+    assert!(
+        ctbl_s.contains("{\"Name\":\"Ada\",\"Age\":\"36\"}")
+            && ctbl_s.contains("{\"Name\":\"Bob\",\"Age\":\"40\"}"),
+        "{ctbl_s}"
+    );
+
+    // 8. `edit --diff`, `."quoted"`, negative index `[-1]`, `--create`, and path-aware `did_you_mean`.
+    let ed_f = dir.write("ed.json", "{\"a.b\": [1, 2], \"name\": \"old\"}\n");
+    let ed_diff = run_cli(
+        &[
+            "edit",
+            "--diff",
+            ".\"a.b\"[-1] = 99",
+            ed_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&ed_diff), 1, "stderr={}", stderr_str(&ed_diff));
+    let eds = stdout_str(&ed_diff);
+    assert!(
+        eds.contains("---") && eds.contains("+++") && eds.contains("99"),
+        "{eds}"
+    );
+
+    let ed_create = run_cli(
+        &["edit", "--create", ".extra = true", ed_f.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&ed_create), 0, "stderr={}", stderr_str(&ed_create));
+    assert!(stdout_str(&ed_create).contains("\"extra\": true"));
+
+    let ed_typo = run_cli(&["edit", ".naem = \"x\"", ed_f.to_str().unwrap()], None);
+    assert_eq!(code_of(&ed_typo), 5);
+    assert!(
+        stderr_str(&ed_typo).contains("did you mean 'name'"),
+        "{}",
+        stderr_str(&ed_typo)
+    );
+
+    // 9. `--facts-policy warn`, `diff --stat` + removed values, batch `validate`, cross-dialect hints, XML xmlns hint, per-subcommand `--help`.
+    let jc_warn = dir.write("w.jsonc", "// hi\n{\"a\": 1}\n");
+    let fw = run_cli(
+        &[
+            "fmt",
+            "--to",
+            "json",
+            "--facts-policy",
+            "warn",
+            jc_warn.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&fw), 0, "stderr={}", stderr_str(&fw));
+    assert!(stderr_str(&fw).contains("comment"), "{}", stderr_str(&fw));
+
+    let d1 = dir.write("d1.json", "{\"keep\":1,\"gone\":42}\n");
+    let d2 = dir.write("d2.json", "{\"keep\":1,\"added\":9}\n");
+    let dstat = run_cli(
+        &["diff", "--stat", d1.to_str().unwrap(), d2.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&dstat), 1);
+    let ds = stdout_str(&dstat);
+    assert!(
+        ds.contains("- /gone: 42") && ds.contains("+1 added, -1 removed"),
+        "{ds}"
+    );
+
+    let bad1 = dir.write("bad1.json", "{\"a\": bad}");
+    let bad2 = dir.write("bad2.json", "{\"b\": [1,]}");
+    let batch_v = run_cli(
+        &["validate", bad1.to_str().unwrap(), bad2.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&batch_v), 5);
+    let bv_err = stderr_str(&batch_v);
+    assert!(
+        bv_err.contains("bad1.json") && bv_err.contains("bad2.json") && bv_err.contains(" | "),
+        "{bv_err}"
+    );
+
+    let sq_hint = run_cli(&["SELECT * FROM _", c1.to_str().unwrap()], None);
+    assert_eq!(code_of(&sq_hint), 3);
+    assert!(
+        stderr_str(&sq_hint).contains("--sql"),
+        "{}",
+        stderr_str(&sq_hint)
+    );
+
+    let xml_ns = b"<root xmlns=\"http://example.com/ns\"><item>hi</item></root>";
+    let x_zero = run_cli(&["--xpath", "--from", "xml", "//item"], Some(xml_ns));
+    assert_eq!(code_of(&x_zero), 0);
+    assert!(
+        stderr_str(&x_zero).contains("--xpath-ns"),
+        "{}",
+        stderr_str(&x_zero)
+    );
+
+    let sub_h = run_cli(&["edit", "--help"], None);
+    assert_eq!(code_of(&sub_h), 0);
+    assert!(
+        stdout_str(&sub_h).contains("EDIT GRAMMAR"),
+        "{}",
+        stdout_str(&sub_h)
+    );
+
+    let bad_flag = run_cli(&["--compct-output"], None);
+    assert_eq!(code_of(&bad_flag), 2);
+    assert!(
+        stderr_str(&bad_flag).contains("--compact-output"),
+        "{}",
+        stderr_str(&bad_flag)
+    );
+}

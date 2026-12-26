@@ -1,9 +1,17 @@
-//! Unified CLI error representation, exit-code classification, and 2-line caret source snippets.
+//! Unified CLI error representation, exit-code classification, color policy,
+//! and line-numbered caret source snippets.
 
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
+
+use stury::formats::detect::SniffResult;
+use stury::model::format::FormatId;
+use stury::model::offset_to_line_col;
+
+use super::args::ColorMode;
 
 pub(crate) const EXIT_OK: u8 = 0;
 pub(crate) const EXIT_FALSE_OR_DIRTY: u8 = 1;
@@ -19,6 +27,7 @@ pub(crate) struct CliError {
     pub(crate) exit_code: u8,
     pub(crate) message: String,
     pub(crate) snippet: Option<String>,
+    pub(crate) hint: Option<String>,
 }
 
 impl CliError {
@@ -27,6 +36,7 @@ impl CliError {
             exit_code: EXIT_USAGE,
             message: msg.into(),
             snippet: None,
+            hint: None,
         }
     }
     pub(crate) fn compile(msg: impl Into<String>, src: Option<&str>, off: Option<usize>) -> Self {
@@ -37,6 +47,7 @@ impl CliError {
             exit_code: EXIT_COMPILE,
             message: msg.into(),
             snippet,
+            hint: None,
         }
     }
     pub(crate) fn runtime(msg: impl Into<String>) -> Self {
@@ -44,6 +55,7 @@ impl CliError {
             exit_code: EXIT_RUNTIME,
             message: msg.into(),
             snippet: None,
+            hint: None,
         }
     }
     pub(crate) fn rt(e: impl std::fmt::Display) -> Self {
@@ -60,6 +72,7 @@ impl CliError {
             exit_code: EXIT_RUNTIME,
             message: msg.into(),
             snippet: format_snippet(src, off, 120),
+            hint: None,
         }
     }
     pub(crate) fn with_code(exit_code: u8, msg: impl Into<String>) -> Self {
@@ -67,36 +80,137 @@ impl CliError {
             exit_code,
             message: msg.into(),
             snippet: None,
+            hint: None,
         }
+    }
+    pub(crate) fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        let h = hint.into();
+        if !h.is_empty() {
+            self.hint = Some(h);
+        }
+        self
     }
 }
 
+/// Maps a zero-based byte offset in `src` to a 1-based UTF-8 `(line, col)` pair.
+#[inline]
 pub(crate) fn line_col(src: &[u8], offset: usize) -> (usize, usize) {
-    let (mut line, mut col) = (1usize, 1usize);
-    for &b in &src[..offset.min(src.len())] {
-        if b == b'\n' {
-            (line, col) = (line + 1, 1);
-        } else {
-            col += 1;
-        }
-    }
-    (line, col)
+    offset_to_line_col(src, offset)
 }
 
-pub(crate) fn print_error(err: &CliError) {
+/// Unified color precedence:
+/// `-C`/`-M`/`--color` > `NO_COLOR` > `CLICOLOR_FORCE` > `CLICOLOR` > `is_terminal()`.
+pub(crate) fn should_color_stream(mode: ColorMode, is_tty: bool) -> bool {
+    match mode {
+        ColorMode::Always => true,
+        ColorMode::Never => false,
+        ColorMode::Auto => {
+            if env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+                return false;
+            }
+            if env::var_os("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0") {
+                return true;
+            }
+            if env::var_os("CLICOLOR").is_some_and(|v| v == "0") {
+                return false;
+            }
+            is_tty
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn should_color_stderr(mode: ColorMode) -> bool {
+    should_color_stream(mode, io::stderr().is_terminal())
+}
+
+#[inline]
+pub(crate) fn should_color_stdout(mode: ColorMode) -> bool {
+    should_color_stream(mode, io::stdout().is_terminal())
+}
+
+pub(crate) fn print_error(err: &CliError, mode: ColorMode) {
     let mut se = io::stderr().lock();
+    let color = should_color_stderr(mode);
     if !err.message.is_empty() {
         let _ = writeln!(se, "{}", err.message);
     }
     if let Some(snip) = &err.snippet {
-        let color =
-            io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
         if color && let Some((l1, l2)) = snip.split_once('\n') {
             let _ = writeln!(se, "{l1}\n\x1b[1;31m{}\x1b[0m", l2.trim_end_matches('\n'));
         } else {
             let _ = write!(se, "{snip}");
         }
     }
+    if let Some(hint) = &err.hint {
+        if color {
+            let _ = writeln!(se, "\x1b[36mhint:\x1b[0m {hint}");
+        } else {
+            let _ = writeln!(se, "hint: {hint}");
+        }
+    }
+}
+
+pub(crate) fn format_parse_error(
+    file: &str,
+    src: &[u8],
+    offset: usize,
+    msg: &str,
+    hint: Option<String>,
+) -> CliError {
+    let (l, c) = line_col(src, offset);
+    let err = CliError::parse_with_snippet(format!("stury: {file}:{l}:{c}: {msg}"), src, offset);
+    match hint {
+        Some(h) => err.with_hint(h),
+        None => err,
+    }
+}
+
+/// Suggests an explicit `--from` flag when auto-detection failed on JSONC/JSON5 features or
+/// ambiguous inputs.
+pub(crate) fn auto_detect_hint(
+    sniff: Option<&SniffResult>,
+    explicit_from: Option<FormatId>,
+    raw: &[u8],
+    fmt: FormatId,
+) -> Option<String> {
+    if explicit_from.is_some() {
+        return None;
+    }
+    if fmt == FormatId::Json {
+        let head = &raw[..raw.len().min(64 * 1024)];
+        if head.windows(2).any(|w| w == b"//" || w == b"/*") {
+            return Some("input contains comments; try --from jsonc or --from json5".to_owned());
+        }
+        let mut i = 0;
+        while i + 1 < head.len() {
+            if head[i] == b',' {
+                let mut j = i + 1;
+                while j < head.len() && head[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if matches!(head.get(j), Some(b'}' | b']')) {
+                    return Some(
+                        "input appears to contain trailing commas; try --from jsonc or --from json5"
+                            .to_owned(),
+                    );
+                }
+            }
+            i += 1;
+        }
+    }
+    if let Some(s) = sniff
+        && s.ambiguous
+        && !s.alternatives.is_empty()
+    {
+        let alts: Vec<&str> = s.alternatives.iter().map(|(f, _)| f.name()).collect();
+        return Some(format!(
+            "format detection was ambiguous (detected '{}', alternatives: {}); pass --from FORMAT to disambiguate",
+            fmt.name(),
+            alts.join(", ")
+        ));
+    }
+    None
 }
 
 #[inline]
@@ -122,6 +236,7 @@ pub(crate) fn format_snippet(src: &[u8], at: usize, max_cols: usize) -> Option<S
     if pos == src.len() && pos > 0 && src[pos - 1] == b'\n' {
         pos -= 1 + usize::from(pos > 1 && src[pos - 2] == b'\r');
     }
+    let line_no = offset_to_line_col(src, pos).0;
     let mut lo = pos;
     while lo > 0 && src[lo - 1] != b'\n' && pos - lo < lim {
         lo -= 1;
@@ -201,8 +316,13 @@ pub(crate) fn format_snippet(src: &[u8], at: usize, max_cols: usize) -> Option<S
         (true, true, wl, wh)
     };
     let caret = if hl { 3 } else { 0 } + pre.saturating_sub(wlo).min(whi - wlo);
-    let mut out = String::with_capacity(cap + caret + 16);
-    out.push_str(if hl { "  ..." } else { "  " });
+    let num_str = line_no.to_string();
+    let gw = num_str.len().max(2);
+    let mut out = String::with_capacity(cap + caret + gw * 2 + 24);
+    let _ = write!(out, " {num_str:>gw$} | ");
+    if hl {
+        out.push_str("...");
+    }
     let mut col = 0usize;
     for ch in s.chars() {
         if ch == '\t' {
@@ -225,10 +345,75 @@ pub(crate) fn format_snippet(src: &[u8], at: usize, max_cols: usize) -> Option<S
     if hr {
         out.push_str("...");
     }
-    out.push_str("\n  ");
+    let _ = write!(out, "\n {:>gw$} | ", "");
     for _ in 0..caret {
         out.push(' ');
     }
     out.push_str("^\n");
     Some(out)
+}
+
+/// Renders a compact unified diff between `old` and `new` with 3 lines of context (optional ANSI
+/// colors on TTY/`-C`).
+pub(crate) fn format_unified_diff(label: &str, old: &[u8], new: &[u8], color: bool) -> String {
+    if old == new {
+        return String::new();
+    }
+    let old_s = String::from_utf8_lossy(old);
+    let new_s = String::from_utf8_lossy(new);
+    let a: Vec<&str> = old_s.lines().collect();
+    let b: Vec<&str> = new_s.lines().collect();
+    let mut out = String::new();
+    if color {
+        let _ = writeln!(out, "\x1b[1m--- {label}\x1b[0m");
+        let _ = writeln!(out, "\x1b[1m+++ {label}\x1b[0m");
+    } else {
+        let _ = writeln!(out, "--- {label}");
+        let _ = writeln!(out, "+++ {label}");
+    }
+    let mut pre = 0usize;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
+    }
+    let (mut ai_end, mut bi_end) = (a.len(), b.len());
+    while ai_end > pre && bi_end > pre && a[ai_end - 1] == b[bi_end - 1] {
+        ai_end -= 1;
+        bi_end -= 1;
+    }
+    let ctx_lo = pre.saturating_sub(3);
+    let ctx_hi_a = (ai_end + 3).min(a.len());
+    let ctx_hi_b = (bi_end + 3).min(b.len());
+    let hdr = format!(
+        "@@ -{},{} +{},{} @@",
+        ctx_lo + 1,
+        ctx_hi_a.saturating_sub(ctx_lo),
+        ctx_lo + 1,
+        ctx_hi_b.saturating_sub(ctx_lo)
+    );
+    if color {
+        let _ = writeln!(out, "\x1b[36m{hdr}\x1b[0m");
+    } else {
+        let _ = writeln!(out, "{hdr}");
+    }
+    for line in &a[ctx_lo..pre] {
+        let _ = writeln!(out, " {line}");
+    }
+    for line in &a[pre..ai_end] {
+        if color {
+            let _ = writeln!(out, "\x1b[31m-{line}\x1b[0m");
+        } else {
+            let _ = writeln!(out, "-{line}");
+        }
+    }
+    for line in &b[pre..bi_end] {
+        if color {
+            let _ = writeln!(out, "\x1b[32m+{line}\x1b[0m");
+        } else {
+            let _ = writeln!(out, "+{line}");
+        }
+    }
+    for line in &a[ai_end..ctx_hi_a] {
+        let _ = writeln!(out, " {line}");
+    }
+    out
 }

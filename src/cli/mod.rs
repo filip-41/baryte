@@ -1,18 +1,26 @@
-//! Thin `lexopt`-powered CLI shell routing queries, validation, and lossless edits into `stury`.
+//! Thin `lexopt`-powered CLI shell routing queries, validation, inspection, formatting,
+//! diff/merge, and lossless edits into `stury`.
 
 pub(crate) mod args;
 pub(crate) mod diag;
-pub(crate) mod dispatch;
+pub(crate) mod edit;
+pub(crate) mod input;
+pub(crate) mod inspect;
 pub(crate) mod io;
+pub(crate) mod jq;
+pub(crate) mod nav_peg;
 pub(crate) mod render;
+pub(crate) mod sq;
+pub(crate) mod sql;
 pub(crate) mod subcmd;
+pub(crate) mod table;
 
 use std::io::{self as stdio, Write};
 
 use stury::{VERSION, kern};
 
-use args::Subcommand;
-use diag::{EXIT_OK, print_error};
+use args::{CliOptions, ColorMode, OutputFormat, QueryLang, Subcommand};
+use diag::{CliError, EXIT_OK, print_error};
 
 /// Terminal outcome returned by [`run`] so `main` can map `BrokenPipe` cleanly to Unix `SIGPIPE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,11 +41,45 @@ pub(crate) fn write_stdout_str(s: &str) -> RunExit {
     }
 }
 
+fn run_edit_dispatch(o: &CliOptions) -> input::Res {
+    let (script, lbl) = edit::validate_edit_lang(o)?;
+    if edit::is_sq_edit_script(o, &script) {
+        sq::run_edit_sq(o, &script, &lbl)
+    } else {
+        edit::run_edit_cst_ops(o, &script)
+    }
+}
+
+fn run_query(o: &CliOptions) -> input::Res {
+    if o.in_place || o.check {
+        return run_edit_dispatch(o);
+    }
+    if let Some(OutputFormat::Format(out_f)) = o.to {
+        render::check_binary_stdout_tty(o, out_f)?;
+    }
+    if o.stream {
+        if o.lang != QueryLang::Jq {
+            return Err(CliError::usage(format!(
+                "stury: --stream requires --jq (cannot be used with --{})",
+                o.lang.name()
+            )));
+        }
+        return jq::run_json_stream(o);
+    }
+    match o.lang {
+        QueryLang::Sq => sq::run_sq(o),
+        QueryLang::Jq => jq::run_jq(o),
+        QueryLang::Sql => sql::run_sql(o),
+        QueryLang::JsonPath | QueryLang::XPath | QueryLang::Css => nav_peg::run_nav(o),
+        QueryLang::Peg => nav_peg::run_peg(o),
+    }
+}
+
 pub(crate) fn run() -> RunExit {
     let opts = match args::parse_args() {
         Ok(o) => o,
         Err(e) => {
-            print_error(&e);
+            print_error(&e, ColorMode::Auto);
             return RunExit::Code(e.exit_code);
         }
     };
@@ -48,19 +90,27 @@ pub(crate) fn run() -> RunExit {
     }
 
     let res = match opts.subcommand {
-        Subcommand::Help => return write_stdout_str(args::HELP_TEXT),
-        Subcommand::Validate => dispatch::run_validate(&opts),
-        Subcommand::Edit => dispatch::run_edit(&opts),
+        Subcommand::Help(topic) => return write_stdout_str(args::subcommand_help(topic)),
+        Subcommand::Validate => {
+            if (opts.filter_file.is_some() || opts.explicit_lang) && opts.lang == QueryLang::Sq {
+                sq::run_check_sq(&opts)
+            } else {
+                input::run_validate(&opts)
+            }
+        }
+        Subcommand::Edit => run_edit_dispatch(&opts),
+        Subcommand::Patch => edit::run_patch(&opts),
         Subcommand::Fmt => subcmd::run_fmt(&opts),
         Subcommand::Diff => subcmd::run_diff(&opts),
         Subcommand::Merge => subcmd::run_merge(&opts),
-        Subcommand::Query => dispatch::run_query(&opts),
+        Subcommand::Inspect => inspect::run_inspect(&opts),
+        Subcommand::Query => run_query(&opts),
     };
 
     match res {
         Ok(exit) => exit,
         Err(e) => {
-            print_error(&e);
+            print_error(&e, opts.color);
             RunExit::Code(e.exit_code)
         }
     }

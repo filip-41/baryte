@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::io::{self, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 
@@ -12,29 +12,23 @@ use stury::formats::dispatch::{ReadOptions, for_each_doc_tape, with_doc_tape};
 use stury::formats::{make_batch_writer, make_tree_writer};
 use stury::host::{ByteWrite, IoError, NeverCancel, NoopClock, OwnedReadAt};
 use stury::model::columnar::ScalarValue;
+use stury::model::facts::FactMask;
 use stury::model::format::{CapFlags as C, FormatId as F};
+use stury::ops::diff::{ConflictKind, DiffOp, DiffValue};
 
 use super::RunExit;
 use super::args::{CliFactsPolicy as FP, CliOptions, MergeStrategyArg as MS, OutputFormat};
-use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK};
-use super::dispatch::{
-    emit_bytes, input_files, map_write_err, scan_table_to_scalar_rows, source_err_to_cli,
-    table_source_from_input,
+use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_diff};
+use super::input::{
+    Res, emit_bytes, input_files, map_write_err, read_opts_from_cli, scan_table_to_scalar_rows,
+    source_err_to_cli, table_source_from_input,
 };
-use super::io::{InputSource, LazyExecutor, open_input_bounded};
-use super::render::{OutWriter, build_write_options_for, check_binary_stdout_tty};
-
-type Res = Result<RunExit, E>;
-
-enum FE {
-    Src(stury::model::SourceError),
-    Cli(E),
-}
-impl From<stury::model::SourceError> for FE {
-    fn from(e: stury::model::SourceError) -> Self {
-        Self::Src(e)
-    }
-}
+use super::io::{InputSource, LazyExecutor, open_input_bounded, refuse_compressed_in_place};
+use super::render::{
+    OutWriter, build_write_options_for, check_binary_stdout_tty, is_batch_only, is_table_output,
+    maybe_highlight_output, resolve_stdout_color,
+};
+use super::table::write_scalars_as_display_table;
 
 struct SharedWrite<W>(Arc<Mutex<W>>);
 
@@ -107,7 +101,7 @@ fn try_fast_binary_ndjson_fmt(
     use stury::formats::cbor::{CborOptions, cbor_to_ndjson_parallel};
     use stury::formats::msgpack::{MsgPackOptions, msgpack_to_ndjson_parallel};
 
-    if o.facts_policy == FP::Strict || o.max_nodes.is_some() {
+    if matches!(o.facts_policy, FP::Strict | FP::Warn) || o.max_nodes.is_some() || o.show_tags {
         return Ok(None);
     }
     if matches!(in_f, F::MsgPack | F::Cbor) && out_f == F::Ndjson {
@@ -254,34 +248,44 @@ fn stream_table_to_batch<W: ByteWrite + Send + 'static>(
     }
 }
 
+type FormatOneResult = (Vec<u8>, Option<Vec<u8>>, FactMask);
+
 fn format_one(
     mut src: InputSource,
     in_f: F,
     out_f: F,
     o: &CliOptions,
     ex: &LazyExecutor,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), E> {
+) -> Result<FormatOneResult, E> {
     let (nm, len) = (src.name().to_owned(), src.byte_len());
     let (ff, tf) = (in_f.caps().flags, out_f.caps().flags);
     let wo = build_write_options_for(o, out_f);
     let at = |e: &dyn Display| E::rt_at(&nm, e);
     let custom_tbl = (matches!(in_f, F::Csv | F::Tsv)
-        && (o.no_header || o.ragged || o.delimiter.is_some()))
+        && (o.no_header
+            || o.ragged
+            || o.delimiter.is_some()
+            || o.header.is_some()
+            || o.quote.is_some()
+            || o.all_strings
+            || o.comment.is_some()))
         || (matches!(in_f, F::Xlsx | F::Ods) && o.no_header);
     let table_to_batch = ff.contains(C::READ_TABLE)
         && tf.contains(C::WRITE_BATCH)
         && out_f != F::Json
-        && !(ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE))
-        && in_f != F::Ndjson;
+        && (!(ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE))
+            || in_f == F::Ndjson && is_batch_only(out_f));
 
     if table_to_batch {
-        let orig = if o.check || o.in_place {
+        let orig = if o.check || o.in_place || o.diff_preview {
             let b = src.read_all_bounded(o.max_memory)?;
             let reader = Arc::new(OwnedReadAt::from_vec(b.clone()));
             src = InputSource::Random {
                 len: b.len() as u64,
                 reader,
                 name: nm.clone(),
+                compression: stury::formats::detect::CompressionKind::None,
+                sniff: None,
             };
             Some(b)
         } else {
@@ -292,7 +296,7 @@ fn format_one(
         let out = Arc::try_unwrap(buf.0)
             .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
             .unwrap_or_else(|a| a.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        return Ok((out, orig));
+        return Ok((out, orig, FactMask::NONE));
     }
 
     if !custom_tbl {
@@ -301,35 +305,34 @@ fn format_one(
         if let Some(out) = try_fast_binary_ndjson_fmt(&raw, in_f, out_f, o, &wo, ex.select(len))
             .map_err(|e| at(&e))?
         {
-            return Ok((out, Some(raw)));
+            return Ok((out, Some(raw), FactMask::NONE));
         }
         let (fc, tc) = (in_f.caps(), out_f.caps());
-        let ro = ReadOptions {
-            preserve_facts: o.facts_policy != FP::Drop
-                && !fc.native_facts.is_empty()
-                && (o.facts_policy == FP::Strict || !tc.native_facts.is_empty()),
-            delimiter: o.delimiter,
-            max_depth: o.max_depth,
-            max_nodes: o.max_nodes,
-            ..Default::default()
-        };
-        let out = stury::convert_with_read_options(&raw, in_f, out_f, &ro, &wo).map_err(|e| {
+        let mut ro = read_opts_from_cli(o);
+        ro.preserve_facts = o.facts_policy != FP::Drop
+            && !fc.native_facts.is_empty()
+            && (matches!(o.facts_policy, FP::Strict | FP::Warn) || !tc.native_facts.is_empty());
+        let (out, dropped) = stury::convert_with_read_options_report(&raw, in_f, out_f, &ro, &wo)
+            .map_err(|e| {
             if o.facts_policy == FP::Strict && e.message().contains("semantic facts") {
                 E::rt_at(&nm, format!("--facts-policy strict: {e}"))
+                    .with_hint("pass --facts-policy drop to allow dropping unsupported facts")
             } else {
                 at(&e)
             }
         })?;
-        return Ok((out, Some(raw)));
+        return Ok((out, Some(raw), dropped));
     }
 
-    let orig = if o.check || o.in_place {
+    let orig = if o.check || o.in_place || o.diff_preview {
         let b = src.read_all_bounded(o.max_memory)?;
         let reader = Arc::new(OwnedReadAt::from_vec(b.clone()));
         src = InputSource::Random {
             len: b.len() as u64,
             reader,
             name: nm.clone(),
+            compression: stury::formats::detect::CompressionKind::None,
+            sniff: None,
         };
         Some(b)
     } else {
@@ -349,7 +352,7 @@ fn format_one(
             .map_err(|e| at(&e))?;
     }
     w.finish(&mut out).map_err(|e| at(&e))?;
-    Ok((out, orig))
+    Ok((out, orig, FactMask::NONE))
 }
 
 pub(crate) fn run_fmt(o: &CliOptions) -> Res {
@@ -362,18 +365,22 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
     if let Some(OutputFormat::Format(out_f)) = o.to {
         check_binary_stdout_tty(o, out_f)?;
     }
-    let (ex, mut out, mut dirty_any) = (
-        LazyExecutor::new(o.threads),
-        OutWriter::for_options(o)?,
-        false,
-    );
+    let ex = LazyExecutor::new(o.threads);
+    let mut out: Option<OutWriter> = None;
+    let mut dirty_any = false;
+    let diff_color = resolve_stdout_color(o, false);
+
     for fp in input_files(o) {
         let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
+        refuse_compressed_in_place(&src, o)?;
+        let nm = src.name().to_owned();
         let in_f = src.detect_format(o.from, fp);
         let out_f = match o.to {
             Some(OutputFormat::Format(f)) => f,
-            Some(OutputFormat::Raw) => {
-                return Err(E::usage("stury: fmt does not support '--to raw'"));
+            Some(OutputFormat::Raw | OutputFormat::Table) => {
+                return Err(E::usage(
+                    "stury: fmt does not support '--to raw' or '--to table'",
+                ));
             }
             None if in_f.caps().flags.intersects(C::WRITE_TREE | C::WRITE_BATCH) => in_f,
             None => F::Json,
@@ -382,39 +389,67 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
         let (ff, tf) = (in_f.caps().flags, out_f.caps().flags);
         let stream_direct = !o.check
             && !o.in_place
-            && o.output_file.is_none()
+            && !o.diff_preview
             && ff.contains(C::READ_TABLE)
             && tf.contains(C::WRITE_BATCH)
             && out_f != F::Json
-            && !(ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE))
-            && in_f != F::Ndjson;
+            && (!(ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE))
+                || (in_f == F::Ndjson && is_batch_only(out_f)));
         if stream_direct {
             let wo = build_write_options_for(o, out_f);
-            let shared = SharedWrite(Arc::new(Mutex::new(OutWriter::for_options(o)?)));
+            let writer = out.take().map_or_else(|| OutWriter::for_options(o), Ok)?;
+            let shared = SharedWrite(Arc::new(Mutex::new(writer)));
             if let Some(ex) = stream_table_to_batch(src, in_f, out_f, o, wo, &ex, shared.clone())? {
                 return Ok(ex);
             }
-            if let Err(e) = shared
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .flush_final()
-            {
+            let mut w = Arc::try_unwrap(shared.0)
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .unwrap_or_else(|_| OutWriter::new(o.unbuffered));
+            if let Err(e) = w.flush_final() {
                 return map_write_err(stury::model::write::WriteError::Io(e));
             }
+            out = Some(w);
             continue;
         }
-        let (fmt_b, orig) = format_one(src, in_f, out_f, o, &ex)?;
+        let (fmt_b, orig, dropped) = format_one(src, in_f, out_f, o, &ex)?;
+        if o.facts_policy == FP::Warn && !dropped.is_empty() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "stury: warning: {nm}: conversion dropped semantic facts: {dropped}"
+            );
+        }
         let dirty = orig.as_deref() != Some(fmt_b.as_slice());
         if o.check {
+            if dirty {
+                let _ = writeln!(io::stderr().lock(), "would reformat: {nm}");
+            }
             dirty_any |= dirty;
-        } else if (!o.in_place || dirty)
-            && let Some(e) = emit_bytes(o, fp, &fmt_b, &mut out)?
-        {
-            return Ok(e);
+        } else if o.diff_preview {
+            dirty_any |= dirty;
+            if dirty {
+                let udiff =
+                    format_unified_diff(&nm, orig.as_deref().unwrap_or(&[]), &fmt_b, diff_color);
+                let w = match out.as_mut() {
+                    Some(w) => w,
+                    None => out.insert(OutWriter::for_options(o)?),
+                };
+                if let Some(e) = emit_bytes(o, fp, udiff.as_bytes(), w)? {
+                    return Ok(e);
+                }
+            }
+        } else if !o.in_place || dirty {
+            let w = match out.as_mut() {
+                Some(w) => w,
+                None => out.insert(OutWriter::for_options(o)?),
+            };
+            let highlighted = maybe_highlight_output(o, out_f, &fmt_b);
+            let to_emit = highlighted.as_deref().unwrap_or(&fmt_b);
+            if let Some(e) = emit_bytes(o, fp, to_emit, w)? {
+                return Ok(e);
+            }
         }
     }
-    Ok(RunExit::Code(if o.check && dirty_any {
+    Ok(RunExit::Code(if (o.check || o.diff_preview) && dirty_any {
         EXIT_FALSE_OR_DIRTY
     } else {
         EXIT_OK
@@ -436,26 +471,107 @@ fn jcompact(sc: &ScalarValue) -> String {
         .to_owned()
 }
 
-fn parse_dv(b: &[u8], fmt: F, nm: &str) -> Result<stury::ops::diff::DiffValue, E> {
-    with_doc_tape::<_, stury::model::SourceError>(b, fmt, &ReadOptions::default(), |t, _| {
-        Ok(stury::ops::diff::DiffValue::from_tape(t, 0))
-    })
-    .map_err(|e| source_err_to_cli(nm, e))
+fn join_usizes(xs: &[usize]) -> String {
+    let mut s = String::from("[");
+    for (i, &v) in xs.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "{v}");
+    }
+    s.push(']');
+    s
 }
 
-fn parse_multi_dv(b: &[u8], fmt: F, nm: &str) -> Result<Vec<stury::ops::diff::DiffValue>, E> {
+fn lookup_dv_pointer<'a>(root: &'a DiffValue, ptr: &str) -> Option<&'a DiffValue> {
+    if ptr.is_empty() {
+        return Some(root);
+    }
+    let rest = ptr.strip_prefix('/')?;
+    let mut cur = root;
+    for raw in rest.split('/') {
+        let seg = raw.replace("~1", "/").replace("~0", "~");
+        cur = match cur {
+            DiffValue::Object(es) => &es.iter().find(|(k, _)| k == &seg)?.1,
+            DiffValue::Array(xs) => xs.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn parse_dv(b: &[u8], fmt: F, nm: &str, ro: &ReadOptions) -> Result<DiffValue, E> {
+    with_doc_tape::<_, stury::model::SourceError>(b, fmt, ro, |t, _| Ok(DiffValue::from_tape(t, 0)))
+        .map_err(|e| source_err_to_cli(nm, e))
+}
+
+fn parse_multi_dv(b: &[u8], fmt: F, nm: &str, ro: &ReadOptions) -> Result<Vec<DiffValue>, E> {
     let mut docs = Vec::new();
-    for_each_doc_tape::<stury::model::SourceError>(b, fmt, &ReadOptions::default(), |t, _| {
-        docs.push(stury::ops::diff::DiffValue::from_tape(t, 0));
+    for_each_doc_tape::<stury::model::SourceError>(b, fmt, ro, |t, _| {
+        docs.push(DiffValue::from_tape(t, 0));
         Ok(())
     })
     .map_err(|e| source_err_to_cli(nm, e))?;
     Ok(docs)
 }
 
+fn diff_ops_to_json(ops: &[DiffOp], left_doc: Option<&DiffValue>) -> String {
+    let items: Vec<ScalarValue> = ops
+        .iter()
+        .map(|op| match op {
+            DiffOp::Add { path, value } => ScalarValue::Struct(vec![
+                (Box::from("op"), ScalarValue::Utf8("add".into())),
+                (Box::from("path"), ScalarValue::Utf8(path.clone())),
+                (Box::from("value"), value.to_scalar()),
+            ]),
+            DiffOp::Remove { path } => {
+                let mut fs = vec![
+                    (Box::from("op"), ScalarValue::Utf8("remove".into())),
+                    (Box::from("path"), ScalarValue::Utf8(path.clone())),
+                ];
+                if let Some(old) = left_doc.and_then(|d| lookup_dv_pointer(d, path)) {
+                    fs.push((Box::from("old_value"), old.to_scalar()));
+                }
+                ScalarValue::Struct(fs)
+            }
+            DiffOp::Replace {
+                path,
+                old_value,
+                value,
+            } => {
+                let mut fs = vec![
+                    (Box::from("op"), ScalarValue::Utf8("replace".into())),
+                    (Box::from("path"), ScalarValue::Utf8(path.clone())),
+                ];
+                if let Some(old) = old_value {
+                    fs.push((Box::from("old_value"), old.to_scalar()));
+                }
+                fs.push((Box::from("value"), value.to_scalar()));
+                ScalarValue::Struct(fs)
+            }
+            DiffOp::Move { from, path } => ScalarValue::Struct(vec![
+                (Box::from("op"), ScalarValue::Utf8("move".into())),
+                (Box::from("from"), ScalarValue::Utf8(from.clone())),
+                (Box::from("path"), ScalarValue::Utf8(path.clone())),
+            ]),
+            DiffOp::Copy { from, path } => ScalarValue::Struct(vec![
+                (Box::from("op"), ScalarValue::Utf8("copy".into())),
+                (Box::from("from"), ScalarValue::Utf8(from.clone())),
+                (Box::from("path"), ScalarValue::Utf8(path.clone())),
+            ]),
+            DiffOp::Test { path, value } => ScalarValue::Struct(vec![
+                (Box::from("op"), ScalarValue::Utf8("test".into())),
+                (Box::from("path"), ScalarValue::Utf8(path.clone())),
+                (Box::from("value"), value.to_scalar()),
+            ]),
+        })
+        .collect();
+    format!("{}\n", jcompact(&ScalarValue::List(items)))
+}
+
 pub(crate) fn run_diff(o: &CliOptions) -> Res {
     use stury::ops::diff::{
-        DEFAULT_MAX_DEPTH, DiffOp as DO, DiffOptions, DiffValue as DV, diff_batches, diff_tapes,
+        DEFAULT_MAX_DEPTH, DiffOp as DO, DiffOptions, DiffValue as DV, diff_batches,
         diff_to_json_patch, diff_values,
     };
     if o.files.len() != 2 {
@@ -473,6 +589,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         sn.detect_format(o.from, Some(pn)),
     );
     let (pool, mut out) = (LazyExecutor::new(o.threads), OutWriter::for_options(o)?);
+    let color = resolve_stdout_color(o, false);
 
     if !o.keys.is_empty()
         && !o.emit_patch
@@ -503,6 +620,99 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
             .map_err(|e| E::rt_at(pn, e))?;
         let r = diff_batches(&lbs, &rbs, &keys).map_err(E::rt)?;
         let eq = r.added.is_empty() && r.removed.is_empty() && r.modified.is_empty();
+        let force_json = matches!(o.to, Some(OutputFormat::Format(F::Json)));
+        if !force_json && (is_table_output(o) || color) {
+            let mut rows = Vec::new();
+            for &ri in &r.added {
+                rows.push(ScalarValue::Struct(vec![
+                    (Box::from("status"), ScalarValue::Utf8("+ added".into())),
+                    (Box::from("row"), ScalarValue::UInt64(ri as u64)),
+                    (
+                        Box::from("changed_columns"),
+                        ScalarValue::Utf8(String::new()),
+                    ),
+                ]));
+            }
+            for &ri in &r.removed {
+                rows.push(ScalarValue::Struct(vec![
+                    (Box::from("status"), ScalarValue::Utf8("- removed".into())),
+                    (Box::from("row"), ScalarValue::UInt64(ri as u64)),
+                    (
+                        Box::from("changed_columns"),
+                        ScalarValue::Utf8(String::new()),
+                    ),
+                ]));
+            }
+            for m in &r.modified {
+                let cnames: Vec<String> = m
+                    .changed_columns
+                    .iter()
+                    .map(|&ci| {
+                        cols.get(ci)
+                            .map_or_else(|| format!("col_{ci}"), |c| c.name.clone())
+                    })
+                    .collect();
+                rows.push(ScalarValue::Struct(vec![
+                    (Box::from("status"), ScalarValue::Utf8("~ modified".into())),
+                    (
+                        Box::from("row"),
+                        ScalarValue::Utf8(format!("{} -> {}", m.left_row, m.right_row)),
+                    ),
+                    (
+                        Box::from("changed_columns"),
+                        ScalarValue::Utf8(cnames.join(", ")),
+                    ),
+                ]));
+            }
+            if is_table_output(o) {
+                if let Err(e) = write_scalars_as_display_table(&rows, false, color, &mut out)
+                    .and_then(|()| out.flush_final())
+                {
+                    return map_write_err(stury::model::write::WriteError::Io(e));
+                }
+            } else {
+                let mut text = String::new();
+                for &ri in &r.added {
+                    let _ = writeln!(text, "\x1b[32m+ row {ri}\x1b[0m");
+                }
+                for &ri in &r.removed {
+                    let _ = writeln!(text, "\x1b[31m- row {ri}\x1b[0m");
+                }
+                for m in &r.modified {
+                    let cnames: Vec<&str> = m
+                        .changed_columns
+                        .iter()
+                        .map(|&ci| cols.get(ci).map_or("?", |c| c.name.as_str()))
+                        .collect();
+                    let _ = writeln!(
+                        text,
+                        "\x1b[33m~ row {} -> {}: changed [{}]\x1b[0m",
+                        m.left_row,
+                        m.right_row,
+                        cnames.join(", ")
+                    );
+                }
+                if o.stat || !eq {
+                    let _ = writeln!(
+                        text,
+                        "+{} added, -{} removed, ~{} modified, {} unchanged",
+                        r.added.len(),
+                        r.removed.len(),
+                        r.modified.len(),
+                        r.unchanged
+                    );
+                }
+                if let Some(ex) = emit_bytes(o, None, text.as_bytes(), &mut out)? {
+                    return Ok(ex);
+                }
+            }
+            return Ok(RunExit::Code(if eq {
+                EXIT_OK
+            } else {
+                EXIT_FALSE_OR_DIRTY
+            }));
+        }
+        // Guardrail #2: preserve exact compact JSON on piped non-TTY or `--to json`, with zero `{:?}`.
         let mods: Vec<String> = r
             .modified
             .iter()
@@ -526,9 +736,9 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
             })
             .collect();
         let s = format!(
-            "{{\"added\":{:?},\"removed\":{:?},\"modified\":[{}],\"unchanged\":{}}}\n",
-            r.added,
-            r.removed,
+            "{{\"added\":{},\"removed\":{},\"modified\":[{}],\"unchanged\":{}}}\n",
+            join_usizes(&r.added),
+            join_usizes(&r.removed),
             mods.join(","),
             r.unchanged
         );
@@ -542,77 +752,101 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         }));
     }
 
+    if o.keys.len() > 1 {
+        return Err(E::usage(
+            "stury: composite --key with multiple columns is only supported for tabular diffs (CSV/TSV/Parquet/Arrow/STY/XLSX/ODS)",
+        ));
+    }
+
     let dopts = DiffOptions {
         array_key: o.keys.first().map(String::as_str),
+        detect_moves: !o.no_moves,
         max_depth: o.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
         include_old_values: !o.emit_patch,
         ..Default::default()
     };
-    let (fo_fl, fn_fl) = (fo.caps().flags, fn_.caps().flags);
-    let ops = if fo_fl.contains(C::READ_TREE) && fn_fl.contains(C::READ_TREE) {
-        let (bo, bn) = (
-            so.read_all_bounded(o.max_memory)?,
-            sn.read_all_bounded(o.max_memory)?,
-        );
-        if !fo_fl.contains(C::MULTI_DOC) && !fn_fl.contains(C::MULTI_DOC) {
-            let ro = ReadOptions::default();
-            with_doc_tape::<Vec<DO>, FE>(&bo, fo, &ro, |to, _| {
-                with_doc_tape::<Vec<DO>, FE>(&bn, fn_, &ro, |tn, _| {
-                    diff_tapes(to, tn, &dopts).map_err(|e| FE::Cli(E::rt(e)))
-                })
-                .map_err(|e| match e {
-                    FE::Src(s) => FE::Cli(source_err_to_cli(pn, s)),
-                    FE::Cli(c) => FE::Cli(c),
-                })
-            })
-            .map_err(|e| match e {
-                FE::Src(s) => source_err_to_cli(po, s),
-                FE::Cli(c) => c,
-            })?
-        } else {
-            let (mut do_, mut dn) = (parse_multi_dv(&bo, fo, po)?, parse_multi_dv(&bn, fn_, pn)?);
-            if do_.len() == 1 && dn.len() == 1 {
-                diff_values(&do_.pop().unwrap(), &dn.pop().unwrap(), &dopts).map_err(E::rt)?
+    let ro = read_opts_from_cli(o);
+    let load_dv = |src: InputSource, fmt: F, p: &str| -> Result<DV, E> {
+        let fl = fmt.caps().flags;
+        if fl.contains(C::READ_TREE) {
+            let bytes = src.read_all_bounded(o.max_memory)?;
+            if !fl.contains(C::MULTI_DOC) {
+                return parse_dv(&bytes, fmt, p, &ro);
+            }
+            let mut docs = parse_multi_dv(&bytes, fmt, p, &ro)?;
+            return Ok(if docs.len() == 1 {
+                docs.pop().unwrap()
             } else {
-                diff_values(&DV::Array(do_), &DV::Array(dn), &dopts).map_err(E::rt)?
-            }
+                DV::Array(docs)
+            });
         }
-    } else {
-        let load = |src: InputSource, fmt: F, p: &str| -> Result<DV, E> {
-            if fmt.caps().flags.contains(C::READ_TREE) {
-                let mut docs = parse_multi_dv(&src.read_all_bounded(o.max_memory)?, fmt, p)?;
-                return Ok(if docs.len() == 1 {
-                    docs.pop().unwrap()
-                } else {
-                    DV::Array(docs)
-                });
-            }
-            let mut rows = Vec::new();
-            let tbl = table_source_from_input(src, fmt, o)?;
-            scan_table_to_scalar_rows(tbl.as_ref(), pool.select(None), p, &mut rows)?;
-            Ok(DV::from_scalar(&ScalarValue::List(rows)))
-        };
-        diff_values(&load(so, fo, po)?, &load(sn, fn_, pn)?, &dopts).map_err(E::rt)?
+        let mut rows = Vec::new();
+        let tbl = table_source_from_input(src, fmt, o)?;
+        scan_table_to_scalar_rows(tbl.as_ref(), pool.select(None), p, &mut rows)?;
+        Ok(DV::from_scalar(&ScalarValue::List(rows)))
     };
+    let (left_dv, right_dv) = (load_dv(so, fo, po)?, load_dv(sn, fn_, pn)?);
+    let ops = diff_values(&left_dv, &right_dv, &dopts).map_err(E::rt)?;
     let text = if o.emit_patch {
         format!("{}\n", diff_to_json_patch(&ops).map_err(E::rt)?)
+    } else if matches!(o.to, Some(OutputFormat::Format(F::Json))) {
+        diff_ops_to_json(&ops, Some(&left_dv))
     } else {
         let sc = |v: &DV| jcompact(&v.to_scalar());
-        ops.iter()
-            .map(|op| match op {
-                DO::Add { path, value } => format!("+ {path}: {}\n", sc(value)),
-                DO::Remove { path } => format!("- {path}\n"),
+        let (mut added, mut removed, mut modified) = (0usize, 0usize, 0usize);
+        let mut out_s = String::new();
+        for op in &ops {
+            let (ansi, line) = match op {
+                DO::Add { path, value } => {
+                    added += 1;
+                    ("\x1b[32m", format!("+ {path}: {}", sc(value)))
+                }
+                DO::Remove { path } => {
+                    removed += 1;
+                    let line = match lookup_dv_pointer(&left_dv, path) {
+                        Some(old) => format!("- {path}: {}", sc(old)),
+                        None => format!("- {path}"),
+                    };
+                    ("\x1b[31m", line)
+                }
                 DO::Replace {
                     path,
                     old_value: Some(old),
                     value,
-                } => format!("~ {path}: {} -> {}\n", sc(old), sc(value)),
-                DO::Replace { path, value, .. } => format!("~ {path}: {}\n", sc(value)),
-                DO::Move { from, path } => format!("> {from} -> {path}\n"),
-                DO::Copy { from, path } => format!("= {from} -> {path}\n"),
-                DO::Test { path, value } => format!("? {path}: {}\n", sc(value)),
-            })
-            .collect()
+                } => {
+                    modified += 1;
+                    (
+                        "\x1b[33m",
+                        format!("~ {path}: {} -> {}", sc(old), sc(value)),
+                    )
+                }
+                DO::Replace { path, value, .. } => {
+                    modified += 1;
+                    ("\x1b[33m", format!("~ {path}: {}", sc(value)))
+                }
+                DO::Move { from, path } => {
+                    modified += 1;
+                    ("\x1b[36m", format!("> {from} -> {path}"))
+                }
+                DO::Copy { from, path } => {
+                    added += 1;
+                    ("\x1b[36m", format!("= {from} -> {path}"))
+                }
+                DO::Test { path, value } => ("\x1b[36m", format!("? {path}: {}", sc(value))),
+            };
+            if color {
+                let _ = writeln!(out_s, "{ansi}{line}\x1b[0m");
+            } else {
+                let _ = writeln!(out_s, "{line}");
+            }
+        }
+        if o.stat && !ops.is_empty() {
+            let _ = writeln!(
+                out_s,
+                "+{added} added, -{removed} removed, ~{modified} modified"
+            );
+        }
+        out_s
     };
     if !text.is_empty()
         && let Some(ex) = emit_bytes(o, None, text.as_bytes(), &mut out)?
@@ -624,6 +858,16 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
     } else {
         EXIT_FALSE_OR_DIRTY
     }))
+}
+
+fn conflict_kind_label(k: ConflictKind) -> &'static str {
+    match k {
+        ConflictKind::ModifyModify => "modify/modify",
+        ConflictKind::DeleteModify => "delete/modify",
+        ConflictKind::AddAdd => "add/add",
+        ConflictKind::TypeChange => "type-change",
+        ConflictKind::ArrayConcurrentEdit => "concurrent-array-edit",
+    }
 }
 
 pub(crate) fn run_merge(o: &CliOptions) -> Res {
@@ -646,19 +890,26 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         open_input_bounded(Some(po), o.max_memory, o.from)?,
         open_input_bounded(Some(pt), o.max_memory, o.from)?,
     );
+    refuse_compressed_in_place(&so, o)?;
     let fmt = so.detect_format(o.from, Some(po));
     check_binary_stdout_tty(o, fmt)?;
-    let (base, ours, theirs) = (
-        sb.read_all_bounded(o.max_memory)?,
-        so.read_all_bounded(o.max_memory)?,
-        st.read_all_bounded(o.max_memory)?,
-    );
     let strategy = match o.merge_strategy {
         MS::Strict => CS::Fail,
         MS::Ours => CS::Ours,
         MS::Theirs => CS::Theirs,
         MS::ConflictMarkers => CS::Markers,
     };
+    if strategy == CS::Markers && !fmt.caps().flags.contains(C::HAS_CST) {
+        return Err(E::usage(format!(
+            "stury: merge --strategy conflict-markers is not supported for non-CST format '{}'",
+            fmt.name()
+        )));
+    }
+    let (base, ours, theirs) = (
+        sb.read_all_bounded(o.max_memory)?,
+        so.read_all_bounded(o.max_memory)?,
+        st.read_all_bounded(o.max_memory)?,
+    );
     let mopts = MergeOptions {
         strategy,
         array_key: o.keys.first().map(String::as_str),
@@ -671,15 +922,28 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         for c in cs {
             let _ = writeln!(
                 se,
-                "stury: conflict at {} ({:?}): {}",
-                c.path, c.kind, c.message
+                "stury: conflict at {} ({}): {}",
+                c.path,
+                conflict_kind_label(c.kind),
+                c.message
             );
+            if let Some(ref b) = c.base {
+                let _ = writeln!(se, "  base:   {}", jcompact(&b.to_scalar()));
+            }
+            if let Some(ref ov) = c.ours {
+                let _ = writeln!(se, "  ours:   {}", jcompact(&ov.to_scalar()));
+            }
+            if let Some(ref tv) = c.theirs {
+                let _ = writeln!(se, "  theirs: {}", jcompact(&tv.to_scalar()));
+            }
         }
     };
     if fmt.caps().flags.contains(C::HAS_CST) {
         return match merge_cst(&base, &ours, &theirs, fmt, &mopts).map_err(E::rt)? {
             MergeResult::Clean(b) => {
-                Ok(emit_bytes(o, Some(po), &b, &mut out)?.unwrap_or(RunExit::Code(EXIT_OK)))
+                let highlighted = maybe_highlight_output(o, fmt, &b);
+                let to_emit = highlighted.as_deref().unwrap_or(&b);
+                Ok(emit_bytes(o, Some(po), to_emit, &mut out)?.unwrap_or(RunExit::Code(EXIT_OK)))
             }
             MergeResult::Conflicts { output, conflicts } => {
                 log_cs(&conflicts);
@@ -693,10 +957,11 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         };
     }
     if fmt.caps().flags.contains(C::READ_TREE | C::WRITE_TREE) {
+        let ro = read_opts_from_cli(o);
         let (vb, vo, vt) = (
-            parse_dv(&base, fmt, pb)?,
-            parse_dv(&ours, fmt, po)?,
-            parse_dv(&theirs, fmt, pt)?,
+            parse_dv(&base, fmt, pb, &ro)?,
+            parse_dv(&ours, fmt, po, &ro)?,
+            parse_dv(&theirs, fmt, pt, &ro)?,
         );
         let (m, cs) = merge_values(&vb, &vo, &vt, &mopts).map_err(E::rt)?;
         if !cs.is_empty() {
@@ -708,7 +973,9 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         w.write_scalar(&m.to_scalar(), &mut buf)
             .and_then(|_| w.finish(&mut buf))
             .map_err(E::rt)?;
-        return Ok(emit_bytes(o, Some(po), &buf, &mut out)?.unwrap_or(RunExit::Code(EXIT_OK)));
+        let highlighted = maybe_highlight_output(o, fmt, &buf);
+        let to_emit = highlighted.as_deref().unwrap_or(&buf);
+        return Ok(emit_bytes(o, Some(po), to_emit, &mut out)?.unwrap_or(RunExit::Code(EXIT_OK)));
     }
     Err(E::usage(format!(
         "stury: merge does not support format '{}'",

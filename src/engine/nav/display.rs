@@ -142,7 +142,95 @@ pub fn extract_display_text(
         DisplaySuffix::Text => Some(node_text(tape, idx)),
         DisplaySuffix::Attr(name) => node_attr(tape, idx, name),
         DisplaySuffix::Html => Some(node_html(tape, idx)),
-        DisplaySuffix::Json | DisplaySuffix::Default => None,
+        DisplaySuffix::Json | DisplaySuffix::Table | DisplaySuffix::Default => None,
+    }
+}
+
+/// Extracts rows from an HTML `<table>` (or `<thead>`/`<tbody>`/`<tr>`) element at `idx`
+/// (matching CSS `table{}`).
+///
+/// When header cells (`<th>`) are present in `<thead>` or the first row, each subsequent row is
+/// emitted as a `ScalarValue::Struct` keyed by trimmed header names; otherwise each row is a
+/// `ScalarValue::List` of trimmed cell strings.
+#[cfg(feature = "__columnar")]
+fn node_table_rows(tape: &TreeTape<'_>, idx: usize) -> Vec<ScalarValue> {
+    let nodes = tape.nodes();
+    let Some(&root) = nodes.get(idx) else {
+        return Vec::new();
+    };
+    if root.kind() != Some(NodeKind::Element) {
+        return Vec::new();
+    }
+    let end = idx.saturating_add(root.n() as usize).min(nodes.len());
+    let mut raw_rows: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut i = idx;
+    while i < end {
+        let n = nodes[i];
+        if n.kind() == Some(NodeKind::Element)
+            && let Some(tag_node) = nodes.get(i + 1)
+            && node_lossy(tape, *tag_node).eq_ignore_ascii_case("tr")
+        {
+            let tr_end = i.saturating_add(n.n() as usize).min(end);
+            let (mut cells, mut all_th, mut has_cell) = (Vec::new(), true, false);
+            let mut c = i + 2;
+            while c < tr_end {
+                let cn = nodes[c];
+                if cn.kind() == Some(NodeKind::Element) {
+                    let ctag = nodes
+                        .get(c + 1)
+                        .map_or_else(String::new, |&tn| node_lossy(tape, tn));
+                    if ctag.eq_ignore_ascii_case("td") || ctag.eq_ignore_ascii_case("th") {
+                        has_cell = true;
+                        if !ctag.eq_ignore_ascii_case("th") {
+                            all_th = false;
+                        }
+                        cells.push(node_text(tape, c).trim().into());
+                    }
+                    c = tape.next_sibling(c);
+                } else {
+                    c += 1;
+                }
+            }
+            if has_cell {
+                raw_rows.push((all_th, cells));
+            }
+            i = tape.next_sibling(i);
+            continue;
+        }
+        i += 1;
+    }
+    if raw_rows.is_empty() {
+        return Vec::new();
+    }
+    let headers: Option<Vec<String>> = if raw_rows[0].0 && raw_rows.len() > 1 {
+        Some(raw_rows.remove(0).1)
+    } else {
+        None
+    };
+    if let Some(hdrs) = headers {
+        raw_rows
+            .into_iter()
+            .map(|(_, cells)| {
+                let n = hdrs.len().max(cells.len());
+                let fields = (0..n)
+                    .map(|ci| {
+                        let k = hdrs
+                            .get(ci)
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| format!("col_{ci}"));
+                        let v = cells.get(ci).cloned().unwrap_or_default();
+                        (k.into_boxed_str(), ScalarValue::Utf8(v))
+                    })
+                    .collect();
+                ScalarValue::Struct(fields)
+            })
+            .collect()
+    } else {
+        raw_rows
+            .into_iter()
+            .map(|(_, cells)| ScalarValue::List(cells.into_iter().map(ScalarValue::Utf8).collect()))
+            .collect()
     }
 }
 
@@ -223,6 +311,7 @@ pub fn extract_display_node(
         DisplaySuffix::Attr(name) => node_attr(tape, idx, name).map(ScalarValue::Utf8),
         DisplaySuffix::Html => Some(ScalarValue::Utf8(node_html(tape, idx))),
         DisplaySuffix::Json => Some(node_pup_json(tape, idx)),
+        DisplaySuffix::Table => Some(ScalarValue::List(node_table_rows(tape, idx))),
         DisplaySuffix::Default => Some(tape.to_scalar(idx)),
     }
 }

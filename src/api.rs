@@ -11,9 +11,7 @@ use core::fmt;
 
 #[cfg(feature = "cst")]
 use crate::formats::dispatch;
-use crate::formats::dispatch::{
-    for_each_doc_tape, format_fact_mask, make_tree_writer, validate_bytes,
-};
+use crate::formats::dispatch::{for_each_doc_tape, make_tree_writer, validate_bytes};
 #[cfg(feature = "__columnar")]
 use crate::formats::dispatch::{make_batch_writer, read_table_batches};
 use crate::host::{InlineExecutor, IoError, NeverCancel};
@@ -91,8 +89,7 @@ impl Error {
             format: Some(format),
             offset: None,
             message: Cow::Owned(alloc::format!(
-                "conversion would drop semantic facts: {}",
-                format_fact_mask(dropped)
+                "conversion would drop semantic facts: {dropped}"
             )),
             source: None,
         }
@@ -156,15 +153,17 @@ impl From<SourceError> for Error {
             SK::OutOfMemory => E::LimitExceeded,
             SK::Cancelled => E::Cancelled,
         };
-        let off = ["at byte offset ", "at byte ", "at offset ", "at "]
-            .iter()
-            .find_map(|p| {
-                let tail = err.message.rsplit_once(p)?.1;
-                tail.split(|c: char| !c.is_ascii_digit())
-                    .next()?
-                    .parse()
-                    .ok()
-            });
+        let off = err.offset.or_else(|| {
+            ["at byte offset ", "at byte ", "at offset ", "at "]
+                .iter()
+                .find_map(|p| {
+                    let tail = err.message.rsplit_once(p)?.1;
+                    tail.split(|c: char| !c.is_ascii_digit())
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+        });
         let (format, message) = (
             FormatId::from_name(err.format),
             Cow::Owned(err.message.clone()),
@@ -432,14 +431,30 @@ pub fn convert_with_read_options(
     ro: &ReadOptions,
     opts: &WriteOptions,
 ) -> Result<Vec<u8>, Error> {
+    convert_with_read_options_report(bytes, from, to, ro, opts).map(|(out, _)| out)
+}
+
+/// Converts `bytes` from `from` into `to` with explicit [`ReadOptions`], also returning the
+/// aggregate [`FactMask`](crate::model::facts::FactMask) of any semantic facts dropped during
+/// conversion (used by CLI `--facts-policy warn`).
+#[doc(hidden)]
+pub fn convert_with_read_options_report(
+    bytes: &[u8],
+    from: FormatId,
+    to: FormatId,
+    ro: &ReadOptions,
+    opts: &WriteOptions,
+) -> Result<(Vec<u8>, crate::model::facts::FactMask), Error> {
+    use crate::model::facts::FactMask;
     use CapFlags as C;
     let (fc, tc) = (from.caps(), to.caps());
     let (ff, tf) = (fc.flags, tc.flags);
     let werr = |e: WriteError| Error::from(e).tag(to);
+    let mut dropped_total = FactMask::NONE;
 
     #[cfg(feature = "cst")]
     if let Some(formatted) = try_format_json_cst(bytes, from, to, ro, opts)? {
-        return Ok(formatted);
+        return Ok((formatted, FactMask::NONE));
     }
 
     if ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE) {
@@ -448,23 +463,27 @@ pub fn convert_with_read_options(
             let mut docs = Vec::new();
             for_each_doc_tape::<Error>(bytes, from, ro, |t, fa| {
                 let eff_fa = ro.preserve_facts.then_some(fa).flatten();
-                if opts.facts_policy == FactsPolicy::Refuse {
-                    let dropped = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
-                    if !dropped.is_empty() {
+                let dropped = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
+                if !dropped.is_empty() {
+                    if opts.facts_policy == FactsPolicy::Refuse {
                         return Err(Error::dropped_facts(to, dropped));
                     }
+                    dropped_total |= dropped;
                 }
                 let mut doc_buf = Vec::new();
                 let rep = w.write_tree(t, eff_fa, &mut doc_buf).map_err(werr)?;
-                if opts.facts_policy == FactsPolicy::Refuse && !rep.dropped_facts.is_empty() {
-                    return Err(Error::dropped_facts(to, rep.dropped_facts));
+                if !rep.dropped_facts.is_empty() {
+                    if opts.facts_policy == FactsPolicy::Refuse {
+                        return Err(Error::dropped_facts(to, rep.dropped_facts));
+                    }
+                    dropped_total |= rep.dropped_facts;
                 }
                 docs.push(doc_buf);
                 Ok(())
             })?;
             let mut tail = Vec::new();
             w.finish(&mut tail).map_err(werr)?;
-            return Ok(wrap_json_docs_array(docs, opts));
+            return Ok((wrap_json_docs_array(docs, opts), dropped_total));
         }
         let mut w = make_tree_writer(to, opts.clone()).map_err(werr)?;
         let (mut out, mut docs) = (Vec::new(), 0usize);
@@ -478,26 +497,33 @@ pub fn convert_with_read_options(
                     "target format does not support multiple documents",
                 ));
             }
-            if opts.facts_policy == FactsPolicy::Refuse {
-                let dropped = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
-                if !dropped.is_empty() {
+            let dropped = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
+            if !dropped.is_empty() {
+                if opts.facts_policy == FactsPolicy::Refuse {
                     return Err(Error::dropped_facts(to, dropped));
                 }
+                dropped_total |= dropped;
             }
             let rep = w.write_tree(t, eff_fa, &mut out).map_err(werr)?;
-            if opts.facts_policy == FactsPolicy::Refuse && !rep.dropped_facts.is_empty() {
-                return Err(Error::dropped_facts(to, rep.dropped_facts));
+            if !rep.dropped_facts.is_empty() {
+                if opts.facts_policy == FactsPolicy::Refuse {
+                    return Err(Error::dropped_facts(to, rep.dropped_facts));
+                }
+                dropped_total |= rep.dropped_facts;
             }
             Ok(())
         })?;
         w.finish(&mut out).map_err(werr)?;
-        return Ok(out);
+        return Ok((out, dropped_total));
     }
 
     #[cfg(feature = "__columnar")]
     if ff.contains(C::READ_TABLE) && tf.contains(C::WRITE_BATCH) && to != FormatId::Json {
         match read_table_batches(bytes, from, ro, &InlineExecutor, &NeverCancel) {
-            Ok(t) => return emit_batches(to, opts, &t.names, &t.schema, &t.batches),
+            Ok(t) => {
+                return emit_batches(to, opts, &t.names, &t.schema, &t.batches)
+                    .map(|b| (b, FactMask::NONE));
+            }
             Err(e) if e.kind == SK::Unsupported && ff.contains(C::READ_TREE) => {}
             Err(e) => return Err(e.into()),
         }
@@ -539,7 +565,7 @@ pub fn convert_with_read_options(
                 .map_err(werr)?;
         }
         w.finish(&mut out).map_err(werr)?;
-        return Ok(out);
+        return Ok((out, FactMask::NONE));
     }
 
     #[cfg(feature = "query-core")]
@@ -549,11 +575,12 @@ pub fn convert_with_read_options(
         use crate::ops::query::{BatchTableSource, QueryError, TableSource};
         let mut sources = Vec::new();
         for_each_doc_tape::<Error>(bytes, from, ro, |tape, fa| {
-            if opts.facts_policy == FactsPolicy::Refuse {
-                let dropped = crate::model::write::present_facts(tape, fa) - tc.native_facts;
-                if !dropped.is_empty() {
+            let dropped = crate::model::write::present_facts(tape, fa) - tc.native_facts;
+            if !dropped.is_empty() {
+                if opts.facts_policy == FactsPolicy::Refuse {
                     return Err(Error::dropped_facts(to, dropped));
                 }
+                dropped_total |= dropped;
             }
             sources.push(BatchTableSource::from_tree_tape(tape).map_err(QueryError::Engine)?);
             Ok(())
@@ -574,7 +601,7 @@ pub fn convert_with_read_options(
                 }
                 None => (Vec::new(), Vec::new(), Vec::new()),
             };
-            return emit_batches(to, opts, &names, &schema, &batches);
+            return emit_batches(to, opts, &names, &schema, &batches).map(|b| (b, dropped_total));
         }
         let (mut names, mut schema, mut raw_rows) = (
             Vec::<alloc::string::String>::new(),
@@ -683,7 +710,7 @@ pub fn convert_with_read_options(
         let bs = unified
             .scan(None, &[], &InlineExecutor, &NeverCancel)
             .map_err(QueryError::Engine)?;
-        return emit_batches(to, opts, &names, &schema, &bs);
+        return emit_batches(to, opts, &names, &schema, &bs).map(|b| (b, dropped_total));
     }
 
     let k = if (ff.contains(C::READ_TREE) || ff.contains(C::READ_TABLE))

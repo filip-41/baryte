@@ -7,7 +7,9 @@ use std::fmt::Display;
 use std::path::Path;
 
 use lexopt::prelude::*;
+use stury::lang::did_you_mean;
 use stury::model::format::{CapFlags, FormatId};
+use stury::model::write::BinaryFormat;
 
 use super::diag::CliError;
 
@@ -20,30 +22,50 @@ USAGE:
   stury check --sq [OPTIONS] FILTER [FILE...]
   stury fmt [OPTIONS] [FILE...]
   stury edit [OPTIONS] [FILTER] [FILE...]
+  stury patch [OPTIONS] PATCH [FILE...]
   stury diff [OPTIONS] OLD NEW
   stury merge [OPTIONS] BASE OURS THEIRS
-  stury help
+  stury inspect [OPTIONS] [FILE...]
+  stury help [SUBCOMMAND]
 
 QUERY LANGUAGES (mutually exclusive; default: sq):
   --sq                         Stury Query language (default)
   --sq-shadowing-keywords MODE warn, disabled, enforce, strict-enforce
   --jq / --sql / --jsonpath / --xpath / --css / --peg
   --xpath-ns PREFIX=URI        Bind XML namespace prefix (repeatable)
+  CSS display suffixes:        text{}, attr{name}, html{}, json{}, table{}
 
 INPUT, OUTPUT & SUBCOMMAND OPTIONS:
   --from FORMAT                json, jsonc, json5, ndjson, json-seq, csv, tsv, yaml, toml,
-                               hcl, xml, html, ini, dotenv, properties, lua, cbor, msgpack,
-                               parquet, arrow, sty, xlsx, ods
-  --to FORMAT                  Any writable format above or raw
-  -o/--output FILE             Write output to FILE instead of stdout
+                               toml:1.0, hcl, xml, html, ini, dotenv, properties, lua, cbor,
+                               msgpack, parquet, arrow, sty, xlsx, ods
+  --to FORMAT                  Any writable format above, arrow:stream, raw, or table
+  --table                      Render aligned terminal table (shorthand for --to table)
+  -o/--output FILE             Write output to FILE instead of stdout (atomic on overwrite)
   --force                      Allow writing binary formats to an interactive terminal
-  --facts-policy MODE          preserve, drop, strict
+  --facts-policy MODE          preserve, drop, strict, warn
+  --binary-format MODE         base64 (default), hex
+  --show-tags                  Emit CBOR/YAML/MsgPack tags as JSON wrapper objects
+  --sheet NAME_OR_INDEX        Select worksheet for XLSX/ODS inputs
+  --eval-formulas              Re-evaluate spreadsheet formulas instead of cached values
+  --expand-env                 Expand $VAR / ${VAR} references in Dotenv inputs
+  --header / --no-header       Force CSV/TSV header row on or off
+  --delimiter CHAR             CSV/TSV field delimiter (e.g. ',', ';', '\\t', tab)
+  --quote CHAR                 CSV/TSV quote byte (default: '\"')
+  --all-strings                Disable CSV/TSV type inference (read all columns as strings)
+  --comment CHAR               CSV/TSV line comment prefix (e.g. '#')
+  --ragged                     Allow ragged CSV/TSV rows (pad/truncate instead of error)
+  --with NAME=[FORMAT:]PATH    Register auxiliary table/variable (repeatable)
+  --with-filename              Include _filename provenance column on SQL/relational queries
+  --null-missing-columns       Treat missing SQL/union columns as NULL
   --emit-patch                 Emit RFC 6902 JSON Patch (diff)
+  --stat / --no-moves          Show summary counts / disable move detection (diff)
   --key COLS                   Primary key column(s) for diff/merge
   --strategy MODE              ours, theirs, strict, conflict-markers (merge)
-  --with NAME=[FORMAT:]PATH    Register auxiliary table/variable (repeatable)
-  --null-missing-columns       Treat missing SQL columns as NULL
-  --delimiter CHAR / --no-header / --ragged
+  --diff                       Preview unified diff without writing changes (fmt/edit/patch)
+  --create / --upsert          Create missing keys/paths during edit
+  --verify                     Run post-commit CST verifier (edit/patch)
+  --edit-anchors               Allow unsharing YAML anchors/aliases during edit/patch
   --seq / --stream / --stream-errors
   -n/--null-input, -R/--raw-input, -s/--slurp, -e/--exit-status
   -c/--compact-output, -r/--raw-output, -j/--join-output, --raw-output0
@@ -53,7 +75,171 @@ INPUT, OUTPUT & SUBCOMMAND OPTIONS:
   --args, --jsonargs, --explain, --explain-analyze, -i/--in-place, --check
   --threads N, --max-depth N, --max-memory N, --max-steps N, --max-nodes N
   -h/--help, -V/--version
+
+EXIT CODES:
+  0  Success (or documents equal / clean under --check)
+  1  Falsy result under -e, differences found (diff/merge conflict), or dirty (--check/--diff)
+  2  CLI usage, invalid option, or I/O open error
+  3  Query / edit / grammar compile error
+  4  No output produced under -e
+  5  Runtime, parse, validation, or resource-limit error
 ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelpTopic {
+    Validate,
+    Edit,
+    Patch,
+    Fmt,
+    Diff,
+    Merge,
+    Inspect,
+}
+
+pub(crate) fn subcommand_help(topic: Option<HelpTopic>) -> &'static str {
+    match topic {
+        None => HELP_TEXT,
+        Some(HelpTopic::Validate) => {
+            "\
+stury validate|check - validate syntax or run declarative sq checks
+
+USAGE:
+  stury validate [OPTIONS] [FILE...]
+  stury check [OPTIONS] [FILE...]
+  stury check --sq [OPTIONS] FILTER [FILE...]
+
+OPTIONS:
+  --from FORMAT       Force input format (including toml:1.0, csv, ndjson, json-seq, ...)
+  --to json           Emit structured JSON findings (with check --sq)
+  --sheet NAME|IDX    Select worksheet (XLSX/ODS)
+  --eval-formulas     Re-evaluate spreadsheet formulas
+  --header/--no-header, --delimiter, --quote, --all-strings, --comment, --ragged
+  --max-depth N, --max-nodes N, --max-memory N, --threads N
+  -f/--from-file FILE Load sq check script from FILE
+  -C/--color-output, -M/--monochrome-output, --color auto|always|never
+"
+        }
+        Some(HelpTopic::Edit) => {
+            "\
+stury edit - lossless byte-preserving CST editing
+
+USAGE:
+  stury edit [OPTIONS] FILTER [FILE...]
+  stury edit --sq [OPTIONS] FILTER [FILE...]
+
+EDIT GRAMMAR (default / --jq):
+  .a.b = <json>              Set existing key/element
+  .\"a.b\"[-1] = <json>        Quoted key and negative array index
+  add(.a.b; <json>)          Add/insert member or element
+  del(.a.b)                  Delete member or element
+  rename(.a.b; \"new\")        Rename object/mapping key
+  [{\"op\":...}]               Apply RFC 6902 JSON Patch array
+  Pipe multiple operations with '|' (e.g. '.a = 1 | del(.b)')
+
+OPTIONS:
+  -i/--in-place        Atomically update file(s) in place (refuses compressed files)
+  -o/--output FILE     Write edited output to FILE (atomic on overwrite)
+  --check              Exit 1 if any file would change (lists dirty files on stderr)
+  --diff               Print unified diff preview without writing (exits 1 if changed)
+  --create / --upsert  Create missing parent/leaf keys when setting paths
+  --verify             Run post-commit CST verification
+  --edit-anchors       Allow unsharing YAML anchors/aliases
+  --facts-policy MODE  preserve, drop, strict, warn
+"
+        }
+        Some(HelpTopic::Patch) => {
+            "\
+stury patch - apply RFC 6902 JSON Patch losslessly via CST
+
+USAGE:
+  stury patch [OPTIONS] PATCH [FILE...]
+  stury patch -f PATCH_FILE [OPTIONS] [FILE...]
+
+  PATCH may be an inline JSON Patch array '[{\"op\":...}]' or a path to a JSON Patch file.
+
+OPTIONS:
+  -i/--in-place        Atomically update file(s) in place (refuses compressed files)
+  -o/--output FILE     Write patched output to FILE
+  --check              Exit 1 if any file would change
+  --diff               Print unified diff preview without writing
+  --verify             Run post-commit CST verification
+  --edit-anchors       Allow unsharing YAML anchors/aliases
+  --facts-policy MODE  preserve, drop, strict, warn
+"
+        }
+        Some(HelpTopic::Fmt) => {
+            "\
+stury fmt - format or convert between structured formats
+
+USAGE:
+  stury fmt [OPTIONS] [FILE...]
+
+OPTIONS:
+  --from FORMAT        Force input format (e.g. jsonc, toml:1.0, csv, parquet, ...)
+  --to FORMAT          Output format (including arrow:stream, parquet, sty, yaml, toml, ...)
+  -i/--in-place        Atomically rewrite file(s) in place (refuses compressed files)
+  -o/--output FILE     Write output to FILE (atomic on overwrite)
+  --check              Exit 1 if any file would be reformatted
+  --diff               Print unified diff preview without writing
+  -c/--compact-output, --indent N, --tab, -S/--sort-keys, -a/--ascii-output
+  --facts-policy MODE  preserve, drop, strict, warn
+  --binary-format MODE base64, hex
+  --show-tags          Surface CBOR/YAML/MsgPack tags in JSON output
+  --sheet, --eval-formulas, --expand-env, --delimiter, --header/--no-header, --quote
+"
+        }
+        Some(HelpTopic::Diff) => {
+            "\
+stury diff - semantic tree and keyed columnar diff
+
+USAGE:
+  stury diff [OPTIONS] OLD NEW
+
+OPTIONS:
+  --from FORMAT        Force input format for both files
+  --to json            Emit structured JSON diff output
+  --table              Render columnar diff as an aligned terminal table
+  --emit-patch         Emit RFC 6902 JSON Patch array (pipe into 'stury patch')
+  --key COLS           Primary key column(s) (comma-separated for tabular diff)
+  --stat               Print summary counts (+added, -removed, ~modified)
+  --no-moves           Disable move detection on tree diffs
+  -C/--color-output, -M/--monochrome-output, --color auto|always|never
+  -o/--output FILE     Write diff output to FILE
+"
+        }
+        Some(HelpTopic::Merge) => {
+            "\
+stury merge - guarded 3-way semantic CST merge
+
+USAGE:
+  stury merge [OPTIONS] BASE OURS THEIRS
+
+OPTIONS:
+  --from FORMAT        Force input format
+  --strategy MODE      strict (default), ours, theirs, conflict-markers (CST formats only)
+  --key COL            Primary key field for keyed array merging
+  -i/--in-place        Atomically write merged output back to OURS (refuses compressed files)
+  -o/--output FILE     Write merged output to FILE (atomic on overwrite)
+"
+        }
+        Some(HelpTopic::Inspect) => {
+            "\
+stury inspect - zero-scan O(1) metadata & schema inspection
+
+USAGE:
+  stury inspect [OPTIONS] [FILE...]
+
+  Reads footers/headers only for Parquet, Arrow IPC, STY, XLSX/ODS, CSV/TSV, and sniffed files.
+
+OPTIONS:
+  --from FORMAT        Force input format
+  --to FORMAT          Output format: json (default), yaml, toml, csv, table
+  --table              Shorthand for --to table
+  -c/--compact-output, -C/--color-output, -M/--monochrome-output
+"
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Subcommand {
@@ -61,10 +247,27 @@ pub(crate) enum Subcommand {
     Query,
     Validate,
     Edit,
+    Patch,
     Fmt,
     Diff,
     Merge,
-    Help,
+    Inspect,
+    Help(Option<HelpTopic>),
+}
+
+impl Subcommand {
+    const fn help_topic(self) -> Option<HelpTopic> {
+        match self {
+            Self::Validate => Some(HelpTopic::Validate),
+            Self::Edit => Some(HelpTopic::Edit),
+            Self::Patch => Some(HelpTopic::Patch),
+            Self::Fmt => Some(HelpTopic::Fmt),
+            Self::Diff => Some(HelpTopic::Diff),
+            Self::Merge => Some(HelpTopic::Merge),
+            Self::Inspect => Some(HelpTopic::Inspect),
+            Self::Query | Self::Help(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -73,6 +276,7 @@ pub(crate) enum CliFactsPolicy {
     Preserve,
     Drop,
     Strict,
+    Warn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,6 +329,7 @@ impl QueryLang {
 pub(crate) enum OutputFormat {
     Format(FormatId),
     Raw,
+    Table,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -161,13 +366,27 @@ pub(crate) struct CliOptions {
     pub(crate) filter_file: Option<String>,
     pub(crate) files: Vec<String>,
     pub(crate) from: Option<FormatId>,
+    pub(crate) toml_spec: Option<u8>,
     pub(crate) to: Option<OutputFormat>,
+    pub(crate) arrow_stream: bool,
+    pub(crate) table: bool,
     pub(crate) output_file: Option<String>,
     pub(crate) force: bool,
     pub(crate) facts_policy: CliFactsPolicy,
+    pub(crate) binary_format: BinaryFormat,
+    pub(crate) show_tags: bool,
+    pub(crate) sheet: Option<String>,
+    pub(crate) eval_formulas: bool,
+    pub(crate) expand_env: bool,
     pub(crate) emit_patch: bool,
+    pub(crate) stat: bool,
+    pub(crate) no_moves: bool,
     pub(crate) keys: Vec<String>,
     pub(crate) merge_strategy: MergeStrategyArg,
+    pub(crate) diff_preview: bool,
+    pub(crate) create: bool,
+    pub(crate) verify: bool,
+    pub(crate) edit_anchors: bool,
     pub(crate) compact: bool,
     pub(crate) explicit_indent: Option<i8>,
     pub(crate) tab: bool,
@@ -192,13 +411,18 @@ pub(crate) struct CliOptions {
     pub(crate) positional_jsonargs: Vec<String>,
     pub(crate) xpath_ns: Vec<(String, String)>,
     pub(crate) with_tables: Vec<WithSpec>,
+    pub(crate) with_filename: bool,
     pub(crate) null_missing_columns: bool,
     pub(crate) explain: bool,
     pub(crate) explain_analyze: bool,
     pub(crate) in_place: bool,
     pub(crate) check: bool,
     pub(crate) delimiter: Option<u8>,
+    pub(crate) header: Option<bool>,
     pub(crate) no_header: bool,
+    pub(crate) quote: Option<u8>,
+    pub(crate) all_strings: bool,
+    pub(crate) comment: Option<u8>,
     pub(crate) ragged: bool,
     pub(crate) threads: Option<usize>,
     pub(crate) max_depth: Option<usize>,
@@ -206,6 +430,121 @@ pub(crate) struct CliOptions {
     pub(crate) max_steps: Option<u64>,
     pub(crate) max_nodes: Option<usize>,
 }
+
+const KNOWN_FLAGS: &[&str] = &[
+    "help",
+    "version",
+    "sq",
+    "jq",
+    "sql",
+    "jsonpath",
+    "xpath",
+    "css",
+    "peg",
+    "sq-shadowing-keywords",
+    "xpath-ns",
+    "compact-output",
+    "raw-output",
+    "join-output",
+    "raw-output0",
+    "sort-keys",
+    "ascii-output",
+    "color-output",
+    "monochrome-output",
+    "color",
+    "tab",
+    "indent",
+    "unbuffered",
+    "null-input",
+    "raw-input",
+    "slurp",
+    "exit-status",
+    "from-file",
+    "library-path",
+    "arg",
+    "argjson",
+    "rawfile",
+    "slurpfile",
+    "args",
+    "jsonargs",
+    "seq",
+    "stream",
+    "stream-errors",
+    "from",
+    "to",
+    "table",
+    "output",
+    "force",
+    "facts-policy",
+    "binary-format",
+    "show-tags",
+    "sheet",
+    "eval-formulas",
+    "expand-env",
+    "emit-patch",
+    "stat",
+    "no-moves",
+    "key",
+    "strategy",
+    "diff",
+    "create",
+    "upsert",
+    "verify",
+    "edit-anchors",
+    "with",
+    "with-filename",
+    "null-missing-columns",
+    "explain",
+    "explain-analyze",
+    "in-place",
+    "check",
+    "delimiter",
+    "header",
+    "no-header",
+    "quote",
+    "all-strings",
+    "comment",
+    "ragged",
+    "threads",
+    "max-depth",
+    "max-memory",
+    "max-steps",
+    "max-nodes",
+];
+
+const KNOWN_FORMATS: &[&str] = &[
+    "json",
+    "jsonc",
+    "json5",
+    "ndjson",
+    "jsonl",
+    "json-seq",
+    "csv",
+    "tsv",
+    "yaml",
+    "yml",
+    "toml",
+    "toml:1.0",
+    "toml:1.1",
+    "hcl",
+    "xml",
+    "html",
+    "ini",
+    "dotenv",
+    "properties",
+    "lua",
+    "cbor",
+    "msgpack",
+    "parquet",
+    "arrow",
+    "arrow:stream",
+    "arrow:file",
+    "sty",
+    "xlsx",
+    "ods",
+    "raw",
+    "table",
+];
 
 fn uerr(m: impl Display) -> CliError {
     CliError::usage(format!("stury: {m}"))
@@ -219,6 +558,16 @@ fn os_str(os: OsString, ctx: &str) -> Result<String, CliError> {
 fn next_val(p: &mut lexopt::Parser, flag: &str) -> Result<String, CliError> {
     let os = p.value().map_err(|e| uerr(format!("{flag}: {e}")))?;
     os_str(os, flag)
+}
+
+fn parse_single_ascii(raw: &str, flag: &str) -> Result<u8, CliError> {
+    match raw {
+        "\\t" | "tab" => Ok(b'\t'),
+        _ if raw.len() == 1 => Ok(raw.as_bytes()[0]),
+        _ => Err(uerr(format!(
+            "{flag}: expected single ASCII byte, got '{raw}'"
+        ))),
+    }
 }
 
 fn parse_pos<T: core::str::FromStr + PartialEq + From<u8>>(
@@ -280,12 +629,30 @@ fn parse_with(raw: &str) -> Result<WithSpec, CliError> {
 }
 
 fn parse_fmt(raw: &str, flag: &str, caps: CapFlags) -> Result<FormatId, CliError> {
-    let f =
-        FormatId::from_name(raw).ok_or_else(|| uerr(format!("unknown {flag} format '{raw}'")))?;
+    let Some(f) = FormatId::from_name(raw) else {
+        let low = raw.to_ascii_lowercase();
+        let hint = did_you_mean(&low, KNOWN_FORMATS.iter().copied())
+            .map(|s| format!(" (did you mean '{s}'?)"))
+            .unwrap_or_default();
+        return Err(uerr(format!("unknown {flag} format '{raw}'{hint}")));
+    };
     if !f.caps().flags.intersects(caps) {
         return Err(uerr(format!("format '{flag} {raw}' is not supported")));
     }
     Ok(f)
+}
+
+fn parse_help_topic(s: &str) -> Option<HelpTopic> {
+    match s {
+        "validate" | "check" => Some(HelpTopic::Validate),
+        "edit" => Some(HelpTopic::Edit),
+        "patch" => Some(HelpTopic::Patch),
+        "fmt" => Some(HelpTopic::Fmt),
+        "diff" => Some(HelpTopic::Diff),
+        "merge" => Some(HelpTopic::Merge),
+        "inspect" => Some(HelpTopic::Inspect),
+        _ => None,
+    }
 }
 
 pub(crate) fn parse_args() -> Result<CliOptions, CliError> {
@@ -298,12 +665,11 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
     let mut amode = ArgsMode::None;
     let set_lang = |o: &mut CliOptions, l: QueryLang| -> Result<(), CliError> {
         if o.explicit_lang && o.lang != l {
-            let msg = format!(
+            return Err(uerr(format!(
                 "conflicting query language flags (--{} and --{})",
                 o.lang.name(),
                 l.name()
-            );
-            return Err(uerr(msg));
+            )));
         }
         o.lang = l;
         o.explicit_lang = true;
@@ -313,7 +679,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
     while let Some(arg) = p.next().map_err(uerr)? {
         match arg {
             Short('h') | Long("help") => {
-                o.subcommand = Subcommand::Help;
+                o.subcommand = Subcommand::Help(o.subcommand.help_topic());
                 return Ok(o);
             }
             Short('V') | Long("version") => {
@@ -434,6 +800,12 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             }
             Long("from") => {
                 let raw = next_val(&mut p, "--from")?;
+                let low = raw.to_ascii_lowercase();
+                if matches!(low.as_str(), "toml:1.0" | "toml1.0") {
+                    o.toml_spec = Some(0);
+                } else if matches!(low.as_str(), "toml:1.1" | "toml1.1") {
+                    o.toml_spec = Some(1);
+                }
                 o.from = Some(parse_fmt(
                     &raw,
                     "--from",
@@ -442,12 +814,27 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             }
             Long("to") => {
                 let raw = next_val(&mut p, "--to")?;
-                o.to = Some(if raw.eq_ignore_ascii_case("raw") {
+                let low = raw.to_ascii_lowercase();
+                o.to = Some(if low == "raw" {
                     OutputFormat::Raw
+                } else if low == "table" {
+                    o.table = true;
+                    OutputFormat::Table
                 } else {
+                    if matches!(low.as_str(), "arrow:stream" | "arrows") {
+                        o.arrow_stream = true;
+                    } else if matches!(low.as_str(), "arrow:file" | "arrow") {
+                        o.arrow_stream = false;
+                    }
                     let f = parse_fmt(&raw, "--to", CapFlags::WRITE_TREE | CapFlags::WRITE_BATCH)?;
                     OutputFormat::Format(f)
                 });
+            }
+            Long("table") => {
+                o.table = true;
+                if o.to.is_none() {
+                    o.to = Some(OutputFormat::Table);
+                }
             }
             Short('o') | Long("output") => {
                 o.output_file = Some(next_val(&mut p, "-o/--output")?);
@@ -459,10 +846,33 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     "preserve" => CliFactsPolicy::Preserve,
                     "drop" => CliFactsPolicy::Drop,
                     "strict" => CliFactsPolicy::Strict,
-                    _ => return Err(uerr(format!("--facts-policy: invalid '{v}'"))),
+                    "warn" => CliFactsPolicy::Warn,
+                    _ => {
+                        return Err(uerr(format!(
+                            "--facts-policy: expected preserve, drop, strict, or warn, got '{v}'"
+                        )));
+                    }
                 };
             }
+            Long("binary-format") => {
+                let v = next_val(&mut p, "--binary-format")?;
+                o.binary_format = match v.to_ascii_lowercase().as_str() {
+                    "base64" => BinaryFormat::Base64,
+                    "hex" => BinaryFormat::Hex,
+                    _ => {
+                        return Err(uerr(format!(
+                            "--binary-format: expected base64 or hex, got '{v}'"
+                        )));
+                    }
+                };
+            }
+            Long("show-tags") => o.show_tags = true,
+            Long("sheet") => o.sheet = Some(next_val(&mut p, "--sheet")?),
+            Long("eval-formulas") => o.eval_formulas = true,
+            Long("expand-env") => o.expand_env = true,
             Long("emit-patch") => o.emit_patch = true,
+            Long("stat") => o.stat = true,
+            Long("no-moves") => o.no_moves = true,
             Long("key") => {
                 let raw = next_val(&mut p, "--key")?;
                 let cols: Vec<String> = raw
@@ -486,6 +896,10 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     _ => return Err(uerr(format!("--strategy: invalid '{v}'"))),
                 };
             }
+            Long("diff") => o.diff_preview = true,
+            Long("create") | Long("upsert") => o.create = true,
+            Long("verify") => o.verify = true,
+            Long("edit-anchors") => o.edit_anchors = true,
             Long("with") => {
                 let spec = parse_with(&next_val(&mut p, "--with")?)?;
                 if o.with_tables
@@ -496,24 +910,39 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                 }
                 o.with_tables.push(spec);
             }
+            Long("with-filename") => o.with_filename = true,
             Long("null-missing-columns") => o.null_missing_columns = true,
             Long("explain") => o.explain = true,
             Long("explain-analyze") => o.explain_analyze = true,
             Short('i') | Long("in-place") => o.in_place = true,
             Long("check") => o.check = true,
             Long("delimiter") => {
-                let raw = next_val(&mut p, "--delimiter")?;
-                o.delimiter = Some(match raw.as_str() {
-                    "\\t" | "tab" => b'\t',
-                    _ if raw.len() == 1 => raw.as_bytes()[0],
-                    _ => {
-                        return Err(uerr(format!(
-                            "--delimiter: expected single ASCII byte, got '{raw}'"
-                        )));
-                    }
-                });
+                o.delimiter = Some(parse_single_ascii(
+                    &next_val(&mut p, "--delimiter")?,
+                    "--delimiter",
+                )?);
             }
-            Long("no-header") => o.no_header = true,
+            Long("header") => {
+                o.header = Some(true);
+                o.no_header = false;
+            }
+            Long("no-header") => {
+                o.header = Some(false);
+                o.no_header = true;
+            }
+            Long("quote") => {
+                o.quote = Some(parse_single_ascii(
+                    &next_val(&mut p, "--quote")?,
+                    "--quote",
+                )?);
+            }
+            Long("all-strings") => o.all_strings = true,
+            Long("comment") => {
+                o.comment = Some(parse_single_ascii(
+                    &next_val(&mut p, "--comment")?,
+                    "--comment",
+                )?);
+            }
             Long("ragged") => o.ragged = true,
             Long("threads") => o.threads = Some(parse_pos(&mut p, "--threads")?),
             Long("max-depth") => o.max_depth = Some(parse_pos(&mut p, "--max-depth")?),
@@ -523,6 +952,12 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             Long(l @ ("argfile" | "run-tests" | "debug-dump-disasm" | "debug-trace")) => {
                 return Err(uerr(format!("unsupported legacy flag '--{l}'")));
             }
+            Long(unknown) => {
+                let hint = did_you_mean(unknown, KNOWN_FLAGS.iter().copied())
+                    .map(|s| format!(" (did you mean '--{s}'?)"))
+                    .unwrap_or_default();
+                return Err(uerr(format!("invalid option '--{unknown}'{hint}")));
+            }
             Value(val) => {
                 let s = os_str(val, "argument")?;
                 if !seen_pos
@@ -531,16 +966,27 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     && o.filter.is_none()
                     && amode == ArgsMode::None
                 {
+                    if s == "help" {
+                        let topic = p
+                            .next()
+                            .ok()
+                            .flatten()
+                            .and_then(|a| match a {
+                                Value(v) => v.into_string().ok(),
+                                _ => None,
+                            })
+                            .and_then(|t| parse_help_topic(&t));
+                        o.subcommand = Subcommand::Help(topic);
+                        return Ok(o);
+                    }
                     let sub = match s.as_str() {
                         "validate" | "check" => Some(Subcommand::Validate),
                         "edit" => Some(Subcommand::Edit),
+                        "patch" => Some(Subcommand::Patch),
                         "fmt" => Some(Subcommand::Fmt),
                         "diff" => Some(Subcommand::Diff),
                         "merge" => Some(Subcommand::Merge),
-                        "help" => {
-                            o.subcommand = Subcommand::Help;
-                            return Ok(o);
-                        }
+                        "inspect" => Some(Subcommand::Inspect),
                         _ => None,
                     };
                     if let Some(sc) = sub {
@@ -554,10 +1000,11 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     Subcommand::Validate
                     | Subcommand::Fmt
                     | Subcommand::Diff
-                    | Subcommand::Merge => {
+                    | Subcommand::Merge
+                    | Subcommand::Inspect => {
                         o.files.push(s);
                     }
-                    Subcommand::Query | Subcommand::Edit => {
+                    Subcommand::Query | Subcommand::Edit | Subcommand::Patch => {
                         if o.filter.is_none() && o.filter_file.is_none() {
                             o.filter = Some(s);
                             if amode != ArgsMode::None {
@@ -572,7 +1019,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                             }
                         }
                     }
-                    Subcommand::Help => {}
+                    Subcommand::Help(_) => {}
                 }
             }
             other => return Err(uerr(other.unexpected())),
@@ -587,6 +1034,9 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             "sq" => o.lang = QueryLang::Sq,
             "jq" => o.lang = QueryLang::Jq,
             "sql" => o.lang = QueryLang::Sql,
+            "jsonpath" | "jp" => o.lang = QueryLang::JsonPath,
+            "xpath" | "xp" => o.lang = QueryLang::XPath,
+            "css" => o.lang = QueryLang::Css,
             "peg" => o.lang = QueryLang::Peg,
             _ => {}
         }
@@ -600,6 +1050,11 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
     {
         o.filter = Some(o.files.remove(0));
     }
+    validate_option_matrix(&mut o)?;
+    Ok(o)
+}
+
+fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
     if o.in_place && o.check {
         return Err(uerr("--in-place and --check cannot be combined"));
     }
@@ -609,8 +1064,59 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
     if o.check && o.output_file.is_some() {
         return Err(uerr("--check and --output cannot be combined"));
     }
-    if o.in_place && o.subcommand == Subcommand::Diff {
-        return Err(uerr("--in-place is not supported with 'diff'"));
+    if o.in_place && o.diff_preview {
+        return Err(uerr("--in-place and --diff cannot be combined"));
+    }
+    if o.check && o.diff_preview {
+        return Err(uerr("--check and --diff cannot be combined"));
+    }
+    match o.subcommand {
+        Subcommand::Validate => {
+            if o.in_place {
+                return Err(uerr("--in-place is not supported with 'validate'/'check'"));
+            }
+            if o.check {
+                return Err(uerr("--check is not supported with 'validate'/'check'"));
+            }
+            if o.output_file.is_some() {
+                return Err(uerr("--output is not supported with 'validate'/'check'"));
+            }
+        }
+        Subcommand::Diff => {
+            if o.in_place {
+                return Err(uerr("--in-place is not supported with 'diff'"));
+            }
+            if o.check {
+                return Err(uerr("--check is not supported with 'diff'"));
+            }
+        }
+        Subcommand::Merge => {
+            if o.check {
+                return Err(uerr("--check is not supported with 'merge'"));
+            }
+            if o.keys.len() > 1 {
+                return Err(uerr(
+                    "composite --key with multiple columns is not supported with 'merge'",
+                ));
+            }
+        }
+        Subcommand::Fmt => {
+            if o.files.len() > 1
+                && let Some(OutputFormat::Format(
+                    f @ (FormatId::Parquet
+                    | FormatId::ArrowIpc
+                    | FormatId::Xlsx
+                    | FormatId::Ods
+                    | FormatId::Sty),
+                )) = o.to
+            {
+                return Err(uerr(format!(
+                    "fmt --to {} does not support multiple input files (use --sql 'SELECT * FROM _' to union files)",
+                    f.name()
+                )));
+            }
+        }
+        _ => {}
     }
     if let Some(OutputFormat::Format(fmt @ (FormatId::Ndjson | FormatId::Rfc7464))) = o.to
         && (o.tab || o.explicit_indent.is_some_and(|n| n > 0))
@@ -624,5 +1130,5 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
         o.from.get_or_insert(FormatId::Rfc7464);
         o.to.get_or_insert(OutputFormat::Format(FormatId::Rfc7464));
     }
-    Ok(o)
+    Ok(())
 }

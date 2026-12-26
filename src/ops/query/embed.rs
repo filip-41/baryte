@@ -508,6 +508,18 @@ fn eval_nav_doc_bytes(
                             }
                             DisplaySuffix::Html => ScalarValue::Utf8(elem_xml(tape, idx, &mut sc)),
                             DisplaySuffix::Json => elem_pup(tape, idx, &mut sc),
+                            DisplaySuffix::Table => {
+                                if let Some(ScalarValue::List(rows)) =
+                                    crate::engine::nav::extract_display_node(
+                                        tape,
+                                        idx,
+                                        &DisplaySuffix::Table,
+                                    )
+                                {
+                                    out.extend(rows);
+                                }
+                                continue;
+                            }
                             DisplaySuffix::Default => tape.to_scalar(idx),
                         };
                         out.push(val);

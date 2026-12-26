@@ -47,6 +47,8 @@ pub enum DisplaySuffix {
     Attr(String),
     /// `html{}` suffix.
     Html,
+    /// `table{}` suffix extracting HTML `<table>` rows into structured records.
+    Table,
 }
 
 /// All 13 W3C XPath 1.0 navigation axes (shared by JSONPath and CSS4).
