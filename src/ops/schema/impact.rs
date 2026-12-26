@@ -17,7 +17,10 @@ use alloc::vec::Vec;
 use crate::formats::json;
 use crate::ops::diff::{DiffOp, DiffOptions, diff_tapes};
 
-use super::ir::{Constraint, ObjectSpec, SchemaDoc, SchemaNodeId, SchemaType};
+use super::ir::{
+    Constraint, NodeKind, ObjectSpec, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType,
+    escape_json_pointer_seg,
+};
 use super::subsumption::{
     SubsumptionOptions, SubsumptionVerdict, is_subschema, is_subschema_nodes,
 };
@@ -107,7 +110,7 @@ pub fn analyze_impact(
 ) -> ImpactReport {
     let overall = check_directional(old, new, mode, opts);
     let mut findings = Vec::new();
-    collect_structural_findings(old, new, mode, opts, &mut findings);
+    collect_structural_findings(old, new, mode, opts, &overall, &mut findings);
 
     // Ensure at least one root finding whenever overall is non-compatible and no narrower finding matched.
     if findings.is_empty() && !overall.is_yes() {
@@ -188,6 +191,7 @@ pub fn plan_migration(old: &SchemaDoc, new: &SchemaDoc, report: &ImpactReport) -
     let tbl = infer_table_name(new)
         .or_else(|| infer_table_name(old))
         .unwrap_or_else(|| String::from("records"));
+    let qtbl = sql_ident(&tbl);
     let (mut safe_ddl, mut exp, mut bkf, mut ctr) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut requires_data_scan = report.verdict != CompatVerdict::Compatible;
@@ -203,78 +207,136 @@ pub fn plan_migration(old: &SchemaDoc, new: &SchemaDoc, report: &ImpactReport) -
             if m1.contains_key(name) {
                 continue;
             }
+            let qname = sql_ident(name);
             let ty = infer_sql_type(new, nid2);
-            let has_def = new
+            let def_sql = new
                 .meta
                 .get(&nid2)
-                .is_some_and(|m| m.default_literal.is_some());
-            if !r2.contains(name) || has_def {
-                safe_ddl.push(format!("ALTER TABLE {tbl} ADD COLUMN {name} {ty};"));
+                .and_then(|m| m.default_literal)
+                .and_then(|lid| new.literals.get(lid as usize))
+                .and_then(sql_default_literal);
+            let is_req = r2.contains(name);
+            let ptr = format!("/properties/{}", escape_json_pointer_seg(name));
+            let prop_breaking = report
+                .findings
+                .iter()
+                .any(|f| f.pointer == ptr && f.classification == CompatVerdict::Breaking);
+            let can_direct_add = report.verdict != CompatVerdict::Breaking
+                && !prop_breaking
+                && (!is_req || def_sql.is_some());
+            if can_direct_add {
+                if let Some(dval) = def_sql.filter(|_| is_req) {
+                    safe_ddl.push(format!(
+                        "ALTER TABLE {qtbl} ADD COLUMN {qname} {ty} NOT NULL DEFAULT {dval};"
+                    ));
+                } else {
+                    safe_ddl.push(format!("ALTER TABLE {qtbl} ADD COLUMN {qname} {ty};"));
+                }
             } else {
                 requires_data_scan = true;
                 exp.push(format!(
-                    "ALTER TABLE {tbl} ADD COLUMN {name} {ty}; -- nullable during expand"
+                    "ALTER TABLE {qtbl} ADD COLUMN {qname} {ty}; -- nullable during expand"
                 ));
                 bkf.push(format!(
-                    "-- Backfill `{name}` and verify with Tier 2 schema validator"
+                    "-- Backfill {qtbl}.{qname} and verify with Tier 2 schema validator"
                 ));
-                ctr.push(format!(
-                    "ALTER TABLE {tbl} ALTER COLUMN {name} SET NOT NULL;"
-                ));
+                if is_req {
+                    ctr.push(format!(
+                        "ALTER TABLE {qtbl} ALTER COLUMN {qname} SET NOT NULL;"
+                    ));
+                } else {
+                    ctr.push(format!(
+                        "-- Phase 3: enforce schema constraints on {qtbl}.{qname}"
+                    ));
+                }
             }
         }
         for name in m1.keys().filter(|k| !m2.contains_key(*k)) {
+            let qname = sql_ident(name);
             requires_data_scan = true;
             exp.push(format!(
-                "-- Phase 1: stop writing `{tbl}.{name}` in producers"
+                "-- Phase 1: stop writing {qtbl}.{qname} in producers"
             ));
             bkf.push(format!(
-                "-- Phase 2: confirm no active readers depend on `{tbl}.{name}`"
+                "-- Phase 2: confirm no active readers depend on {qtbl}.{qname}"
             ));
-            ctr.push(format!("ALTER TABLE {tbl} DROP COLUMN {name};"));
+            ctr.push(format!("ALTER TABLE {qtbl} DROP COLUMN {qname};"));
         }
         for (name, &nid1) in &m1 {
             let Some(&nid2) = m2.get(name) else { continue };
+            let qname = sql_ident(name);
             match (r1.contains(name), r2.contains(name)) {
-                (true, false) => safe_ddl.push(format!(
-                    "ALTER TABLE {tbl} ALTER COLUMN {name} DROP NOT NULL;"
-                )),
-                (false, true) => {
+                (true, false) if report.verdict != CompatVerdict::Breaking => safe_ddl.push(
+                    format!("ALTER TABLE {qtbl} ALTER COLUMN {qname} DROP NOT NULL;"),
+                ),
+                (true, false) => {
                     requires_data_scan = true;
-                    exp.push(format!("ALTER TABLE {tbl} ADD CONSTRAINT chk_{tbl}_{name}_nn CHECK ({name} IS NOT NULL) NOT VALID;"));
+                    exp.push(format!("-- Phase 1: allow NULL readers for {qtbl}.{qname}"));
                     bkf.push(format!(
-                        "-- Backfill NULLs in `{tbl}.{name}` and run Tier 2 scan"
+                        "-- Phase 2: verify readers tolerate NULL in {qtbl}.{qname}"
                     ));
                     ctr.push(format!(
-                        "ALTER TABLE {tbl} VALIDATE CONSTRAINT chk_{tbl}_{name}_nn;"
+                        "ALTER TABLE {qtbl} ALTER COLUMN {qname} DROP NOT NULL;"
                     ));
+                }
+                (false, true) => {
+                    let qchk = sql_ident(&format!("chk_{tbl}_{name}_nn"));
+                    requires_data_scan = true;
+                    exp.push(format!(
+                        "ALTER TABLE {qtbl} ADD CONSTRAINT {qchk} CHECK ({qname} IS NOT NULL) NOT VALID;"
+                    ));
+                    bkf.push(format!(
+                        "-- Backfill NULLs in {qtbl}.{qname} and run Tier 2 scan"
+                    ));
+                    ctr.push(format!("ALTER TABLE {qtbl} VALIDATE CONSTRAINT {qchk};"));
                     ctr.push(format!(
-                        "ALTER TABLE {tbl} ALTER COLUMN {name} SET NOT NULL;"
+                        "ALTER TABLE {qtbl} ALTER COLUMN {qname} SET NOT NULL;"
                     ));
                 }
                 _ => {}
             }
-            let ptr = format!("/properties/{name}");
+            let ptr = format!("/properties/{}", escape_json_pointer_seg(name));
             if let Some(f) = report.findings.iter().find(|f| f.pointer == ptr) {
-                let ty2 = infer_sql_type(new, nid2);
-                if f.classification == CompatVerdict::Compatible {
-                    if infer_sql_type(old, nid1) != ty2 {
-                        safe_ddl.push(format!("ALTER TABLE {tbl} ALTER COLUMN {name} TYPE {ty2};"));
+                let (ty1, ty2) = (infer_sql_type(old, nid1), infer_sql_type(new, nid2));
+                if f.classification == CompatVerdict::Compatible
+                    && report.verdict != CompatVerdict::Breaking
+                {
+                    if ty1 != ty2 {
+                        if is_online_safe_type_widen(&ty1, &ty2) {
+                            safe_ddl.push(format!(
+                                "ALTER TABLE {qtbl} ALTER COLUMN {qname} TYPE {ty2};"
+                            ));
+                        } else {
+                            let qv2 = sql_ident(&format!("{name}__v2"));
+                            requires_data_scan = true;
+                            exp.push(format!("ALTER TABLE {qtbl} ADD COLUMN {qv2} {ty2};"));
+                            bkf.push(format!(
+                                "-- Dual-write & backfill {qtbl}.{qname} -> {qv2}; verify with Tier 2"
+                            ));
+                            ctr.push(format!(
+                                "ALTER TABLE {qtbl} DROP COLUMN {qname}; ALTER TABLE {qtbl} RENAME COLUMN {qv2} TO {qname};"
+                            ));
+                        }
                     }
                 } else {
+                    let qv2 = sql_ident(&format!("{name}__v2"));
                     requires_data_scan = true;
-                    exp.push(format!("ALTER TABLE {tbl} ADD COLUMN {name}__v2 {ty2};"));
-                    bkf.push(format!("-- Dual-write & backfill `{tbl}.{name}` -> `{name}__v2`; verify with Tier 2"));
-                    ctr.push(format!("ALTER TABLE {tbl} DROP COLUMN {name}; ALTER TABLE {tbl} RENAME COLUMN {name}__v2 TO {name};"));
+                    exp.push(format!("ALTER TABLE {qtbl} ADD COLUMN {qv2} {ty2};"));
+                    bkf.push(format!(
+                        "-- Dual-write & backfill {qtbl}.{qname} -> {qv2}; verify with Tier 2"
+                    ));
+                    ctr.push(format!(
+                        "ALTER TABLE {qtbl} DROP COLUMN {qname}; ALTER TABLE {qtbl} RENAME COLUMN {qv2} TO {qname};"
+                    ));
                 }
             }
         }
     } else if requires_data_scan {
-        exp.push(format!("-- Phase 1: deploy dual-schema reader for `{tbl}`"));
+        exp.push(format!("-- Phase 1: deploy dual-schema reader for {qtbl}"));
         bkf.push(format!(
-            "-- Phase 2: backfill `{tbl}` payloads and verify via Tier 2 schema check"
+            "-- Phase 2: backfill {qtbl} payloads and verify via Tier 2 schema check"
         ));
-        ctr.push(format!("-- Phase 3: enforce new `{tbl}` schema strictly"));
+        ctr.push(format!("-- Phase 3: enforce new {qtbl} schema strictly"));
     }
 
     let phases = if exp.is_empty() && bkf.is_empty() && ctr.is_empty() {
@@ -337,26 +399,12 @@ fn check_directional(
     )
 }
 
-fn check_directional_nodes(
-    old: &SchemaDoc,
-    n1: SchemaNodeId,
-    new: &SchemaDoc,
-    n2: SchemaNodeId,
-    mode: CompatMode,
-    opts: &SubsumptionOptions,
-) -> SubsumptionVerdict {
-    check_dir(
-        mode,
-        || is_subschema_nodes(old, n1, new, n2, opts),
-        || is_subschema_nodes(new, n2, old, n1, opts),
-    )
-}
-
 fn collect_structural_findings(
     old: &SchemaDoc,
     new: &SchemaDoc,
     mode: CompatMode,
     opts: &SubsumptionOptions,
+    overall: &SubsumptionVerdict,
     out: &mut Vec<ImpactFinding>,
 ) {
     let (Some(o1), Some(o2)) = (root_object_spec(old), root_object_spec(new)) else {
@@ -368,6 +416,13 @@ fn collect_structural_findings(
         req_set(old, o1),
         req_set(new, o2),
     );
+    let is_closed = |doc: &SchemaDoc, o: &ObjectSpec| {
+        o.additional_props.is_some_and(|ap| {
+            doc.node(doc.deref_static(ap))
+                .is_some_and(|n| n.kind == NodeKind::False)
+        })
+    };
+    let (closed1, closed2) = (is_closed(old, o1), is_closed(new, o2));
     let mut push = |pointer, kind, classification, verdict, summary| {
         out.push(ImpactFinding {
             pointer,
@@ -392,14 +447,13 @@ fn collect_structural_findings(
         ),
     ] {
         for name in diff {
-            let v = check_directional(old, new, mode, opts);
-            let cls = if mode == compat_mode {
-                CompatVerdict::Compatible
+            let (cls, v) = if mode == compat_mode || overall.is_yes() {
+                (CompatVerdict::Compatible, SubsumptionVerdict::Yes)
             } else {
-                verdict_to_compat(&v)
+                (verdict_to_compat(overall), overall.clone())
             };
             push(
-                format!("/required/{name}"),
+                format!("/required/{}", escape_json_pointer_seg(name)),
                 kind,
                 cls,
                 v,
@@ -407,29 +461,94 @@ fn collect_structural_findings(
             );
         }
     }
-    for name in map2.keys().filter(|k| !map1.contains_key(*k)) {
+    for (name, &nid2) in &map2 {
+        if map1.contains_key(name) {
+            continue;
+        }
         let is_req = req2.contains(name);
-        let v = check_directional(old, new, mode, opts);
-        let cls = if (is_req && mode != CompatMode::Forward)
-            || (mode != CompatMode::Backward && !v.is_yes())
+        let bwd = if is_req {
+            if overall.is_yes() {
+                SubsumptionVerdict::Yes
+            } else {
+                overall.clone()
+            }
+        } else if closed1 {
+            SubsumptionVerdict::Yes
+        } else if let Some(ap1) = o1.additional_props {
+            is_subschema_nodes(old, ap1, new, nid2, opts)
+        } else if new
+            .node(new.deref_static(nid2))
+            .is_some_and(|n| n.kind == NodeKind::True)
         {
-            verdict_to_compat(&v)
+            SubsumptionVerdict::Yes
         } else {
-            CompatVerdict::Compatible
+            overall.clone()
+        };
+        let fwd = if let Some(ap1) = o1.additional_props {
+            is_subschema_nodes(new, nid2, old, ap1, opts)
+        } else {
+            SubsumptionVerdict::Yes
+        };
+        let v = match mode {
+            CompatMode::Backward => bwd,
+            CompatMode::Forward => fwd,
+            CompatMode::Full => {
+                if bwd.is_yes() {
+                    fwd
+                } else {
+                    bwd
+                }
+            }
         };
         let adj = if is_req { "required" } else { "optional" };
         push(
-            format!("/properties/{name}"),
+            format!("/properties/{}", escape_json_pointer_seg(name)),
             "property_added",
-            cls,
+            verdict_to_compat(&v),
             v,
             format!("added {adj} property `{name}`"),
         );
     }
-    for name in map1.keys().filter(|k| !map2.contains_key(*k)) {
-        let v = check_directional(old, new, mode, opts);
+    for (name, &nid1) in &map1 {
+        if map2.contains_key(name) {
+            continue;
+        }
+        let bwd = if let Some(ap2) = o2.additional_props {
+            is_subschema_nodes(old, nid1, new, ap2, opts)
+        } else {
+            SubsumptionVerdict::Yes
+        };
+        let fwd = if req1.contains(name) {
+            if overall.is_yes() {
+                SubsumptionVerdict::Yes
+            } else {
+                overall.clone()
+            }
+        } else if closed2 {
+            SubsumptionVerdict::Yes
+        } else if let Some(ap2) = o2.additional_props {
+            is_subschema_nodes(new, ap2, old, nid1, opts)
+        } else if old
+            .node(old.deref_static(nid1))
+            .is_some_and(|n| n.kind == NodeKind::True)
+        {
+            SubsumptionVerdict::Yes
+        } else {
+            overall.clone()
+        };
+        let v = match mode {
+            CompatMode::Backward => bwd,
+            CompatMode::Forward => fwd,
+            CompatMode::Full => {
+                if bwd.is_yes() {
+                    fwd
+                } else {
+                    bwd
+                }
+            }
+        };
         push(
-            format!("/properties/{name}"),
+            format!("/properties/{}", escape_json_pointer_seg(name)),
             "property_removed",
             verdict_to_compat(&v),
             v,
@@ -445,15 +564,25 @@ fn collect_structural_findings(
         if bwd.is_yes() && fwd.is_yes() {
             continue;
         }
-        let v = check_directional_nodes(old, nid1, new, nid2, mode, opts);
         let kind = match (bwd.is_yes(), fwd.is_yes()) {
             (true, false) => "constraint_widened",
             (false, true) => "constraint_tightened",
             _ => "constraint_changed",
         };
+        let v = match mode {
+            CompatMode::Backward => bwd,
+            CompatMode::Forward => fwd,
+            CompatMode::Full => {
+                if bwd.is_yes() {
+                    fwd
+                } else {
+                    bwd
+                }
+            }
+        };
         let summary = describe_verdict(&format!("property `{name}` ({kind})"), mode, &v);
         push(
-            format!("/properties/{name}"),
+            format!("/properties/{}", escape_json_pointer_seg(name)),
             kind,
             verdict_to_compat(&v),
             v,
@@ -493,24 +622,49 @@ fn describe_verdict(subject: &str, mode: CompatMode, verdict: &SubsumptionVerdic
     }
 }
 
-fn root_object_spec(doc: &SchemaDoc) -> Option<&ObjectSpec> {
-    let mut id = doc.root;
-    for _ in 0..16 {
-        match doc.constraint(id) {
-            Constraint::Object(o) => return Some(o),
-            Constraint::StaticRef { target, .. } => id = target,
-            Constraint::AllOf(list) => {
-                for &cid in list {
-                    if let Constraint::Object(o) = doc.constraint(cid) {
-                        return Some(o);
-                    }
-                }
-                return None;
-            }
-            _ => return None,
-        }
+fn sql_ident(id: &str) -> String {
+    format!("\"{}\"", id.replace('"', "\"\""))
+}
+
+fn sql_default_literal(lit: &SchemaLiteral) -> Option<String> {
+    match lit {
+        SchemaLiteral::Null => None,
+        SchemaLiteral::Bool(b) => Some(String::from(if *b { "TRUE" } else { "FALSE" })),
+        SchemaLiteral::Number(d) => Some(format!("{d}")),
+        SchemaLiteral::String(s) => Some(format!("'{}'", s.replace('\'', "''"))),
+        _ => None,
     }
-    None
+}
+
+fn is_online_safe_type_widen(ty1: &str, ty2: &str) -> bool {
+    if ty1 == ty2 {
+        return true;
+    }
+    let parse_vc = |t: &str| {
+        t.strip_prefix("VARCHAR(")
+            .and_then(|r| r.strip_suffix(')'))
+            .and_then(|n| n.parse::<u32>().ok())
+    };
+    match (parse_vc(ty1), parse_vc(ty2)) {
+        (Some(n1), Some(n2)) => n2 >= n1,
+        (Some(_), None) => ty2 == "TEXT",
+        _ => false,
+    }
+}
+
+fn root_object_spec(doc: &SchemaDoc) -> Option<&ObjectSpec> {
+    let id = doc.deref_static(doc.root);
+    match doc.constraint(id) {
+        Constraint::Object(o) => Some(o),
+        Constraint::AllOf(list) => list.iter().find_map(|&cid| {
+            let cid = doc.deref_static(cid);
+            match doc.constraint(cid) {
+                Constraint::Object(o) => Some(o),
+                _ => None,
+            }
+        }),
+        _ => None,
+    }
 }
 
 fn prop_map(doc: &SchemaDoc, obj: &ObjectSpec) -> BTreeMap<String, SchemaNodeId> {
@@ -536,14 +690,8 @@ fn infer_table_name(doc: &SchemaDoc) -> Option<String> {
     doc.sym(sym).map(String::from)
 }
 
-fn infer_sql_type(doc: &SchemaDoc, mut id: SchemaNodeId) -> String {
-    for _ in 0..8 {
-        if let Constraint::StaticRef { target, .. } = doc.constraint(id) {
-            id = target;
-            continue;
-        }
-        break;
-    }
+fn infer_sql_type(doc: &SchemaDoc, id: SchemaNodeId) -> String {
+    let id = doc.deref_static(id);
     let Some(node) = doc.node(id) else {
         return String::from("JSONB");
     };
@@ -670,7 +818,7 @@ mod tests {
                 .migration
                 .safe_ddl
                 .iter()
-                .any(|s| s.contains("ADD COLUMN email VARCHAR(128)"))
+                .any(|s| s.contains("ADD COLUMN \"email\" VARCHAR(128)"))
         );
 
         // Open schema: adding a typed optional property `email` IS breaking under Backward mode
@@ -732,7 +880,7 @@ mod tests {
             rep_full.migration.phases[0]
                 .sql
                 .iter()
-                .any(|s| s.contains("ADD COLUMN tenant_id"))
+                .any(|s| s.contains("ADD COLUMN \"tenant_id\""))
         );
         assert!(
             rep_full.migration.phases[2]
@@ -760,7 +908,7 @@ mod tests {
             rep.migration
                 .safe_ddl
                 .iter()
-                .any(|s| s.contains("ADD COLUMN note TEXT"))
+                .any(|s| s.contains("ADD COLUMN \"note\" TEXT"))
         );
 
         let d3 = load_ddl_schema(
@@ -775,5 +923,90 @@ mod tests {
         );
         assert_eq!(rep_opq.verdict, CompatVerdict::ReviewRequired);
         assert!(rep_opq.migration.requires_data_scan);
+    }
+
+    #[test]
+    fn p1_3_safe_ddl_guards_defaults_quoting_rfc6901_and_no_table_rewrite() {
+        let sub_opts = SubsumptionOptions::default();
+        let load_opts = SchemaLoadOptions::default();
+
+        // Breaking open-schema Backward add must NOT put ADD COLUMN in safe_ddl
+        let o1 = br#"{"title":"my\"tbl","type":"object","properties":{"id":{"type":"integer"}}}"#;
+        let o2 = br#"{"title":"my\"tbl","type":"object","properties":{"id":{"type":"integer"},"a/b~c":{"type":"string"}}}"#;
+        let rep_open = analyze_json_schema_impact(
+            o1,
+            o2,
+            CompatMode::Backward,
+            &load_opts,
+            &EmptyResolver,
+            &sub_opts,
+        )
+        .unwrap();
+        assert_eq!(rep_open.verdict, CompatVerdict::Breaking);
+        assert!(
+            rep_open.migration.safe_ddl.is_empty(),
+            "{:?}",
+            rep_open.migration
+        );
+        assert!(
+            rep_open
+                .findings
+                .iter()
+                .any(|f| f.pointer == "/properties/a~1b~0c")
+        );
+        assert!(
+            rep_open.migration.phases[0]
+                .sql
+                .iter()
+                .any(|s| s.contains("\"my\"\"tbl\""))
+        );
+
+        // Required column WITH default emits NOT NULL DEFAULT <val> when compatible
+        let d1 = br#"{"title":"users","type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":false}"#;
+        let d2 = br#"{"title":"users","type":"object","required":["id"],"properties":{"id":{"type":"number"},"role":{"type":"string","default":"user"}},"additionalProperties":false}"#;
+        let rep_wid = analyze_json_schema_impact(
+            d1,
+            d2,
+            CompatMode::Backward,
+            &load_opts,
+            &EmptyResolver,
+            &sub_opts,
+        )
+        .unwrap();
+        assert_eq!(rep_wid.verdict, CompatVerdict::Compatible);
+        // BIGINT -> DOUBLE PRECISION must NOT be in safe_ddl (table-rewriting cast!)
+        assert!(
+            !rep_wid
+                .migration
+                .safe_ddl
+                .iter()
+                .any(|s| s.contains("ALTER COLUMN \"id\" TYPE")),
+            "{:?}",
+            rep_wid.migration
+        );
+        assert!(rep_wid.migration.requires_data_scan);
+
+        // Required column with default in direct plan_migration (compatible verdict)
+        let r1 = load_json_schema(d1, &load_opts, &EmptyResolver).unwrap();
+        let r2 = load_json_schema(
+            br#"{"title":"users","type":"object","required":["id","role"],"properties":{"id":{"type":"integer"},"role":{"type":"string","default":"guest"}},"additionalProperties":false}"#,
+            &load_opts,
+            &EmptyResolver,
+        )
+        .unwrap();
+        let compat_rep = ImpactReport {
+            mode: CompatMode::Backward,
+            verdict: CompatVerdict::Compatible,
+            overall: SubsumptionVerdict::Yes,
+            findings: Vec::new(),
+            migration: MigrationPlan::default(),
+        };
+        let plan = plan_migration(&r1, &r2, &compat_rep);
+        assert!(
+            plan.safe_ddl
+                .iter()
+                .any(|s| s.contains("ADD COLUMN \"role\" TEXT NOT NULL DEFAULT 'guest';")),
+            "{plan:?}"
+        );
     }
 }

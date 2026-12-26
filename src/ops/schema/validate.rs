@@ -41,7 +41,8 @@ use crate::model::{
 use super::ir::{
     BinSpec, BinaryEncoding, Constraint, Decimal128, ExecTier, NodeKind, NormalizedPattern,
     NumSpec, RegexDialect, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec,
-    StringFormat, SymbolId, WhiteSpaceMode, node_flags, normalize_pattern,
+    StringFormat, SymbolId, WhiteSpaceMode, node_flags, normalize_pattern, push_json_pointer_seg,
+    splitmix64, splitmix64_bytes,
 };
 
 #[cfg(feature = "__columnar")]
@@ -56,6 +57,7 @@ use super::ir::{
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, ScalarValue, ValidityBitmap, VectorBatch,
+    cmp_decimal_vs_f64,
 };
 #[cfg(feature = "__columnar")]
 use crate::model::write::{JsonSink, write_col_row_json};
@@ -206,12 +208,6 @@ fn ok_report(max_tier_used: ExecTier, stats: ValidationStats) -> Rep {
         stats,
     }
 }
-fn nlist(doc: &Doc, n: SchemaNode) -> &[Id] {
-    let s = n.payload_a as usize;
-    doc.node_lists
-        .get(s..s.saturating_add(n.payload_b as usize))
-        .unwrap_or(&[])
-}
 
 // Failure-only diagnostic collector
 
@@ -274,7 +270,7 @@ impl Diag {
         let mut out = self.prefix.clone();
         for seg in &self.path {
             match seg {
-                PathSeg::Key(k) => push_ptr_seg(&mut out, k),
+                PathSeg::Key(k) => push_json_pointer_seg(&mut out, k),
                 PathSeg::Index(i) => {
                     let _ = write!(out, "/{i}");
                 }
@@ -340,7 +336,7 @@ impl Diag {
             if let Some((row, col)) = row_pfx {
                 let mut full = format!("/{row}");
                 if let Some(c) = col {
-                    push_ptr_seg(&mut full, c);
+                    push_json_pointer_seg(&mut full, c);
                 }
                 full.push_str(&d.instance_path);
                 d.instance_path = full;
@@ -360,20 +356,6 @@ impl Diag {
         }
     }
 }
-fn push_ptr_seg(out: &mut String, seg: &str) {
-    out.push('/');
-    if seg.contains(['~', '/']) {
-        for ch in seg.chars() {
-            match ch {
-                '~' => out.push_str("~0"),
-                '/' => out.push_str("~1"),
-                c => out.push(c),
-            }
-        }
-    } else {
-        out.push_str(seg);
-    }
-}
 
 // Public Entrypoints
 
@@ -385,18 +367,28 @@ pub fn validate_json_bytes(
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
 ) -> ValidationReport {
-    if doc.root.is_none() || doc.nodes.is_empty() {
+    validate_json_node(doc, doc.root, src, opts, scratch)
+}
+
+pub(crate) fn validate_json_node(
+    doc: &SchemaDoc,
+    root: SchemaNodeId,
+    src: &[u8],
+    opts: &ValidateOptions,
+    scratch: &mut ValidateScratch,
+) -> ValidationReport {
+    if root.is_none() || doc.nodes.is_empty() {
         return ok_report(ExecTier::Tier1Stream, ValidationStats::default());
     }
-    if can_stream_node(doc, doc.root) {
-        return validate_json_tier1(doc, src, opts, scratch);
+    if can_stream_node(doc, root) {
+        return validate_json_tier1(doc, root, src, opts, scratch);
     }
     let po = ParseOptions {
         max_depth: opts.max_depth.max(1),
         ..ParseOptions::default()
     };
     match json::build_with_options(src, po) {
-        Ok(tape) => validate_tape_node(doc, doc.root, &tape, 0, opts, scratch, 0, ""),
+        Ok(tape) => validate_tape_node(doc, root, &tape, 0, opts, scratch, 0, ""),
         Err(e) => syntax_err(
             opts,
             "json",
@@ -434,8 +426,29 @@ pub fn validate_xml_bytes(
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
 ) -> ValidationReport {
+    validate_xml_node(doc, doc.root, src, opts, scratch)
+}
+
+#[cfg(feature = "fmt-xml")]
+pub(crate) fn validate_xml_node(
+    doc: &SchemaDoc,
+    root: SchemaNodeId,
+    src: &[u8],
+    opts: &ValidateOptions,
+    scratch: &mut ValidateScratch,
+) -> ValidationReport {
+    if root.is_none() || doc.nodes.is_empty() {
+        return ok_report(ExecTier::Tier1Stream, ValidationStats::default());
+    }
     match crate::formats::xml::parse_xml_to_tape_with_depth(src, opts.max_depth.max(1)) {
-        Ok((tape, _)) => validate_tape(doc, &tape, opts, scratch),
+        Ok((tape, _)) => {
+            if tape.nodes().is_empty() {
+                let mut d = Diag::new(opts, "xml");
+                d.err("empty", root, Some((0, 0)), "empty tape");
+                return d.finish(ExecTier::Tier2TapeVec, ValidationStats::default());
+            }
+            validate_tape_node(doc, root, &tape, 0, opts, scratch, 0, "")
+        }
         Err(e) => syntax_err(opts, "xml", 0, &format!("XML syntax error: {e:?}")),
     }
 }
@@ -522,15 +535,6 @@ impl AnnotState {
 }
 
 // Tier 1: Direct DemandSink Streaming JSON Validator
-fn deref_t1(doc: &SchemaDoc, mut id: SchemaNodeId) -> SchemaNodeId {
-    for _ in 0..64 {
-        match doc.node(id) {
-            Some(n) if n.kind == NodeKind::StaticRef => id = SchemaNodeId(n.payload_a),
-            _ => break,
-        }
-    }
-    id
-}
 fn can_stream_node(doc: &SchemaDoc, mut id: SchemaNodeId) -> bool {
     let is_c = |l: &SchemaLiteral| matches!(l, SchemaLiteral::Array(_) | SchemaLiteral::Object(_));
     for _ in 0..32 {
@@ -581,13 +585,13 @@ fn cont_bit(kind: TapeKind) -> SchemaType {
     }
 }
 fn is_unconstrained_container(doc: &Doc, id: Id, kind: TapeKind) -> bool {
-    let Some(n) = doc.node(deref_t1(doc, id)) else {
+    let Some(n) = doc.node(doc.deref_static(id)) else {
         return false;
     };
     if !n.types.contains(cont_bit(kind)) && n.kind != NodeKind::True {
         return false;
     }
-    let is_t = |x| matches!(doc.constraint(deref_t1(doc, x)), Constraint::True);
+    let is_t = |x| matches!(doc.constraint(doc.deref_static(x)), Constraint::True);
     match n.kind {
         NodeKind::True
         | NodeKind::TypeGuard
@@ -624,19 +628,23 @@ fn is_unconstrained_container(doc: &Doc, id: Id, kind: TapeKind) -> bool {
         _ => false,
     }
 }
-fn decode_raw_str(raw: &[u8], flags: u16, buf: &mut Vec<u8>) -> Option<String> {
-    ((flags & tape_flags::NEEDS_DECODE) != 0 && unescape_json_string(raw, buf).is_ok())
-        .then(|| String::from_utf8_lossy(buf).into_owned())
+fn decode_raw_str<'a>(raw: &'a [u8], flags: u16, buf: &'a mut Vec<u8>) -> Cow<'a, str> {
+    if (flags & tape_flags::NEEDS_DECODE) != 0 && unescape_json_string(raw, buf).is_ok() {
+        String::from_utf8_lossy(buf)
+    } else {
+        String::from_utf8_lossy(raw)
+    }
 }
 
 enum StreamFrame {
-    Obj(Id, u32, u32, Ann, Option<Id>, String),
-    Arr(Id, u32, u32),
-    Spool(usize, usize, Id, bool),
+    Obj(Id, u32, u32, Ann, Option<Id>, Option<(usize, usize, u16)>),
+    Arr(Id, u32, u32, bool),
+    Spool(usize, usize, Id),
 }
 
 struct T1Sink<'a> {
     doc: &'a SchemaDoc,
+    root: Id,
     src: &'a [u8],
     opts: &'a ValidateOptions,
     scratch: &'a mut ValidateScratch,
@@ -648,62 +656,110 @@ struct T1Sink<'a> {
 }
 
 impl T1Sink<'_> {
+    #[cold]
+    fn fmt_path(&self) -> String {
+        let mut out = String::new();
+        let mut tmp = Vec::new();
+        for f in &self.frames {
+            match *f {
+                StreamFrame::Obj(_, _, _, _, _, Some((lo, len, flags))) => {
+                    let raw = self.src.get(lo..lo.saturating_add(len)).unwrap_or(&[]);
+                    let ks = decode_raw_str(raw, flags, &mut tmp);
+                    push_json_pointer_seg(&mut out, &ks);
+                }
+                StreamFrame::Arr(_, _, next_idx, true) => {
+                    let _ = write!(out, "/{}", next_idx.saturating_sub(1));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    #[cold]
+    fn patch_paths(&mut self, prev_len: usize) {
+        if self.diag.details.len() > prev_len {
+            let p = self.fmt_path();
+            for d in &mut self.diag.details[prev_len..] {
+                d.instance_path.clone_from(&p);
+            }
+        }
+    }
+    #[cold]
     fn err(&mut self, rule: &'static str, sid: SchemaNodeId, off: usize) {
+        let prev = self.diag.details.len();
         self.diag.err(rule, sid, Some((off, 1)), rule);
+        self.patch_paths(prev);
+    }
+    fn finish_value(&mut self) {
+        match self.frames.last_mut() {
+            Some(StreamFrame::Obj(_, _, _, _, _, cur_key)) => *cur_key = None,
+            Some(StreamFrame::Arr(_, _, _, in_elem)) => *in_elem = false,
+            _ => {}
+        }
     }
     fn step(&mut self) -> bool {
         self.stats.steps += 1;
         if self.stats.steps > self.opts.max_steps {
             self.diag.truncated = true;
+            let prev = self.diag.details.len();
             self.diag
                 .err("max-steps", SchemaNodeId::NONE, None, "step limit exceeded");
+            self.patch_paths(prev);
             return false;
         }
         !self.diag.at_limit()
     }
-    fn take_expected(&mut self) -> (Option<SchemaNodeId>, bool) {
+    fn take_expected(&mut self) -> Option<SchemaNodeId> {
         if self.root_pending {
             self.root_pending = false;
-            return (Some(self.doc.root), false);
+            return Some(self.root);
         }
         match self.frames.last_mut() {
-            Some(StreamFrame::Obj(_, _, _, _, pending, key)) => {
-                let (s, pushed) = (pending.take(), !key.is_empty() || !self.diag.silent);
-                if pushed {
-                    self.diag.push_k(key);
-                }
-                key.clear();
-                (s, pushed)
-            }
-            Some(StreamFrame::Arr(_, arr_idx, index)) => {
+            Some(StreamFrame::Obj(_, _, _, _, pending, _)) => pending.take(),
+            Some(StreamFrame::Arr(_, arr_idx, index, in_elem)) => {
                 let idx = *index;
                 *index = index.saturating_add(1);
+                *in_elem = true;
                 let arr = &self.doc.arr_specs[*arr_idx as usize];
-                self.diag.push_i(idx as usize);
-                (
-                    self.doc
-                        .prefix_items(arr)
-                        .get(idx as usize)
-                        .copied()
-                        .or(arr.items),
-                    true,
-                )
+                self.doc
+                    .prefix_items(arr)
+                    .get(idx as usize)
+                    .copied()
+                    .or(arr.items)
             }
-            _ => (None, false),
+            _ => None,
         }
     }
     fn spool(&mut self, s0: usize, s1: usize, sid: SchemaNodeId) {
         self.stats.spooled_subtrees += 1;
         self.tier = self.tier.max(ExecTier::Tier2TapeVec);
         let Some(sub) = self.src.get(s0..s1) else {
+            self.diag.truncated = true;
+            let prev = self.diag.details.len();
+            self.diag
+                .err("spool", sid, Some((s0, 1)), "subtree slice out of bounds");
+            self.patch_paths(prev);
             return;
         };
         let po = ParseOptions {
             max_depth: self.opts.max_depth.saturating_sub(self.frames.len()).max(1),
             ..ParseOptions::default()
         };
-        let Ok(tape) = json::build_with_options(sub, po) else {
-            return;
+        let tape = match json::build_with_options(sub, po) {
+            Ok(t) => t,
+            Err(e) => {
+                self.diag.truncated = true;
+                let off = s0.saturating_add(usize::try_from(e.offset).unwrap_or(0));
+                let prev = self.diag.details.len();
+                self.diag.err(
+                    "syntax",
+                    sid,
+                    Some((off, 1)),
+                    &format!("JSON syntax error in spooled subtree: {e}"),
+                );
+                self.patch_paths(prev);
+                return;
+            }
         };
         let mut so = self.opts.clone();
         so.max_errors = self
@@ -711,45 +767,46 @@ impl T1Sink<'_> {
             .max_errors
             .saturating_sub(self.diag.result.error_count);
         so.max_steps = self.opts.max_steps.saturating_sub(self.stats.steps);
-        let pfx = self.diag.fmt_path();
+        let pfx = self.fmt_path();
         let rep = validate_tape_node(self.doc, sid, &tape, 0, &so, self.scratch, s0, &pfx);
         self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps);
         self.tier = self.tier.max(rep.max_tier_used);
         self.diag.merge(rep, None);
     }
     fn on_key(&mut self, lo: u64, len: u32, flags: u16) -> SinkAction {
-        let Some(StreamFrame::Obj(sid, obj_idx, count, seen, pending, key)) =
+        let Some(StreamFrame::Obj(sid, obj_idx, count, seen, pending, cur_key)) =
             self.frames.last_mut()
         else {
             return SinkAction::Continue;
         };
         let (sid, obj_idx, st) = (*sid, *obj_idx, lo as usize);
         *count = count.saturating_add(1);
+        *cur_key = None;
         let (cur_cnt, raw) = (
             *count,
             self.src
                 .get(st..st.saturating_add(len as usize))
                 .unwrap_or(&[]),
         );
-        let owned = decode_raw_str(raw, flags, &mut self.scratch.unescape_buf);
-        let ks = owned
-            .as_deref()
-            .unwrap_or_else(|| core::str::from_utf8(raw).unwrap_or(""));
         let obj = &self.doc.obj_specs[obj_idx as usize];
-        let matched = self.doc.symbols.lookup(ks).and_then(|sym| {
-            if let Ok(ri) = obj.required.binary_search(&sym) {
-                seen.mark(ri);
-            }
-            obj.find_prop(sym).map(|p| p.schema)
-        });
+        let matched = {
+            let ks = decode_raw_str(raw, flags, &mut self.scratch.unescape_buf);
+            self.doc.symbols.lookup(&ks).and_then(|sym| {
+                if let Ok(ri) = obj.required.binary_search(&sym) {
+                    seen.mark(ri);
+                }
+                obj.find_prop(sym).map(|p| p.schema)
+            })
+        };
         *pending = matched.or(obj.additional_props);
-        let skip = pending
-            .is_none_or(|p| matches!(self.doc.constraint(deref_t1(self.doc, p)), Constraint::True));
-        key.clear();
+        let skip = pending.is_none_or(|p| {
+            matches!(
+                self.doc.constraint(self.doc.deref_static(p)),
+                Constraint::True
+            )
+        });
         if skip {
             *pending = None;
-        } else {
-            key.push_str(ks);
         }
         if obj
             .max_props
@@ -759,6 +816,9 @@ impl T1Sink<'_> {
             if self.diag.at_limit() {
                 return SinkAction::Abort;
             }
+        }
+        if !skip && let Some(StreamFrame::Obj(_, _, _, _, _, ck)) = self.frames.last_mut() {
+            *ck = Some((st, len as usize, flags));
         }
         if skip {
             self.stats.skipped_subtrees += 1;
@@ -798,7 +858,7 @@ impl DemandSink for T1Sink<'_> {
         if r == TapeRole::Key {
             return ((), self.on_key(lo, n, f));
         }
-        let (schema, pushed) = self.take_expected();
+        let schema = self.take_expected();
         if let Some(sid) = schema
             && self.step()
         {
@@ -808,22 +868,24 @@ impl DemandSink for T1Sink<'_> {
                 self.spool(st.saturating_sub(adj), en.saturating_add(adj), sid);
             } else {
                 let raw = self.src.get(st..en).unwrap_or(&[]);
+                let prev = self.diag.details.len();
                 ScalarCtx {
                     doc: self.doc,
                     opts: self.opts,
                     sc: self.scratch,
                     diag: &mut self.diag,
                 }
-                .check_json_scalar(deref_t1(self.doc, sid), raw, st, k, f);
+                .check_json_scalar(self.doc.deref_static(sid), raw, st, k, f);
+                if self.diag.details.len() > prev {
+                    self.patch_paths(prev);
+                }
             }
         }
-        if pushed {
-            self.diag.pop();
-        }
+        self.finish_value();
         ((), self.cont())
     }
     fn on_open(&mut self, _: (), lo: u64, kind: TapeKind, _role: TapeRole) -> ((), SinkAction) {
-        if let Some(StreamFrame::Spool(_, depth, _, _)) = self.frames.last_mut() {
+        if let Some(StreamFrame::Spool(_, depth, _)) = self.frames.last_mut() {
             *depth += 1;
             return ((), SinkAction::Continue);
         }
@@ -835,12 +897,10 @@ impl DemandSink for T1Sink<'_> {
             self.err("max-depth", SchemaNodeId::NONE, lo as usize);
             return ((), SinkAction::Abort);
         }
-        let (schema, pushed) = self.take_expected();
+        let schema = self.take_expected();
         let skip = |s: &mut Self, count: bool| {
             s.stats.skipped_subtrees += usize::from(count);
-            if pushed {
-                s.diag.pop();
-            }
+            s.finish_value();
             (
                 (),
                 if s.diag.at_limit() {
@@ -856,10 +916,10 @@ impl DemandSink for T1Sink<'_> {
         };
         if !can_stream_node(self.doc, raw_sid) {
             self.frames
-                .push(StreamFrame::Spool(lo as usize, 1, raw_sid, pushed));
+                .push(StreamFrame::Spool(lo as usize, 1, raw_sid));
             return ((), SinkAction::Continue);
         }
-        let sid = deref_t1(self.doc, raw_sid);
+        let sid = self.doc.deref_static(raw_sid);
         let Some(&node) = self.doc.node(sid) else {
             return skip(self, false);
         };
@@ -884,19 +944,20 @@ impl DemandSink for T1Sink<'_> {
                     0,
                     AnnotState::default(),
                     None,
-                    String::new(),
+                    None,
                 ));
                 ((), SinkAction::Continue)
             }
             (TapeKind::Array, NodeKind::Array) => {
-                self.frames.push(StreamFrame::Arr(sid, node.payload_a, 0));
+                self.frames
+                    .push(StreamFrame::Arr(sid, node.payload_a, 0, false));
                 ((), SinkAction::Continue)
             }
             _ => skip(self, true),
         }
     }
     fn on_close(&mut self, _: (), close_off: u64, _kind: TapeKind) -> ((), SinkAction) {
-        if let Some(StreamFrame::Spool(_, depth, _, _)) = self.frames.last_mut() {
+        if let Some(StreamFrame::Spool(_, depth, _)) = self.frames.last_mut() {
             *depth -= 1;
             if *depth > 0 {
                 return ((), SinkAction::Continue);
@@ -905,11 +966,10 @@ impl DemandSink for T1Sink<'_> {
         let Some(frame) = self.frames.pop() else {
             return ((), SinkAction::Continue);
         };
-        let (has_parent, off) = (!self.frames.is_empty(), close_off as usize);
-        let pop_diag = match frame {
-            StreamFrame::Spool(start, _, schema, pushed) => {
+        let off = close_off as usize;
+        match frame {
+            StreamFrame::Spool(start, _, schema) => {
                 self.spool(start, off.saturating_add(1), schema);
-                pushed
             }
             StreamFrame::Obj(sid, obj_idx, count, seen, _, _) => {
                 let obj = &self.doc.obj_specs[obj_idx as usize];
@@ -924,9 +984,8 @@ impl DemandSink for T1Sink<'_> {
                         }
                     }
                 }
-                has_parent
             }
-            StreamFrame::Arr(sid, arr_idx, index) => {
+            StreamFrame::Arr(sid, arr_idx, index, _) => {
                 let arr = &self.doc.arr_specs[arr_idx as usize];
                 if index < arr.min_items {
                     self.err("minItems", sid, off);
@@ -934,18 +993,22 @@ impl DemandSink for T1Sink<'_> {
                 if arr.max_items.is_some_and(|m| index > m) {
                     self.err("maxItems", sid, off);
                 }
-                has_parent
             }
-        };
-        if pop_diag {
-            self.diag.pop();
         }
+        self.finish_value();
         ((), self.cont())
     }
 }
-fn validate_json_tier1(doc: &Doc, src: &[u8], opts: &Opts, scratch: &mut Sc) -> ValidationReport {
+fn validate_json_tier1(
+    doc: &Doc,
+    root: Id,
+    src: &[u8],
+    opts: &Opts,
+    scratch: &mut Sc,
+) -> ValidationReport {
     let mut sink = T1Sink {
         doc,
+        root,
         src,
         opts,
         scratch,
@@ -1040,13 +1103,24 @@ impl ScalarCtx<'_> {
                     } else {
                         self.check_const_enum(sid, &SchemaLiteral::Number(d), sp);
                     }
+                } else {
+                    match node.kind {
+                        NodeKind::Numeric => self.e("number", sid, sp),
+                        NodeKind::Const => self.e("const", sid, sp),
+                        NodeKind::Enum => self.e("enum", sid, sp),
+                        _ => {}
+                    }
                 }
             }
             TapeKind::String => {
-                let dec = decode_raw_str(raw, flags, &mut self.sc.unescape_buf);
-                let s = dec
-                    .as_deref()
-                    .unwrap_or_else(|| core::str::from_utf8(raw).unwrap_or(""));
+                let owned_unesc = ((flags & tape_flags::NEEDS_DECODE) != 0
+                    && unescape_json_string(raw, &mut self.sc.unescape_buf).is_ok())
+                .then(|| String::from_utf8_lossy(&self.sc.unescape_buf).into_owned());
+                let raw_str = match owned_unesc {
+                    Some(ref o) => Cow::Borrowed(o.as_str()),
+                    None => String::from_utf8_lossy(raw),
+                };
+                let s = raw_str.as_ref();
                 if node.types.contains(SchemaType::STRING) {
                     match node.kind {
                         NodeKind::String => {
@@ -1201,7 +1275,7 @@ fn decoded_b64_len(raw: &[u8]) -> Option<usize> {
         }
         n += 1;
     }
-    n.is_multiple_of(4).then_some((n / 4) * 3 - pad)
+    (n.is_multiple_of(4) && (n / 4) * 3 >= pad).then(|| (n / 4) * 3 - pad)
 }
 pub(crate) fn normalize_whitespace_cow(s: &str, mode: WhiteSpaceMode) -> Cow<'_, str> {
     let ws = |c: char| matches!(c, '\t' | '\r' | '\n');
@@ -1307,9 +1381,12 @@ pub(crate) fn validate_format(fmt: StringFormat, s: &str, xsd: bool) -> bool {
         |b: &[u8], lo, hi| b.len() == 2 && parse_u32(b).is_some_and(|v| (lo..=hi).contains(&v));
     let gy = |b: &str| {
         let d = b.strip_prefix('-').unwrap_or(b);
-        d.len() >= 4 && d.bytes().all(|c| c.is_ascii_digit())
+        d.len() >= 4
+            && d.bytes().all(|c| c.is_ascii_digit())
+            && !(d.len() > 4 && d.starts_with('0'))
+            && !d.bytes().all(|c| c == b'0')
     };
-    let tz_body = || strip_tz(s, false).map(|(b, _)| b);
+    let tz_body = || strip_tz(s, false, true).map(|(b, _)| b);
     match fmt {
         F::None | F::Unknown => true,
         F::DateTime => s
@@ -1399,36 +1476,69 @@ fn dim(y: i32, m: u32) -> u32 {
         _ => 0,
     }
 }
-fn strip_tz(s: &str, req: bool) -> Option<(&str, i32)> {
-    if let Some(r) = s.strip_suffix(['Z', 'z']) {
+fn strip_tz(s: &str, req: bool, xsd: bool) -> Option<(&str, i32)> {
+    let z_strip = if xsd {
+        s.strip_suffix('Z')
+    } else {
+        s.strip_suffix(['Z', 'z'])
+    };
+    if let Some(r) = z_strip {
         return (!r.is_empty()).then_some((r, 0));
     }
     let (b, n) = (s.as_bytes(), s.len());
     if n >= 6 && matches!(b[n - 6], b'+' | b'-') && b[n - 3] == b':' {
         let (h, m) = (parse_u32(&b[n - 5..n - 3])?, parse_u32(&b[n - 2..])?);
         let sg = if b[n - 6] == b'-' { -1 } else { 1 };
-        return (h <= 23 && m <= 59).then_some((&s[..n - 6], sg * (h as i32 * 60 + m as i32)));
+        let ok = if xsd {
+            (h < 14 && m <= 59) || (h == 14 && m == 0)
+        } else {
+            h <= 23 && m <= 59
+        };
+        return ok.then_some((&s[..n - 6], sg * (h as i32 * 60 + m as i32)));
     }
     (!req).then_some((s, 0))
 }
-fn valid_date(s: &str, neg_ok: bool) -> bool {
-    let b = if neg_ok {
+fn valid_date(s: &str, xsd: bool) -> bool {
+    let body = if xsd {
         s.strip_prefix('-').unwrap_or(s)
     } else {
         s
+    };
+    let b = body.as_bytes();
+    if b.len() < 10 {
+        return false;
     }
-    .as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && matches!(
-            (parse_u32(&b[0..4]), parse_u32(&b[5..7]), parse_u32(&b[8..10])),
-            (Some(y), Some(m @ 1..=12), Some(d))
-                if d >= 1 && d <= dim(if s.starts_with('-') { -(y as i32) } else { y as i32 }, m)
-        )
+    let y_end = b.len() - 6;
+    if b[y_end] != b'-' || b[y_end + 3] != b'-' {
+        return false;
+    }
+    let yb = &b[..y_end];
+    if xsd {
+        if yb.len() < 4
+            || !yb.iter().all(u8::is_ascii_digit)
+            || (yb.len() > 4 && yb[0] == b'0')
+            || yb.iter().all(|&c| c == b'0')
+        {
+            return false;
+        }
+    } else if yb.len() != 4 || !yb.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let y_mod400 = yb
+        .iter()
+        .fold(0i32, |a, &d| (a * 10 + i32::from(d - b'0')) % 400);
+    let y_eff = if s.starts_with('-') {
+        -y_mod400
+    } else {
+        y_mod400
+    };
+    matches!(
+        (parse_u32(&b[y_end + 1..y_end + 3]), parse_u32(&b[y_end + 4..])),
+        (Some(m @ 1..=12), Some(d)) if d >= 1 && d <= dim(y_eff, m)
+    )
 }
 fn valid_time(s: &str, xsd: bool) -> bool {
-    let Some((c, tz)) = strip_tz(s, !xsd) else {
+    let Some((c, tz)) = strip_tz(s, !xsd, xsd) else {
         return false;
     };
     let (hms, frac) = c.split_once('.').map_or((c, None), |(a, b)| (a, Some(b)));
@@ -1450,7 +1560,7 @@ fn valid_time(s: &str, xsd: bool) -> bool {
     (xsd && hh == 24 && mm == 0 && ss == 0 && frac.is_none_or(|f| f.bytes().all(|x| x == b'0')))
         || (hh <= 23
             && mm <= 59
-            && ss <= 60
+            && ss <= if xsd { 59 } else { 60 }
             && (ss != 60 || ((hh as i32) * 60 + (mm as i32) - tz).rem_euclid(1440) == 1439))
 }
 fn valid_duration(s: &str, xsd: bool) -> bool {
@@ -1556,8 +1666,11 @@ fn valid_email(s: &str, uni: bool) -> bool {
     lok && dok
 }
 fn valid_uri(s: &str, rel: bool, uni: bool) -> bool {
-    if !rel {
-        let Some((sch, _)) = s.split_once(':') else {
+    if s.chars().any(|c| c.is_control() || c == ' ') {
+        return false;
+    }
+    let rest = if !rel {
+        let Some((sch, r)) = s.split_once(':') else {
             return false;
         };
         let mut sb = sch.bytes();
@@ -1566,6 +1679,82 @@ fn valid_uri(s: &str, rel: bool, uni: bool) -> bool {
         {
             return false;
         }
+        r
+    } else if let Some((sch, r)) = s.split_once(':')
+        && !sch.is_empty()
+        && sch.as_bytes()[0].is_ascii_alphabetic()
+        && sch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        r
+    } else {
+        s
+    };
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((a, b)) => {
+            if b.contains('#') {
+                return false;
+            }
+            (a, Some(b))
+        }
+        None => (rest, None),
+    };
+    if frag.is_some_and(|f| f.contains(['[', ']'])) {
+        return false;
+    }
+    let (hier, query) = before_frag
+        .split_once('?')
+        .map_or((before_frag, None), |(h, q)| (h, Some(q)));
+    if query.is_some_and(|q| q.contains(['[', ']'])) {
+        return false;
+    }
+    if let Some(after_slashes) = hier.strip_prefix("//") {
+        let (auth, path) = after_slashes
+            .split_once('/')
+            .map_or((after_slashes, ""), |(a, p)| (a, p));
+        if path.contains(['[', ']']) {
+            return false;
+        }
+        let hostport = auth.rsplit_once('@').map_or(auth, |(_, hp)| hp);
+        if auth
+            .rsplit_once('@')
+            .is_some_and(|(u, _)| u.contains(['[', ']']))
+        {
+            return false;
+        }
+        if let Some(after_lb) = hostport.strip_prefix('[') {
+            let Some((lit, tail)) = after_lb.split_once(']') else {
+                return false;
+            };
+            if lit.contains(['[', ']'])
+                || tail.contains(['[', ']'])
+                || (!tail.is_empty()
+                    && !tail
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())))
+            {
+                return false;
+            }
+            let ip_ok = if let Some(v) = lit.strip_prefix(['v', 'V']) {
+                v.split_once('.').is_some_and(|(hx, b)| {
+                    !hx.is_empty()
+                        && hx.bytes().all(|c| c.is_ascii_hexdigit())
+                        && !b.is_empty()
+                        && b.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&c))
+                })
+            } else {
+                !lit.contains('%') && lit.parse::<Ipv6Addr>().is_ok()
+            };
+            if !ip_ok {
+                return false;
+            }
+        } else if hostport.contains(['[', ']']) {
+            return false;
+        }
+    } else if hier.contains(['[', ']']) {
+        return false;
     }
     let (bs, mut i) = (s.as_bytes(), 0);
     while i < bs.len() {
@@ -1937,9 +2126,9 @@ impl TapeVal<'_, '_> {
         }
     }
     fn eval_all_of(&mut self, node: SchemaNode, idx: usize, d: usize, a: &mut Ann) -> bool {
-        let ch = nlist(self.doc, node);
-        let same = is_same_obj_all_of(self.doc, ch);
-        let (mut def, mut comb, mut ok) = (None, Ann::default(), true);
+        let ch = self.doc.node_list(node);
+        let same = (node.flags & node_flags::SYNTH_ALL_OF) != 0;
+        let (mut def_obj, mut def_arr, mut comb, mut ok) = (None, None, Ann::default(), true);
         for &cid in ch {
             if self.diag.at_limit() {
                 ok = false;
@@ -1952,7 +2141,7 @@ impl TapeVal<'_, '_> {
                             .unevaluated_props
                             .is_some() =>
                     {
-                        def = Some((true, cn.payload_a));
+                        def_obj = Some(cn.payload_a);
                         true
                     }
                     NodeKind::Array
@@ -1960,7 +2149,7 @@ impl TapeVal<'_, '_> {
                             .unevaluated_items
                             .is_some() =>
                     {
-                        def = Some((false, cn.payload_a));
+                        def_arr = Some(cn.payload_a);
                         true
                     }
                     _ => false,
@@ -1972,17 +2161,18 @@ impl TapeVal<'_, '_> {
                 ok = false;
             }
         }
-        if let Some((is_obj, pi)) = def
+        let kind = self.tape.nodes()[idx].kind();
+        if let Some(pi) = def_obj
+            && kind == Some(TapeKind::Object)
             && !self.diag.at_limit()
         {
-            let want = if is_obj {
-                TapeKind::Object
-            } else {
-                TapeKind::Array
-            };
-            if self.tape.nodes()[idx].kind() == Some(want) {
-                ok &= self.eval_uneval(is_obj, pi, idx, d, &mut comb);
-            }
+            ok &= self.eval_uneval(true, pi, idx, d, &mut comb);
+        }
+        if let Some(pi) = def_arr
+            && kind == Some(TapeKind::Array)
+            && !self.diag.at_limit()
+        {
+            ok &= self.eval_uneval(false, pi, idx, d, &mut comb);
         }
         if ok {
             a.merge(&comb);
@@ -1990,7 +2180,7 @@ impl TapeVal<'_, '_> {
         ok
     }
     fn eval_any_of(&mut self, sid: Id, n: SchemaNode, idx: usize, d: usize, a: &mut Ann) -> bool {
-        let ch = nlist(self.doc, n);
+        let ch = self.doc.node_list(n);
         #[cfg(feature = "fmt-xml")]
         if self.tape.nodes()[idx].kind() == Some(TapeKind::Element)
             && ch.iter().all(|&c| {
@@ -2032,7 +2222,7 @@ impl TapeVal<'_, '_> {
     }
     fn eval_one_of(&mut self, sid: Id, n: SchemaNode, idx: usize, d: usize, a: &mut Ann) -> bool {
         let (mut m, mut win) = (0usize, Ann::default());
-        for &cid in nlist(self.doc, n) {
+        for &cid in self.doc.node_list(n) {
             let mut ba = Ann::default();
             if self.eval_silent(cid, idx, d + 1, &mut ba) {
                 m += 1;
@@ -2079,19 +2269,45 @@ impl TapeVal<'_, '_> {
             }
             return self.fail("type", sid, i, "type mismatch");
         }
+        let rem = self.opts.max_depth.saturating_sub(d).max(1);
         match n.kind {
             NodeKind::TypeGuard => true,
-            NodeKind::Const => {
-                tape_eq_lit(
-                    self.tape,
-                    i,
-                    &self.doc.literals[n.payload_a as usize],
-                    &mut self.sc.unescape_buf,
-                ) || self.fail("const", sid, i, "const mismatch")
-            }
+            NodeKind::Const => match tape_eq_lit(
+                self.tape,
+                i,
+                &self.doc.literals[n.payload_a as usize],
+                &mut self.sc.unescape_buf,
+                rem,
+            ) {
+                Some(true) => true,
+                Some(false) => self.fail("const", sid, i, "const mismatch"),
+                None => {
+                    self.diag.truncated = true;
+                    self.fail("max-depth", sid, i, "max depth exceeded")
+                }
+            },
             NodeKind::Enum => {
-                matches!(self.doc.constraint(sid), Constraint::Enum(ls) if ls.iter().any(|l| tape_eq_lit(self.tape, i, l, &mut self.sc.unescape_buf)))
-                    || self.fail("enum", sid, i, "enum mismatch")
+                let mut hit_depth = false;
+                let matched = match self.doc.constraint(sid) {
+                    Constraint::Enum(ls) => ls.iter().any(|l| {
+                        match tape_eq_lit(self.tape, i, l, &mut self.sc.unescape_buf, rem) {
+                            Some(b) => b,
+                            None => {
+                                hit_depth = true;
+                                false
+                            }
+                        }
+                    }),
+                    _ => false,
+                };
+                if matched {
+                    true
+                } else if hit_depth {
+                    self.diag.truncated = true;
+                    self.fail("max-depth", sid, i, "max depth exceeded")
+                } else {
+                    self.fail("enum", sid, i, "enum mismatch")
+                }
             }
             NodeKind::Numeric if vty.intersects(SchemaType::JSON_NUM) => match dec {
                 Some(v) => self
@@ -2283,10 +2499,11 @@ impl TapeVal<'_, '_> {
                 || self.fail("maxContains", sid, idx, "above maxContains");
         }
         if arr.unique_items && items.len() > 1 {
+            let rem = self.opts.max_depth.saturating_sub(d).max(1);
             let mut hs: Vec<_> = items
                 .iter()
                 .enumerate()
-                .map(|(i, &ti)| (tape_hash(self.tape, ti, &mut self.sc.unescape_buf), i))
+                .map(|(i, &ti)| (tape_hash(self.tape, ti, &mut self.sc.unescape_buf, rem), i))
                 .collect();
             hs.sort_unstable_by_key(|&(h, _)| h);
             'dup: for i in 0..hs.len() {
@@ -2294,15 +2511,24 @@ impl TapeVal<'_, '_> {
                     if hj != hs[i].0 {
                         break;
                     }
-                    if tape_eq(
+                    match tape_eq(
                         self.tape,
                         items[hs[i].1],
                         items[j],
                         &mut self.sc.unescape_buf,
                         &mut self.sc.unescape_buf2,
+                        rem,
                     ) {
-                        ok &= self.fail("uniqueItems", sid, items[j], "duplicate array items");
-                        break 'dup;
+                        Some(true) => {
+                            ok &= self.fail("uniqueItems", sid, items[j], "duplicate array items");
+                            break 'dup;
+                        }
+                        Some(false) => {}
+                        None => {
+                            self.diag.truncated = true;
+                            ok &= self.fail("max-depth", sid, items[j], "max depth exceeded");
+                            break 'dup;
+                        }
                     }
                 }
             }
@@ -2586,15 +2812,7 @@ impl<'a> TapeVal<'a, '_> {
             match m {
                 GlushkovMatch::Element { elem_node, .. } => ok &= self.eval0(*elem_node, ci, d + 1),
                 GlushkovMatch::Wildcard(w) if w.process != XsdProcessContents::Skip => {
-                    let g = self.doc.nodes.iter().enumerate().find_map(|(i, n)| {
-                        (n.kind == NodeKind::XsdElement
-                            && self
-                                .doc
-                                .qname(self.doc.xsd_elems[n.payload_a as usize].qname)
-                                == Some((cns, cl)))
-                        .then_some(Id(i as u32))
-                    });
-                    if let Some(eid) = g {
+                    if let Some(eid) = self.find_global_xsd_elem(cns, cl) {
                         ok &= self.eval0(eid, ci, d + 1);
                     } else if w.process == XsdProcessContents::Strict {
                         ok &= self.fail(
@@ -2611,12 +2829,36 @@ impl<'a> TapeVal<'a, '_> {
         ok & (xsd_auto_accepts(a, pos, &cnts, act)
             || self.fail("xsd-content-model", sid, pidx, "incomplete content model"))
     }
+    fn find_global_xsd_elem(&self, ns: &str, local: &str) -> Option<Id> {
+        let rid = self.doc.deref_static(self.doc.root);
+        let rn = self.doc.node(rid)?;
+        let check = |eid: Id| {
+            let n = self.doc.node(self.doc.deref_static(eid))?;
+            (n.kind == NodeKind::XsdElement
+                && self
+                    .doc
+                    .qname(self.doc.xsd_elems[n.payload_a as usize].qname)
+                    == Some((ns, local)))
+            .then_some(eid)
+        };
+        match rn.kind {
+            NodeKind::XsdElement => check(rid),
+            NodeKind::AnyOf => self.doc.node_list(*rn).iter().find_map(|&cid| check(cid)),
+            _ => None,
+        }
+    }
     fn eval_xsd_simple(&mut self, nid: Id, raw: &str, sp: Span, d: usize) -> bool {
-        if d > self.opts.max_depth {
-            self.diag.truncated = true;
+        if !self.step() {
             return false;
         }
-        let sid = deref_t1(self.doc, nid);
+        if d > self.opts.max_depth {
+            self.diag.truncated = true;
+            if !self.diag.silent {
+                self.diag.err("max-depth", nid, sp, "max depth exceeded");
+            }
+            return false;
+        }
+        let sid = self.doc.deref_static(nid);
         let Some(&node) = self.doc.node(sid) else {
             return true;
         };
@@ -2641,9 +2883,7 @@ impl<'a> TapeVal<'a, '_> {
                         "decimal" => {
                             Decimal128::from_str_exact(s).is_some() && !s.contains(['e', 'E'])
                         }
-                        "float" | "double" => {
-                            matches!(s, "INF" | "-INF" | "NaN") || s.parse::<f64>().is_ok()
-                        }
+                        "float" | "double" => valid_xsd_float_lex(s),
                         _ => true,
                     }
                 {
@@ -2653,25 +2893,36 @@ impl<'a> TapeVal<'a, '_> {
                 }
                 (ok, node.types)
             }
-            XsdSimpleVariety::List => (
-                spec.item_type.is_none_or(|it| {
-                    s.split_whitespace()
-                        .all(|t| self.eval_xsd_simple(it, t, sp, d + 1))
-                }),
-                SchemaType::STRING,
-            ),
+            XsdSimpleVariety::List => {
+                let mut ok = spec
+                    .base
+                    .is_none_or(|b| self.eval_xsd_simple(b, s, sp, d + 1));
+                for tok in s.split_whitespace() {
+                    if !self.step() {
+                        return false;
+                    }
+                    if let Some(it) = spec.item_type {
+                        ok &= self.eval_xsd_simple(it, tok, sp, d + 1);
+                    }
+                }
+                (ok, SchemaType::STRING)
+            }
             XsdSimpleVariety::Union => {
+                let base_ok = spec
+                    .base
+                    .is_none_or(|b| self.eval_xsd_simple(b, s, sp, d + 1));
                 let (ps, pf) = (self.diag.silent, self.diag.silent_failed);
-                let ok = spec.member_types.iter().any(|&m| {
-                    (self.diag.silent, self.diag.silent_failed) = (true, false);
-                    self.eval_xsd_simple(m, s, sp, d + 1)
-                });
+                let ok = spec.member_types.is_empty()
+                    || spec.member_types.iter().any(|&m| {
+                        (self.diag.silent, self.diag.silent_failed) = (true, false);
+                        self.eval_xsd_simple(m, s, sp, d + 1)
+                    });
                 (self.diag.silent, self.diag.silent_failed) = (ps, pf);
                 if !ok {
                     self.diag.err("xsd-union", sid, sp, "union mismatch");
                     return false;
                 }
-                (true, SchemaType::STRING)
+                (base_ok, SchemaType::STRING)
             }
         };
         ok & spec
@@ -2683,18 +2934,28 @@ impl<'a> TapeVal<'a, '_> {
             return true;
         };
         match node.kind {
-            NodeKind::AllOf => nlist(self.doc, node)
+            NodeKind::AllOf => self
+                .doc
+                .node_list(node)
                 .iter()
                 .fold(true, |a, &c| a & self.eval_xsd_facet(c, ty, s, sp)),
-            NodeKind::Numeric => match Decimal128::from_str_exact(s) {
-                Some(d) if ty != SchemaType::SEMANTIC_INT || d.is_integer() => self.check(|cx| {
-                    cx.check_num(&cx.doc.num_specs[node.payload_a as usize], d, fid, sp)
-                }),
-                _ => {
-                    self.diag.err("xsd-numeric", fid, sp, "invalid numeric");
-                    false
+            NodeKind::Numeric => {
+                let int_lex_ok = ty != SchemaType::SEMANTIC_INT || {
+                    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+                    !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit())
+                };
+                match int_lex_ok.then(|| Decimal128::from_str_exact(s)).flatten() {
+                    Some(d) if ty != SchemaType::SEMANTIC_INT || d.is_integer() => {
+                        self.check(|cx| {
+                            cx.check_num(&cx.doc.num_specs[node.payload_a as usize], d, fid, sp)
+                        })
+                    }
+                    _ => {
+                        self.diag.err("xsd-numeric", fid, sp, "invalid numeric");
+                        false
+                    }
                 }
-            },
+            }
             NodeKind::String => self
                 .check(|cx| cx.check_str(&cx.doc.str_specs[node.payload_a as usize], s, fid, sp)),
             NodeKind::Binary => self.check(|cx| {
@@ -2705,6 +2966,20 @@ impl<'a> TapeVal<'a, '_> {
                     sp,
                 )
             }),
+            NodeKind::Array => {
+                let arr = &self.doc.arr_specs[node.payload_a as usize];
+                let count = s.split_whitespace().count() as u32;
+                let mut ok = true;
+                if count < arr.min_items {
+                    self.diag.err("minLength", fid, sp, "list below minLength");
+                    ok = false;
+                }
+                if arr.max_items.is_some_and(|m| count > m) {
+                    self.diag.err("maxLength", fid, sp, "list above maxLength");
+                    ok = false;
+                }
+                ok
+            }
             NodeKind::Enum => match self.doc.constraint(fid) {
                 Constraint::Enum(ls)
                     if ls.iter().any(|l| match l {
@@ -2725,6 +3000,45 @@ impl<'a> TapeVal<'a, '_> {
             _ => true,
         }
     }
+}
+#[cfg(feature = "fmt-xml")]
+fn valid_xsd_float_lex(s: &str) -> bool {
+    if matches!(s, "INF" | "-INF" | "NaN") {
+        return true;
+    }
+    let b = s.as_bytes();
+    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let m0 = i;
+    while b.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let int_d = i - m0;
+    let mut frac_d = 0;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let f0 = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        frac_d = i - f0;
+    }
+    if int_d == 0 && frac_d == 0 {
+        return false;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let e0 = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == e0 {
+            return false;
+        }
+    }
+    i == b.len()
 }
 fn classify_tape(tape: &TreeTape<'_>, tn: Node) -> (SchemaType, Option<Decimal128>) {
     match tn.kind() {
@@ -2777,39 +3091,6 @@ fn classify_tape(tape: &TreeTape<'_>, tn: Node) -> (SchemaType, Option<Decimal12
         _ => (SchemaType::EMPTY, None),
     }
 }
-fn is_same_obj_all_of(doc: &SchemaDoc, ch: &[SchemaNodeId]) -> bool {
-    let (mut oc, mut ac, mut app, mut un) = (0usize, 0usize, false, false);
-    for &c in ch {
-        let Some(n) = doc.node(c) else { return false };
-        match n.kind {
-            NodeKind::Object => {
-                oc += 1;
-                if oc > 1 || app {
-                    return false;
-                }
-                un |= doc.obj_specs[n.payload_a as usize]
-                    .unevaluated_props
-                    .is_some();
-            }
-            NodeKind::Array => {
-                ac += 1;
-                if ac > 1 || app {
-                    return false;
-                }
-                un |= doc.arr_specs[n.payload_a as usize]
-                    .unevaluated_items
-                    .is_some();
-            }
-            NodeKind::AllOf
-            | NodeKind::AnyOf
-            | NodeKind::OneOf
-            | NodeKind::Not
-            | NodeKind::IfThenElse => app = true,
-            _ => {}
-        }
-    }
-    un
-}
 fn tape_children(tape: &TreeTape<'_>, idx: usize) -> Vec<usize> {
     let end = idx.saturating_add((tape.nodes()[idx].n() as usize).max(1));
     let (mut out, mut c) = (Vec::new(), idx + 1);
@@ -2852,11 +3133,20 @@ fn is_num_k(k: Option<TapeKind>) -> bool {
         )
     )
 }
-fn tape_eq_lit(tape: &TreeTape<'_>, idx: usize, lit: &SchemaLiteral, buf: &mut Vec<u8>) -> bool {
+fn tape_eq_lit(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    lit: &SchemaLiteral,
+    buf: &mut Vec<u8>,
+    rem_depth: usize,
+) -> Option<bool> {
+    if rem_depth == 0 {
+        return None;
+    }
     let Some(&n) = tape.nodes().get(idx) else {
-        return false;
+        return Some(false);
     };
-    match (n.kind(), lit) {
+    Some(match (n.kind(), lit) {
         (Some(TapeKind::Null), SchemaLiteral::Null)
         | (Some(TapeKind::True), SchemaLiteral::Bool(true))
         | (Some(TapeKind::False), SchemaLiteral::Bool(false)) => true,
@@ -2871,82 +3161,99 @@ fn tape_eq_lit(tape: &TreeTape<'_>, idx: usize, lit: &SchemaLiteral, buf: &mut V
         }
         (Some(TapeKind::Array), SchemaLiteral::Array(xs)) => {
             let cs = tape_children(tape, idx);
-            cs.len() == xs.len()
-                && cs
-                    .iter()
-                    .zip(xs)
-                    .all(|(&c, x)| tape_eq_lit(tape, c, x, buf))
+            if cs.len() != xs.len() {
+                return Some(false);
+            }
+            for (&c, x) in cs.iter().zip(xs) {
+                if !tape_eq_lit(tape, c, x, buf, rem_depth - 1)? {
+                    return Some(false);
+                }
+            }
+            true
         }
         (Some(TapeKind::Object), SchemaLiteral::Object(es)) => {
             let m = tape_obj_map(tape, idx, buf);
-            m.len() == es.len()
-                && es
-                    .iter()
-                    .all(|(k, v)| m.get(k).is_some_and(|&vi| tape_eq_lit(tape, vi, v, buf)))
+            if m.len() != es.len() {
+                return Some(false);
+            }
+            for (k, v) in es {
+                let Some(&vi) = m.get(k) else {
+                    return Some(false);
+                };
+                if !tape_eq_lit(tape, vi, v, buf, rem_depth - 1)? {
+                    return Some(false);
+                }
+            }
+            true
         }
         _ => false,
-    }
+    })
 }
 
-const fn fmix(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-fn tape_hash(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> u64 {
-    let hb = |b: &[u8]| {
-        b.iter()
-            .fold(0xcbf2_9ce4_8422_2325u64 ^ (b.len() as u64), |h, &x| {
-                fmix(h ^ u64::from(x))
-            })
-    };
+fn tape_hash(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>, rem_depth: usize) -> u64 {
+    if rem_depth == 0 {
+        return splitmix64(0xFE);
+    }
     let Some(&n) = tape.nodes().get(idx) else {
         return 0;
     };
     match n.kind() {
-        Some(TapeKind::Null) => fmix(1),
-        Some(TapeKind::False) => fmix(2),
-        Some(TapeKind::True) => fmix(3),
+        Some(TapeKind::Null) => splitmix64(1),
+        Some(TapeKind::False) => splitmix64(2),
+        Some(TapeKind::True) => splitmix64(3),
         k if is_num_k(k) => {
             let d = classify_tape(tape, n)
                 .1
                 .unwrap_or(Decimal128::ZERO)
                 .normalize();
-            fmix(
-                4 ^ fmix(d.mantissa as u64)
-                    ^ fmix(((d.mantissa >> 64) as u64).rotate_left(17))
+            splitmix64(
+                4 ^ splitmix64(d.mantissa as u64)
+                    ^ splitmix64(((d.mantissa >> 64) as u64).rotate_left(17))
                     ^ u64::from(d.scale),
             )
         }
-        Some(TapeKind::String) => fmix(5 ^ hb(tape.decode_string_lossy(n, buf).as_bytes())),
+        Some(TapeKind::String) => {
+            splitmix64(5 ^ splitmix64_bytes(tape.decode_string_lossy(n, buf).as_bytes()))
+        }
         Some(TapeKind::Array) => {
             let cs = tape_children(tape, idx);
-            fmix(
+            splitmix64(
                 7 ^ (cs.len() as u64)
                     ^ cs.iter().fold(0u64, |a, &c| {
-                        fmix(a.rotate_left(13) ^ tape_hash(tape, c, buf))
+                        splitmix64(a.rotate_left(13) ^ tape_hash(tape, c, buf, rem_depth - 1))
                     }),
             )
         }
         Some(TapeKind::Object) => {
             let m = tape_obj_map(tape, idx, buf);
-            fmix(
+            splitmix64(
                 8 ^ (m.len() as u64)
                     ^ m.iter().fold(0u64, |a, (k, &vi)| {
-                        a.wrapping_add(fmix(
-                            hb(k.as_bytes()) ^ tape_hash(tape, vi, buf).rotate_left(7),
+                        a.wrapping_add(splitmix64(
+                            splitmix64_bytes(k.as_bytes())
+                                ^ tape_hash(tape, vi, buf, rem_depth - 1).rotate_left(7),
                         ))
                     }),
             )
         }
-        _ => fmix(0xFF),
+        _ => splitmix64(0xFF),
     }
 }
-fn tape_eq(tape: &TreeTape<'_>, a: usize, b: usize, b1: &mut Vec<u8>, b2: &mut Vec<u8>) -> bool {
+fn tape_eq(
+    tape: &TreeTape<'_>,
+    a: usize,
+    b: usize,
+    b1: &mut Vec<u8>,
+    b2: &mut Vec<u8>,
+    rem_depth: usize,
+) -> Option<bool> {
+    if rem_depth == 0 {
+        return None;
+    }
     let (Some(&na), Some(&nb)) = (tape.nodes().get(a), tape.nodes().get(b)) else {
-        return false;
+        return Some(false);
     };
-    match (na.kind(), nb.kind()) {
+    Some(match (na.kind(), nb.kind()) {
         (Some(k1 @ (TapeKind::Null | TapeKind::True | TapeKind::False)), Some(k2)) => k1 == k2,
         (ka, kb) if is_num_k(ka) && is_num_k(kb) => {
             matches!((classify_tape(tape, na).1, classify_tape(tape, nb).1), (Some(x), Some(y)) if x.cmp_exact(y) == Ordering::Equal)
@@ -2956,21 +3263,33 @@ fn tape_eq(tape: &TreeTape<'_>, a: usize, b: usize, b1: &mut Vec<u8>, b2: &mut V
         }
         (Some(TapeKind::Array), Some(TapeKind::Array)) => {
             let (ca, cb) = (tape_children(tape, a), tape_children(tape, b));
-            ca.len() == cb.len()
-                && ca
-                    .into_iter()
-                    .zip(cb)
-                    .all(|(x, y)| tape_eq(tape, x, y, b1, b2))
+            if ca.len() != cb.len() {
+                return Some(false);
+            }
+            for (x, y) in ca.into_iter().zip(cb) {
+                if !tape_eq(tape, x, y, b1, b2, rem_depth - 1)? {
+                    return Some(false);
+                }
+            }
+            true
         }
         (Some(TapeKind::Object), Some(TapeKind::Object)) => {
             let (ma, mb) = (tape_obj_map(tape, a, b1), tape_obj_map(tape, b, b2));
-            ma.len() == mb.len()
-                && ma
-                    .iter()
-                    .all(|(k, &va)| mb.get(k).is_some_and(|&vb| tape_eq(tape, va, vb, b1, b2)))
+            if ma.len() != mb.len() {
+                return Some(false);
+            }
+            for (k, &va) in &ma {
+                let Some(&vb) = mb.get(k) else {
+                    return Some(false);
+                };
+                if !tape_eq(tape, va, vb, b1, b2, rem_depth - 1)? {
+                    return Some(false);
+                }
+            }
+            true
         }
         _ => false,
-    }
+    })
 }
 
 // Tier 2 Columnar Pushdown (`#[cfg(feature = "__columnar")]`)
@@ -2984,6 +3303,7 @@ struct BatchCtx<'a> {
     opts: &'a ValidateOptions,
     raw_len: usize,
     sel: Option<&'a [u32]>,
+    sel_mask: Option<Vec<u64>>,
     outliers: Option<&'a ValidityBitmap>,
     diag: Diag,
     stats: ValidationStats,
@@ -2994,7 +3314,7 @@ impl BatchCtx<'_> {
     fn for_rows(&mut self, mut f: impl FnMut(&mut Self, usize)) {
         for i in 0..self.sel.map_or(self.raw_len, <[u32]>::len) {
             let r = self.sel.map_or(i, |s| s[i] as usize);
-            if !self.outliers.is_some_and(|o| r < o.len() && o.is_valid(r)) {
+            if r < self.raw_len && !self.outliers.is_some_and(|o| r < o.len() && o.is_valid(r)) {
                 f(self, r);
                 if self.diag.at_limit() {
                     break;
@@ -3010,13 +3330,23 @@ impl BatchCtx<'_> {
         sid: Id,
         mut wfn: impl FnMut(usize, u64) -> u64,
     ) -> bool {
+        let total_words = self.raw_len.div_ceil(64);
+        let nw = nw.min(total_words);
         for wi in 0..nw {
-            let m = if wi + 1 == nw && (self.raw_len & 63) != 0 {
+            let m = if wi + 1 == total_words && (self.raw_len & 63) != 0 {
                 (1u64 << (self.raw_len & 63)) - 1
             } else {
                 u64::MAX
             };
+            let sel_w = self
+                .sel_mask
+                .as_deref()
+                .map_or(u64::MAX, |sm| sm.get(wi).copied().unwrap_or(0));
+            if sel_w == 0 {
+                continue;
+            }
             let mut w = wfn(wi, m)
+                & sel_w
                 & !self
                     .outliers
                     .and_then(|o| o.words().get(wi).copied())
@@ -3024,7 +3354,7 @@ impl BatchCtx<'_> {
             while w != 0 {
                 let r = wi * 64 + w.trailing_zeros() as usize;
                 if r >= self.raw_len {
-                    return false;
+                    break;
                 }
                 self.diag.err_row(r, col, rule, sid);
                 if self.diag.at_limit() {
@@ -3149,7 +3479,7 @@ impl BatchCtx<'_> {
         }
     }
     fn validate_col(&mut self, psid: Id, cn: &str, col: &Col<'_>, sc: &mut Sc) {
-        let sid = deref_t1(self.doc, psid);
+        let sid = self.doc.deref_static(psid);
         let Some(&node) = self.doc.node(sid) else {
             return;
         };
@@ -3173,8 +3503,9 @@ impl BatchCtx<'_> {
             && !col.is_fast_all_valid()
             && let Some(vbm) = col.validity()
         {
+            let nw = self.raw_len.div_ceil(64).min(vbm.words().len());
             let ab = col.absent().map(|a| a.words());
-            if !self.emit_words(vbm.words().len(), Some(cn), "type", sid, |wi, m| {
+            if !self.emit_words(nw, Some(cn), "type", sid, |wi, m| {
                 (!vbm.words()[wi]) & !ab.and_then(|a| a.get(wi).copied()).unwrap_or(0) & m
             }) {
                 return;
@@ -3209,20 +3540,62 @@ impl BatchCtx<'_> {
             if !all_ok {
                 self.for_rows(|s, r| {
                     let c = keys.get(r);
-                    if col.is_valid(r) && ((pass[c >> 6] >> (c & 63)) & 1) == 0 {
+                    if col.is_valid(r) && !col.is_absent(r) && ((pass[c >> 6] >> (c & 63)) & 1) == 0
+                    {
                         s.diag.err_row(r, Some(cn), "constraint", sid);
                     }
                 });
             }
             return;
         }
+        if !null_ok
+            && let ColumnData::Dictionary { keys, values } = &col.data
+            && !values.is_fast_all_valid()
+        {
+            self.for_rows(|s, r| {
+                if col.is_valid(r) && !col.is_absent(r) && values.is_null(keys.get(r)) {
+                    s.diag.err_row(r, Some(cn), "type", sid);
+                }
+            });
+            if self.diag.at_limit() {
+                return;
+            }
+        }
         if node.kind == NodeKind::Numeric
             && let Some(sp) = doc.num_specs.get(node.payload_a as usize)
-            && sp.multiple_of.is_none()
             && sp.max_total_digits.is_none()
             && sp.max_fraction_digits.is_none()
             && self.pushdown_num(sid, cn, col, node.types, sp)
         {
+            return;
+        }
+        if node.kind == NodeKind::String
+            && col.logical_type == LogicalType::Utf8
+            && let ColumnData::StringView { views, buffers } = &col.data
+            && let Some(spec) = doc.str_specs.get(node.payload_a as usize)
+        {
+            let bufs = buffers.as_slice();
+            self.for_rows(|s, r| {
+                if !col.is_valid(r) || col.is_absent(r) {
+                    return;
+                }
+                s.stats.steps += 1;
+                let Ok(val) = core::str::from_utf8(views[r].as_bytes(bufs)) else {
+                    s.diag.err_row(r, Some(cn), "type", sid);
+                    return;
+                };
+                s.diag.push_i(r);
+                s.diag.push_k(cn);
+                ScalarCtx {
+                    doc: s.doc,
+                    opts: s.opts,
+                    sc,
+                    diag: &mut s.diag,
+                }
+                .check_str(spec, val, sid, None);
+                s.diag.pop();
+                s.diag.pop();
+            });
             return;
         }
         if node.kind == NodeKind::TypeGuard {
@@ -3245,8 +3618,14 @@ impl BatchCtx<'_> {
             }
         }
         self.for_rows(|s, r| {
-            if !col.is_valid(r) {
+            if !col.is_valid(r) || col.is_absent(r) {
                 return;
+            }
+            if let ColumnData::Dictionary { keys, values } = &col.data {
+                let c = keys.get(r);
+                if values.is_absent(c) || values.is_null(c) {
+                    return;
+                }
             }
             s.stats.steps += 1;
             let mut so = s.opts.clone();
@@ -3263,53 +3642,127 @@ impl BatchCtx<'_> {
             Some(v) => {
                 let n = v.normalize();
                 (n.scale == 0)
-                    .then(|| i64::try_from(n.mantissa.checked_add(delta)?).ok())?
+                    .then(|| n.mantissa.checked_add(delta))?
                     .map(Some)
             }
         };
+        let mult_i128 = match sp.multiple_of {
+            None => Some(None),
+            Some(m) => {
+                let n = m.normalize();
+                if n.scale == 0 && n.mantissa > 0 {
+                    Some(Some(n.mantissa))
+                } else {
+                    None
+                }
+            }
+        };
         let vw = c.validity().map(|v| v.words());
+        let aw = c.absent().map(|a| a.words());
         let mut run = |len: usize, bad: &dyn Fn(usize) -> bool| {
             let lim = len.min(self.raw_len);
             self.emit_words(lim.div_ceil(64), Some(cn), "bounds", s, |ci, _| {
-                let m = (ci * 64..(ci * 64 + 64).min(lim))
+                let mut m = (ci * 64..(ci * 64 + 64).min(lim))
                     .fold(0u64, |acc, i| acc | (u64::from(bad(i)) << (i - ci * 64)));
-                vw.and_then(|w| w.get(ci).copied()).map_or(m, |v| m & v)
+                if let Some(w) = vw {
+                    m &= w.get(ci).copied().unwrap_or(0);
+                }
+                if let Some(w) = aw {
+                    m &= !w.get(ci).copied().unwrap_or(0);
+                }
+                m
             });
             true
         };
         let ibs = || {
-            ib(sp.min, i128::from(sp.min_exclusive)).zip(ib(sp.max, -i128::from(sp.max_exclusive)))
+            ib(sp.min, i128::from(sp.min_exclusive))
+                .zip(ib(sp.max, -i128::from(sp.max_exclusive)))
+                .zip(mult_i128)
         };
         match &c.data {
             ColumnData::FlatI64(vs)
                 if ty.contains(SchemaType::LEX_INT) && c.logical_type == LogicalType::Int64 =>
             {
-                ibs().is_some_and(|(lo, hi)| {
+                ibs().is_some_and(|((lo, hi), mul)| {
                     run(vs.len(), &|i| {
-                        lo.is_some_and(|l| vs[i] < l) | hi.is_some_and(|h| vs[i] > h)
+                        let v = i128::from(vs[i]);
+                        lo.is_some_and(|l| v < l)
+                            | hi.is_some_and(|h| v > h)
+                            | mul.is_some_and(|m| v % m != 0)
                     })
                 })
             }
             ColumnData::FlatI32(vs)
                 if ty.contains(SchemaType::LEX_INT) && c.logical_type == LogicalType::Int32 =>
             {
-                ibs().is_some_and(|(lo, hi)| {
+                ibs().is_some_and(|((lo, hi), mul)| {
                     run(vs.len(), &|i| {
-                        lo.is_some_and(|l| i64::from(vs[i]) < l)
-                            | hi.is_some_and(|h| i64::from(vs[i]) > h)
+                        let v = i128::from(vs[i]);
+                        lo.is_some_and(|l| v < l)
+                            | hi.is_some_and(|h| v > h)
+                            | mul.is_some_and(|m| v % m != 0)
                     })
                 })
             }
-            ColumnData::FlatF64(vs) if ty.contains(SchemaType::JSON_NUM) => {
-                let (lo, hi) = (
-                    sp.min.map(Decimal128::to_f64_lossy),
-                    sp.max.map(Decimal128::to_f64_lossy),
-                );
+            ColumnData::FlatU64(vs)
+                if ty.contains(SchemaType::LEX_INT) && c.logical_type == LogicalType::UInt64 =>
+            {
+                ibs().is_some_and(|((lo, hi), mul)| {
+                    run(vs.len(), &|i| {
+                        let v = i128::from(vs[i]);
+                        lo.is_some_and(|l| v < l)
+                            | hi.is_some_and(|h| v > h)
+                            | mul.is_some_and(|m| v % m != 0)
+                    })
+                })
+            }
+            ColumnData::FlatI128(vs)
+                if matches!(c.logical_type, LogicalType::Decimal { scale, .. } if (0..=38).contains(&scale))
+                    && (ty.contains(SchemaType::JSON_NUM)
+                        || (matches!(c.logical_type, LogicalType::Decimal { scale: 0, .. })
+                            && ty.contains(SchemaType::LEX_INT))) =>
+            {
+                let LogicalType::Decimal { scale, .. } = c.logical_type else {
+                    return false;
+                };
+                let sc_u8 = scale as u8;
+                run(vs.len(), &|i| {
+                    let Some(v) = Decimal128::new(vs[i], sc_u8) else {
+                        return true;
+                    };
+                    sp.min.is_some_and(|lo| match v.cmp_exact(lo) {
+                        Ordering::Less => true,
+                        Ordering::Equal => sp.min_exclusive,
+                        Ordering::Greater => false,
+                    }) || sp.max.is_some_and(|hi| match v.cmp_exact(hi) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => sp.max_exclusive,
+                        Ordering::Less => false,
+                    }) || sp
+                        .multiple_of
+                        .is_some_and(|m| v.is_multiple_of(m) != Some(true))
+                })
+            }
+            ColumnData::FlatF64(vs)
+                if sp.multiple_of.is_none() && ty.contains(SchemaType::JSON_NUM) =>
+            {
                 run(vs.len(), &|i| {
                     let v = vs[i];
                     !v.is_finite()
-                        | lo.is_some_and(|l| if sp.min_exclusive { v <= l } else { v < l })
-                        | hi.is_some_and(|h| if sp.max_exclusive { v >= h } else { v > h })
+                        || sp.min.is_some_and(|lo| {
+                            match cmp_decimal_vs_f64(lo.mantissa, lo.scale as i8, v) {
+                                Some(Ordering::Greater) => true,
+                                Some(Ordering::Equal) => sp.min_exclusive,
+                                _ => false,
+                            }
+                        })
+                        || sp.max.is_some_and(|hi| {
+                            match cmp_decimal_vs_f64(hi.mantissa, hi.scale as i8, v) {
+                                Some(Ordering::Less) => true,
+                                Some(Ordering::Equal) => sp.max_exclusive,
+                                _ => false,
+                            }
+                        })
                 })
             }
             _ => false,
@@ -3329,7 +3782,7 @@ fn validate_batch_impl(
         rows_validated: batch.len(),
         ..ValidationStats::default()
     };
-    let root_id = deref_t1(doc, doc.root);
+    let root_id = doc.deref_static(doc.root);
     let Some(&rnode) = (!doc.root.is_none() && !batch.is_empty())
         .then(|| doc.node(root_id))
         .flatten()
@@ -3338,7 +3791,7 @@ fn validate_batch_impl(
     };
     let eff_obj = match rnode.kind {
         NodeKind::Object => Some((root_id, rnode.payload_a)),
-        NodeKind::AllOf => match nlist(doc, rnode) {
+        NodeKind::AllOf => match doc.node_list(rnode) {
             [f, rest @ ..]
                 if doc.node(*f).is_some_and(|n| n.kind == NodeKind::Object)
                     && rest
@@ -3351,11 +3804,23 @@ fn validate_batch_impl(
         },
         _ => None,
     };
+    let raw_len = batch.raw_len();
+    let sel_mask = batch.sel.as_deref().map(|sel| {
+        let mut words = vec![0u64; raw_len.div_ceil(64)];
+        for &r in sel {
+            let r = r as usize;
+            if r < raw_len {
+                words[r >> 6] |= 1u64 << (r & 63);
+            }
+        }
+        words
+    });
     let mut ctx = BatchCtx {
         doc,
         opts,
-        raw_len: batch.raw_len(),
+        raw_len,
         sel: batch.sel.as_deref(),
+        sel_mask,
         outliers: batch.outlier_mask.as_ref(),
         diag: Diag::new(opts, "columnar"),
         stats,
@@ -3385,7 +3850,23 @@ fn validate_batch_impl(
                 .columns
                 .iter()
                 .enumerate()
-                .filter_map(|(i, c)| Some((Cow::Borrowed(doc.sym(ps.get(i)?.name)?), c)))
+                .map(|(i, c)| {
+                    let name = ps
+                        .get(i)
+                        .and_then(|p| doc.sym(p.name))
+                        .map(Cow::Borrowed)
+                        .unwrap_or_else(|| {
+                            let mut k = i;
+                            loop {
+                                let cand = format!("__extra_col_{k}");
+                                if doc.symbols.lookup(&cand).is_none() {
+                                    break Cow::Owned(cand);
+                                }
+                                k += 1;
+                            }
+                        });
+                    (name, c)
+                })
                 .collect()
         }
         (None, None) => batch
@@ -3395,9 +3876,7 @@ fn validate_batch_impl(
             .map(|(i, c)| (Cow::Owned(format!("c{i}")), c))
             .collect(),
     };
-    if ctx.sel.is_none()
-        && let Some((osid, oi)) = eff_obj
-    {
+    if let Some((osid, oi)) = eff_obj {
         let obj = &doc.obj_specs[oi as usize];
         if obj.pattern_props.is_empty()
             && obj.dep_schemas.is_empty()
@@ -3839,5 +4318,390 @@ mod tests {
                 && dep_rep.details[0].rule_id == "dependentRequired"
                 && dep_rep.details[0].instance_path == "/1"
         );
+    }
+
+    #[test]
+    fn p0_1_p0_2_p0_3_p0_6_p1_1_p1_5_p1_6_regression_suite() {
+        let mut s = ValidateScratch::new();
+        let def = ValidateOptions::default();
+
+        // P0-1: base64 underflow on "=" / "=="
+        assert_eq!(decoded_b64_len(b"="), None);
+        assert_eq!(decoded_b64_len(b"=="), None);
+        assert_eq!(decoded_b64_len(b"==="), None);
+        assert_eq!(decoded_b64_len(b"YQ=="), Some(1));
+
+        // P0-2: Tier 1 rejects 1e100 against Numeric, Const, and Enum (matching Tier 2)
+        for sch in [
+            r#"{"type":"number","maximum":10}"#,
+            r#"{"const":1}"#,
+            r#"{"enum":[1,2]}"#,
+        ] {
+            let doc = load_json_schema(
+                sch.as_bytes(),
+                &SchemaLoadOptions::default(),
+                &EmptyResolver,
+            )
+            .unwrap();
+            let r1 = validate_json_bytes(&doc, b"1e100", &def, &mut s);
+            let tape = json::build(b"1e100").unwrap();
+            let r2 = validate_tape(&doc, &tape, &def, &mut s);
+            assert!(!r1.valid && !r2.valid, "sch={sch}");
+        }
+
+        // P0-3: cousin isolation with $ref / anyOf + dual unevaluatedProperties/unevaluatedItems
+        let ref_cousin = load_json_schema(
+            br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"has_a":{"properties":{"a":true}}},"allOf":[{"$ref":"#/$defs/has_a"},{"unevaluatedProperties":false}]}"##,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        assert!(!validate_json_bytes(&ref_cousin, br#"{"a":1}"#, &def, &mut s).valid);
+
+        let any_cousin = load_json_schema(
+            br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","allOf":[{"unevaluatedProperties":false},{"anyOf":[{"properties":{"a":true}}]}]}"##,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        assert!(!validate_json_bytes(&any_cousin, br#"{"a":1}"#, &def, &mut s).valid);
+
+        let dual_uneval = load_json_schema(
+            br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","allOf":[{"properties":{"a":true}}],"unevaluatedProperties":false,"unevaluatedItems":false}"##,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        assert!(validate_json_bytes(&dual_uneval, br#"{"a":1}"#, &def, &mut s).valid);
+        assert!(!validate_json_bytes(&dual_uneval, br#"{"a":1,"b":2}"#, &def, &mut s).valid);
+        assert!(!validate_json_bytes(&dual_uneval, br#"[1]"#, &def, &mut s).valid);
+
+        // P1-1: lazy Tier 1 paths preserve RFC 6901 escaping and array indices
+        let p_doc = load_json_schema(
+            br#"{"type":"object","properties":{"a~b/c":{"type":"array","items":{"type":"integer"}}}}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let rep = validate_json_bytes(&p_doc, br#"{"a~b/c":[1,"bad"]}"#, &def, &mut s);
+        assert!(!rep.valid && rep.details[0].instance_path == "/a~0b~1c/1");
+
+        // P0-6: T1Sink::spool fails closed on out-of-bounds slice and invalid JSON syntax
+        let sp_doc = load_json_schema(
+            br#"{"oneOf":[{"type":"integer"},{"type":"string"}]}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let shallow = ValidateOptions {
+            max_depth: 2,
+            ..ValidateOptions::default()
+        };
+        {
+            let mut sink = T1Sink {
+                doc: &sp_doc,
+                root: sp_doc.root,
+                src: b"{bad",
+                opts: &def,
+                scratch: &mut s,
+                diag: Diag::new(&def, "json"),
+                frames: Vec::new(),
+                stats: ValidationStats::default(),
+                tier: ExecTier::Tier1Stream,
+                root_pending: false,
+            };
+            sink.spool(10, 20, sp_doc.root);
+            let r_oob = sink.diag.finish(sink.tier, sink.stats);
+            assert!(!r_oob.valid && r_oob.truncated);
+        }
+        {
+            let mut sink = T1Sink {
+                doc: &sp_doc,
+                root: sp_doc.root,
+                src: b"{bad",
+                opts: &def,
+                scratch: &mut s,
+                diag: Diag::new(&def, "json"),
+                frames: Vec::new(),
+                stats: ValidationStats::default(),
+                tier: ExecTier::Tier1Stream,
+                root_pending: false,
+            };
+            sink.spool(0, 4, sp_doc.root);
+            let r_syn = sink.diag.finish(sink.tier, sink.stats);
+            assert!(!r_syn.valid && r_syn.truncated);
+        }
+
+        // P1-5: depth cap in tape_eq_lit / tape_eq on deep tape
+        let deep_tape = json::build(b"[[[[1]]]]").unwrap();
+        let deep_c = load_json_schema(
+            br#"{"const":[[[[1]]]]}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let dc_rep = validate_tape(&deep_c, &deep_tape, &shallow, &mut s);
+        assert!(!dc_rep.valid && dc_rep.truncated);
+
+        // P1-6: RFC / XSD format edge cases
+        assert!(!validate_format(StringFormat::Time, "12:00:00z", true));
+        assert!(!validate_format(StringFormat::Time, "12:00:00+14:01", true));
+        assert!(validate_format(StringFormat::Time, "12:00:00+14:00", true));
+        assert!(!validate_format(StringFormat::Time, "23:59:60Z", true));
+        assert!(!validate_format(StringFormat::Date, "0000-01-01", true));
+        assert!(validate_format(StringFormat::Date, "10000-01-01", true));
+        assert!(!validate_format(StringFormat::Date, "00001-01-01", true));
+        assert!(!validate_format(
+            StringFormat::Uri,
+            "https://a.com#a#b",
+            false
+        ));
+        assert!(!validate_format(
+            StringFormat::Uri,
+            "https://a.com/[bad]",
+            false
+        ));
+        assert!(validate_format(
+            StringFormat::Uri,
+            "https://[::1]:8080/ok",
+            false
+        ));
+        assert!(!validate_format(
+            StringFormat::Iri,
+            "https://a.com/\u{0085}",
+            false
+        ));
+    }
+
+    #[cfg(feature = "fmt-xml")]
+    #[test]
+    fn p0_5_xsd10_list_facets_int_float_lex_global_any_and_steps() {
+        use crate::ops::schema::load_xsd_schema;
+        let mut s = ValidateScratch::new();
+        let def = ValidateOptions::default();
+
+        // NMTOKENS rejects empty string; list restriction maxLength enforced
+        let x_list = load_xsd_schema(
+            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:NMTOKENS"><xs:maxLength value="2"/></xs:restriction></xs:simpleType></xs:element></xs:schema>"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        assert!(!validate_xml_bytes(&x_list, b"<r></r>", &def, &mut s).valid);
+        assert!(validate_xml_bytes(&x_list, b"<r>a b</r>", &def, &mut s).valid);
+        assert!(!validate_xml_bytes(&x_list, b"<r>a b c</r>", &def, &mut s).valid);
+
+        // xs:integer rejects "1.0" and "1e2"
+        let x_int = load_xsd_schema(
+            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:integer"/></xs:schema>"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        assert!(validate_xml_bytes(&x_int, b"<r>-42</r>", &def, &mut s).valid);
+        assert!(!validate_xml_bytes(&x_int, b"<r>1.0</r>", &def, &mut s).valid);
+        assert!(!validate_xml_bytes(&x_int, b"<r>1e2</r>", &def, &mut s).valid);
+
+        // xs:double lexical space
+        let x_dbl = load_xsd_schema(
+            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:double"/></xs:schema>"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        for ok in ["INF", "-INF", "NaN", "1.5e-2"] {
+            assert!(
+                validate_xml_bytes(&x_dbl, format!("<r>{ok}</r>").as_bytes(), &def, &mut s).valid,
+                "{ok}"
+            );
+        }
+        for bad in ["inf", "infinity", "nan", "+INF", "-NaN"] {
+            assert!(
+                !validate_xml_bytes(&x_dbl, format!("<r>{bad}</r>").as_bytes(), &def, &mut s).valid,
+                "{bad}"
+            );
+        }
+
+        // xs:any strict resolves ONLY global declarations, never local elements
+        let x_any = load_xsd_schema(
+            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:any processContents="strict"/></xs:sequence></xs:complexType></xs:element><xs:element name="other"><xs:complexType><xs:sequence><xs:element name="localOnly" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        assert!(
+            !validate_xml_bytes(&x_any, b"<r><localOnly>hi</localOnly></r>", &def, &mut s).valid
+        );
+        assert!(
+            validate_xml_bytes(
+                &x_any,
+                b"<r><other><localOnly>hi</localOnly></other></r>",
+                &def,
+                &mut s
+            )
+            .valid
+        );
+
+        // max_steps respected inside xs:list loop
+        let low = ValidateOptions {
+            max_steps: 4,
+            ..ValidateOptions::default()
+        };
+        let rep = validate_xml_bytes(&x_list, b"<r>a b c d e f</r>", &low, &mut s);
+        assert!(!rep.valid && rep.truncated);
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[test]
+    fn p0_4_and_p1_2_columnar_absent_f64_trailing_extra_sel_and_pushdowns() {
+        use crate::model::columnar::{
+            BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView, ValidityBitmap,
+            VectorBatch,
+        };
+        let mut s = ValidateScratch::new();
+        let def = ValidateOptions::default();
+
+        // P0-4a: absent optional cell with placeholder 0 must NOT be rejected by minimum: 10
+        let opt_doc = load_json_schema(
+            br#"{"type":"object","properties":{"x":{"type":"integer","minimum":10}}}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let mut x = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![15, 0, 20]));
+        let mut abs = ValidityBitmap::all_null(3);
+        abs.set_valid(1);
+        x.set_validity_and_absent(None, Some(alloc::boxed::Box::new(abs)));
+        assert!(
+            validate_batch_named(
+                &opt_doc,
+                &VectorBatch::dense(vec![x], 3, 0),
+                &["x"],
+                &def,
+                &mut s
+            )
+            .valid
+        );
+
+        // P0-4b: exact cmp_decimal_vs_f64 rejects 9007199254740992.0 against minimum: 9007199254740993
+        let f64_doc = load_json_schema(
+            br#"{"type":"object","properties":{"v":{"type":"number","minimum":9007199254740993}}}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let fcol = ColumnVector::new(
+            LogicalType::Float64,
+            ColumnData::FlatF64(vec![9007199254740992.0, 9007199254740994.0]),
+        );
+        let frep = validate_batch_named(
+            &f64_doc,
+            &VectorBatch::dense(vec![fcol], 2, 0),
+            &["v"],
+            &def,
+            &mut s,
+        );
+        assert!(
+            !frep.valid && frep.result.error_count == 1 && frep.details[0].instance_path == "/0/v"
+        );
+
+        // P0-4c: trailing validity bitmap words past raw_len do not skip value checks
+        let mut tcol = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 5]));
+        let mut big_vbm = ValidityBitmap::all_valid(128);
+        big_vbm.set_null(70); // bit past raw_len=2
+        tcol.set_validity_and_absent(Some(big_vbm), None);
+        let trep = validate_batch_named(
+            &opt_doc,
+            &VectorBatch::dense(vec![tcol], 2, 0),
+            &["x"],
+            &def,
+            &mut s,
+        );
+        assert!(!trep.valid && trep.result.error_count == 2);
+
+        // P0-4d: extra unnamed columns past obj.props.len() rejected when additionalProperties: false
+        let closed = load_json_schema(
+            br#"{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let b_extra = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![2])),
+            ],
+            1,
+            0,
+        );
+        assert!(!validate_batch(&closed, &b_extra, &def, &mut s).valid);
+
+        // P1-2: StringView, FlatU64, FlatI128, multipleOf, and batch.sel pushdowns
+        let p_doc = load_json_schema(
+            br#"{"type":"object","properties":{"u":{"type":"integer","minimum":10,"multipleOf":5},"d":{"type":"number","minimum":1.5},"s":{"type":"string","minLength":3}}}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let mut batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vec![10, 12, 15])),
+                ColumnVector::new(
+                    LogicalType::Decimal {
+                        precision: 10,
+                        scale: 1,
+                    },
+                    ColumnData::FlatI128(vec![15, 10, 20]),
+                ),
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views: vec![
+                            StringView::try_new_inline(b"abc").unwrap(),
+                            StringView::try_new_inline(b"x").unwrap(),
+                            StringView::try_new_inline(b"xyz").unwrap(),
+                        ],
+                        buffers: BufferBackingList::Empty,
+                    },
+                ),
+            ],
+            3,
+            0,
+        );
+        // Select only rows 0 and 2 (both valid; row 1 has violations in all 3 cols!)
+        batch.sel = Some(vec![0, 2]);
+        assert!(validate_batch_named(&p_doc, &batch, &["u", "d", "s"], &def, &mut s).valid);
+        batch.sel = Some(vec![1]);
+        let bad_sel = validate_batch_named(&p_doc, &batch, &["u", "d", "s"], &def, &mut s);
+        assert!(!bad_sel.valid && bad_sel.result.error_count == 3);
+
+        // P0-4d: large dictionary (> MAX_DICT_PUSH) with null in values & col.validity() == None
+        #[cfg(not(miri))]
+        {
+            let n = MAX_DICT_PUSH + 2;
+            let mut dv = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1; n]));
+            let mut dv_bm = ValidityBitmap::all_valid(n);
+            dv_bm.set_null(n - 1);
+            dv.set_validity_and_absent(Some(dv_bm), None);
+            let dcol = ColumnVector::wrap_dictionary(vec![0, (n - 1) as u32], &dv);
+            let int_doc = load_json_schema(
+                br#"{"type":"object","properties":{"k":{"type":"integer"}}}"#,
+                &SchemaLoadOptions::default(),
+                &EmptyResolver,
+            )
+            .unwrap();
+            let drep = validate_batch_named(
+                &int_doc,
+                &VectorBatch::dense(vec![dcol], 2, 0),
+                &["k"],
+                &def,
+                &mut s,
+            );
+            assert!(
+                !drep.valid
+                    && drep.result.error_count == 1
+                    && drep.details[0].instance_path == "/1/k"
+            );
+        }
     }
 }

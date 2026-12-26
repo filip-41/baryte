@@ -158,6 +158,8 @@ pub mod node_flags {
     pub const IS_RESOURCE_ROOT: u32 = 1 << 6;
     /// Node declares a `$dynamicAnchor` or `$recursiveAnchor: true`.
     pub const HAS_DYNAMIC_ANCHOR: u32 = 1 << 7;
+    /// Compiler-synthesized single-schema conjunction (allows same-schema `unevaluated*` visibility).
+    pub const SYNTH_ALL_OF: u32 = 1 << 8;
 }
 /// Discriminant tag for a 16-byte [`SchemaNode`].
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -561,6 +563,56 @@ pub enum SchemaLiteral {
     Object(Vec<(String, SchemaLiteral)>),
 }
 
+/// SplitMix64 finalizer shared by literal and tape structural hashing.
+#[inline]
+pub(crate) const fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Deterministic SplitMix64 byte-slice hash.
+#[inline]
+pub(crate) fn splitmix64_bytes(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64), |h, &b| {
+            splitmix64(h ^ u64::from(b))
+        })
+}
+
+/// Appends an RFC 6901 escaped JSON Pointer segment (prefixed with `'/'`) to `out`.
+pub(crate) fn push_json_pointer_seg(out: &mut String, seg: &str) {
+    out.push('/');
+    if seg.contains(['~', '/']) {
+        for ch in seg.chars() {
+            match ch {
+                '~' => out.push_str("~0"),
+                '/' => out.push_str("~1"),
+                c => out.push(c),
+            }
+        }
+    } else {
+        out.push_str(seg);
+    }
+}
+
+/// Escapes a single RFC 6901 JSON Pointer segment (`~` -> `~0`, `/` -> `~1`).
+pub(crate) fn escape_json_pointer_seg(seg: &str) -> String {
+    if !seg.contains(['~', '/']) {
+        return String::from(seg);
+    }
+    let mut out = String::with_capacity(seg.len() + 2);
+    for ch in seg.chars() {
+        match ch {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 impl SchemaLiteral {
     /// Constructs a canonical [`SchemaLiteral::Object`] with entries sorted by key.
     #[must_use]
@@ -571,45 +623,34 @@ impl SchemaLiteral {
     /// Deterministic SplitMix64 structural hash (`1 == 1.0`, object-key-order-independent).
     #[must_use]
     pub fn structural_hash(&self) -> u64 {
-        const fn mix64(mut x: u64) -> u64 {
-            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            x ^ (x >> 31)
-        }
-        fn hash_bytes(bytes: &[u8]) -> u64 {
-            bytes
-                .iter()
-                .fold(0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64), |h, &b| {
-                    mix64(h ^ u64::from(b))
-                })
-        }
         match self {
-            Self::Null => mix64(0x01),
-            Self::Bool(b) => mix64(if *b { 0x03 } else { 0x02 }),
+            Self::Null => splitmix64(0x01),
+            Self::Bool(b) => splitmix64(if *b { 0x03 } else { 0x02 }),
             Self::Number(d) => {
                 let n = d.normalize();
-                mix64(
-                    0x04 ^ mix64(n.mantissa as u64)
-                        ^ mix64(((n.mantissa >> 64) as u64).rotate_left(17))
+                splitmix64(
+                    0x04 ^ splitmix64(n.mantissa as u64)
+                        ^ splitmix64(((n.mantissa >> 64) as u64).rotate_left(17))
                         ^ u64::from(n.scale),
                 )
             }
-            Self::String(s) => mix64(0x05 ^ hash_bytes(s.as_bytes())),
-            Self::Binary(b) => mix64(0x06 ^ hash_bytes(b)),
+            Self::String(s) => splitmix64(0x05 ^ splitmix64_bytes(s.as_bytes())),
+            Self::Binary(b) => splitmix64(0x06 ^ splitmix64_bytes(b)),
             Self::Array(items) => items
                 .iter()
-                .fold(mix64(0x07 ^ (items.len() as u64)), |h, item| {
-                    mix64(h.rotate_left(13) ^ item.structural_hash())
+                .fold(splitmix64(0x07 ^ (items.len() as u64)), |h, item| {
+                    splitmix64(h.rotate_left(13) ^ item.structural_hash())
                 }),
             Self::Object(entries) => {
-                let h = entries
-                    .iter()
-                    .fold(mix64(0x08 ^ (entries.len() as u64)), |h, (k, v)| {
-                        h.wrapping_add(mix64(
-                            hash_bytes(k.as_bytes()) ^ v.structural_hash().rotate_left(7),
-                        ))
-                    });
-                mix64(h)
+                let h =
+                    entries
+                        .iter()
+                        .fold(splitmix64(0x08 ^ (entries.len() as u64)), |h, (k, v)| {
+                            h.wrapping_add(splitmix64(
+                                splitmix64_bytes(k.as_bytes()) ^ v.structural_hash().rotate_left(7),
+                            ))
+                        });
+                splitmix64(h)
             }
         }
     }
@@ -1567,6 +1608,27 @@ impl SchemaDoc {
     #[must_use]
     pub fn node(&self, id: SchemaNodeId) -> Option<&SchemaNode> {
         self.nodes.get(id.index()?)
+    }
+    /// Follows up to 64 chained [`NodeKind::StaticRef`] indirections to the target node.
+    #[inline]
+    #[must_use]
+    pub(crate) fn deref_static(&self, mut id: SchemaNodeId) -> SchemaNodeId {
+        for _ in 0..64 {
+            match self.node(id) {
+                Some(n) if n.kind == NodeKind::StaticRef => id = SchemaNodeId(n.payload_a),
+                _ => break,
+            }
+        }
+        id
+    }
+    /// Returns the child [`SchemaNodeId`] slice referenced by `node.payload_a..payload_a+payload_b`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn node_list(&self, node: SchemaNode) -> &[SchemaNodeId] {
+        let s = node.payload_a as usize;
+        self.node_lists
+            .get(s..s.saturating_add(node.payload_b as usize))
+            .unwrap_or(&[])
     }
     /// Returns the execution tier assigned to node `id`.
     #[must_use]

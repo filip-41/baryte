@@ -21,7 +21,7 @@ use super::ir::{
     ArraySpec, CondSpec, Decimal128, DepRequiredEntry, DepSchemaEntry, DynRefSpec, NodeKind,
     NodeMeta, NumSpec, ObjectSpec, PatternPropEntry, PropEntry, RegexDialect, ResourceScope,
     SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat,
-    WhiteSpaceMode, node_flags, normalize_pattern, to_u32,
+    WhiteSpaceMode, escape_json_pointer_seg, node_flags, normalize_pattern, to_u32,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
@@ -337,9 +337,6 @@ fn percent_decode(s: &str) -> String {
 fn decode_json_pointer_token(raw: &str) -> String {
     percent_decode(raw).replace("~1", "/").replace("~0", "~")
 }
-fn escape_json_pointer(seg: &str) -> String {
-    seg.replace('~', "~0").replace('/', "~1")
-}
 #[derive(Debug)]
 struct IndexedNode {
     resource_id: u32,
@@ -625,7 +622,7 @@ impl JsonSchemaLoader<'_> {
         match val.as_ref() {
             JVal::Object(entries) => {
                 for (k, v) in entries {
-                    let cp = format!("{pointer}/{}", escape_json_pointer(k));
+                    let cp = format!("{pointer}/{}", escape_json_pointer_seg(k));
                     let ks = k.as_str();
                     if !is_schema_pos {
                         continue;
@@ -638,7 +635,7 @@ impl JsonSchemaLoader<'_> {
                             let _ =
                                 self.index_value(child_ctx, v, &cp, &active_base, None, false)?;
                             for (mk, mv) in v.as_object().unwrap() {
-                                let ep = format!("{cp}/{}", escape_json_pointer(mk));
+                                let ep = format!("{cp}/{}", escape_json_pointer_seg(mk));
                                 let is_s = !(ks == "dependencies" && mv.as_array().is_some());
                                 let hint =
                                     matches!(ks, "$defs" | "definitions").then(|| mk.clone());
@@ -744,7 +741,7 @@ impl JsonSchemaLoader<'_> {
                 let mut target_ptr = self.loaded_docs[doc_idx].nodes[root_local].pointer.clone();
                 for s in &segs {
                     target_ptr.push('/');
-                    target_ptr.push_str(&escape_json_pointer(s));
+                    target_ptr.push_str(&escape_json_pointer_seg(s));
                 }
                 if let Some(&local) = self.loaded_docs[doc_idx].by_pointer.get(&target_ptr) {
                     return Ok((
@@ -1053,6 +1050,7 @@ impl JsonSchemaLoader<'_> {
                 let tg = self.doc.push_type(type_mask)?;
                 let (s, l) = self.doc.push_node_list(&[tg, parts[0]])?;
                 SchemaNode::new(NodeKind::AllOf, type_mask, s, l)
+                    .with_flags(node_flags::SYNTH_ALL_OF)
             } else {
                 if parts[0].0 as usize + 1 == self.doc.nodes.len() {
                     let _ = self.doc.nodes.pop();
@@ -1064,7 +1062,7 @@ impl JsonSchemaLoader<'_> {
                 parts.insert(0, self.doc.push_type(type_mask)?);
             }
             let (s, l) = self.doc.push_node_list(&parts)?;
-            SchemaNode::new(NodeKind::AllOf, type_mask, s, l)
+            SchemaNode::new(NodeKind::AllOf, type_mask, s, l).with_flags(node_flags::SYNTH_ALL_OF)
         };
         if has_meta {
             out_node.flags |= node_flags::HAS_META_ANNOT;
@@ -1254,8 +1252,11 @@ impl JsonSchemaLoader<'_> {
         v: &JVal,
     ) -> Result<(), SchemaError> {
         let trigger = self.doc.intern(tk);
-        let schema =
-            self.compile_child(ctx, &format!("{ptr}/{kw}/{}", escape_json_pointer(tk)), v)?;
+        let schema = self.compile_child(
+            ctx,
+            &format!("{ptr}/{kw}/{}", escape_json_pointer_seg(tk)),
+            v,
+        )?;
         spec.dep_schemas.push(DepSchemaEntry { trigger, schema });
         Ok(())
     }
@@ -1275,7 +1276,7 @@ impl JsonSchemaLoader<'_> {
             for (k, sv) in req_obj(pv, "properties", ptr)? {
                 let schema = self.compile_child(
                     ctx,
-                    &format!("{ptr}/properties/{}", escape_json_pointer(k)),
+                    &format!("{ptr}/properties/{}", escape_json_pointer_seg(k)),
                     sv,
                 )?;
                 let name = self.doc.intern(k);
@@ -1305,7 +1306,10 @@ impl JsonSchemaLoader<'_> {
                 )?)?;
                 let schema = self.compile_child(
                     ctx,
-                    &format!("{ptr}/patternProperties/{}", escape_json_pointer(pat_str)),
+                    &format!(
+                        "{ptr}/patternProperties/{}",
+                        escape_json_pointer_seg(pat_str)
+                    ),
                     sv,
                 )?;
                 spec.pattern_props
