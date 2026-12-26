@@ -101,65 +101,140 @@ pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
 pub use write::JsonBatchWriter;
 pub use write::JsonWriter;
 
-#[inline]
-pub(super) fn cursor_skip_ws(src: &[u8], pos: usize) -> usize {
-    if pos < src.len() && src[pos] > b' ' {
-        return pos;
-    }
-    let base = src.as_ptr();
-    // SAFETY: `pos.min(src.len()) <= src.len()`, so `p` and `end` bound `src`.
-    let (p, end) = unsafe { (base.add(pos.min(src.len())), base.add(src.len())) };
-    #[inline(always)]
-    fn dispatch(p: *const u8, end: *const u8) -> *const u8 {
-        use tier::ParserTier as _;
-        tier::dispatch_parser_tier!(crate::kern::detect_tier(), skip_ws_slow(p, end))
-    }
-    let q = dispatch(p, end);
-    // SAFETY: `skip_ws_slow` always returns a pointer in `base..=end`.
-    unsafe { q.offset_from(base) as usize }
+macro_rules! cursor_tier_fn {
+    ($name:ident ( $($a:ident : $t:ty),* ) -> $ret:ty => $method:ident) => {
+        #[inline(always)]
+        unsafe fn $name(tier: crate::kern::IsaTier, $($a: $t),*) -> $ret {
+            use tier::ParserTier as _;
+            tier::dispatch_parser_tier!(tier, $method($($a),*))
+        }
+    };
 }
+cursor_tier_fn!(ct_scan_long(s: *const u8, p: *const u8, end: *const u8) -> scan::ScanRes => scan_string_long);
+cursor_tier_fn!(ct_scan_escaped(p: *const u8, end: *const u8) -> scan::ScanRes => scan_string_escaped);
+cursor_tier_fn!(ct_scan_utf8(p: *const u8, end: *const u8) -> scan::ScanRes => scan_string_utf8);
+cursor_tier_fn!(ct_skip_value(p: *const u8, base: *const u8, end: *const u8, dk: usize, max_depth: usize) -> Result<*const u8, crate::model::ParseError> => skip_json_value);
 
+/// Scans a JSON string starting at `start` (first byte after opening `"`), returning
+/// `(closing_quote_pos, Some(&str))` when unescaped (already UTF-8 validated) or
+/// `(closing_quote_pos, None)` when escapes require decoding.
 #[inline]
 pub(super) fn cursor_scan_string(
     src: &[u8],
     start: usize,
-) -> Result<(usize, u16), crate::model::ParseError> {
+    tier: crate::kern::IsaTier,
+) -> Result<(usize, Option<&str>), crate::model::ParseError> {
     use crate::model::{MAX_SCALAR_LEN, ParseError, ParseErrorKind, node_flags};
 
-    let tail = &src[start..];
-    let k = crate::kern::write::find_json_escape_ascii(tail, b'"');
-    if tail.get(k) == Some(&b'"') {
-        if k > MAX_SCALAR_LEN {
-            return Err(ParseError::new(start, ParseErrorKind::NodeLimitExceeded));
-        }
-        return Ok((start + k, node_flags::PURE_ASCII));
-    }
     let base = src.as_ptr();
-    // SAFETY: `start + k <= src.len()`, so `p` and `end` bound `src`.
-    let (p, end) = unsafe { (base.add(start + k), base.add(src.len())) };
-    #[inline(always)]
-    fn dispatch(p: *const u8, end: *const u8) -> scan::ScanRes {
-        use tier::ParserTier as _;
-        tier::dispatch_parser_tier!(crate::kern::detect_tier(), scan_string_utf8(p, end))
-    }
-    let sr = dispatch(p, end);
+    // SAFETY: Caller guarantees `start <= src.len()`.
+    let (p0, end) = unsafe { (base.add(start), base.add(src.len())) };
+    // 16B SWAR fast path for short keys/strings (never stops on legal ASCII 0x7F).
+    // SAFETY: `rem >= 16` guarantees 16 readable bytes at `p0`; all pointers lie in `base..=end`.
+    let sr = unsafe {
+        if end.offset_from(p0) >= 16 {
+            let m0 = crate::kern::json::string_stop_bytes_8(p0.cast::<u64>().read_unaligned());
+            let k = if m0 != 0 {
+                (m0.trailing_zeros() >> 3) as usize
+            } else {
+                let m1 = crate::kern::json::string_stop_bytes_8(
+                    p0.add(8).cast::<u64>().read_unaligned(),
+                );
+                if m1 != 0 {
+                    8 + (m1.trailing_zeros() >> 3) as usize
+                } else {
+                    16
+                }
+            };
+            let q = p0.add(k);
+            if k < 16 {
+                let stop = *q;
+                if stop == b'"' {
+                    return Ok((
+                        start + k,
+                        Some(core::str::from_utf8_unchecked(&src[start..start + k])),
+                    ));
+                }
+                if stop == b'\\' {
+                    ct_scan_escaped(tier, q, end)
+                } else {
+                    ct_scan_utf8(tier, q, end)
+                }
+            } else {
+                ct_scan_long(tier, p0, q, end)
+            }
+        } else {
+            scan::scan_string_tail(p0, end)
+        }
+    };
     if sr.is_err() {
         // SAFETY: `sr.ptr` lies in `base..=end`.
         return Err(unsafe { sr.into_err(base) });
     }
-    // SAFETY: `sr.ptr` points at the closing `'"'` inside `base..end`.
+    // SAFETY: `sr.ptr` points at the closing `'"'` inside `start..end`.
     let end_pos = unsafe { sr.ptr.offset_from(base) as usize };
     if end_pos - start > MAX_SCALAR_LEN {
         return Err(ParseError::new(start, ParseErrorKind::NodeLimitExceeded));
     }
-    Ok((end_pos, sr.flags()))
+    let unescaped = if (sr.flags() & node_flags::NEEDS_DECODE) == 0 {
+        // SAFETY: The string scanners above strictly validated RFC 8259 UTF-8 on `start..end_pos`.
+        Some(unsafe { core::str::from_utf8_unchecked(&src[start..end_pos]) })
+    } else {
+        None
+    };
+    Ok((end_pos, unescaped))
+}
+
+/// Unescapes an already-validated RFC 8259 JSON string span without re-running UTF-8 validation.
+#[cold]
+#[inline(never)]
+pub(super) fn cursor_unescape_string(
+    raw: &[u8],
+    start: usize,
+) -> Result<alloc::string::String, crate::model::ParseError> {
+    let mut out = alloc::vec::Vec::with_capacity(raw.len());
+    crate::model::unescape_json_string(raw, &mut out)
+        .map_err(|k| crate::model::ParseError::new(start, k))?;
+    // SAFETY: `raw` was already strictly UTF-8 & escape validated by `cursor_scan_string`, and
+    // `unescape_json_string` only copies valid UTF-8 runs and emits valid UTF-8 escape sequences.
+    Ok(unsafe { alloc::string::String::from_utf8_unchecked(out) })
+}
+
+/// Initializes a fixed-size array `[T; N]` on the stack without heap allocation, dropping any
+/// already-initialized prefix cleanly on error or panic.
+pub(super) fn try_init_array<T, E, const N: usize>(
+    mut f: impl FnMut(usize) -> Result<T, E>,
+) -> Result<[T; N], E> {
+    struct Guard<T, const N: usize> {
+        buf: [core::mem::MaybeUninit<T>; N],
+        init: usize,
+    }
+    impl<T, const N: usize> Drop for Guard<T, N> {
+        fn drop(&mut self) {
+            for slot in &mut self.buf[..self.init] {
+                // SAFETY: Slots `0..self.init` were initialized by `f`.
+                unsafe { slot.assume_init_drop() };
+            }
+        }
+    }
+    let mut g = Guard {
+        buf: [const { core::mem::MaybeUninit::uninit() }; N],
+        init: 0,
+    };
+    for i in 0..N {
+        g.buf[i].write(f(i)?);
+        g.init = i + 1;
+    }
+    let md = core::mem::ManuallyDrop::new(g);
+    // SAFETY: All `N` elements are initialized and `Guard::drop` is suppressed.
+    Ok(unsafe { core::ptr::read((&raw const md.buf).cast::<[T; N]>()) })
 }
 
 #[inline]
 pub(super) fn cursor_scan_number(
     src: &[u8],
     pos: usize,
-) -> Result<(usize, u16), crate::model::ParseError> {
+) -> Result<(usize, &str, u16), crate::model::ParseError> {
     use crate::model::{MAX_SCALAR_LEN, ParseError, ParseErrorKind};
 
     let base = src.as_ptr();
@@ -176,7 +251,9 @@ pub(super) fn cursor_scan_number(
     if end_pos - pos > MAX_SCALAR_LEN {
         return Err(ParseError::new(pos, ParseErrorKind::NodeLimitExceeded));
     }
-    Ok((end_pos, nr.flags()))
+    // SAFETY: `scan_number_ptr` only accepts pure ASCII RFC 8259 number bytes (`0-9`, `-`, `+`, `.`, `e`, `E`).
+    let num_str = unsafe { core::str::from_utf8_unchecked(&src[pos..end_pos]) };
+    Ok((end_pos, num_str, nr.flags()))
 }
 
 #[inline]
@@ -209,26 +286,20 @@ pub(super) fn cursor_skip_value(
     pos: usize,
     depth: usize,
     max_depth: usize,
+    tier: crate::kern::IsaTier,
 ) -> Result<usize, crate::model::ParseError> {
     let base = src.as_ptr();
     // SAFETY: `pos <= src.len()`, so `p` and `end` bound `src`.
-    let (p, end) = unsafe { (base.add(pos.min(src.len())), base.add(src.len())) };
-    let dk = common::pack_dk(depth, false);
-    #[inline(always)]
-    fn dispatch(
-        p: *const u8,
-        base: *const u8,
-        end: *const u8,
-        dk: usize,
-        max_depth: usize,
-    ) -> Result<*const u8, crate::model::ParseError> {
-        use tier::ParserTier as _;
-        tier::dispatch_parser_tier!(
-            crate::kern::detect_tier(),
-            skip_json_value(p, base, end, dk, max_depth)
-        )
-    }
-    let np = dispatch(p, base, end, dk, max_depth)?;
+    let np = unsafe {
+        ct_skip_value(
+            tier,
+            base.add(pos.min(src.len())),
+            base,
+            base.add(src.len()),
+            common::pack_dk(depth, false),
+            max_depth,
+        )?
+    };
     // SAFETY: `np` lies in `base..=end`.
     Ok(unsafe { np.offset_from(base) as usize })
 }

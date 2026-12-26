@@ -167,6 +167,10 @@ pub mod ops;
 pub mod serde_bridge;
 
 pub use api::*;
+#[cfg(feature = "fmt-json")]
+pub use formats::json::{
+    SturyDecode, SturyEncode, from_json_slice, from_json_slice_with_options, to_json_vec,
+};
 #[cfg(feature = "derive")]
 pub use stury_derive::{SturyDecode, SturyEncode};
 

@@ -469,13 +469,13 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
     let segs = module_segments(rel_str);
     let top = segs.first().map(String::as_str);
 
-    // 0. Reject undeclared top-level files/modules outside the 11-layer DAG.
+    // 0. Reject undeclared top-level files/modules outside the 12-layer DAG.
     if !is_main && !is_lib {
         match top {
             Some(t) if allowed_deps(t).is_some() => {}
             _ => {
                 violations.push(format!(
-                    "{rel_str}:1: undeclared top-level module outside the 11-layer DAG",
+                    "{rel_str}:1: undeclared top-level module outside the 12-layer DAG",
                 ));
                 return;
             }
@@ -709,7 +709,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
         }
     }
 
-    // 4. Ban downward/cross-layer feature gates across layers 1–8.
+    // 4. Ban downward/cross-layer feature gates across layers 1–8 and `serde_bridge`.
     let banned_gates: &[&str] = match top {
         Some("kern" | "host" | "model" | "io" | "formats") => &[
             "feature = \"query-",
@@ -717,10 +717,23 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
             "feature = \"lang-",
             "feature = \"ops-",
             "feature = \"cli\"",
+            "feature = \"serde\"",
+            "feature = \"derive\"",
         ],
-        Some("ir" | "engine" | "lang") => {
-            &["feature = \"cli\"", "feature = \"ops-", "feature = \"fmt-"]
-        }
+        Some("ir" | "engine" | "lang") => &[
+            "feature = \"cli\"",
+            "feature = \"ops-",
+            "feature = \"fmt-",
+            "feature = \"serde\"",
+            "feature = \"derive\"",
+        ],
+        Some("serde_bridge") => &[
+            "feature = \"cli\"",
+            "feature = \"ops-",
+            "feature = \"query-",
+            "feature = \"engine-",
+            "feature = \"lang-",
+        ],
         _ => &[],
     };
     if !banned_gates.is_empty() {
