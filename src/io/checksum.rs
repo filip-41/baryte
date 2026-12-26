@@ -425,6 +425,7 @@ pub fn xxh64_seed0(data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn crc32_standard_vectors_and_incremental_parity() {
