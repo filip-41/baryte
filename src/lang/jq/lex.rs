@@ -597,6 +597,19 @@ fn lex_embed(src: &str, file: &str, i: &mut usize, max_depth: usize) -> Result<T
         };
         JqError::at(src, file, e.offset, kind, e.message)
     })?;
+    if scanned.target_expr.is_some() {
+        return Err(JqError::at(
+            src,
+            file,
+            scanned.target_offset,
+            JqErrorKind::Syntax,
+            alloc::format!(
+                "~{}(target){{...}} is not supported in jq; use `expr | ~{}{{...}}`",
+                scanned.lang,
+                scanned.lang
+            ),
+        ));
+    }
     *i = scanned.next_pos;
     Ok(Tok::Embed {
         lang: scanned.lang,

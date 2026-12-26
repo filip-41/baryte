@@ -16,6 +16,37 @@ use super::super::ast::*;
 use super::types::{is_string_vs_number, scalar_type, unify_types, unwrap_dict};
 use super::{AliasedExpr, Binder, BoundCol, Scope, sem};
 
+const SQL_FUNC_NAMES: &str = "\
+abs acos approx_count_distinct approx_quantile approx_quantile_rel asin atan atan2 avg \
+base64 base64_decode base64_encode base64url_decode base64url_encode btrim byte_length \
+cbrt ceil ceiling char_length character_length coalesce concat concat_ws contains cos cosh count cume_dist \
+date date_add date_diff date_part date_trunc datediff dense_rank ends_with erf erfc exp exp2 extract \
+first_value floor fnv1a64 from_base64 from_hex greatest grouping hex html_escape hypot \
+ifnull ilike instr isinf isinfinite isnan j0 j1 jn lag last_value lcase lead least left length lgamma like ln log log10 log2 lower lpad ltrim \
+make_date make_timestamp max md5 min mod nth_value nullif nvl octet_length \
+parse_date parse_timestamp percent_rank pi pow power prefix rank repeat replace reverse right round row_number rpad rtrim \
+sha256 sign similar_to sin sinh split_part sqrt starts_with str_split strftime string_split strlen strpos strptime substr substring suffix sum \
+tan tanh timestamp to_base64 to_hex to_timestamp trim trunc truncate typeof ucase unhex upper url_decode url_encode y0 y1 yn";
+
+fn binary_op_label(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+        BinaryOp::Eq => "=",
+        BinaryOp::Ne => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        BinaryOp::And => "AND",
+        BinaryOp::Or => "OR",
+        BinaryOp::RegexMatch => "=~",
+    }
+}
+
 impl<'a> Binder<'a> {
     pub(super) fn check_strict_str_num(
         &self,
@@ -173,7 +204,7 @@ impl<'a> Binder<'a> {
                         expr.offset,
                         &lty,
                         &rty,
-                        &alloc::format!("{op:?} ({lty:?}/{rty:?})"),
+                        &alloc::format!("operator '{}'", binary_op_label(*op)),
                     )?;
                 }
                 let ty = if op.to_cmp_op().is_some() || matches!(op, BinaryOp::And | BinaryOp::Or) {
@@ -294,7 +325,13 @@ impl<'a> Binder<'a> {
             }
             ExprKind::Call { name, args, .. } => {
                 let bi = BuiltinId::from_name(name).ok_or_else(|| {
-                    sem(expr.offset, alloc::format!("unknown SQL function '{name}'"))
+                    let msg = match crate::lang::did_you_mean(name, SQL_FUNC_NAMES.split(' ')) {
+                        Some(s) => {
+                            alloc::format!("unknown SQL function '{name}'; did you mean '{s}'?")
+                        }
+                        None => alloc::format!("unknown SQL function '{name}'"),
+                    };
+                    sem(expr.offset, msg)
                 })?;
                 let (mut bound, mut tys) = (
                     Vec::with_capacity(args.len()),
@@ -508,11 +545,19 @@ impl<'a> Binder<'a> {
             Some(t) => alloc::format!("{t}.{name}"),
             None => String::from(name),
         };
+        let avail_str = if avail.len() > 12 {
+            alloc::format!("{}, (+{} more)", avail[..12].join(", "), avail.len() - 12)
+        } else {
+            avail.join(", ")
+        };
+        let hint = match crate::lang::did_you_mean(name, avail.iter().copied()) {
+            Some(s) => alloc::format!("; did you mean '{s}'?"),
+            None => String::new(),
+        };
         Err(sem(
             offset,
             alloc::format!(
-                "column '{qual}' not found (available: [{}]); enable null_missing_columns to evaluate missing columns as NULL",
-                avail.join(", ")
+                "column '{qual}' not found (available: [{avail_str}]{hint}); pass --null-missing-columns to evaluate missing columns as NULL"
             ),
         ))
     }

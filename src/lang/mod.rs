@@ -116,12 +116,78 @@ impl CompileError {
 
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:?} error at byte {}: {}",
-            self.kind, self.offset, self.message
-        )
+        let kind = match self.kind {
+            CompileErrorKind::Syntax => "syntax",
+            CompileErrorKind::Semantic => "semantic",
+            CompileErrorKind::Depth => "depth",
+        };
+        write!(f, "{kind} error at byte {}: {}", self.offset, self.message)
     }
+}
+
+/// Returns the closest candidate to `needle` within a small edit distance (Damerau–Levenshtein
+/// with ASCII case-insensitive comparison), or `None` if no candidate is sufficiently close.
+///
+/// Pure `no_std`, zero heap allocation.
+#[doc(hidden)]
+#[must_use]
+pub fn did_you_mean<'a>(
+    needle: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    if needle.is_empty() || needle.len() > 64 {
+        return None;
+    }
+    let max_dist = match needle.len() {
+        1 => 0,
+        2 => 1,
+        _ => 2,
+    };
+    let mut best: Option<(&'a str, usize, usize)> = None;
+    for cand in candidates {
+        if cand.is_empty() || cand.len() > 64 || cand == needle {
+            continue;
+        }
+        if cand.len().abs_diff(needle.len()) > max_dist {
+            continue;
+        }
+        let d = osa_distance(needle, cand, true);
+        if d <= max_dist {
+            let cs = osa_distance(needle, cand, false);
+            if best.is_none_or(|(_, bd, bcs)| d < bd || (d == bd && cs < bcs)) {
+                best = Some((cand, d, cs));
+            }
+        }
+    }
+    best.map(|(c, _, _)| c)
+}
+
+fn osa_distance(a: &str, b: &str, ascii_ci: bool) -> usize {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (m, n) = (ab.len(), bb.len());
+    let norm = |c: u8| if ascii_ci { c.to_ascii_lowercase() } else { c };
+    let mut prev2 = [0u8; 65];
+    let mut prev = [0u8; 65];
+    let mut cur = [0u8; 65];
+    for (j, slot) in prev.iter_mut().enumerate().take(n + 1) {
+        *slot = j as u8;
+    }
+    for i in 1..=m {
+        cur[0] = i as u8;
+        let ai = norm(ab[i - 1]);
+        for j in 1..=n {
+            let bj = norm(bb[j - 1]);
+            let cost = u8::from(ai != bj);
+            let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && ai == norm(bb[j - 2]) && norm(ab[i - 2]) == bj {
+                v = v.min(prev2[j - 2] + 1);
+            }
+            cur[j] = v;
+        }
+        prev2[..=n].copy_from_slice(&prev[..=n]);
+        prev[..=n].copy_from_slice(&cur[..=n]);
+    }
+    usize::from(prev[n])
 }
 
 impl core::error::Error for CompileError {}
@@ -164,6 +230,7 @@ pub fn is_format_tag(tag: &str) -> bool {
 pub(crate) struct ScannedEmbed {
     pub lang: String,
     pub target_expr: Option<String>,
+    pub target_offset: usize,
     pub explicit_mode: Option<crate::ir::EmbedMode>,
     pub mode: crate::ir::EmbedMode,
     pub raw: bool,
@@ -223,7 +290,7 @@ pub(crate) fn scan_embed(
             ),
         ));
     }
-    let target_expr = if i < n && bytes[i] == b'(' {
+    let (target_expr, target_offset) = if i < n && bytes[i] == b'(' {
         let pstart = i + 1;
         i += 1;
         let mut pdepth = 1usize;
@@ -273,11 +340,13 @@ pub(crate) fn scan_embed(
                 alloc::format!("unterminated target expression in ~{lang}(...){{...}}"),
             ));
         }
-        let expr_str = String::from(src[pstart..i].trim());
+        let raw_slice = &src[pstart..i];
+        let lead_ws = raw_slice.len() - raw_slice.trim_start().len();
+        let expr_str = String::from(raw_slice.trim());
         i += 1; // skip ')'
-        Some(expr_str)
+        (Some(expr_str), pstart + lead_ws)
     } else {
-        None
+        (None, start)
     };
     let explicit_mode = if i < n && bytes[i] == b':' {
         i += 1;
@@ -330,6 +399,7 @@ pub(crate) fn scan_embed(
                 return Ok(ScannedEmbed {
                     lang,
                     target_expr,
+                    target_offset,
                     explicit_mode,
                     mode,
                     raw: true,
@@ -391,6 +461,7 @@ pub(crate) fn scan_embed(
     Ok(ScannedEmbed {
         lang,
         target_expr,
+        target_offset,
         explicit_mode,
         mode,
         raw: false,
@@ -417,10 +488,38 @@ pub(crate) const fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-#[cfg(all(test, feature = "query-core"))]
+#[cfg(test)]
 mod tests {
+    #[cfg(feature = "query-core")]
     use super::validate_module_rel_path;
+    use super::{CompileError, CompileErrorKind, did_you_mean};
 
+    #[test]
+    fn compile_error_display_uses_lowercase_kind() {
+        let s = alloc::format!("{}", CompileError::new(3, CompileErrorKind::Syntax, "bad"));
+        assert_eq!(s, "syntax error at byte 3: bad");
+        let sem = alloc::format!(
+            "{}",
+            CompileError::new(5, CompileErrorKind::Semantic, "oops")
+        );
+        assert_eq!(sem, "semantic error at byte 5: oops");
+        let dep = alloc::format!("{}", CompileError::new(9, CompileErrorKind::Depth, "deep"));
+        assert_eq!(dep, "depth error at byte 9: deep");
+    }
+
+    #[test]
+    fn did_you_mean_handles_typos_transpositions_and_case() {
+        assert_eq!(did_you_mean("nmae", ["name", "other"]), Some("name"));
+        assert_eq!(did_you_mean("usre", ["user", "id"]), Some("user"));
+        assert_eq!(did_you_mean("COUTN", ["count", "sum"]), Some("count"));
+        assert_eq!(did_you_mean("Name", ["name", "other"]), Some("name"));
+        assert_eq!(did_you_mean("idd", ["id", "name"]), Some("id"));
+        assert_eq!(did_you_mean("di", ["id", "name"]), Some("id"));
+        assert_eq!(did_you_mean("xyz", ["name", "other"]), None);
+        assert_eq!(did_you_mean("a", ["b", "c"]), None);
+    }
+
+    #[cfg(feature = "query-core")]
     #[test]
     fn validate_module_rel_path_rejects_drive_tilde_nul_and_traversal() {
         for bad in [

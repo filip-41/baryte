@@ -821,6 +821,7 @@ impl<'a> Parser<'a> {
             T::Embed {
                 lang,
                 target,
+                target_offset,
                 mode,
                 raw,
                 body,
@@ -828,7 +829,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let target = target
                     .filter(|s| !s.is_empty())
-                    .map(|s| self.sub_expr(&s, 0).map(Box::new))
+                    .map(|s| self.sub_expr(&s, target_offset).map(Box::new))
                     .transpose()?;
                 let emb = mk!(EmbedExpr, lang, target, mode, raw, body, span: tok.span);
                 Ok(Expr::new(EK::Embed(emb), tok.span))

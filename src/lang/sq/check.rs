@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
-use crate::lang::validate_module_rel_path;
+use crate::lang::{did_you_mean, validate_module_rel_path};
 
 use super::ast::*;
 use super::lex::is_contextual_keyword;
@@ -88,7 +88,6 @@ const BUILTIN_TABLE: &str = "\
 2,2,0,2:fact attr copy_facts";
 
 /// Iterates every builtin name registered in [`BUILTIN_TABLE`].
-#[cfg(test)]
 pub(crate) fn all_builtin_names() -> impl Iterator<Item = &'static str> {
     BUILTIN_TABLE
         .lines()
@@ -637,15 +636,8 @@ impl<'a> Checker<'a> {
         if open {
             return Ok(None);
         }
-        let mut best: Option<(&str, usize)> = None;
-        for f in fields {
-            let d = levenshtein(field, &f.name);
-            if d <= 2 && best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((&f.name, d));
-            }
-        }
-        let msg = match best {
-            Some((s, _)) => format!("shape '{sname}' has no field '{field}'; did you mean '{s}'?"),
+        let msg = match did_you_mean(field, fields.iter().map(|f| f.name.as_str())) {
+            Some(s) => format!("shape '{sname}' has no field '{field}'; did you mean '{s}'?"),
             None => format!("shape '{sname}' has no field '{field}'"),
         };
         Err(self.err(off, msg))
@@ -670,7 +662,24 @@ impl<'a> Checker<'a> {
                         .keys()
                         .chain(self.shapes.keys())
                         .any(|k| k.starts_with(&pfx));
-                self.fail_if(!ok, off, &format!("undefined identifier '{name}'"))?;
+                if !ok {
+                    let mut cands: Vec<&str> = self
+                        .scopes
+                        .iter()
+                        .rev()
+                        .flat_map(|sc| sc.keys().map(String::as_str))
+                        .chain(self.defs.keys().map(String::as_str))
+                        .chain(self.std_aliases.keys().map(String::as_str))
+                        .collect();
+                    for b in all_builtin_names() {
+                        cands.push(b);
+                    }
+                    let msg = match did_you_mean(name, cands) {
+                        Some(s) => format!("undefined identifier '{name}'; did you mean '{s}'?"),
+                        None => format!("undefined identifier '{name}'"),
+                    };
+                    return Err(self.err(off, msg));
+                }
                 Ok(val)
             }
             EK::FStr(parts) => {
@@ -835,8 +844,19 @@ impl<'a> Checker<'a> {
             && let ExprKind::Ident(al) = &base.kind
         {
             if let Some(sm) = self.std_aliases.get(al) {
-                let m = format!("module '{sm}' (as '{al}') has no function '{mn}'");
-                self.fail_if(!std_module_contains(sm, mn), off, &m)?;
+                if !std_module_contains(sm, mn) {
+                    let cands = std_mod_fns(sm)
+                        .into_iter()
+                        .flat_map(|s| s.split(' '))
+                        .filter(|s| !s.is_empty());
+                    let msg = match did_you_mean(mn, cands) {
+                        Some(s) => format!(
+                            "module '{sm}' (as '{al}') has no function '{mn}'; did you mean '{s}'?"
+                        ),
+                        None => format!("module '{sm}' (as '{al}') has no function '{mn}'"),
+                    };
+                    return Err(self.err(off, msg));
+                }
                 let s = lookup_builtin_sig(mn).unwrap();
                 self.uses_facts |= s.uses_facts;
                 (name, spec, done) = (Some(mn.clone()), bi_sp(s), true);
@@ -857,7 +877,15 @@ impl<'a> Checker<'a> {
                 self.uses_facts |= s.uses_facts;
                 (name, spec) = (Some(n.clone()), bi_sp(s));
             } else {
-                return Err(self.err(off, format!("unknown function '{n}'")));
+                let mut cands: Vec<&str> = self.defs.keys().map(String::as_str).collect();
+                for b in all_builtin_names() {
+                    cands.push(b);
+                }
+                let msg = match did_you_mean(n, cands) {
+                    Some(s) => format!("unknown function '{n}'; did you mean '{s}'?"),
+                    None => format!("unknown function '{n}'"),
+                };
+                return Err(self.err(off, msg));
             }
         }
         if !done {
@@ -1503,22 +1531,6 @@ fn expr_references_any(expr: &mut Expr, names: &BTreeSet<String>) -> bool {
         found |= !cs.contains(n) && names.contains(n);
     });
     found
-}
-
-fn levenshtein(a: &str, b: &str) -> usize {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    let (mut prev, mut cur): (Vec<usize>, Vec<usize>) =
-        ((0..=bb.len()).collect(), vec![0; bb.len() + 1]);
-    for (i, &ac) in ab.iter().enumerate() {
-        cur[0] = i + 1;
-        for (j, &bc) in bb.iter().enumerate() {
-            cur[j + 1] = (prev[j + 1] + 1)
-                .min(cur[j] + 1)
-                .min(prev[j] + usize::from(ac != bc));
-        }
-        core::mem::swap(&mut prev, &mut cur);
-    }
-    prev[bb.len()]
 }
 
 fn qualify_module_decls(decls: &mut [Decl], ns: &str) {

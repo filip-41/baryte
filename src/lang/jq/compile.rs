@@ -15,7 +15,9 @@ use crate::model::columnar::ScalarValue as SV;
 use super::ast::{ExprKind as EK, *};
 use super::modules::LinkedModules;
 use super::parse::parse_prelude_def;
-use super::prelude::{find_prelude_def, is_known_builtin};
+use super::prelude::{
+    all_public_func_names, find_prelude_def, is_known_builtin, known_func_arities,
+};
 use super::{JqCompileOptions, JqError, JqErrorKind, line_col_of};
 
 /// Compact bytecode emitter DSL keeping multi-instruction sequences readable and concise.
@@ -983,11 +985,29 @@ impl Compiler {
             self.op_i(Op::LoadGlobal, gid);
             return Ok(());
         }
-        Err(self.err(
-            off,
-            JqErrorKind::Semantic,
-            alloc::format!("${name} is not defined"),
-        ))
+        let mut cands: Vec<&str> = Vec::new();
+        for sc in self.scopes.iter().rev() {
+            for k in sc.locals.keys() {
+                if !k.starts_with("__") && !k.starts_with("*label-") {
+                    cands.push(k.as_str());
+                }
+            }
+        }
+        let own_pfx = self.cur_own_ns.as_ref().map(|ns| alloc::format!("{ns}::"));
+        for k in self.global_map.keys() {
+            if let Some(pfx) = &own_pfx
+                && let Some(stripped) = k.strip_prefix(pfx.as_str())
+            {
+                cands.push(stripped);
+            } else if !k.contains("::") {
+                cands.push(k.as_str());
+            }
+        }
+        let msg = match crate::lang::did_you_mean(name, cands) {
+            Some(s) => alloc::format!("${name} is not defined (did you mean ${s}?)"),
+            None => alloc::format!("${name} is not defined"),
+        };
+        Err(self.err(off, JqErrorKind::Semantic, msg))
     }
 
     fn compile_short_circuit(&mut self, a: &Expr, b: &Expr, is_and: bool) -> Result<(), JqError> {
@@ -1265,11 +1285,70 @@ impl Compiler {
         if let Some(fid) = self.ensure_prelude_func(name, ar_u16)? {
             return self.emit_call_def(fid, depth, args, tail);
         }
-        Err(self.err(
-            off,
-            JqErrorKind::Semantic,
-            alloc::format!("{name}/{arity} is not defined"),
-        ))
+        let msg = self.format_undef_call_msg(name, arity);
+        Err(self.err(off, JqErrorKind::Semantic, msg))
+    }
+
+    fn collect_scope_arities(&self, target: &str, out: &mut Vec<usize>) {
+        for sc in self.scopes.iter().rev() {
+            for (n, ar) in sc.defs.keys() {
+                if n == target && !out.contains(&usize::from(*ar)) {
+                    out.push(usize::from(*ar));
+                }
+            }
+            if sc.params.contains_key(target) && !out.contains(&0) {
+                out.push(0);
+            }
+        }
+        known_func_arities(target, out);
+    }
+
+    fn format_undef_call_msg(&self, name: &str, arity: usize) -> String {
+        let fmt_arities = |fname: &str, ars: &[usize]| -> String {
+            let parts: Vec<String> = ars.iter().map(|a| alloc::format!("{fname}/{a}")).collect();
+            match parts.as_slice() {
+                [] => String::new(),
+                [a] => a.clone(),
+                [a, b] => alloc::format!("{a} or {b}"),
+                _ => {
+                    let last = parts.last().unwrap();
+                    let head = parts[..parts.len() - 1].join(", ");
+                    alloc::format!("{head}, or {last}")
+                }
+            }
+        };
+        let mut ars = Vec::new();
+        self.collect_scope_arities(name, &mut ars);
+        if !ars.is_empty() {
+            let hint = fmt_arities(name, &ars);
+            return alloc::format!("{name}/{arity} is not defined (did you mean {hint}?)");
+        }
+        let mut names: Vec<&str> = all_public_func_names().collect();
+        for sc in self.scopes.iter().rev() {
+            for (n, _) in sc.defs.keys() {
+                if !n.starts_with('_') && !n.contains("::") {
+                    names.push(n.as_str());
+                }
+            }
+            for p in sc.params.keys() {
+                names.push(p.as_str());
+            }
+        }
+        if let Some(sug) = crate::lang::did_you_mean(name, names) {
+            let mut sug_ars = Vec::new();
+            self.collect_scope_arities(sug, &mut sug_ars);
+            if sug_ars.contains(&arity) {
+                return alloc::format!(
+                    "{name}/{arity} is not defined (did you mean {sug}/{arity}?)"
+                );
+            }
+            if !sug_ars.is_empty() {
+                let hint = fmt_arities(sug, &sug_ars);
+                return alloc::format!("{name}/{arity} is not defined (did you mean {hint}?)");
+            }
+            return alloc::format!("{name}/{arity} is not defined (did you mean {sug}?)");
+        }
+        alloc::format!("{name}/{arity} is not defined")
     }
 
     fn compile_modify_lens(&mut self, steps: &[StaticLensStep], rhs: &Expr) -> Result<(), JqError> {

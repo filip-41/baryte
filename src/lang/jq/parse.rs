@@ -171,12 +171,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_format_kind(&mut self, name: &str, off: usize) -> PResult<JqFormatKind> {
+        const FORMATS: &[&str] = &[
+            "text", "json", "uri", "urid", "csv", "tsv", "html", "sh", "base64", "base64d",
+            "base32", "base32d",
+        ];
         JqFormatKind::from_name(name).ok_or_else(|| {
-            self.err_at(
-                off,
-                JqErrorKind::Syntax,
-                alloc::format!("@{name} is not a valid format"),
-            )
+            let msg = match crate::lang::did_you_mean(name, FORMATS.iter().copied()) {
+                Some(s) => alloc::format!("@{name} is not a valid format (did you mean @{s}?)"),
+                None => alloc::format!("@{name} is not a valid format"),
+            };
+            self.err_at(off, JqErrorKind::Syntax, msg)
         })
     }
 

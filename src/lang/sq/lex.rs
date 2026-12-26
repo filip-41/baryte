@@ -51,6 +51,7 @@ pub(crate) enum TokKind {
     Embed {
         lang: String,
         target: Option<String>,
+        target_offset: usize,
         mode: EmbedMode,
         raw: bool,
         body: String,
@@ -562,6 +563,7 @@ impl<'a> Lexer<'a> {
                     Ok(TokKind::Embed {
                         lang: sc.lang,
                         target: sc.target_expr,
+                        target_offset: sc.target_offset,
                         mode: sc.mode,
                         raw: sc.raw,
                         body: sc.body,

@@ -92,10 +92,17 @@ impl SqError {
 
 impl fmt::Display for SqError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            SqErrorKind::Syntax => "syntax",
+            SqErrorKind::Semantic => "semantic",
+            SqErrorKind::Module => "module",
+            SqErrorKind::Depth => "depth",
+            SqErrorKind::Embed => "embed",
+        };
         write!(
             f,
-            "{}:{}:{}: {:?} error: {}",
-            self.file, self.line, self.col, self.kind, self.message
+            "{}:{}:{}: {kind} error: {}",
+            self.file, self.line, self.col, self.message
         )
     }
 }
@@ -196,6 +203,10 @@ pub struct CompiledSq {
     /// `true` when the lowered relational [`Self::plan`] yields a single scalar expression
     /// (`yield r.id`) rather than an object record (`yield { value: r.value }`).
     pub is_scalar_yield: bool,
+    /// Pre-extracted static root `set input.<key> = <const>` pairs for zero-CST fast-path commits
+    /// (`None` for non-update programs or updates containing dynamic/nested/non-set verbs).
+    #[cfg(feature = "cst")]
+    pub(crate) static_root_sets: Option<Vec<(String, crate::model::cst::driver::ValueSpec)>>,
 }
 
 impl CompiledSq {
@@ -205,6 +216,16 @@ impl CompiledSq {
     #[must_use]
     pub const fn is_scalar_yield(&self) -> bool {
         self.is_scalar_yield
+    }
+
+    /// Returns pre-extracted static root `set input.<key> = <const>` edits when eligible for the
+    /// zero-CST fast-path patcher.
+    #[cfg(feature = "cst")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn static_root_sets(&self) -> Option<&[(String, crate::model::cst::driver::ValueSpec)]> {
+        self.static_root_sets.as_deref()
     }
 }
 
@@ -259,6 +280,9 @@ pub fn compile_sq_with_options(
         &checked.std_aliases,
     );
 
+    #[cfg(feature = "cst")]
+    let static_root_sets = extract_static_root_sets(&checked.program, checked.input_type.is_some());
+
     Ok(CompiledSq {
         mode,
         plan,
@@ -268,9 +292,276 @@ pub fn compile_sq_with_options(
         imports: checked.imports,
         uses_facts: checked.uses_facts,
         is_scalar_yield,
+        #[cfg(feature = "cst")]
+        static_root_sets,
     })
+}
+
+#[cfg(feature = "cst")]
+fn extract_static_root_sets(
+    prog: &ast::Program,
+    has_input_type: bool,
+) -> Option<Vec<(String, crate::model::cst::driver::ValueSpec)>> {
+    use ast::{Decl, LValueStep, ProgramBody, UpdateItem};
+    if has_input_type
+        || prog
+            .decls
+            .iter()
+            .any(|d| matches!(d, Decl::Def(_) | Decl::Let { .. } | Decl::Source(_)))
+    {
+        return None;
+    }
+    let ProgramBody::Update(items) = &prog.body else {
+        return None;
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let UpdateItem::Set {
+            optional: false,
+            target,
+            value,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        if target.root != "input" {
+            return None;
+        }
+        let [LValueStep::Field(key)] = target.steps.as_slice() else {
+            return None;
+        };
+        out.push((key.clone(), expr_to_static_value_spec(value)?));
+    }
+    Some(out)
+}
+
+#[cfg(feature = "cst")]
+fn expr_to_static_value_spec(e: &ast::Expr) -> Option<crate::model::cst::driver::ValueSpec> {
+    use crate::model::cst::driver::ValueSpec as VS;
+    use ast::{ArrayItem, ExprKind as EK, Literal as L, ObjectItem, UnaryOp};
+    match &e.kind {
+        EK::Lit(L::Null) => Some(VS::Null),
+        EK::Lit(L::Bool(b)) => Some(VS::Bool(*b)),
+        EK::Lit(L::Int(i)) => Some(VS::Int(*i)),
+        EK::Lit(L::Float(f)) if f.is_finite() => Some(VS::Float(*f)),
+        EK::Lit(L::Str(s)) => Some(VS::String(s.clone())),
+        EK::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match &expr.kind {
+            EK::Lit(L::Int(i)) => i.checked_neg().map(VS::Int),
+            EK::Lit(L::Float(f)) if f.is_finite() => Some(VS::Float(-*f)),
+            _ => None,
+        },
+        EK::Array(items) => items
+            .iter()
+            .map(|it| match it {
+                ArrayItem::Elem(x) => expr_to_static_value_spec(x),
+                ArrayItem::Spread(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(VS::Array),
+        EK::Object(items) => items
+            .iter()
+            .map(|it| match it {
+                ObjectItem::KeyVal { key, value } => {
+                    Some((key.clone(), expr_to_static_value_spec(value)?))
+                }
+                ObjectItem::Computed { .. } | ObjectItem::Spread(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(VS::Object),
+        _ => None,
+    }
 }
 
 pub(crate) fn line_col(src: &str, offset: usize) -> (usize, usize) {
     crate::model::offset_to_line_col(src.as_bytes(), offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::PlanOp;
+    use crate::model::columnar::LogicalType;
+    use alloc::format;
+
+    #[test]
+    fn sq_error_display_uses_lowercase_kind_and_did_you_mean() {
+        let err = SqError::at("bad", "<inline>", 0, SqErrorKind::Semantic, "oops");
+        assert_eq!(format!("{err}"), "<inline>:1:1: semantic error: oops");
+        let syn = SqError::at("bad", "<inline>", 0, SqErrorKind::Syntax, "oops");
+        assert_eq!(format!("{syn}"), "<inline>:1:1: syntax error: oops");
+
+        let e_fn = compile_sq("lowre(input)").unwrap_err();
+        assert!(
+            e_fn.message.contains("did you mean 'lower'?"),
+            "got: {}",
+            e_fn.message
+        );
+        let e_id = compile_sq("let user = 1; usre").unwrap_err();
+        assert!(
+            e_id.message.contains("did you mean 'user'?"),
+            "got: {}",
+            e_id.message
+        );
+        let e_std = compile_sq(r#"import "std/crypto" as c; c.sha25(input)"#).unwrap_err();
+        assert!(
+            e_std.message.contains("did you mean 'sha256'?"),
+            "got: {}",
+            e_std.message
+        );
+    }
+
+    #[test]
+    fn sq_embed_target_offset_points_into_target_expr() {
+        let src = "let x = 1; ~jq(   + ){.}";
+        let err = compile_sq(src).unwrap_err();
+        assert!(
+            err.offset >= 15,
+            "expected offset inside target expr, got {} ({err})",
+            err.offset
+        );
+    }
+
+    #[cfg(feature = "cst")]
+    #[test]
+    fn sq_static_root_sets_extracted_directly_from_ast() {
+        use crate::model::cst::driver::ValueSpec as VS;
+        let c = compile_sq(r#"update { set input.a = 1; set input.b = "hi"; set input.c = -7 }"#)
+            .unwrap();
+        assert_eq!(
+            c.static_root_sets(),
+            Some(
+                [
+                    (String::from("a"), VS::Int(1)),
+                    (String::from("b"), VS::String(String::from("hi"))),
+                    (String::from("c"), VS::Int(-7)),
+                ]
+                .as_slice()
+            )
+        );
+        let nested = compile_sq("update { set input.a.b = 1 }").unwrap();
+        assert!(nested.static_root_sets().is_none());
+        let opt = compile_sq("update { set? input.a = 1 }").unwrap();
+        assert!(opt.static_root_sets().is_none());
+    }
+
+    #[test]
+    fn sq_relational_lowering_closes_cliffs() {
+        let mut schemas = BTreeMap::new();
+        schemas.insert(
+            String::from("inputs"),
+            SqTableSchema::from_pairs([
+                ("id", LogicalType::Int64),
+                ("k", LogicalType::Utf8),
+                ("v", LogicalType::Int64),
+                ("msg", LogicalType::Utf8),
+                (
+                    "tags",
+                    LogicalType::List(alloc::boxed::Box::new(LogicalType::Utf8)),
+                ),
+            ]),
+        );
+        schemas.insert(
+            String::from("other"),
+            SqTableSchema::from_pairs([
+                ("id", LogicalType::Int64),
+                ("amount", LogicalType::Float64),
+            ]),
+        );
+        let opts = SqCompileOptions {
+            table_schemas: schemas,
+            ..SqCompileOptions::default()
+        };
+
+        // 1. Pure top-level let constants + `in` + `matches(~r/.../)` + `limit/offset` -> TopK+Limit.
+        let c1 = compile_sq_with_options(
+            r#"
+            let min_v = 10
+            let allowed = ["us", "eu"]
+            let pat = ~r/^err/i
+            for r in inputs {
+                where r.v > min_v and r.k in allowed and matches(r.msg, pat)
+                order by r.v desc
+                limit 5
+                offset 2
+                yield r.id
+            }
+            "#,
+            &opts,
+        )
+        .unwrap();
+        let p1 = c1.plan.as_ref().expect("expected columnar plan");
+        assert!(
+            p1.nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::TopK { limit: 7, .. }))
+        );
+        assert!(p1.nodes().iter().any(|n| matches!(
+            n.op,
+            PlanOp::Limit {
+                limit: Some(5),
+                offset: 2,
+                ..
+            }
+        )));
+
+        // 2. Joined-table group aggregate referencing right-side column (both unqualified & qualified).
+        for q in [
+            "for a in inputs { join b in sources.other on a.id == b.id; group by a.k into rows { yield { k: k, t: sum(rows.amount) } } }",
+            "for a in inputs { join b in sources.other on a.id == b.id; group by a.k into rows { yield { k: k, t: sum(rows.b.amount) } } }",
+        ] {
+            let c2 = compile_sq_with_options(q, &opts).unwrap();
+            let p2 = c2.plan.as_ref().expect("joined group must stay vectorized");
+            assert!(
+                p2.nodes()
+                    .iter()
+                    .any(|n| matches!(n.op, PlanOp::HashJoin { .. }))
+            );
+            assert!(
+                p2.nodes()
+                    .iter()
+                    .any(|n| matches!(n.op, PlanOp::HashAggregate { .. }))
+            );
+        }
+
+        // 3. Post-window `where` stays vectorized.
+        let c3 = compile_sq_with_options(
+            "for r in inputs { let rn = row_number() over (partition by r.k order by r.v desc); where rn <= 3; yield { k: r.k, rn: rn } }",
+            &opts,
+        )
+        .unwrap();
+        let p3 = c3.plan.as_ref().expect("post-window where must lower");
+        assert!(
+            p3.nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::Window { .. }))
+        );
+        assert!(
+            p3.nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::Filter { .. }))
+        );
+
+        // 4. List `ForTerminal::For` lowers to `PlanOp::Unnest`.
+        let c4 = compile_sq_with_options(
+            r#"for r in inputs { for t in r.tags { where t == "urgent"; yield { id: r.id, tag: t } } }"#,
+            &opts,
+        )
+        .unwrap();
+        let p4 = c4
+            .plan
+            .as_ref()
+            .expect("nested list for must lower to Unnest");
+        assert!(
+            p4.nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::Unnest { .. }))
+        );
+    }
 }

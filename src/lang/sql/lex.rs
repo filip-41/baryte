@@ -106,6 +106,17 @@ pub(super) fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 };
                 SqlError::new(e.offset, kind, e.message)
             })?;
+            if scanned.target_expr.is_some() {
+                return Err(SqlError::new(
+                    scanned.target_offset,
+                    CompileErrorKind::Syntax,
+                    alloc::format!(
+                        "~{}(target){{...}} target expressions are not supported in SQL; apply ~{}{{...}} in FROM or a subquery",
+                        scanned.lang,
+                        scanned.lang
+                    ),
+                ));
+            }
             let full_lang = match scanned.explicit_mode {
                 Some(EmbedMode::Scalar) => alloc::format!("{}:scalar", scanned.lang),
                 Some(EmbedMode::Table) => alloc::format!("{}:table", scanned.lang),

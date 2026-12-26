@@ -136,7 +136,9 @@ impl<'a> Binder<'a> {
                     let id = if is_rec {
                         self.add(PlanOp::CteRef { name: cte_name }, &scope)
                     } else if was_used {
-                        self.clone_plan_subtree(cte_plan_id, *offset)?
+                        let cloned = self.clone_plan_subtree(cte_plan_id, *offset)?;
+                        self.record_shared_cte(&cte_name, cte_plan_id, cloned);
+                        cloned
                     } else {
                         cte_plan_id
                     };
@@ -152,10 +154,26 @@ impl<'a> Binder<'a> {
                     .resolve_table(&eff_name)
                     .or_else(|| self.catalog.resolve_table(name))
                     .ok_or_else(|| {
-                        sem(
-                            *offset,
-                            alloc::format!("table or source '{eff_name}' not found"),
-                        )
+                        let mut cands: Vec<&str> = self
+                            .ctes
+                            .iter()
+                            .map(|c| c.name.as_str())
+                            .chain(self.catalog.table_names())
+                            .collect();
+                        if self.catalog.has_primary() {
+                            cands.push("input");
+                            cands.push("_");
+                        }
+                        let msg = match crate::lang::did_you_mean(&eff_name, cands) {
+                            Some(s) => alloc::format!(
+                                "table or source '{eff_name}' not found; did you mean '{s}'?"
+                            ),
+                            None if self.catalog.has_primary() => alloc::format!(
+                                "table or source '{eff_name}' not found (use '_' or 'input' for the primary input)"
+                            ),
+                            None => alloc::format!("table or source '{eff_name}' not found"),
+                        };
+                        sem(*offset, msg)
                     })?;
                 let eff_alias = alias
                     .clone()

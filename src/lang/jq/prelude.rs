@@ -139,3 +139,55 @@ pub(crate) fn find_prelude_def(name: &str, arity: usize) -> Option<&'static str>
         .find(|&&(n, ar, _)| ar == a && n == name)
         .map(|&(_, _, src)| src)
 }
+
+/// Special-form jq built-in functions handled directly in the compiler `(name, arity)`.
+const SPECIAL_FORMS: &[(&str, usize)] = &[
+    ("empty", 0),
+    ("not", 0),
+    ("error", 0),
+    ("error", 1),
+    ("halt", 0),
+    ("halt_error", 1),
+    ("path", 1),
+    ("select", 1),
+    ("getpath", 1),
+    ("delpaths", 1),
+    ("setpath", 2),
+    ("map", 1),
+    ("sort_by", 1),
+    ("group_by", 1),
+    ("unique_by", 1),
+    ("min_by", 1),
+    ("max_by", 1),
+];
+
+/// Collects all known public arities for `name` across native builtins, lazy prelude, and special
+/// compiler forms (sorted and deduplicated).
+pub(super) fn known_func_arities(name: &str, out: &mut alloc::vec::Vec<usize>) {
+    for (ar, list) in NATIVE_BUILTINS.iter().enumerate() {
+        if list.split(' ').any(|b| b == name) && !out.contains(&ar) {
+            out.push(ar);
+        }
+    }
+    for &(n, ar, _) in PRELUDE_DEFS {
+        if n == name && !out.contains(&usize::from(ar)) {
+            out.push(usize::from(ar));
+        }
+    }
+    for &(n, ar) in SPECIAL_FORMS {
+        if n == name && !out.contains(&ar) {
+            out.push(ar);
+        }
+    }
+    out.sort_unstable();
+}
+
+/// Iterates all public built-in and prelude function names (excluding internal `_`-prefixed helpers).
+pub(super) fn all_public_func_names() -> impl Iterator<Item = &'static str> {
+    NATIVE_BUILTINS
+        .iter()
+        .flat_map(|s| s.split(' '))
+        .chain(PRELUDE_DEFS.iter().map(|&(n, _, _)| n))
+        .chain(SPECIAL_FORMS.iter().map(|&(n, _)| n))
+        .filter(|n| !n.is_empty() && !n.starts_with('_'))
+}

@@ -37,20 +37,26 @@ enum ExprType {
 
 /// Compiles an RFC 9535 JSONPath query string into a [`NavPlan`].
 pub fn compile(src: &str) -> Result<NavPlan, CompileError> {
-    compile_inner(src, false)
+    compile_inner(src, false, DEFAULT_MAX_QUERY_DEPTH)
 }
 
 /// Compiles an RFC 9535 JSONPath query string with §2.7 normalized path tracking enabled.
 pub fn compile_with_paths(src: &str) -> Result<NavPlan, CompileError> {
-    compile_inner(src, true)
+    compile_inner(src, true, DEFAULT_MAX_QUERY_DEPTH)
 }
 
-fn compile_inner(src: &str, track_paths: bool) -> Result<NavPlan, CompileError> {
+/// Compiles an RFC 9535 JSONPath query string enforcing an explicit maximum nesting depth.
+pub fn compile_with_depth(input: &str, max_depth: usize) -> Result<NavPlan, CompileError> {
+    compile_inner(input, false, max_depth)
+}
+
+fn compile_inner(src: &str, track_paths: bool, max_depth: usize) -> Result<NavPlan, CompileError> {
     let mut p = Parser {
         src,
         bytes: src.as_bytes(),
         pos: 0,
         depth: 0,
+        max_depth,
     };
     if p.peek() != Some(b'$') {
         return Err(p.syn("JSONPath query must start with '$'"));
@@ -69,6 +75,7 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    max_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -96,7 +103,7 @@ impl<'a> Parser<'a> {
 
     fn enter(&mut self) -> Result<(), CompileError> {
         self.depth += 1;
-        if self.depth > DEFAULT_MAX_QUERY_DEPTH {
+        if self.depth > self.max_depth {
             Err(CompileError::new(
                 self.pos,
                 CompileErrorKind::Depth,
@@ -781,5 +788,17 @@ impl<'a> Parser<'a> {
             _ => NavPred::JsonPathFunc(func, args),
         };
         Ok((expr, ret))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonpath_compile_with_depth_enforces_custom_limit() {
+        assert!(compile_with_depth("$.a.b", 8).is_ok());
+        let err = compile_with_depth("$[?(((@.a == 1)))]", 2).unwrap_err();
+        assert_eq!(err.kind, CompileErrorKind::Depth);
     }
 }

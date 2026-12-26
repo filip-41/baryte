@@ -202,7 +202,11 @@ fn pass1(s: &mut Sets, it: &UpdateIntent, ex: &KeyMap) -> Result<(), String> {
             }
         }
         U::SetFacet { facet: f, .. } | U::DeleteFacet { facet: f, .. } => {
-            let m = format!("facet {f:?} on '{{}}' modified more than once");
+            let flbl = match f {
+                UpdateFacet::Fact(n) => format!(".@{n}"),
+                UpdateFacet::Attr(n) => format!(".&{n}"),
+            };
+            let m = format!("facet '{flbl}' on '{{}}' modified more than once");
             chk(!s.facet.insert((p.to_vec(), f.clone())), p, &m)?;
         }
         U::Drop { .. } => {

@@ -84,6 +84,14 @@ impl ColumnarPrefix {
             .any(|op| matches!(op, PrefixOp::Project { .. }))
     }
 
+    /// Returns `true` when this prefix consists solely of one or more `select(...)` filter stages
+    /// without a trailing projection (passing full rows through cleanly for columnar execution).
+    #[inline]
+    #[must_use]
+    pub fn is_filter_only(&self) -> bool {
+        !self.ops.is_empty() && !self.has_project()
+    }
+
     /// Instantiates a concrete [`PlanArena`] (`Scan` -> `Filter` -> `Project`) under
     /// [`EvalDialect::Jq2vl`] for a source exposing `source_cols` (`(name, LogicalType)`).
     ///
@@ -494,6 +502,9 @@ pub(crate) fn try_split_jq_prefix(
 
     while idx < stages.len() {
         match &stages[idx].kind {
+            ExprKind::Identity if !ops.is_empty() => {
+                idx += 1;
+            }
             ExprKind::Call { name, args } if name == "select" && args.len() == 1 => {
                 let Some(predicate) = st.lower_expr(&args[0], true) else {
                     break;
@@ -514,6 +525,9 @@ pub(crate) fn try_split_jq_prefix(
                     is_object: false,
                 });
                 idx += 1;
+                while idx < stages.len() && matches!(stages[idx].kind, ExprKind::Identity) {
+                    idx += 1;
+                }
                 break;
             }
             ExprKind::Object(entries) if !entries.is_empty() => {
@@ -524,6 +538,9 @@ pub(crate) fn try_split_jq_prefix(
                         is_object: true,
                     });
                     idx += 1;
+                    while idx < stages.len() && matches!(stages[idx].kind, ExprKind::Identity) {
+                        idx += 1;
+                    }
                 }
                 break;
             }

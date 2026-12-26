@@ -209,3 +209,70 @@ pub(crate) const KNOWN_FACTS: &[&str] = &[
 pub(crate) fn is_known_fact(name: &str) -> bool {
     KNOWN_FACTS.contains(&name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::PlanOp;
+    use crate::model::columnar::LogicalType;
+
+    #[test]
+    fn jq_did_you_mean_and_embed_target_rejection() {
+        let e_arity = compile_jq("split").unwrap_err();
+        assert!(
+            e_arity
+                .message
+                .contains("split/0 is not defined (did you mean split/1 or split/2?)"),
+            "got: {}",
+            e_arity.message
+        );
+        let e_typo = compile_jq("tostirng").unwrap_err();
+        assert!(
+            e_typo.message.contains("did you mean tostring/0?"),
+            "got: {}",
+            e_typo.message
+        );
+        let e_var = compile_jq(r#""a" as $user | $usre"#).unwrap_err();
+        assert!(
+            e_var.message.contains("did you mean $user?"),
+            "got: {}",
+            e_var.message
+        );
+        let e_fmt = compile_jq("@jso").unwrap_err();
+        assert!(
+            e_fmt.message.contains("did you mean @json?"),
+            "got: {}",
+            e_fmt.message
+        );
+        let e_emb = compile_jq("~sq(x){.}").unwrap_err();
+        assert!(
+            e_emb.message.contains("use `expr | ~sq{...}`"),
+            "got: {}",
+            e_emb.message
+        );
+    }
+
+    #[test]
+    fn jq_filter_only_select_qualifies_for_columnar_hybrid() {
+        for q in ["select(.x > 10)", "select(.x > 10) | ."] {
+            let c = compile_jq(q).unwrap();
+            let h = c.hybrid.as_ref().expect("expected hybrid split");
+            assert!(h.prefix.is_filter_only());
+            assert!(h.residual_tail.is_none());
+            let (plan, names, _, is_obj) = h
+                .prefix
+                .build_plan_arena(&[
+                    (String::from("x"), LogicalType::Int64),
+                    (String::from("y"), LogicalType::Utf8),
+                ])
+                .expect("expected PlanArena");
+            assert!(is_obj);
+            assert_eq!(names, alloc::vec![String::from("x"), String::from("y")]);
+            assert!(
+                plan.nodes()
+                    .iter()
+                    .any(|n| matches!(n.op, PlanOp::Filter { .. }))
+            );
+        }
+    }
+}

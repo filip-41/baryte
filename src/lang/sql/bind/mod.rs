@@ -18,7 +18,7 @@ use crate::lang::CompileErrorKind;
 use crate::model::columnar::{LogicalType, ScalarValue};
 
 use super::ast::*;
-use super::{CompiledSql, SqlCatalog, SqlError, SqlOptions};
+use super::{CompiledSql, CompiledSqlWithCtes, SharedCteRef, SqlCatalog, SqlError, SqlOptions};
 
 use agg_win::{bind_standard_agg_op, expr_contains_agg};
 use expr::{expand_select_items, format_scalar_label, materialize_col};
@@ -31,16 +31,17 @@ pub(super) fn sem(offset: usize, msg: impl Into<String>) -> SqlError {
 
 pub(super) type AliasedExpr = (SqlExpr, Option<String>);
 
-pub(super) fn bind_statement(
+pub(super) fn bind_statement_with_ctes(
     stmt: &Stmt,
     catalog: &SqlCatalog,
     options: &SqlOptions,
-) -> Result<CompiledSql, SqlError> {
+) -> Result<CompiledSqlWithCtes, SqlError> {
     let mut b = Binder {
         catalog,
         options,
         plan: PlanArena::new(),
         ctes: Vec::new(),
+        shared_ctes: Vec::new(),
         outer_scopes: Vec::new(),
         param_names: Vec::new(),
         depth: 0,
@@ -48,11 +49,14 @@ pub(super) fn bind_statement(
     };
     let (root, scope) = b.bind_stmt(stmt)?;
     b.plan.set_root(root);
-    Ok(CompiledSql {
-        plan: b.plan,
-        output_names: scope.names(),
-        output_schema: scope.schema(),
-        param_names: b.param_names,
+    Ok(CompiledSqlWithCtes {
+        compiled: CompiledSql {
+            plan: b.plan,
+            output_names: scope.names(),
+            output_schema: scope.schema(),
+            param_names: b.param_names,
+        },
+        shared_ctes: b.shared_ctes,
     })
 }
 
@@ -168,6 +172,7 @@ pub(super) struct Binder<'a> {
     pub(super) options: &'a SqlOptions,
     pub(super) plan: PlanArena,
     pub(super) ctes: Vec<BoundCte>,
+    pub(super) shared_ctes: Vec<SharedCteRef>,
     pub(super) outer_scopes: Vec<(Scope, Vec<ColId>)>,
     pub(super) param_names: Vec<String>,
     depth: usize,
@@ -222,6 +227,22 @@ impl<'a> Binder<'a> {
     pub(super) fn register_param(&mut self, name: &str) {
         if !self.param_names.iter().any(|p| p == name) {
             self.param_names.push(String::from(name));
+        }
+    }
+
+    pub(super) fn record_shared_cte(&mut self, name: &str, primary: PlanId, cloned: PlanId) {
+        if let Some(entry) = self
+            .shared_ctes
+            .iter_mut()
+            .find(|e| e.primary_plan_id == primary)
+        {
+            entry.cloned_plan_ids.push(cloned);
+        } else {
+            self.shared_ctes.push(SharedCteRef {
+                name: String::from(name),
+                primary_plan_id: primary,
+                cloned_plan_ids: vec![cloned],
+            });
         }
     }
 
@@ -833,18 +854,29 @@ impl<'a> Binder<'a> {
             let (keys, extra_exprs, extra_cols) =
                 self.resolve_order_keys(scope, order_by, hidden_order_cols, visible_count)?;
             (cur, work) = self.append_extra_proj(cur, scope, extra_exprs, extra_cols);
-            if let Some(lim) = limit
-                && offset == 0
-            {
-                cur = self.add(
-                    PlanOp::TopK {
-                        input: cur,
-                        keys,
-                        limit: lim,
-                    },
-                    &work,
-                );
-                need_limit = false;
+            if let Some(lim) = limit {
+                if offset == 0 || lim == 0 {
+                    cur = self.add(
+                        PlanOp::TopK {
+                            input: cur,
+                            keys,
+                            limit: lim,
+                        },
+                        &work,
+                    );
+                    need_limit = false;
+                } else if let Some(topk_lim) = lim.checked_add(offset) {
+                    cur = self.add(
+                        PlanOp::TopK {
+                            input: cur,
+                            keys,
+                            limit: topk_lim,
+                        },
+                        &work,
+                    );
+                } else {
+                    cur = self.add(PlanOp::Sort { input: cur, keys }, &work);
+                }
             } else {
                 cur = self.add(PlanOp::Sort { input: cur, keys }, &work);
             }

@@ -142,6 +142,19 @@ impl SqlCatalog {
         let lower = name.to_ascii_lowercase();
         self.tables.get(&lower)
     }
+
+    /// Returns `true` when a primary input relation (`_` / `input`) is registered.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_primary(&self) -> bool {
+        self.primary.is_some() || self.tables.contains_key("input")
+    }
+
+    /// Iterates registered named table identifiers in deterministic order.
+    #[inline]
+    pub(crate) fn table_names(&self) -> impl Iterator<Item = &str> {
+        self.tables.keys().map(String::as_str)
+    }
 }
 
 /// Returns `true` when `name` is one of the primary input placeholders (`_`, `$`, `input`, `self`).
@@ -208,6 +221,28 @@ pub struct CompiledSql {
     pub param_names: Vec<String>,
 }
 
+/// Non-recursive CTE identity metadata recording a multi-referenced CTE and all bound
+/// [`crate::ir::PlanId`] roots sharing its definition (ready for downstream spool sharing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedCteRef {
+    /// Canonical CTE name as declared in `WITH`.
+    pub name: String,
+    /// Primary bound [`crate::ir::PlanId`] of the first CTE reference.
+    pub primary_plan_id: crate::ir::PlanId,
+    /// Additional cloned [`crate::ir::PlanId`]s referencing the same CTE definition.
+    pub cloned_plan_ids: Vec<crate::ir::PlanId>,
+}
+
+/// Output of [`compile_sql_with_cte_meta`] pairing [`CompiledSql`] with multi-referenced
+/// non-recursive CTE metadata for downstream spool-stage deduplication.
+#[derive(Debug, Clone)]
+pub struct CompiledSqlWithCtes {
+    /// Compiled SQL plan and output metadata.
+    pub compiled: CompiledSql,
+    /// Non-recursive CTEs referenced more than once in the query.
+    pub shared_ctes: Vec<SharedCteRef>,
+}
+
 /// Compiles `query` against `catalog` using default [`SqlOptions`].
 pub fn compile_sql(query: &str, catalog: &SqlCatalog) -> Result<CompiledSql, SqlError> {
     compile_sql_with_options(query, catalog, &SqlOptions::default())
@@ -219,14 +254,25 @@ pub fn compile_sql_with_options(
     catalog: &SqlCatalog,
     options: &SqlOptions,
 ) -> Result<CompiledSql, SqlError> {
+    compile_sql_with_cte_meta(query, catalog, options).map(|r| r.compiled)
+}
+
+/// Compiles `query` against `catalog`, additionally returning multi-referenced non-recursive CTE
+/// identity metadata for downstream spool sharing.
+pub fn compile_sql_with_cte_meta(
+    query: &str,
+    catalog: &SqlCatalog,
+    options: &SqlOptions,
+) -> Result<CompiledSqlWithCtes, SqlError> {
     let tokens = lex::tokenize(query)?;
     let stmt = parse::parse_statement(&tokens, options.max_depth)?;
-    bind::bind_statement(&stmt, catalog, options)
+    bind::bind_statement_with_ctes(&stmt, catalog, options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::PlanOp;
     use alloc::format;
 
     #[test]
@@ -243,5 +289,123 @@ mod tests {
         );
         let dep = SqlError::new(42, CompileErrorKind::Depth, "too deep");
         assert_eq!(format!("{dep}"), "SQL depth error at byte 42: too deep");
+    }
+
+    #[test]
+    fn sql_did_you_mean_and_wide_available_truncation() {
+        let cols: Vec<(String, LogicalType)> = (0..15)
+            .map(|i| (format!("col_{i}"), LogicalType::Int64))
+            .chain(core::iter::once((
+                String::from("user_id"),
+                LogicalType::Int64,
+            )))
+            .collect();
+        let cat = SqlCatalog::new()
+            .with_primary(TableSchema::from_pairs(cols))
+            .with_table(
+                "users",
+                TableSchema::from_pairs([("id", LogicalType::Int64)]),
+            );
+
+        let col_err = compile_sql("SELECT usre_id FROM _", &cat).unwrap_err();
+        assert!(
+            col_err.message.contains("did you mean 'user_id'?"),
+            "got: {}",
+            col_err.message
+        );
+        assert!(
+            col_err.message.contains("(+4 more)"),
+            "expected truncation, got: {}",
+            col_err.message
+        );
+        assert!(
+            col_err.message.contains("--null-missing-columns"),
+            "expected CLI flag spelling, got: {}",
+            col_err.message
+        );
+
+        let fn_err = compile_sql("SELECT lowre(user_id) FROM _", &cat).unwrap_err();
+        assert!(
+            fn_err.message.contains("did you mean 'lower'?"),
+            "got: {}",
+            fn_err.message
+        );
+
+        let tbl_err = compile_sql("SELECT id FROM usrs", &cat).unwrap_err();
+        assert!(
+            tbl_err.message.contains("did you mean 'users'?"),
+            "got: {}",
+            tbl_err.message
+        );
+
+        let prim_err = compile_sql("SELECT id FROM zzzzz", &cat).unwrap_err();
+        assert!(
+            prim_err.message.contains("'_' or 'input'"),
+            "got: {}",
+            prim_err.message
+        );
+    }
+
+    #[test]
+    fn sql_order_by_limit_offset_lowers_to_topk_plus_limit() {
+        let cat = SqlCatalog::new().with_primary(TableSchema::from_pairs([
+            ("id", LogicalType::Int64),
+            ("v", LogicalType::Int64),
+        ]));
+        let c = compile_sql("SELECT id FROM _ ORDER BY v DESC LIMIT 5 OFFSET 10", &cat).unwrap();
+        assert!(
+            c.plan
+                .nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::TopK { limit: 15, .. })),
+            "expected TopK(15)"
+        );
+        assert!(
+            c.plan.nodes().iter().any(|n| matches!(
+                n.op,
+                PlanOp::Limit {
+                    limit: Some(5),
+                    offset: 10,
+                    ..
+                }
+            )),
+            "expected Limit(5, offset 10)"
+        );
+        assert!(
+            !c.plan
+                .nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::Sort { .. })),
+            "should not emit full Sort"
+        );
+    }
+
+    #[test]
+    fn sql_multi_ref_cte_tracks_shared_cte_identity_and_rejects_embed_target() {
+        let cat =
+            SqlCatalog::new().with_primary(TableSchema::from_pairs([("id", LogicalType::Int64)]));
+        let res = compile_sql_with_cte_meta(
+            "WITH c AS (SELECT id FROM _) SELECT a.id FROM c a JOIN c b ON a.id = b.id",
+            &cat,
+            &SqlOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(res.shared_ctes.len(), 1);
+        assert_eq!(res.shared_ctes[0].name, "c");
+        assert_eq!(res.shared_ctes[0].cloned_plan_ids.len(), 1);
+        assert_ne!(
+            res.shared_ctes[0].primary_plan_id,
+            res.shared_ctes[0].cloned_plan_ids[0]
+        );
+
+        let emb_err = compile_sql("SELECT ~jq(id){.} FROM _", &cat).unwrap_err();
+        assert_eq!(emb_err.kind, CompileErrorKind::Syntax);
+        assert!(
+            emb_err
+                .message
+                .contains("target expressions are not supported in SQL"),
+            "got: {}",
+            emb_err.message
+        );
     }
 }
