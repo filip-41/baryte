@@ -120,14 +120,18 @@ jobs:
             filter: "kern::"
           - name: model
             filter: "model::"
-          - name: formats
-            filter: "formats::"
+          - name: formats-core
+            filter: "formats:: --skip formats::sty::"
+          - name: formats-sty
+            filter: "formats::sty::"
           - name: engine
             filter: "engine::"
-          - name: host-io-ir-ops-lang
-            filter: "host:: io:: ir:: ops:: lang:: api::"
+          - name: host-io-ir-lang
+            filter: "host:: io:: ir:: lang:: api::"
+          - name: ops
+            filter: "ops::"
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly

@@ -44,7 +44,7 @@ impl SimRng {
     pub fn new(seed: u64) -> Self {
         let mut sm = stury::host::SplitMix64::new(seed ^ 0xA076_1D64_78BD_642F);
         let mut key = [0u32; 8];
-        for pair in key.chunks_exact_mut(2) {
+        for pair in key.as_chunks_mut::<2>().0 {
             let w = sm.next_word();
             pair[0] = w as u32;
             pair[1] = (w >> 32) as u32;
@@ -214,6 +214,7 @@ impl SimClock {
 
     /// Advances both monotonic and wall clocks by `delta_ns` (saturating) and returns the new
     /// monotonic timestamp.
+    #[allow(deprecated)] // MSRV 1.89: AtomicU64::try_update was added after 1.89
     pub fn advance(&self, delta_ns: u64) -> u64 {
         let next_mono = self
             .mono_ns
@@ -241,6 +242,7 @@ impl SimClock {
     }
 
     /// Applies a signed skew delta (positive or negative, saturating) to the wall clock.
+    #[allow(deprecated)] // MSRV 1.89: AtomicU64::try_update was added after 1.89
     pub fn skew_wall_ns(&self, delta: i64) -> u64 {
         let prev = self
             .wall_ns
