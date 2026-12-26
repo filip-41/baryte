@@ -18,6 +18,15 @@
 //!   comment/style-aware edits across JSON, JSONC, JSON5, YAML, XML, TOML, HCL, INI, Dotenv,
 //!   `.properties`, and Lua, plus primary-key columnar & cross-format semantic `diff` and guarded
 //!   3-way `merge`.
+//! - **Native storage & schemas** (`formats::sty`, `ops::store`, `ops::schema`): `.sty`
+//!   (`STYF v1.0`) Vortex-encoded columnar container with VARIANT auto-shredding and optional
+//!   lossless CST slabs; `.dbsty/` single-writer VLog/WAL/MVCC indexed filestore with CoW B+Tree
+//!   primary/secondary indexes and `.sidx` BM25F/trigram search indexes; and the 3-tier Schema
+//!   Engine (JSON Schema Draft-04/07/2019-09/2020-12, XSD 1.0, SQL DDL, 0%-FP subsumption,
+//!   structural impact/migration planning, 2-pass MDL inference, and 5-target codegen).
+//! - **Typed Rust codecs** (opt-in `derive` & `serde` features): zero-`syn`
+//!   `#[derive(SturyDecode, SturyEncode)]` over [`formats::json::cursor::JsonCursor`] and an
+//!   opt-in zero-DOM `serde` bridge (`serde_bridge`, zero `serde` dependency in default builds).
 //! - **Unified Query & Execution Engine** (`ir`, `engine`, `lang`, `ops::query`): SQL, `jq`, `sq`
 //!   (with declarative `check` validation and lossless `doc update`), JSONPath, XPath, CSS, and
 //!   `~peg` grammars over Arrow-compatible [`model::columnar::VectorBatch`]es.

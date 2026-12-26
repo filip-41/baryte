@@ -163,7 +163,7 @@ impl<'a> BatchEditor<'a> {
         pub(crate) fn synth_punct(&mut self, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, CstLimitError> = self.synth_tok(TokenKind::PUNCT, 0, b, l, t);
         #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
         pub(crate) fn synth_tok(&mut self, kind: TokenKind, flags: u8, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, CstLimitError> = ChildId::token(self.alloc_synth_token(kind, flags, b, l, t)?);
-        #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+        #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
         pub(crate) fn synth_node(&mut self, kind: SyntaxKind, flags: u16, meta: u32, kids: &[ChildId]) -> Result<ChildId, CstLimitError> = ChildId::node(self.alloc_synth_node(kind, flags, meta, kids)?);
         pub(crate) fn set_lead(&mut self, o: NodeId, t: TokenId, l: Vec<TriviaPiece>) = self.replace_trivia_in(o, t, Some(l), None);
         pub(crate) fn set_trail(&mut self, o: NodeId, t: TokenId, r: Vec<TriviaPiece>) = self.replace_trivia_in(o, t, None, Some(r));
