@@ -1569,9 +1569,10 @@ impl ExecState<'_> {
                         _ => r,
                     });
                     alloc::format!(
-                        "== Logical Plan ==\n{}\n== Optimized Physical Plan ==\n{}",
+                        "== Logical Plan ==\n{}\n== Optimized Physical Plan ==\n{}\n== Optimizer Stats ==\n{}",
                         lr.map_or_else(String::new, |r| fmt(lp, r)),
-                        fmt(plan, *input)
+                        fmt(plan, *input),
+                        crate::engine::opt::format_opt_stats(&self.plan_ref.optimized.stats)
                     )
                 };
                 Ok((

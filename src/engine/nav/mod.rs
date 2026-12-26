@@ -18,11 +18,12 @@ mod index;
 mod iregexp;
 mod pred;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
-use crate::ir::nav::{DisplaySuffix, NavPlan};
+use crate::ir::nav::{DisplaySuffix, NavOp, NavPlan, NavPred, NodeTest};
 use crate::model::TreeTape;
 
 pub use index::{ElementView, TapeElementView, TapeIndex, is_vns};
@@ -148,4 +149,109 @@ pub fn eval_nodes(tape: &TreeTape<'_>, plan: &NavPlan) -> Result<Vec<u32>, NavEr
     Ok(eval_plan(tape, plan, &NavOptions::default())?
         .value
         .into_nodes())
+}
+
+/// Formats a compiled [`NavPlan`] with dialect, execution strategy, order, and step list.
+#[must_use]
+pub fn format_nav_plan(plan: &NavPlan) -> String {
+    let mut out = format!(
+        "dialect={:?} strategy={} order={:?} steps={}",
+        plan.dialect,
+        eval::classify_strategy(plan),
+        plan.order,
+        plan.ops.len()
+    );
+    if !matches!(plan.display_suffix, DisplaySuffix::Default) {
+        let _ = write!(out, " suffix={:?}", plan.display_suffix);
+    }
+    for (i, op) in plan.ops.iter().enumerate() {
+        let _ = write!(out, "\n  [{i}] {}", fmt_op(op, 0));
+    }
+    out.push('\n');
+    out
+}
+
+fn fmt_test(t: &NodeTest) -> String {
+    use NodeTest as T;
+    match t {
+        T::Any => "*".into(),
+        T::Element(n) => n.local.as_deref().unwrap_or("*").into(),
+        T::Attr(n) => format!("@{}", n.local.as_deref().unwrap_or("*")),
+        T::Namespace(p) => format!("ns({})", p.as_deref().unwrap_or("*")),
+        T::Key { name, .. } => format!("key({name:?})"),
+        T::Index(i) => format!("[{i}]"),
+        T::Slice { start, end, step } => format!("[{start:?}:{end:?}:{step}]"),
+        T::Pi(p) => format!("pi({})", p.as_deref().unwrap_or("")),
+        T::Text => "text()".into(),
+        T::Comment => "comment()".into(),
+        T::Node => "node()".into(),
+    }
+}
+
+fn fmt_ops(xs: &[NavOp], d: usize) -> String {
+    let v: Vec<_> = xs.iter().map(|o| fmt_op(o, d)).collect();
+    v.join(" / ")
+}
+
+fn fmt_args(xs: &[NavPred], d: usize) -> String {
+    let v: Vec<_> = xs.iter().map(|x| fmt_pred(x, d)).collect();
+    v.join(", ")
+}
+
+fn fmt_op(op: &NavOp, d: usize) -> String {
+    use NavOp as O;
+    match op {
+        _ if d > 8 => "...".into(),
+        O::Root => "root".into(),
+        O::Step { axis, test } => format!("{axis:?}::{}", fmt_test(test)),
+        O::StepFiltered { axis, test, preds } => {
+            format!("{axis:?}::{} [{}]", fmt_test(test), fmt_args(preds, d + 1))
+        }
+        O::NextElemSibling(t) => format!("NextSibling::{}", fmt_test(t)),
+        O::Filter(p) => format!("filter({})", fmt_pred(p, d + 1)),
+        O::Union(bs) | O::DescendantApply(bs) => {
+            let k = ["descendant-apply", "union"][usize::from(matches!(op, O::Union(_)))];
+            let v: Vec<_> = bs.iter().map(|p| fmt_ops(&p.ops, d + 1)).collect();
+            format!("{k}({})", v.join(" | "))
+        }
+        O::RelativeHas { scope, sub } => format!("has({scope:?}: {})", fmt_ops(&sub.ops, d + 1)),
+        O::EvalExpr(p) => format!("eval({})", fmt_pred(p, d + 1)),
+        O::JsonFilterChildren(p) => format!("filter-children({})", fmt_pred(p, d + 1)),
+    }
+}
+
+fn fmt_pred(p: &NavPred, d: usize) -> String {
+    use NavPred as P;
+    let f = |x: &P| fmt_pred(x, d + 1);
+    match p {
+        _ if d > 8 => "...".into(),
+        P::Bool(b) => format!("{b}"),
+        P::Number(n) => format!("{n}"),
+        P::Int(n) => format!("{n}"),
+        P::String(s) => format!("{s:?}"),
+        P::Null => "null".into(),
+        P::Not(x) => format!("not({})", f(x)),
+        P::Neg(x) => format!("-{}", f(x)),
+        P::And(a, b) => format!("({} and {})", f(a), f(b)),
+        P::Or(a, b) => format!("({} or {})", f(a), f(b)),
+        P::CmpXPath(o, a, b) | P::CmpJson(o, a, b) => format!("{} {o:?} {}", f(a), f(b)),
+        P::Arith(o, a, b) => format!("{} {o:?} {}", f(a), f(b)),
+        P::Query { plan, .. } => fmt_ops(&plan.ops, d + 1),
+        P::RelativeHas { scope, sub } => format!("has({scope:?}: {})", fmt_ops(&sub.ops, d + 1)),
+        P::AttrMatch {
+            name: n,
+            op: o,
+            value: v,
+            ..
+        } => {
+            format!("[{} {o:?} {v:?}]", n.local.as_deref().unwrap_or("*"))
+        }
+        P::Class(c) => format!(".{c}"),
+        P::Id(id) => format!("#{id}"),
+        P::NodeTest(t) => fmt_test(t),
+        P::CssPseudo(cp) => format!(":{cp:?}"),
+        P::XPathFunc(g, xs) => format!("{g:?}({})", fmt_args(xs, d + 1)),
+        P::JsonPathFunc(g, xs) => format!("{g:?}({})", fmt_args(xs, d + 1)),
+        P::IRegexpMatch { input, pattern, .. } => format!("regex({}, {})", f(input), f(pattern)),
+    }
 }

@@ -138,6 +138,8 @@ pub struct CompiledJq {
     pub program: JqProgram,
     /// Optional compile-time hybrid prefix split (columnar `PlanArena` prefix + residual VM tail).
     pub hybrid: Option<HybridSplit>,
+    /// Concise reason hybrid columnar splitting was declined when [`Self::hybrid`] is `None`.
+    pub hybrid_decline_reason: Option<&'static str>,
     /// Module metadata JSON strings extracted from `module {...};` header, if present.
     pub module_meta: Option<String>,
     /// Names of prelude definitions lazily pulled in during compilation.
@@ -162,16 +164,21 @@ pub fn compile_jq_with_options(
     };
     let parsed = parse::parse_program(src, file, max_depth)?;
     let linked = modules::link_modules(&parsed, src, file, opts, max_depth)?;
-    let hybrid = if opts.enable_hybrid_split && linked.imports.is_empty() {
-        split::try_split_jq_prefix(&parsed.body, src, opts)?
-    } else {
-        None
-    };
+    let (hybrid, hybrid_decline_reason) =
+        match (opts.enable_hybrid_split, linked.imports.is_empty()) {
+            (false, _) => (None, Some("hybrid-disabled")),
+            (true, false) => (None, Some("module-imports")),
+            (true, true) => match split::try_split_jq_prefix(&parsed.body, src, opts)? {
+                Ok(h) => (Some(h), None),
+                Err(why) => (None, Some(why)),
+            },
+        };
     let (program, used_prelude) =
         compile::compile_program(&parsed, &linked, src, file, opts, max_depth)?;
     Ok(CompiledJq {
         program,
         hybrid,
+        hybrid_decline_reason,
         module_meta: parsed.module_meta_json,
         used_prelude,
     })

@@ -83,10 +83,12 @@ impl QueryProfile {
         let _ = writeln!(
             out,
             "{:<18} {:>10} {:>10} {:>8} {:>12} {:>10} {:>10}",
-            "Operator", "RowsIn", "RowsOut", "Batches", "Time", "PeakMem", "Spilled"
+            "Operator", "RowsIn", "RowsOut", "Batches", "CPU Time", "PeakMem", "Spilled"
         );
         let _ = writeln!(out, "{}", "-".repeat(84));
+        let mut cpu_total_ns = 0u64;
         for op in &self.ops {
+            cpu_total_ns = cpu_total_ns.saturating_add(op.time_ns);
             let mut time_s = String::new();
             format_duration_ns(&mut time_s, op.time_ns);
             let mut mem_s = String::new();
@@ -99,9 +101,13 @@ impl QueryProfile {
                 op.name, op.rows_in, op.rows_out, op.batches, time_s, mem_s, spill_s
             );
         }
-        let mut total_s = String::new();
+        let (mut total_s, mut cpu_s) = (String::new(), String::new());
         format_duration_ns(&mut total_s, self.total_ns);
-        let _ = writeln!(out, "Total: {total_s}");
+        format_duration_ns(&mut cpu_s, cpu_total_ns);
+        let _ = writeln!(
+            out,
+            "Total: {total_s} (wall; summed operator CPU time: {cpu_s})"
+        );
         out
     }
 }

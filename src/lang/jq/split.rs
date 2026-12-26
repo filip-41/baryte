@@ -446,17 +446,36 @@ impl SplitState {
     }
 }
 
+fn classify_decline_expr(kind: &ExprKind) -> &'static str {
+    use ExprKind as K;
+    match kind {
+        K::Identity => "identity",
+        K::RecurseDot => "recursive-descent",
+        K::Def { .. } => "closure-or-def",
+        K::Update { .. } => "update-assignment",
+        K::Reduce(..) | K::Foreach(..) => "fold-or-reduce",
+        K::If { .. } | K::Try { .. } | K::Optional(..) => "control-flow",
+        K::Bind(..) | K::Var(_) | K::Loc => "variable-binding",
+        K::Index { .. } | K::Slice { .. } => "dynamic-index",
+        K::Field { .. } => "nested-path",
+        K::Object(es) if es.iter().any(|e| !matches!(e.key, ObjKey::Ident(_))) => "dynamic-key",
+        K::Call { name, .. } if name == "select" => "non-columnar-predicate",
+        K::Call { .. } => "builtin-or-call",
+        _ => "non-columnar-op",
+    }
+}
+
 /// Step 1–3 compile-time hybrid prefix splitter: inspects a parsed jq expression pipeline and
 /// splits off a pure columnar prefix when safe under all drift guards.
 pub(crate) fn try_split_jq_prefix(
     root: &Expr,
     src: &str,
     opts: &JqCompileOptions<'_>,
-) -> Result<Option<HybridSplit>, JqError> {
+) -> Result<Result<HybridSplit, &'static str>, JqError> {
     let mut stages = Vec::new();
     flatten_pipe(root, &mut stages);
     if stages.is_empty() {
-        return Ok(None);
+        return Ok(Err("empty-pipeline"));
     }
 
     let iterates_root = matches!(
@@ -513,7 +532,9 @@ pub(crate) fn try_split_jq_prefix(
     }
 
     if ops.is_empty() {
-        return Ok(None);
+        return Ok(Err(stages
+            .get(idx)
+            .map_or("root-iteration", |s| classify_decline_expr(&s.kind))));
     }
 
     let residual_tail = if idx < stages.len() {
@@ -549,7 +570,7 @@ pub(crate) fn try_split_jq_prefix(
         None
     };
 
-    Ok(Some(HybridSplit {
+    Ok(Ok(HybridSplit {
         prefix: ColumnarPrefix {
             iterates_root,
             referenced_cols: st.cols,

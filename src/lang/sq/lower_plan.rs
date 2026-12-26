@@ -44,41 +44,43 @@ impl SqTableSchema {
     }
 }
 
-/// Attempts to lower a checked `sq` program into a vectorized [`PlanArena`] (`EvalDialect::Sq`),
-/// returning `(plan, is_scalar_yield)` where `is_scalar_yield` is `true` for bare scalar `yield`
-/// expressions and `false` for object-record `yield { ... }` projections.
+/// Lowers a checked `sq` program into a [`PlanArena`] (`Ok((plan, is_scalar_yield))`) or `Err(why)`.
 pub(crate) fn try_lower_to_plan(
     prog: &Program,
     schemas: &BTreeMap<String, SqTableSchema>,
-) -> Option<(PlanArena, bool)> {
+) -> Result<(PlanArena, bool), &'static str> {
     if prog
         .decls
         .iter()
         .any(|d| matches!(d, Decl::Def(_) | Decl::Let { .. }))
     {
-        return None;
+        return Err("closure-or-def");
     }
     let ProgramBody::Expr(expr) = &prog.body else {
-        return None;
+        return Err("non-query-mode");
     };
     let mut l = PlanLowerer {
         plan: PlanArena::new(),
         schemas,
         is_scalar_yield: false,
+        decline_reason: None,
     };
     let root = match &expr.kind {
-        ExprKind::For(fb) => l.lower_for(fb)?,
-        ExprKind::Group(gb) => l.lower_group_standalone(gb)?,
-        _ => return None,
-    };
+        ExprKind::For(fb) if !schemas.is_empty() => l.lower_for(fb),
+        ExprKind::Group(gb) if !schemas.is_empty() => l.lower_group_standalone(gb),
+        ExprKind::For(_) | ExprKind::Group(_) => return Err("no-tabular-schema"),
+        _ => return Err("document-root"),
+    }
+    .ok_or_else(|| l.decline_reason.unwrap_or("non-columnar-expr"))?;
     l.plan.set_root(root);
-    Some((l.plan, l.is_scalar_yield))
+    Ok((l.plan, l.is_scalar_yield))
 }
 
 struct PlanLowerer<'a> {
     plan: PlanArena,
     schemas: &'a BTreeMap<String, SqTableSchema>,
     is_scalar_yield: bool,
+    decline_reason: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -191,11 +193,18 @@ impl PlanLowerer<'_> {
         }
     }
 
+    fn decline(&mut self, reason: &'static str) -> Option<PlanId> {
+        self.decline_reason.get_or_insert(reason);
+        None
+    }
+
     fn lower_for(&mut self, fb: &ForBlock) -> Option<PlanId> {
         let PatternKind::Bind(ref alias) = fb.pat.kind else {
-            return None;
+            return self.decline("destructuring-pattern");
         };
-        let (src_id, src_sc) = self.resolve_scan_source(&fb.source)?;
+        let Some((src_id, src_sc)) = self.resolve_scan_source(&fb.source) else {
+            return self.decline("non-table-source");
+        };
         let mut scope = RelScope::from_source(alias.clone(), src_sc);
         let mut cur = self.scan_node(src_id, &scope);
 
@@ -245,16 +254,18 @@ impl PlanLowerer<'_> {
                     ..
                 } => {
                     let PatternKind::Bind(ref ralias) = pat.kind else {
-                        return None;
+                        return self.decline("destructuring-pattern");
                     };
-                    let (rsrc, rsc) = self.resolve_scan_source(source)?;
+                    let Some((rsrc, rsc)) = self.resolve_scan_source(source) else {
+                        return self.decline("non-table-source");
+                    };
                     let rscope = RelScope::from_source(ralias.clone(), rsc.clone());
                     let right = self.scan_node(rsrc, &rscope);
                     let mut combined = scope.clone();
                     combined.add_right(ralias.clone(), rsc.clone());
                     let (lk, rk, residual) = extract_equi_keys(on, &scope, ralias, &rsc);
                     if lk.is_empty() {
-                        return None;
+                        return self.decline("non-equi-join");
                     }
                     let nkeys = lk.len();
                     let mut spec = JoinSpec::new(*kind, lk, rk)
@@ -282,7 +293,7 @@ impl PlanLowerer<'_> {
 
         match &fb.terminal {
             ForTerminal::Group(gb) => self.lower_group_over_input(gb, cur, &scope),
-            ForTerminal::For(_) => None,
+            ForTerminal::For(_) => self.decline("nested-for"),
             ForTerminal::Yield(yexpr) => {
                 let (cur, cur_sc, wmap) = self.extract_and_lower_windows(yexpr, cur, &scope)?;
                 let cur = self.lower_order_limit_offset(

@@ -28,7 +28,9 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::engine::opt::{OptimizedPlan, OptimizerConfig, format_plan_tree, optimize_plan};
+use crate::engine::opt::{
+    OptimizedPlan, OptimizerConfig, format_opt_stats, format_plan_tree, optimize_plan,
+};
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::{
     BatchSink, BudgetPool, CollectBatchSink, DynMorselSource, EngineConfig, EngineError,
@@ -1717,13 +1719,15 @@ pub struct QueryPlan {
 }
 
 impl QueryPlan {
-    /// Formats a clean `--explain` representation showing both logical and optimized plans.
+    /// Formats a clean `--explain` representation showing logical plan, optimized plan, and
+    /// optimizer statistics.
     #[must_use]
     pub fn format_explain(&self) -> String {
         alloc::format!(
-            "== Logical Plan ==\n{}\n== Optimized Physical Plan ==\n{}",
+            "== Logical Plan ==\n{}\n== Optimized Physical Plan ==\n{}\n== Optimizer Stats ==\n{}",
             format_plan_tree(&self.logical_plan),
-            format_plan_tree(&self.optimized.plan)
+            format_plan_tree(&self.optimized.plan),
+            format_opt_stats(&self.optimized.stats)
         )
     }
 }

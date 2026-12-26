@@ -201,12 +201,9 @@ pub fn format_plan_tree(plan: &PlanArena) -> String {
         .map_or_else(String::new, |r| format_plan_subtree(plan, r))
 }
 
-/// Formats an [`OptimizedPlan`] as an indented physical plan tree followed by a compact
-/// optimizer statistics summary line.
+/// Formats [`OptStats`] as a compact single-line summary (`key=val, ...` or `"none"`).
 #[must_use]
-#[cfg(test)]
-pub(crate) fn format_optimized_plan(opt: &OptimizedPlan) -> String {
-    let (mut out, s) = (format_plan_tree(&opt.plan), &opt.stats);
+pub fn format_opt_stats(s: &OptStats) -> String {
     let pairs = [
         ("subqueries_unnested", s.subqueries_unnested),
         ("aegraph_rewrites", s.aegraph_rewrites),
@@ -217,12 +214,19 @@ pub(crate) fn format_optimized_plan(opt: &OptimizedPlan) -> String {
         ("top_n_windows", s.top_n_windows_eliminated),
     ];
     let st: Vec<_> = pairs.into_iter().filter(|x| x.1 > 0).collect();
-    let tail = if st.is_empty() {
+    if st.is_empty() {
         "none".into()
     } else {
         jmap(&st, |(k, v)| format!("{k}={v}"))
-    };
-    let _ = writeln!(out, "-- stats: {tail}");
+    }
+}
+
+/// Formats an [`OptimizedPlan`] as an indented physical plan tree followed by a compact
+/// optimizer statistics summary line.
+#[must_use]
+pub fn format_optimized_plan(opt: &OptimizedPlan) -> String {
+    let mut out = format_plan_tree(&opt.plan);
+    let _ = writeln!(out, "-- stats: {}", format_opt_stats(&opt.stats));
     out
 }
 

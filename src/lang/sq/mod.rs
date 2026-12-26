@@ -182,6 +182,8 @@ pub struct CompiledSq {
     /// eligible for columnar execution (scan predicate pushdown, `HashJoin`, `HashAggregate`,
     /// `Window`, `TopK`).
     pub plan: Option<PlanArena>,
+    /// Concise reason relational [`PlanArena`] lowering was declined when [`Self::plan`] is `None`.
+    pub plan_decline_reason: Option<&'static str>,
     /// Lowered [`JqProgram`] (`EvalDialect::Sq`) bytecode for `JqSession` / `JqVm`.
     pub bytecode: Option<JqProgram>,
     /// Non-fatal compiler warnings.
@@ -241,15 +243,14 @@ pub fn compile_sq_with_options(
         ast::ProgramBody::Check(_) | ast::ProgramBody::ShapeOnly => SqProgramMode::Check,
     };
 
-    let (plan, is_scalar_yield) =
-        if mode == SqProgramMode::Query && !eff_opts.table_schemas.is_empty() {
-            match lower_plan::try_lower_to_plan(&checked.program, &eff_opts.table_schemas) {
-                Some((p, scalar)) => (Some(p), scalar),
-                None => (None, false),
-            }
-        } else {
-            (None, false)
-        };
+    let (plan, is_scalar_yield, plan_decline_reason) = if mode == SqProgramMode::Query {
+        match lower_plan::try_lower_to_plan(&checked.program, &eff_opts.table_schemas) {
+            Ok((p, scalar)) => (Some(p), scalar, None),
+            Err(why) => (None, false, Some(why)),
+        }
+    } else {
+        (None, false, Some("non-query-mode"))
+    };
 
     let bytecode = lower_vm::try_lower_to_vm(
         &checked.program,
@@ -261,6 +262,7 @@ pub fn compile_sq_with_options(
     Ok(CompiledSq {
         mode,
         plan,
+        plan_decline_reason,
         bytecode,
         warnings: checked.warnings,
         imports: checked.imports,

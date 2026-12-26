@@ -74,6 +74,62 @@ impl<'a, 'src> EvalCtx<'a, 'src> {
     }
 }
 
+fn auto_step_ok(ax: NavAxis, t: &NodeTest, ps: &[NavPred], d: NavDialect) -> bool {
+    matches!(ax, NavAxis::Child | NavAxis::Descendant)
+        && !matches!(
+            t,
+            NodeTest::Key { .. } | NodeTest::Index(_) | NodeTest::Slice { .. }
+        )
+        && ps.iter().all(|p| is_inline_step_pred(p, d))
+}
+
+pub(crate) fn classify_strategy(plan: &NavPlan) -> &'static str {
+    use NavOp as O;
+    use NavPred as P;
+    if plan.dialect == NavDialect::JsonPath
+        || plan.order != NavResultOrder::DedupDocOrder
+        || matches!(plan.ops.as_slice(), [O::EvalExpr(_)])
+    {
+        return "Eval";
+    }
+    let ops = plan.ops.strip_prefix(&[O::Root]).unwrap_or(&plan.ops);
+    let (mut n, mut ad, mut ae, mut pr, mut ok) = (0usize, true, true, false, !ops.is_empty());
+    for op in ops {
+        match op {
+            O::Step { axis, test } => {
+                ok &= auto_step_ok(*axis, test, &[], plan.dialect);
+                ad &= *axis == NavAxis::Descendant;
+                ae &= matches!(test, NodeTest::Element(_));
+                n += 1;
+            }
+            O::StepFiltered { axis, test, preds } => {
+                ok &= auto_step_ok(*axis, test, preds, plan.dialect);
+                ad &= *axis == NavAxis::Descendant;
+                ae &= matches!(test, NodeTest::Element(_));
+                pr |= !preds.is_empty();
+                n += 1;
+            }
+            O::Filter(p) if n > 0 && is_inline_step_pred(p, plan.dialect) => pr = true,
+            _ => ok = false,
+        }
+    }
+    let auto = ok && n > 0 && !(n == 1 && !pr && !ae);
+    let fold = plan.ops.iter().any(|o| match o {
+        O::RelativeHas { .. } | O::Filter(P::RelativeHas { .. }) => true,
+        O::Filter(P::Not(x)) => matches!(x.as_ref(), P::RelativeHas { .. }),
+        O::StepFiltered { preds, .. } => preds.iter().any(|p| matches!(p, P::RelativeHas { .. })),
+        _ => false,
+    });
+    let st = |o: &O| matches!(o, O::Step { axis, .. } | O::StepFiltered { axis, .. } if ((0x0666u16 >> (*axis as u8)) & 1) != 0);
+    match () {
+        _ if auto && ad && !pr && !ae && n <= MAX_INTERVAL_STEPS => "IntervalAsta",
+        _ if auto && n <= MAX_BITPAR_STEPS => "BitParallelAsta",
+        _ if fold => "SiblingFold",
+        _ if plan.ops.iter().any(st) => "GrustStaircase",
+        _ => "Eval",
+    }
+}
+
 pub(crate) fn execute_plan(
     idx: &TapeIndex<'_, '_>,
     plan: &NavPlan,
@@ -369,13 +425,7 @@ fn try_automata_fast_path(
             }
             _ => return Ok(None),
         };
-        if !matches!(axis, NavAxis::Child | NavAxis::Descendant)
-            || matches!(
-                test,
-                NodeTest::Key { .. } | NodeTest::Index(_) | NodeTest::Slice { .. }
-            )
-            || !preds.iter().all(|p| is_inline_step_pred(p, dialect))
-        {
+        if !auto_step_ok(axis, test, preds, dialect) {
             return Ok(None);
         }
         let s = axes.len();

@@ -761,7 +761,10 @@ fn run_json_stream(o: &CliOptions) -> Res {
     let mut sink = if flt != "." {
         let (vars, names) = build_jq_bindings(o)?;
         let sp = resolve_library_paths(&o.lib_paths);
-        let c = compile_jq_cli(o, &flt, &lbl, &names, &sp, false)?;
+        let c = compile_jq_cli(o, &flt, &lbl, &names, &sp, o.explain || o.explain_analyze)?;
+        if explain_jq(o, &c, jq_hybrid_eligibility(o, &c, &vars, out_f, &wopts)) {
+            return Ok(RunExit::Code(EXIT_OK));
+        }
         StreamSink::Jq(Box::new(JqRunner::new(
             o,
             make_engine(o),
@@ -772,6 +775,13 @@ fn run_json_stream(o: &CliOptions) -> Res {
             wopts,
         )?))
     } else {
+        if o.explain && !o.explain_analyze {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "== jq Route ==\nmode=jq-vm hybrid_skipped=stream instructions=0 globals=0"
+            );
+            return Ok(RunExit::Code(EXIT_OK));
+        }
         StreamSink::Raw(make_tree_writer(out_f, wopts).map_err(E::use_err)?, 0, None)
     };
     let uses_in = matches!(&sink, StreamSink::Jq(r) if jq_uses_inputs(&r.c.program));
@@ -1153,24 +1163,81 @@ fn build_jq_bindings(o: &CliOptions) -> Result<(BTreeMap<String, ScalarValue>, V
     Ok((vars, names))
 }
 
-fn explain_jq(o: &CliOptions, c: &CompiledJq) -> bool {
+fn fast_json_skip_reason(
+    f: F,
+    w: &stury::model::write::WriteOptions,
+    o: &CliOptions,
+) -> Option<&'static str> {
+    let fr = matches!(
+        w.framing,
+        None | Some(stury::model::format::RecordFraming::Newline)
+    );
+    match () {
+        _ if !matches!(f, F::Json | F::Ndjson) => Some("output-format"),
+        _ if !w.compact => Some("pretty-output"),
+        _ if w.color => Some("color-output"),
+        _ if w.raw_output || w.join_output || w.nul_terminated => Some("raw-output"),
+        _ if w.sort_keys || w.ascii || o.unbuffered || !fr => Some("output-options"),
+        _ => None,
+    }
+}
+
+/// Returns `Ok(true)` for tabular hybrid, `Ok(false)` for single-file NDJSON hybrid, or `Err(why)`.
+fn jq_hybrid_eligibility(
+    o: &CliOptions,
+    c: &CompiledJq,
+    vars: &BTreeMap<String, ScalarValue>,
+    out_f: F,
+    wopts: &stury::model::write::WriteOptions,
+) -> Result<bool, &'static str> {
+    let Some(ref h) = c.hybrid else {
+        return Err(c.hybrid_decline_reason.unwrap_or("non-columnar-op"));
+    };
+    let fp = o.files.first().map(String::as_str);
+    let fmt = o.from.or_else(|| super::io::detect_format_from_path(fp));
+    let out_skip = fast_json_skip_reason(out_f, wopts, o);
+    match () {
+        _ if o.stream => Err("stream"),
+        _ if o.null_input => Err("null-input"),
+        _ if o.raw_input => Err("raw-input"),
+        _ if o.slurp => Err("slurp"),
+        _ if !o.with_tables.is_empty() => Err("with-tables"),
+        _ if jq_uses_hooks(&c.program, vars) => Err("runtime-hooks"),
+        _ if jq_uses_inputs(&c.program) => Err("uses-inputs"),
+        _ if h.prefix.iterates_root => Err("iterates-root"),
+        _ if o.files.len() > 1 => Err("multi-file"),
+        _ if out_skip.is_some() => Err(out_skip.unwrap()),
+        _ if fmt.is_some_and(is_table) => Ok(true),
+        _ if o.files.is_empty() => Err("stdin-input"),
+        _ if fmt.is_some_and(|f| f != F::Ndjson) => Err("non-tabular-format"),
+        _ if o.max_depth.is_some() || o.max_nodes.is_some() => Err("parse-limits"),
+        _ if h.residual_tail.is_some() => Err("residual-tail"),
+        _ if !h.prefix.has_project() => Err("no-projection"),
+        _ => Ok(false),
+    }
+}
+
+fn explain_jq(o: &CliOptions, c: &CompiledJq, hybrid_elig: Result<bool, &'static str>) -> bool {
     if !(o.explain || o.explain_analyze) {
         return false;
     }
     let mut se = io::stderr().lock();
-    let m = if c.hybrid.is_some() {
-        "hybrid-columnar-prefix"
-    } else {
-        "jq-vm"
+    let (m, k, w) = match (c.hybrid.is_some(), hybrid_elig) {
+        (true, Ok(_)) => ("hybrid-columnar-prefix", "", ""),
+        (true, Err(w)) => ("jq-vm", " hybrid_skipped=", w),
+        (false, Err(w)) => ("jq-vm", " reason=", w),
+        _ => unreachable!(),
     };
     let _ = writeln!(
         se,
-        "== jq Route ==\nmode={m} instructions={} globals={}",
+        "== jq Route ==\nmode={m}{k}{w} instructions={} globals={}",
         c.program.code.len(),
         c.program.globals.len()
     );
-    if let Some(ref h) = c.hybrid {
-        let cols = (o.files.len() == 1)
+    if hybrid_elig.is_ok()
+        && let Some(ref h) = c.hybrid
+    {
+        let cols: Option<Vec<_>> = (o.files.len() == 1)
             .then(|| load_table(&o.files[0], o.from, o).ok())
             .flatten()
             .map(|t| {
@@ -1178,7 +1245,7 @@ fn explain_jq(o: &CliOptions, c: &CompiledJq) -> bool {
                     .columns
                     .into_iter()
                     .map(|c| (c.name, c.logical_type))
-                    .collect::<Vec<_>>()
+                    .collect()
             });
         let prev: Vec<_> = h
             .prefix
@@ -1197,37 +1264,14 @@ fn explain_jq(o: &CliOptions, c: &CompiledJq) -> bool {
                 stury::engine::opt::format_plan_tree(&p)
             );
         }
-        match &h.residual_tail {
-            Some(t) => {
-                let _ = writeln!(
-                    se,
-                    "residual_tail=jq-vm instructions={} globals={}",
-                    t.code.len(),
-                    t.globals.len()
-                );
-            }
-            None => {
-                let _ = writeln!(se, "residual_tail=none");
-            }
+        if let Some(t) = &h.residual_tail {
+            let (i, g) = (t.code.len(), t.globals.len());
+            let _ = writeln!(se, "residual_tail=jq-vm instructions={i} globals={g}");
+        } else {
+            let _ = writeln!(se, "residual_tail=none");
         }
     }
     o.explain && !o.explain_analyze
-}
-
-fn fast_json_ok(f: F, w: &stury::model::write::WriteOptions, o: &CliOptions) -> bool {
-    matches!(f, F::Json | F::Ndjson)
-        && w.compact
-        && !w.color
-        && !w.sort_keys
-        && !w.ascii
-        && !w.raw_output
-        && !w.join_output
-        && !w.nul_terminated
-        && !o.unbuffered
-        && matches!(
-            w.framing,
-            None | Some(stury::model::format::RecordFraming::Newline)
-        )
 }
 
 fn run_jq(o: &CliOptions) -> Res {
@@ -1251,11 +1295,12 @@ fn run_jq(o: &CliOptions) -> Res {
     }
     let sp = resolve_library_paths(&o.lib_paths);
     let c = compile_jq_cli(o, &flt, &lbl, &names, &sp, true)?;
-    if explain_jq(o, &c) {
+    let (out_f, wopts) = build_write_options(o);
+    let hybrid_elig = jq_hybrid_eligibility(o, &c, &vars, out_f, &wopts);
+    if explain_jq(o, &c, hybrid_elig) {
         return Ok(RunExit::Code(EXIT_OK));
     }
 
-    let (out_f, wopts) = build_write_options(o);
     let (mut out, cfg, clock, t0) = (
         OutWriter::for_options(o)?,
         jq_cfg(o),
@@ -1263,20 +1308,8 @@ fn run_jq(o: &CliOptions) -> Res {
         Instant::now(),
     );
     let mut route = "jq-vm";
-    let fast_json = fast_json_ok(out_f, &wopts, o);
-    let hybrid_ok = !o.null_input
-        && !o.raw_input
-        && !o.slurp
-        && o.files.len() == 1
-        && c.hybrid.as_ref().is_some_and(|h| {
-            !h.prefix.iterates_root && h.residual_tail.is_none() && h.prefix.has_project()
-        })
-        && o.with_tables.is_empty()
-        && !jq_uses_hooks(&c.program, &vars)
-        && fast_json
-        && o.max_depth.is_none()
-        && o.max_nodes.is_none();
-    if hybrid_ok {
+    let fast_json = fast_json_skip_reason(out_f, &wopts, o).is_none();
+    if hybrid_elig == Ok(false) {
         let fp = Some(o.files[0].as_str());
         if o.from
             .or_else(|| super::io::detect_format_from_path(fp))
@@ -1353,10 +1386,11 @@ fn run_jq(o: &CliOptions) -> Res {
                 .map(|(e, _)| e)
         }
         Item::Table(tbl) => {
-            if fast_json
-                && o.with_tables.is_empty()
-                && !r.c.hybrid.as_ref().is_some_and(|h| h.prefix.iterates_root)
-                && !jq_uses_hooks(&r.c.program, &r.vars)
+            if hybrid_elig == Ok(true)
+                || (r.c.hybrid.is_none()
+                    && fast_json
+                    && o.with_tables.is_empty()
+                    && !jq_uses_hooks(&r.c.program, &r.vars))
             {
                 let est = tbl.row_count_hint().unwrap_or(0) as u64;
                 let te = make_engine(o).with_primary(Arc::clone(&tbl));
@@ -1779,11 +1813,18 @@ fn explain_sq(o: &CliOptions, lbl: &str, c: &CompiledSq, plan: Option<&QueryPlan
             .bytecode
             .as_ref()
             .map_or((0, 0), |b| (b.code.len(), b.globals.len()));
-        ("jq-vm", format!(" instructions={i} globals={g}"))
+        let why = c.plan.as_ref().map_or(
+            c.plan_decline_reason.unwrap_or("non-columnar-op"),
+            |_| "no-primary-table",
+        );
+        (
+            "jq-vm",
+            format!(" reason={why} instructions={i} globals={g}"),
+        )
     };
     let _ = writeln!(
         se,
-        "== sq Route ==\nmode={m} program_mode={lbl}{ex} uses_facts={} warnings={}",
+        "== sq Route ==\nmode={m}{ex} program_mode={lbl} uses_facts={} warnings={}",
         c.uses_facts,
         c.warnings.len()
     );
@@ -2159,19 +2200,12 @@ fn run_nav(o: &CliOptions) -> Res {
         )
     })?;
     if o.explain || o.explain_analyze {
-        let mut se = io::stderr().lock();
-        let _ = writeln!(
-            se,
-            "== {} NavPlan ==\ndialect={:?} order={:?} ops={} suffix={:?}",
+        let _ = write!(
+            io::stderr().lock(),
+            "== {} NavPlan ==\n{}",
             o.lang.name(),
-            plan.dialect,
-            plan.order,
-            plan.ops.len(),
-            plan.display_suffix
+            stury::engine::nav::format_nav_plan(&plan)
         );
-        for (i, op) in plan.ops.iter().enumerate() {
-            let _ = writeln!(se, "  [{i}] {op:?}");
-        }
         if o.explain && !o.explain_analyze {
             return Ok(RunExit::Code(EXIT_OK));
         }

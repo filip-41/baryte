@@ -4414,3 +4414,249 @@ sys.stdout.buffer.write(f"{rc}\n".encode() + buf)
         );
     }
 }
+
+#[test]
+fn explain_ux_polish_contracts() {
+    let dir = TempDir::new("explain_ux_polish");
+    let nd = dir.write("a.ndjson", "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n");
+    let nd2 = dir.write("b.ndjson", "{\"a\":5,\"b\":6}\n");
+    let js = dir.write("doc.json", "{\"a\":1,\"b\":2}\n");
+    let csv = dir.write("sales.csv", "id,amt,dept\n1,10,eng\n2,25,ops\n");
+    let nd_s = nd.to_str().unwrap();
+    let nd2_s = nd2.to_str().unwrap();
+    let js_s = js.to_str().unwrap();
+    let csv_s = csv.to_str().unwrap();
+
+    // 1. `--jq --explain` reports ACTUAL runtime route & exact `hybrid_skipped=` reason.
+    for (args, expected_skip) in [
+        (
+            vec![
+                "--jq",
+                "--explain",
+                "-c",
+                "-s",
+                "select(.a > 0) | {b}",
+                nd_s,
+            ],
+            "slurp",
+        ),
+        (
+            vec![
+                "--jq",
+                "--explain",
+                "-c",
+                "-R",
+                "select(.a > 0) | {b}",
+                nd_s,
+            ],
+            "raw-input",
+        ),
+        (
+            vec![
+                "--jq",
+                "--explain",
+                "-c",
+                "--stream",
+                "select(.a > 0) | {b}",
+                nd_s,
+            ],
+            "stream",
+        ),
+        (
+            vec!["--jq", "--explain", "select(.a > 0) | {b}", nd_s],
+            "pretty-output",
+        ),
+        (
+            vec!["--jq", "--explain", "-c", "-r", ".a", nd_s],
+            "raw-output",
+        ),
+        (
+            vec![
+                "--jq",
+                "--explain",
+                "-c",
+                "-C",
+                "select(.a > 0) | {b}",
+                nd_s,
+            ],
+            "color-output",
+        ),
+        (
+            vec![
+                "--jq",
+                "--explain",
+                "-c",
+                "select(.a > 0) | {b}",
+                nd_s,
+                nd2_s,
+            ],
+            "multi-file",
+        ),
+        (
+            vec!["--jq", "--explain", "-c", "select(.a > 0) | {b}", js_s],
+            "non-tabular-format",
+        ),
+    ] {
+        let out = run_cli(&args, None);
+        assert_eq!(code_of(&out), 0, "args={args:?} err={}", stderr_str(&out));
+        let err = stderr_str(&out);
+        assert!(err.contains("mode=jq-vm"), "args={args:?} err={err}");
+        assert!(
+            err.contains(&format!("hybrid_skipped={expected_skip}")),
+            "expected hybrid_skipped={expected_skip} for {args:?}, got:\n{err}"
+        );
+        assert!(
+            !err.contains("mode=hybrid-columnar-prefix")
+                && !err.contains("== jq Columnar Prefix =="),
+            "must not claim hybrid route when skipped for {args:?}:\n{err}"
+        );
+    }
+
+    // 2. Columnar-lowering decline reasons on `--jq` and `--sq`.
+    for (flt, why) in [
+        ("..", "recursive-descent"),
+        ("def f: .; f", "closure-or-def"),
+        (".a = 1", "update-assignment"),
+        ("{(.k): .v}", "dynamic-key"),
+    ] {
+        let out = run_cli(&["--jq", "--explain", "-c", flt, nd_s], None);
+        assert_eq!(code_of(&out), 0, "flt={flt} err={}", stderr_str(&out));
+        let err = stderr_str(&out);
+        assert!(
+            err.contains(&format!("mode=jq-vm reason={why} instructions=")),
+            "expected reason={why} for `{flt}`, got:\n{err}"
+        );
+    }
+    let sq_doc = run_cli(&["--sq", "--explain", "input.x + 1"], Some(br#"{"x":1}"#));
+    assert!(
+        stderr_str(&sq_doc).contains("mode=jq-vm reason=document-root"),
+        "{}",
+        stderr_str(&sq_doc)
+    );
+    let sq_no_tbl = run_cli(
+        &["--sq", "--explain", "for r in input { yield r.x }"],
+        Some(br#"{"x":1}"#),
+    );
+    assert!(
+        stderr_str(&sq_no_tbl).contains("mode=jq-vm reason=no-tabular-schema"),
+        "{}",
+        stderr_str(&sq_no_tbl)
+    );
+    let sq_def = run_cli(
+        &[
+            "--sq",
+            "--explain",
+            "def f(x) = x + 1; for r in input { yield r.id }",
+            csv_s,
+        ],
+        None,
+    );
+    assert!(
+        stderr_str(&sq_def).contains("mode=jq-vm reason=closure-or-def"),
+        "{}",
+        stderr_str(&sq_def)
+    );
+
+    // 3. `--sql --explain` and relational `--sq --explain` print `== Optimizer Stats ==`.
+    let sql_ex = run_cli(
+        &[
+            "--sql",
+            "--explain",
+            "SELECT id FROM input WHERE amt >= 10",
+            csv_s,
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_ex), 0, "{}", stderr_str(&sql_ex));
+    let sql_err = stderr_str(&sql_ex);
+    assert!(sql_err.contains("== Logical Plan =="), "{sql_err}");
+    assert!(
+        sql_err.contains("== Optimized Physical Plan =="),
+        "{sql_err}"
+    );
+    assert!(sql_err.contains("== Optimizer Stats =="), "{sql_err}");
+    assert!(sql_err.contains("predicates_pushed="), "{sql_err}");
+
+    let sq_rel = run_cli(
+        &[
+            "--sq",
+            "--explain",
+            "for r in input { where r.amt >= 10; yield { id: r.id } }",
+            csv_s,
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sq_rel), 0, "{}", stderr_str(&sq_rel));
+    assert!(
+        stderr_str(&sq_rel).contains("== Optimizer Stats =="),
+        "{}",
+        stderr_str(&sq_rel)
+    );
+
+    // 4. Readable `NavPlan` formatting (`--css`, `--jsonpath`, `--xpath`) without raw Debug dumps.
+    for (flag, query, expected_strategy, expected_step) in [
+        (
+            "--css",
+            "div > p.intro",
+            "strategy=BitParallelAsta",
+            "Descendant::div",
+        ),
+        (
+            "--css",
+            "div:has(> span)",
+            "strategy=SiblingFold",
+            "has(Child:",
+        ),
+        (
+            "--xpath",
+            "//a/ancestor::b",
+            "strategy=GrustStaircase",
+            "Ancestor::b",
+        ),
+        (
+            "--jsonpath",
+            "$.items[*]",
+            "strategy=Eval",
+            "Child::key(\"items\")",
+        ),
+    ] {
+        let out = run_cli(&[flag, "--explain", query], None);
+        assert_eq!(code_of(&out), 0, "flag={flag} err={}", stderr_str(&out));
+        let err = stderr_str(&out);
+        assert!(
+            err.contains(expected_strategy),
+            "expected {expected_strategy} for {flag} `{query}`:\n{err}"
+        );
+        assert!(
+            err.contains(expected_step),
+            "expected {expected_step} for {flag} `{query}`:\n{err}"
+        );
+        assert!(
+            !err.contains("NavPlan {")
+                && !err.contains("NameTest {")
+                && !err.contains("Step { axis:"),
+            "raw Debug dump leaked for {flag} `{query}`:\n{err}"
+        );
+    }
+
+    // 5. `--sql --explain-analyze` clearly distinguishes per-operator CPU time vs total wall time.
+    let sql_ea = run_cli(
+        &[
+            "--sql",
+            "--explain-analyze",
+            "--to",
+            "ndjson",
+            "SELECT id FROM input WHERE amt >= 10",
+            csv_s,
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_ea), 0, "{}", stderr_str(&sql_ea));
+    let ea_err = stderr_str(&sql_ea);
+    assert!(ea_err.contains("== Execution Profile =="), "{ea_err}");
+    assert!(ea_err.contains("CPU Time"), "{ea_err}");
+    assert!(
+        ea_err.contains("(wall; summed operator CPU time:"),
+        "{ea_err}"
+    );
+}
