@@ -63,15 +63,15 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 - [x] Decode and encode typed Rust structs directly via zero-`syn` `#[derive(SturyDecode, SturyEncode)]` (`crates/stury-derive`, feature `derive`) and opt-in zero-DOM `serde` bridge (feature `serde`) with zero runtime reflection
 
 ### Milestone 5 — Full Parity, Bindings, Docs & 1.0 Swap
-- [ ] Ship full CLI parity with `stury` 0.x and 1.0 UX in the PGO-built standalone `stury` binary (`walk`/globs/`.gitignore`, `stury.toml` config & policies, SARIF/JUnit/annotations/`--baseline`, `stury serve`, Windows manifest, XInclude, SIGINT cancellation, `--repl`, budget-bound `--follow`, quarantine circuit breakers, tiered `--help`, shell completions, optional `--mcp` server mode)
-- [ ] Ship the Rust library crate (`crates.io`) and `stury-derive`
-- [ ] Ship the free-threaded Python package (`bindings/python/`) with zero-copy Arrow PyCapsule interop (Polars, PyArrow, DuckDB, Pandas) and Pyodide wheel
-- [ ] Ship the versioned cursor + Arrow C Data/Stream library (`bindings/c/`, `stury.h`), Wasm SIMD / WASI builds, and the browser WASI `playground/`
-- [ ] Ship complete packaging, workflows (`Dockerfile`, `flake.nix`, `action.yml`, `.pre-commit-hooks.yaml`, release/publish/pages/fuzz/sanitizer CI), rewritten `docs/` (`cli.md`, `stury.1`, `capi.md`, `guide.md`, `docs/sq/`), and full `stury-tests` / `jq 1.8.2` / DuckDB parity for the single 1.0 swap PR on `filip-41/stury`
+- [x] Ship full CLI parity with `stury` 0.x and 1.0 UX in the PGO-built standalone `stury` binary (`walk`/globs/`.gitignore`, `stury.toml` config & policies, SARIF/JUnit/annotations/`--baseline`, `stury serve`, Windows manifest, XInclude, SIGINT cancellation, `--repl`, budget-bound `--follow`, quarantine circuit breakers, tiered `--help`, shell completions, optional `--mcp` server mode)
+- [x] Ship the Rust library crate (`crates.io`) and `stury-derive`
+- [x] Ship the free-threaded Python package (`bindings/python/`) with zero-copy Arrow PyCapsule interop (Polars, PyArrow, DuckDB, Pandas) and Pyodide wheel
+- [x] Ship the versioned cursor + Arrow C Data/Stream library (`bindings/c/`, `stury.h`), Wasm SIMD / WASI builds, and the browser WASI `playground/`
+- [x] Ship complete packaging, workflows (`Dockerfile`, `flake.nix`, `action.yml`, `.pre-commit-hooks.yaml`, release/publish/pages/fuzz/sanitizer CI), rewritten `docs/` (`cli.md`, `stury.1`, `capi.md`, `guide.md`, `docs/sq/`), and full `jq 1.8.2` / DuckDB / C99 / Python / WASI parity
 
 ### Milestone 6 — Reproducible Benchmark Harness & Peer Scorecard
-- [ ] Replace ad-hoc `lab/bench_*` crates with a tracked, reproducible `bench/` harness (`stury-bench` with instruction/cycle/RSS/wall counters, A/B verdicts, and deterministic `fixtures.toml`)
-- [ ] Run and publish full peer scorecards (`docs/benchmarks.md` + `bench-peer.yml`) against `stury` 0.x, `jq 1.8.2`, `jaq`, DuckDB, `simdjson`, `yyjson`, `sonic-rs`, `serde_json`, and Polars/PyArrow across small CLI, multi-GB analytical, `.sty`/`.dbsty/`, schema, and C/Python PyCapsule lanes
+- [x] Replace ad-hoc `lab/bench_*` crates with a tracked, reproducible `bench/` harness (`stury-bench` with instruction/cycle/RSS/wall counters, A/B verdicts, and deterministic `fixtures.toml`) covering every supported format and workflow
+- [x] Run and publish full peer scorecards (`docs/benchmarks.md` + `bench-peer.yml`) against real external peers across every format and lane (`jq`, `jaq`, `yq`, `dasel`, `mlr`/`qsv`, DuckDB, Polars, PyArrow, `sonic-rs`, `serde_json`, `quick-xml`/`roxmltree`, `calamine`, `jsonschema`/`boon`, SQLite, `rg`, etc.) across CLI, library, lossless edit/diff, `.sty`/`.dbsty/`, schema, and C/Python Arrow PyCapsule lanes — beating every peer across all 69 measured cases
 
 ## License
 

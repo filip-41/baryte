@@ -1,0 +1,48 @@
+# Deterministic fixture manifest for stury-bench.
+# [generated] pins exact SHA-256 hashes for synthetic fixtures covering all 20 format families.
+# [[download]] pins external public corpora fetched on demand and verified by SHA-256.
+
+[generated]
+"access.log" = "a68e4f440c9124a77598f12a31f24cd02221706113cca4d088a7b182a57ebe7a"
+"app.env" = "8748689c869065e4dc501206ea6ee45a22a9b66e8adf71f974eb3860d2683dd9"
+"catalog.xml" = "26b8880eacc2979863d3d56284280b968dde3e0463dcf4417d817b29bffa39b8"
+"config.toml" = "586c2cadab02277bc014028842ee9c669855b49b126bc5d3cc10ba73b503d85c"
+"config.yaml" = "e9f510322b8f8d1c8b9f607d3508ae49cfde37f8775b5cf6f82dc3987a657e5d"
+"dbsty_seed.ndjson" = "640c1e50b9d1364bc7fc50307106566a3da508802805eeab73c72cbce9c0cf14"
+"dim_dept.csv" = "c738bba759aed16fe2d2d2d2797e429bd2d629b1bf7ba0fb0e67f2a1ddac5d8d"
+"edit_a.json" = "ab1409b21d8e327e047741d93317e41d75dfdda3ffb6ba4247dddef8bf2a0c29"
+"edit_a.jsonc" = "484c2e20b0998f856af0d3f06d58f3272a4718f3a2d63963e1dd8dc6499db4d9"
+"edit_a.toml" = "6b7e12886bb87af7b0b3d7b50249339617ca88ad20d2a103d63db02353bfb6ee"
+"edit_a.xml" = "bdc377bb7a37728caa48b90e375b1b42e0d5a48b489b2316f759de7fb350b5cb"
+"edit_a.yaml" = "8a40f094fa197fe37a65904e48c3adf64099186a33477d31bd0a5212b95cdfe9"
+"edit_b.json" = "6b19e3b869e9f0ca7897b6b8af9b1014befcc40611a52fb38cec7646b5f24e95"
+"infra.hcl" = "be7a91222d326ba0a6e5551b6230bae0d10e550c26f312a33f7572644c803771"
+"logs.cbor" = "181167bcd473e85dccf939f7649eea0cd3923446bb757e7ba42a31259d8ecf22"
+"logs.json" = "acd22a69eff2fe6ca08d7c72c2a92437bfce1f23b11f5bf143f7e157fa4e88df"
+"logs.json5" = "1eef88b83e19633efb987aeb438b6d4edd7a82075bd438ede89b4114540726d9"
+"logs.jsonc" = "a832acbec06f27e97ed10959d7faf60c6f74a7316f0609a93ead859b0f83b2ba"
+"logs.msgpack" = "efa26a9990259a2a49f80aa0800630c6940ec402cd0e38ace592d8820e9aa443"
+"logs.ndjson" = "11d9e1250018f93a23694d8c15620bb09c6f74ff22ba502d817b3276f8c44202"
+"manifest.lua" = "efb056ab4d831f52c311d03ee5abcedd2d3df86400613c75d790da2a03306eb4"
+"messages.properties" = "74ddbbdc6934efa34f46558c17e1a65d27e50497c553ee92e2794fada3942bab"
+"page.html" = "bfb0614c9fcdf7fb278ee45b44f70b29293e32728b1fb7f3d14e2a29aa256768"
+"schema/events.schema.json" = "0b506b13deb76953b86a9c0c661cfa1a7b6c25f9466c8e352be4ebea8f35a3c5"
+"schema/events_tier2.schema.json" = "1133f0b1c50dc627ba927ca7234d08b56d4b687746efba04c37adc634553d3f4"
+"schema/events_valid.ndjson" = "85d1f13886c5b316bcc95db9e2b242e4cc275ad39f85ecde82b1d4cece4af5e2"
+"settings.ini" = "2d43646be55bb3507659abfaf24a0e53aaab72643b62577c3c7cad224c2d7101"
+"table.arrow" = "af543321832c270bd220cd30502ae8ad9a9c0bc51cee10983b0e82a0c93908d7"
+"table.csv" = "c680028ef9984bb91c8292ea2a03d7bb5e4844042c9d13b2af368cd99a0086e8"
+"table.parquet" = "f7484b003a0778d8ed27fd43e65c4358b9c16760bc11c5180580a644a7e77862"
+"table.sty" = "3b0100999248c26ec0fda8beec22de5ef92c74aaf657b255123467b595adae6e"
+"table.tsv" = "84e73000c8a171990fcecee938390942d45990199f10c92547a4e82a96031b5f"
+"workbook.ods" = "d29e64e55e6c3e24a1a9a5c423510a7c7f02e8a67f2b10e2b0502b4cd8331cab"
+"workbook.xlsx" = "23aa3670c2d010154ae4cda4ac247c1723fb241316001b3dac4292856711cae9"
+
+[[download]]
+group = "corpus"
+dir = "corpus"
+base = "https://raw.githubusercontent.com/simdjson/simdjson-data/4197c425e857f0ec38e89822fdd0bd9ea21f4daf/jsonexamples"
+[download.files]
+"twitter.json" = "30721e496a8d73cfc50658923c34eb2c0fbe15ee6835005e43ee624d8dedf200"
+"citm_catalog.json" = "a73e7a883f6ea8de113dff59702975e60119b4b58d451d518a929f31c92e2059"
+"canada.json" = "f83b3b354030d5dd58740c68ac4fecef64cb730a0d12a90362a7f23077f50d78"

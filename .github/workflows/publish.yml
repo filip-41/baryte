@@ -1,0 +1,185 @@
+name: publish
+
+# Publishes crates.io packages (stury-derive + stury), PyPI wheels (trusted publishing OIDC),
+# and multi-arch GHCR container images once a GitHub Release is published (or via dry-run dispatch).
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.0.0); required for non-dry-run dispatch"
+        default: ""
+      dry_run:
+        description: "Validate crates.io packaging with cargo publish --dry-run without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crates-dry-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: publish-crates
+      - name: Dry-run package stury-derive and stury
+        run: |
+          set -euo pipefail
+          cargo publish --dry-run --locked -p stury-derive
+          cargo package --locked --allow-dirty -p stury --no-verify
+
+  crates:
+    needs: crates-dry-run
+    if: github.event_name == 'release' || !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: crates-io
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: publish-crates
+      - name: Publish stury-derive and stury to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo publish --locked -p stury-derive
+          # Allow crates.io sparse index propagation before publishing the dependent root crate.
+          sleep 30
+          cargo publish --locked -p stury
+
+  pypi:
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download and verify Python wheels from release
+        id: wheels
+        run: |
+          set -euo pipefail
+          wheel_count=$(gh release view "$TAG" -R "$REPO" --json assets \
+            --jq '[.assets[].name | select(endswith(".whl"))] | length')
+          if [ "${wheel_count:-0}" -eq 0 ]; then
+            echo "has_wheels=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p dist-wheels
+          gh release download "$TAG" -R "$REPO" -p '*.whl' -p '*.whl.sha256' -D dist-wheels
+          shopt -s nullglob
+          whls=(dist-wheels/*.whl)
+          if [ "${#whls[@]}" -eq 0 ]; then
+            echo "::error::Expected Python wheels for release ${TAG}, but none were downloaded" >&2
+            exit 1
+          fi
+          (
+            cd dist-wheels
+            for sha in *.whl.sha256; do
+              [ -f "$sha" ] && sha256sum -c "$sha"
+            done
+            rm -f -- *.sha256
+          )
+          echo "has_wheels=true" >> "$GITHUB_OUTPUT"
+      - name: Publish wheels to PyPI (OIDC trusted publishing)
+        if: steps.wheels.outputs.has_wheels == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels/
+
+  docker:
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Stage verified static musl binaries
+        id: stage
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          echo "ver=${ver}" >> "$GITHUB_OUTPUT"
+          gh release download "$TAG" -p 'stury-*-linux-*-musl.tar.gz*' -D dist
+          for pair in "x86_64:amd64" "aarch64:arm64"; do
+            rust_arch="${pair%%:*}"
+            oci_arch="${pair#*:}"
+            archive="stury-${ver}-linux-${rust_arch}-musl.tar.gz"
+            (cd dist && sha256sum -c "${archive}.sha256")
+            mkdir -p "dist-docker/linux-${oci_arch}"
+            tar -xzf "dist/${archive}" -C "dist-docker/linux-${oci_arch}" \
+              --strip-components=1 "stury-${ver}-linux-${rust_arch}-musl/stury"
+            chmod 0755 "dist-docker/linux-${oci_arch}/stury"
+          done
+      - uses: docker/setup-buildx-action@v3
+      - name: Smoke-test local linux/amd64 container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: release
+          platforms: linux/amd64
+          load: true
+          tags: stury:smoke
+          build-args: |
+            VERSION=${{ steps.stage.outputs.ver }}
+            REVISION=${{ github.sha }}
+            BINARY_DIR=dist-docker
+      - name: Verify container runtime
+        run: |
+          set -euo pipefail
+          docker run --rm stury:smoke --version | grep -q '^stury '
+          [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke 'input.a')" = "2" ]
+          [ "$(printf '{"a":2}' | docker run --rm -i stury:smoke --jq '.a')" = "2" ]
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }}
+            type=semver,pattern={{major}},value=${{ env.TAG }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+      - name: Build and push multi-arch OCI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.stage.outputs.ver }}
+            REVISION=${{ github.sha }}
+            BINARY_DIR=dist-docker

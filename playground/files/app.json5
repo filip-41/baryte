@@ -1,0 +1,6 @@
+{
+  // JSON5 supports comments, unquoted keys, hex numbers and trailing commas
+  name: 'stury',
+  port: 0x1f90,
+  tags: ['fast', 'strict',],
+}

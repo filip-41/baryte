@@ -1,0 +1,2 @@
+image: worker:2.0
+replicas: 0 # paused

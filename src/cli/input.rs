@@ -13,9 +13,7 @@ use stury::engine::{EngineConfig, EngineError};
 use stury::formats::dispatch::{ReadOptions, for_each_doc_tape, validate_bytes, with_doc_tape};
 use stury::formats::json as fjson;
 use stury::formats::sheet::{SheetReadOptions, SheetReader, SheetSelector};
-use stury::host::{
-    ByteRead, ByteWrite, Executor, IoError, NeverCancel, OwnedReadAt, ReadAt, ReadAtByteRead,
-};
+use stury::host::{ByteRead, ByteWrite, Executor, IoError, OwnedReadAt, ReadAt, ReadAtByteRead};
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteError;
@@ -27,6 +25,9 @@ use stury::ops::query::{
 
 use super::RunExit;
 use super::args::{ArgBinding, CliOptions};
+use super::baseline::CiSession;
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{
     CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_NO_OUTPUT, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
     auto_detect_hint, format_parse_error, line_col, print_error,
@@ -36,6 +37,12 @@ use super::io::{
     read_text_file, write_in_place_atomic,
 };
 use super::out::OutWriter;
+use super::quarantine::{
+    DsvScreenOpts, QuarantineGuard, is_circuit_breaker_error, screen_dsv_bytes,
+    screen_ndjson_bytes, screen_ndjson_line,
+};
+use super::report_ci::CiFinding;
+use super::xinclude::maybe_expand_xinclude;
 
 pub(crate) type Res = Result<RunExit, E>;
 pub(crate) type OptExit = Result<Option<RunExit>, E>;
@@ -70,7 +77,7 @@ pub(crate) fn source_err_with_snippet(
 
 pub(crate) fn input_files(o: &CliOptions) -> Vec<Option<&str>> {
     if o.files.is_empty() {
-        vec![None]
+        if o.walked { Vec::new() } else { vec![None] }
     } else {
         o.files.iter().map(|s| Some(s.as_str())).collect()
     }
@@ -122,6 +129,80 @@ pub(crate) fn ss(k: &str, v: impl Into<String>) -> (Box<str>, ScalarValue) {
 #[inline]
 pub(crate) fn su(k: &str, v: u64) -> (Box<str>, ScalarValue) {
     sf(k, ScalarValue::UInt64(v))
+}
+#[inline]
+pub(crate) fn sb(k: &str, v: bool) -> (Box<str>, ScalarValue) {
+    sf(k, ScalarValue::Bool(v))
+}
+#[inline]
+pub(crate) fn s_obj(fields: Vec<(Box<str>, ScalarValue)>) -> ScalarValue {
+    ScalarValue::Struct(fields)
+}
+
+pub(crate) struct StrErr(pub(crate) String);
+impl From<SourceError> for StrErr {
+    fn from(e: SourceError) -> Self {
+        Self(e.to_string())
+    }
+}
+
+pub(crate) enum ReadLineOutcome {
+    Eof,
+    Line(Vec<u8>),
+    TooLarge,
+}
+
+/// Reads one `\n`-terminated line (stripping optional trailing `\r`), enforcing `max_bytes`
+/// BEFORE buffering and returning `io::ErrorKind::Interrupted` immediately when
+/// `cancel::is_cancelled()` is set (unlike `BufRead::read_line`, which swallows `EINTR`).
+pub(crate) fn read_bounded_line<R: BufRead>(
+    r: &mut R,
+    max_bytes: usize,
+    drain_on_overflow: bool,
+) -> io::Result<ReadLineOutcome> {
+    let mut out = Vec::new();
+    let mut too_large = false;
+    loop {
+        let avail = match r.fill_buf() {
+            Ok([]) => {
+                return Ok(if out.is_empty() && !too_large {
+                    ReadLineOutcome::Eof
+                } else if too_large {
+                    ReadLineOutcome::TooLarge
+                } else {
+                    ReadLineOutcome::Line(out)
+                });
+            }
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && !cancel::is_cancelled() => continue,
+            Err(e) => return Err(e),
+        };
+        let nl = memchr::memchr(b'\n', avail);
+        let take = nl.map_or(avail.len(), |i| i + 1);
+        if !too_large {
+            let payload_len = nl.unwrap_or(avail.len());
+            if out.len().saturating_add(payload_len) > max_bytes {
+                if !drain_on_overflow {
+                    return Ok(ReadLineOutcome::TooLarge);
+                }
+                too_large = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(&avail[..payload_len]);
+            }
+        }
+        r.consume(take);
+        if nl.is_some() {
+            if !too_large && out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(if too_large {
+                ReadLineOutcome::TooLarge
+            } else {
+                ReadLineOutcome::Line(out)
+            });
+        }
+    }
 }
 
 pub(crate) fn emit_scalar_report(o: &CliOptions, vals: &[ScalarValue]) -> Res {
@@ -176,33 +257,20 @@ fn for_each_line_dyn(
 ) -> OptExit {
     let cap = mem.unwrap_or(usize::MAX);
     let mut br = BufReader::new(ByteReadToStd(r));
-    let (mut buf, mut ln) = (Vec::new(), 0i64);
+    let mut ln = 0i64;
     loop {
-        buf.clear();
-        loop {
-            let av = br
-                .fill_buf()
-                .map_err(|e| map_stream_err(nm, IoError::from(e)))?;
-            if av.is_empty() {
-                break;
-            }
-            let pos = memchr::memchr(b'\n', av);
-            let n = pos.map_or(av.len(), |p| p + 1);
-            if buf.len().saturating_add(n) > cap {
+        let buf = match read_bounded_line(&mut br, cap, false)
+            .map_err(|e| map_stream_err(nm, IoError::from(e)))?
+        {
+            ReadLineOutcome::Eof => return Ok(None),
+            ReadLineOutcome::TooLarge => {
                 return Err(E::rt_at(
                     nm,
                     format!("line exceeds --max-memory ({cap} bytes)"),
                 ));
             }
-            buf.extend_from_slice(&av[..n]);
-            br.consume(n);
-            if pos.is_some() {
-                break;
-            }
-        }
-        if buf.is_empty() {
-            return Ok(None);
-        }
+            ReadLineOutcome::Line(b) => b,
+        };
         ln += 1;
         let b = if blanks {
             let s = if ln == 1 {
@@ -215,8 +283,7 @@ fn for_each_line_dyn(
             }
             s
         } else {
-            let s = buf.strip_suffix(b"\n").unwrap_or(&buf);
-            s.strip_suffix(b"\r").unwrap_or(s)
+            &buf
         };
         if let Some(ex) = f(ln, b)? {
             return Ok(Some(ex));
@@ -341,7 +408,7 @@ fn for_each_rs_stream_dyn(
         match std_r.read(&mut bom_buf[bom_len..]) {
             Ok(0) => break,
             Ok(n) => bom_len += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && !cancel::is_cancelled() => continue,
             Err(e) => return Err(map_stream_err(nm, IoError::from(e))),
         }
     }
@@ -539,11 +606,12 @@ pub(crate) fn collect_inputs(
     o: &CliOptions,
     ex: &LazyExecutor,
     pt: Option<&PrimaryTable>,
+    cfg: Option<&ProjectConfig>,
 ) -> Result<Vec<ScalarValue>, E> {
     let mut out = Vec::new();
     let mut u = o.clone();
     u.slurp = false;
-    let _ = drive_inputs(&u, ex, pt, false, |it, ctx| {
+    let _ = drive_inputs(&u, ex, pt, false, cfg, |it, ctx| {
         match it {
             Item::Raw(s) => out.push(ScalarValue::Utf8(s.to_owned())),
             Item::Json(_, t) => out.push(t.to_scalar(0)),
@@ -552,7 +620,8 @@ pub(crate) fn collect_inputs(
                 scan_table_to_scalar_rows(t.as_ref(), ex.select(None), ctx.0, &mut out)?
             }
             Item::Doc(raw, f) => {
-                let ro = read_opts_from_cli(o);
+                let eff = resolve_opt_for_file(o, cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
+                let ro = read_opts_from_cli(&eff);
                 for_each_doc(raw, f, ctx.0, &ro, |t| {
                     out.push(t.to_scalar(0));
                     Ok(None)
@@ -569,9 +638,10 @@ pub(crate) fn drive_inputs(
     ex: &LazyExecutor,
     pt: Option<&PrimaryTable>,
     ndjson_tbl: bool,
+    cfg: Option<&ProjectConfig>,
     mut visit: impl FnMut(Item<'_>, DocCtx<'_>) -> OptExit,
 ) -> OptExit {
-    drive_inputs_dyn(o, ex, pt, ndjson_tbl, &mut visit)
+    drive_inputs_dyn(o, ex, pt, ndjson_tbl, cfg, &mut visit)
 }
 
 #[inline(never)]
@@ -580,6 +650,7 @@ fn drive_inputs_dyn(
     ex: &LazyExecutor,
     pt: Option<&PrimaryTable>,
     ndjson_tbl: bool,
+    cfg: Option<&ProjectConfig>,
     visit: &mut dyn FnMut(Item<'_>, DocCtx<'_>) -> OptExit,
 ) -> OptExit {
     let files = input_files(o);
@@ -610,7 +681,7 @@ fn drive_inputs_dyn(
         return Ok(None);
     }
     if o.slurp {
-        let all = ScalarValue::List(collect_inputs(o, ex, pt)?);
+        let all = ScalarValue::List(collect_inputs(o, ex, pt, cfg)?);
         return visit(Item::Scalar(all), DocCtx(first, 0, 1));
     }
     if let Some(p) = pt
@@ -619,6 +690,9 @@ fn drive_inputs_dyn(
     {
         return visit(Item::Table(Arc::clone(&p.table)), DocCtx("<stdin>", 0, 1));
     }
+    // Open ONE shared QuarantineGuard across all files so multi-file runs append and enforce
+    // --max-bad-rows / --max-bad-ratio cumulatively.
+    let mut qg = QuarantineGuard::open_if_enabled(o)?;
     for (fi, fp) in files.iter().enumerate() {
         let fidx = fi as i64;
         if fi == 0
@@ -634,19 +708,52 @@ fn drive_inputs_dyn(
             }
             continue;
         }
-        let mut src = open_input_bounded(*fp, o.max_memory, o.from)?;
+        let eff = resolve_opt_for_file(o, cfg, *fp);
+        let mut src = open_input_bounded(*fp, eff.max_memory, eff.from)?;
         let nm = src.name().to_owned();
-        let fmt = src.detect_format(o.from, *fp);
+        let fmt = src.detect_format(eff.from, *fp);
         let sniff = src.sniff_info().cloned();
         let exit = match fmt {
             F::Ndjson => {
-                let po = jopts(o.max_depth, false);
+                let po = jopts(eff.max_depth, false);
                 let (mut r, mut rows, mut dec) =
                     (into_br(src), None::<Vec<ScalarValue>>, !ndjson_tbl);
-                let res = for_each_line(&mut *r, &nm, true, o.max_memory, |ln, b| {
-                    let t = fjson::build_with_options(b, po)
-                        .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
-                    check_tape_node_cap(&nm, o.max_nodes, &t)?;
+                let res = for_each_line(&mut *r, &nm, true, eff.max_memory, |ln, b| {
+                    cancel::check_cancelled()?;
+                    if let Some(ref mut g) = qg {
+                        let out = screen_ndjson_line(
+                            b,
+                            ln,
+                            &nm,
+                            po,
+                            eff.max_nodes,
+                            true,
+                            g,
+                            |ok_b, tape| {
+                                let t = tape.expect("build_tape=true");
+                                if !dec {
+                                    dec = true;
+                                    if ok_b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{')
+                                    {
+                                        rows = Some(Vec::new());
+                                    }
+                                }
+                                if let Some(ref mut a) = rows {
+                                    a.push(t.to_scalar(0));
+                                    Ok(None)
+                                } else {
+                                    visit(Item::Json(ok_b, t), DocCtx(&nm, fidx, ln))
+                                }
+                            },
+                        )?;
+                        return Ok(out.flatten());
+                    }
+                    let t = match fjson::build_with_options(b, po) {
+                        Ok(t) => t,
+                        Err(_) if cancel::is_cancelled() => return Err(cancel::cancelled_error()),
+                        Err(e) => return Err(jline_err(&nm, ln, b, e.offset, e.kind)),
+                    };
+                    check_tape_node_cap(&nm, eff.max_nodes, &t)?;
                     if !dec {
                         dec = true;
                         if b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{') {
@@ -669,12 +776,12 @@ fn drive_inputs_dyn(
                 }
             }
             F::Rfc7464 => {
-                let po = jopts(o.max_depth, false);
+                let po = jopts(eff.max_depth, false);
                 let mut r = into_br(src);
-                for_each_rs_stream(&mut *r, &nm, o.max_memory, true, |ri, _, seg| {
+                for_each_rs_stream(&mut *r, &nm, eff.max_memory, true, |ri, _, seg| {
                     match fjson::build_with_options(seg, po) {
                         Ok(t) => {
-                            check_tape_node_cap(&nm, o.max_nodes, &t)?;
+                            check_tape_node_cap(&nm, eff.max_nodes, &t)?;
                             visit(Item::Json(seg, &t), DocCtx(&nm, fidx, ri as i64))
                         }
                         Err(e) => {
@@ -689,29 +796,41 @@ fn drive_inputs_dyn(
                 })?
             }
             f if is_table(f) => visit(
-                Item::Table(table_source_from_input(src, f, o)?),
+                Item::Table(table_source_from_input(src, f, &eff, qg.as_mut())?),
                 DocCtx(&nm, fidx, 1),
             )?,
             F::Json => {
-                let raw = src.read_all_bounded(o.max_memory)?;
-                for_each_json(&raw, &nm, o.max_depth, o.max_nodes, false, |s, t, ln| {
-                    visit(Item::Json(s, t), DocCtx(&nm, fidx, ln))
-                })
+                let raw = src.read_all_bounded(eff.max_memory)?;
+                for_each_json(
+                    &raw,
+                    &nm,
+                    eff.max_depth,
+                    eff.max_nodes,
+                    false,
+                    |s, t, ln| visit(Item::Json(s, t), DocCtx(&nm, fidx, ln)),
+                )
                 .map_err(|mut err| {
-                    if let Some(h) = auto_detect_hint(sniff.as_ref(), o.from, &raw, fmt) {
+                    if let Some(h) = auto_detect_hint(sniff.as_ref(), eff.from, &raw, fmt) {
                         err = err.with_hint(h);
                     }
                     err
                 })?
             }
             f => {
-                let raw = src.read_all_bounded(o.max_memory)?;
+                let raw =
+                    maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, *fp, f, &eff)?;
                 visit(Item::Doc(&raw, f), DocCtx(&nm, fidx, 1))?
             }
         };
         if exit.is_some() {
+            if let Some(ref mut g) = qg {
+                g.finish()?;
+            }
             return Ok(exit);
         }
+    }
+    if let Some(ref mut g) = qg {
+        g.finish()?;
     }
     Ok(None)
 }
@@ -722,9 +841,13 @@ pub(crate) fn scan_table_to_scalar_rows(
     lbl: &str,
     out: &mut Vec<ScalarValue>,
 ) -> Result<(), E> {
-    let bs = tbl
-        .scan(None, &[], ex, &NeverCancel)
-        .map_err(|e| E::rt_at(lbl, e))?;
+    let bs = tbl.scan(None, &[], ex, cancel::token()).map_err(|e| {
+        if cancel::is_engine_cancelled(&e) {
+            cancel::cancelled_error()
+        } else {
+            E::rt_at(lbl, e)
+        }
+    })?;
     let sh = tbl.table_schema();
     for b in &bs {
         for r in 0..b.len() {
@@ -875,13 +998,24 @@ pub(crate) fn load_table(p: &str, f: Option<F>, o: &CliOptions) -> Result<Arc<dy
     let path_opt = (p != "-").then_some(p);
     let mut src = open_input_bounded(path_opt, o.max_memory, f)?;
     let fmt = src.detect_format(f, path_opt);
-    table_source_from_input(src, fmt, o)
+    table_source_from_input(src, fmt, o, None)
 }
 
 pub(crate) fn table_source_from_input(
     src: InputSource,
     fmt: F,
     o: &CliOptions,
+    qg: Option<&mut QuarantineGuard>,
+) -> Result<Arc<dyn TableSource>, E> {
+    table_source_from_input_ex(src, fmt, o, qg, true)
+}
+
+pub(crate) fn table_source_from_input_ex(
+    src: InputSource,
+    fmt: F,
+    o: &CliOptions,
+    qg: Option<&mut QuarantineGuard>,
+    dsv_count_good: bool,
 ) -> Result<Arc<dyn TableSource>, E> {
     let nm = src.name().to_owned();
     let rt = |e: EngineError| E::rt_at(&nm, e);
@@ -929,23 +1063,80 @@ pub(crate) fn table_source_from_input(
                     .map_err(rt)?,
             ))
         }
-        F::Csv | F::Tsv => Ok(Arc::new(
-            CsvTableSource::from_read_at_with_options(ra(src)?, co).map_err(rt)?,
-        )),
-        F::Ndjson => Ok(Arc::new(
-            NdjsonTableSource::from_read_at(ra(src)?).map_err(rt)?,
-        )),
-        other => with_tape(
-            &src.read_all_bounded(o.max_memory)?,
-            other,
-            &nm,
-            None,
-            &read_opts_from_cli(o),
-            |t| {
+        F::Csv | F::Tsv => {
+            let mut owned_qg = if qg.is_none() {
+                QuarantineGuard::open_if_enabled(o)?
+            } else {
+                None
+            };
+            let is_local = owned_qg.is_some();
+            if let Some(guard) = qg.or(owned_qg.as_mut()) {
+                let raw = src.read_all_bounded(o.max_memory)?;
+                let delim = co
+                    .delimiter
+                    .unwrap_or(if fmt == F::Tsv { b'\t' } else { b',' });
+                let clean = screen_dsv_bytes(
+                    &raw,
+                    &nm,
+                    DsvScreenOpts {
+                        delim,
+                        quote: co.quote,
+                        comment: co.comment,
+                        has_header: co.has_header.unwrap_or(true),
+                        ragged: o.ragged,
+                        count_good: dsv_count_good,
+                    },
+                    guard,
+                )?;
+                if is_local {
+                    guard.finish()?;
+                }
+                let owned: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(clean));
+                Ok(Arc::new(
+                    CsvTableSource::from_read_at_with_options(owned, co).map_err(rt)?,
+                ))
+            } else {
+                Ok(Arc::new(
+                    CsvTableSource::from_read_at_with_options(ra(src)?, co).map_err(rt)?,
+                ))
+            }
+        }
+        F::Ndjson => {
+            let mut owned_qg = if qg.is_none() {
+                QuarantineGuard::open_if_enabled(o)?
+            } else {
+                None
+            };
+            let is_local = owned_qg.is_some();
+            if let Some(guard) = qg.or(owned_qg.as_mut()) {
+                let raw = src.read_all_bounded(o.max_memory)?;
+                let clean =
+                    screen_ndjson_bytes(&raw, &nm, jopts(o.max_depth, false), o.max_nodes, guard)?;
+                if is_local {
+                    guard.finish()?;
+                }
+                let owned: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(clean));
+                Ok(Arc::new(
+                    NdjsonTableSource::from_read_at(owned).map_err(rt)?,
+                ))
+            } else {
+                Ok(Arc::new(
+                    NdjsonTableSource::from_read_at(ra(src)?).map_err(rt)?,
+                ))
+            }
+        }
+        other => {
+            let raw = maybe_expand_xinclude(
+                src.read_all_bounded(o.max_memory)?,
+                (nm != "<stdin>").then_some(nm.as_str()),
+                other,
+                o,
+            )?;
+            with_tape(&raw, other, &nm, None, &read_opts_from_cli(o), |t| {
                 Ok(Arc::new(BatchTableSource::from_tree_tape(t).map_err(rt)?)
                     as Arc<dyn TableSource>)
-            },
-        ),
+            })
+        }
     }
 }
 
@@ -1047,22 +1238,28 @@ pub(crate) fn attach_dbsty_files(
     })
 }
 
-pub(crate) fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<PrimaryTable>, E> {
+pub(crate) fn probe_primary(
+    o: &CliOptions,
+    tab_only: bool,
+    cfg: Option<&ProjectConfig>,
+) -> Result<Option<PrimaryTable>, E> {
     if o.null_input || (tab_only && (o.raw_input || o.slurp)) {
         return Ok(None);
     }
     if !o.files.is_empty() {
+        let mut qg = QuarantineGuard::open_if_enabled(o)?;
         let mut sources: Vec<(String, Arc<dyn TableSource>)> = Vec::with_capacity(o.files.len());
         let (mut total_len, mut first_len, mut first_fmt) = (0u64, None, F::Json);
         for (i, fp) in o.files.iter().enumerate() {
-            let mut src = open_input_bounded(Some(fp), o.max_memory, o.from)?;
-            let (len, fmt) = (src.byte_len(), src.detect_format(o.from, Some(fp)));
+            let eff = resolve_opt_for_file(o, cfg, Some(fp));
+            let mut src = open_input_bounded(Some(fp), eff.max_memory, eff.from)?;
+            let (len, fmt) = (src.byte_len(), src.detect_format(eff.from, Some(fp)));
             if i == 0 {
                 (first_len, first_fmt) = (len, fmt);
             }
             if tab_only {
                 let ok_nd = fmt == F::Ndjson
-                    && len.is_some_and(|l| o.max_memory.is_none_or(|c| l < (c as u64) / 2))
+                    && len.is_some_and(|l| eff.max_memory.is_none_or(|c| l < (c as u64) / 2))
                     && matches!(&src, InputSource::Random { reader, .. } if peek_read_at(reader.as_ref(), 4096).ok()
                         .and_then(|h| h.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&h).iter().find(|c| !c.is_ascii_whitespace()).copied()) == Some(b'{'));
                 if !is_table(fmt) && !ok_nd {
@@ -1070,12 +1267,15 @@ pub(crate) fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<Pri
                 }
             }
             total_len = total_len.saturating_add(len.unwrap_or(0));
-            let tbl = match table_source_from_input(src, fmt, o) {
+            let tbl = match table_source_from_input(src, fmt, &eff, qg.as_mut()) {
                 Ok(t) => t,
                 Err(_) if tab_only && fmt == F::Ndjson => return Ok(None),
                 Err(e) => return Err(e),
             };
             sources.push((fp.clone(), tbl));
+        }
+        if let Some(ref mut g) = qg {
+            g.finish()?;
         }
         let (table, len) = if sources.len() == 1 && !o.with_filename {
             (sources.pop().unwrap().1, first_len)
@@ -1107,7 +1307,7 @@ pub(crate) fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<Pri
                 compression: stury::formats::detect::CompressionKind::None,
                 sniff: None,
             };
-            let table = table_source_from_input(owned, fmt, o)?;
+            let table = table_source_from_input(owned, fmt, o, None)?;
             let table: Arc<dyn TableSource> = if o.with_filename {
                 Arc::new(
                     UnionTableSource::new(
@@ -1135,12 +1335,14 @@ pub(crate) fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<Pri
 // `validate` / `check` Subcommand (batch continuation + caret snippets)
 // ============================================================================
 
-fn validate_one_file(
+pub(crate) fn validate_one_file(
     o: &CliOptions,
     fp: Option<&str>,
     pool: &LazyExecutor,
     ro: &ReadOptions,
+    qg: Option<&mut QuarantineGuard>,
 ) -> Result<(), E> {
+    cancel::check_cancelled()?;
     let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
     let (nm, ex, fmt) = (
         src.name().to_owned(),
@@ -1148,9 +1350,43 @@ fn validate_one_file(
         src.detect_format(o.from, fp),
     );
     let sniff = src.sniff_info().cloned();
+    if let Some(guard) = qg {
+        if fmt == F::Ndjson {
+            let po = jopts(o.max_depth, false);
+            for_each_line(&mut *into_br(src), &nm, true, o.max_memory, |ln, b| {
+                let _ =
+                    screen_ndjson_line(b, ln, &nm, po, o.max_nodes, false, guard, |_, _| Ok(()))?;
+                Ok(None)
+            })?;
+            return Ok(());
+        }
+        if matches!(fmt, F::Csv | F::Tsv) {
+            let raw = src.read_all_bounded(o.max_memory)?;
+            let delim = o
+                .delimiter
+                .unwrap_or(if fmt == F::Tsv { b'\t' } else { b',' });
+            let quote = o.quote.unwrap_or(b'"');
+            let has_header = o.header.unwrap_or(!o.no_header);
+            let _ = screen_dsv_bytes(
+                &raw,
+                &nm,
+                DsvScreenOpts {
+                    delim,
+                    quote,
+                    comment: o.comment,
+                    has_header,
+                    ragged: o.ragged,
+                    count_good: true,
+                },
+                guard,
+            )?;
+            return Ok(());
+        }
+    }
     if fmt == F::Ndjson && matches!(src, InputSource::Stream { .. }) {
         let po = jopts(o.max_depth, false);
         for_each_line(&mut *into_br(src), &nm, true, o.max_memory, |ln, b| {
+            cancel::check_cancelled()?;
             if o.max_nodes.is_some() {
                 let t = fjson::build_with_options(b, po)
                     .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
@@ -1164,12 +1400,18 @@ fn validate_one_file(
         return Ok(());
     }
     if matches!(fmt, F::Csv | F::Tsv) && o.ragged {
-        table_source_from_input(src, fmt, o)?
-            .scan(None, &[], ex, &NeverCancel)
-            .map_err(|e| E::rt_at(&nm, e))?;
+        table_source_from_input(src, fmt, o, None)?
+            .scan(None, &[], ex, cancel::token())
+            .map_err(|e| {
+                if cancel::is_engine_cancelled(&e) {
+                    cancel::cancelled_error()
+                } else {
+                    E::rt_at(&nm, e)
+                }
+            })?;
         return Ok(());
     }
-    let raw = src.read_all_bounded(o.max_memory)?;
+    let raw = maybe_expand_xinclude(src.read_all_bounded(o.max_memory)?, fp, fmt, o)?;
     let hint = auto_detect_hint(sniff.as_ref(), o.from, &raw, fmt);
     if o.max_nodes.is_none() && matches!(fmt, F::Json | F::Ndjson | F::Rfc7464) {
         let po = fjson::ParseOptions {
@@ -1177,7 +1419,7 @@ fn validate_one_file(
             ..Default::default()
         };
         let r = if fmt == F::Json {
-            fjson::validate_parallel(&raw, po, ex, &NeverCancel)
+            fjson::validate_parallel(&raw, po, ex, cancel::token())
         } else {
             let fr = if fmt == F::Ndjson {
                 fjson::Framing::Ndjson
@@ -1192,11 +1434,14 @@ fn validate_one_file(
                     ..Default::default()
                 },
                 ex,
-                &NeverCancel,
+                cancel::token(),
             )
             .map(|_| ())
         };
         r.map_err(|e| {
+            if cancel::is_cancelled() {
+                return cancel::cancelled_error();
+            }
             let mut err = jerr(&nm, &raw, e.offset as usize, e.kind, false);
             if let Some(h) = hint {
                 err = err.with_hint(h);
@@ -1205,11 +1450,22 @@ fn validate_one_file(
         })?;
         return Ok(());
     }
-    validate_bytes(&raw, fmt, ro, ex, &NeverCancel)
-        .map_err(|e| source_err_with_snippet(&nm, &raw, e, hint))
+    validate_bytes(&raw, fmt, ro, ex, cancel::token()).map_err(|e| {
+        if cancel::is_source_cancelled(&e) {
+            cancel::cancelled_error()
+        } else {
+            source_err_with_snippet(&nm, &raw, e, hint)
+        }
+    })
 }
 
-pub(crate) fn run_validate(o: &CliOptions) -> Res {
+pub(crate) fn run_validate(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
+    if o.walked && o.files.is_empty() {
+        if let Some(ci) = CiSession::start_if(CiSession::is_requested(o), o, cfg)? {
+            return ci.finish(o);
+        }
+        return Ok(RunExit::Code(EXIT_OK));
+    }
     if !o.null_input && o.files.is_empty() && io::stdin().is_terminal() {
         return Err(E::usage(
             "stury: validate/check requires input file(s) or piped stdin",
@@ -1221,15 +1477,50 @@ pub(crate) fn run_validate(o: &CliOptions) -> Res {
             o.lang.name()
         )));
     }
-    let (pool, ro) = (LazyExecutor::new(o.threads), read_opts_from_cli(o));
+    let pool = LazyExecutor::new(o.threads);
     let files = input_files(o);
+    let mut qg = QuarantineGuard::open_if_enabled(o)?;
+
+    if let Some(mut ci) = CiSession::start_if(CiSession::is_requested(o), o, cfg)? {
+        for fp in files {
+            cancel::check_cancelled()?;
+            let eff = resolve_opt_for_file(o, cfg, fp);
+            let target = fp.unwrap_or("<stdin>");
+            ci.report.add_target(target);
+            let ro = read_opts_from_cli(&eff);
+            if let Err(e) = validate_one_file(&eff, fp, &pool, &ro, qg.as_mut()) {
+                if e.exit_code == super::diag::EXIT_SIGINT || is_circuit_breaker_error(&e) {
+                    return Err(e);
+                }
+                ci.report
+                    .push(CiFinding::syntax_error(target, &e.message, e.exit_code));
+            }
+        }
+        if let Some(ref mut g) = qg {
+            g.finish()?;
+        }
+        return ci.finish(o);
+    }
+
     if files.len() <= 1 {
-        validate_one_file(o, files[0], &pool, &ro)?;
+        let fp = files[0];
+        let eff = resolve_opt_for_file(o, cfg, fp);
+        let ro = read_opts_from_cli(&eff);
+        validate_one_file(&eff, fp, &pool, &ro, qg.as_mut())?;
+        if let Some(ref mut g) = qg {
+            g.finish()?;
+        }
         return Ok(RunExit::Code(EXIT_OK));
     }
     let (mut had_runtime, mut had_usage) = (false, false);
     for fp in files {
-        if let Err(e) = validate_one_file(o, fp, &pool, &ro) {
+        cancel::check_cancelled()?;
+        let eff = resolve_opt_for_file(o, cfg, fp);
+        let ro = read_opts_from_cli(&eff);
+        if let Err(e) = validate_one_file(&eff, fp, &pool, &ro, qg.as_mut()) {
+            if e.exit_code == super::diag::EXIT_SIGINT || is_circuit_breaker_error(&e) {
+                return Err(e);
+            }
             print_error(&e, o.color);
             if e.exit_code == EXIT_USAGE {
                 had_usage = true;
@@ -1237,6 +1528,9 @@ pub(crate) fn run_validate(o: &CliOptions) -> Res {
                 had_runtime = true;
             }
         }
+    }
+    if let Some(ref mut g) = qg {
+        g.finish()?;
     }
     if had_runtime {
         Ok(RunExit::Code(EXIT_RUNTIME))

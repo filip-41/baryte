@@ -74,6 +74,11 @@ pub(crate) fn derive_db_uuid(seed: u64) -> [u8; 16] {
     out
 }
 
+pub(crate) fn try_reserve_checked<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), DbError> {
+    vec.try_reserve(additional)
+        .map_err(|_| DbError::OutOfMemory)
+}
+
 pub(crate) fn try_reserve_exact_checked<T>(
     vec: &mut Vec<T>,
     additional: usize,
@@ -116,7 +121,7 @@ pub(crate) fn push_len_bytes(
     err: DbError,
 ) -> Result<(), DbError> {
     let n = bytes.len();
-    try_reserve_exact_checked(
+    try_reserve_checked(
         out,
         n.checked_add(if wide { 4 } else { 2 })
             .ok_or(DbError::OutOfMemory)?,
@@ -237,12 +242,13 @@ impl<'a> LeCursor<'a> {
     }
 }
 
-pub(crate) fn write_lock_frame(
+pub(crate) fn write_lock_frame_opt_sync(
     lock: &dyn StoreLock,
     db_uuid: [u8; 16],
     holder_nonce: u64,
     opened_generation: u64,
     logical_epoch: u64,
+    sync: bool,
 ) -> Result<(), DbError> {
     let mut v = Vec::with_capacity(LOCK_FRAME_LEN);
     v.extend_from_slice(&LOCK_MAGIC);
@@ -251,8 +257,27 @@ pub(crate) fn write_lock_frame(
     push_le!(v, holder_nonce, opened_generation, logical_epoch, 0u32);
     push_le!(v, compute_masked_crc(&v));
     lock.write_all_at(0, &v)?;
-    lock.sync_data()?;
+    if sync {
+        lock.sync_data()?;
+    }
     Ok(())
+}
+
+pub(crate) fn write_lock_frame(
+    lock: &dyn StoreLock,
+    db_uuid: [u8; 16],
+    holder_nonce: u64,
+    opened_generation: u64,
+    logical_epoch: u64,
+) -> Result<(), DbError> {
+    write_lock_frame_opt_sync(
+        lock,
+        db_uuid,
+        holder_nonce,
+        opened_generation,
+        logical_epoch,
+        true,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,18 +511,22 @@ fn encode_f64_ordered(v: f64) -> [u8; 8] {
 
 fn encode_escaped_bytes(src: &[u8], out: &mut Vec<u8>) -> Result<(), DbError> {
     let extra = src.iter().filter(|&&b| b == KEY_BYTES_ESC).count();
-    try_reserve_exact_checked(
+    try_reserve_checked(
         out,
         src.len()
             .checked_add(extra + 3)
             .ok_or(DbError::OutOfMemory)?,
     )?;
     out.push(KEY_TAG_NON_NULL);
-    for &b in src {
-        if b == KEY_BYTES_ESC {
-            out.extend_from_slice(&[KEY_BYTES_ESC, KEY_BYTES_ESC_LITERAL]);
-        } else {
-            out.push(b);
+    if extra == 0 {
+        out.extend_from_slice(src);
+    } else {
+        for &b in src {
+            if b == KEY_BYTES_ESC {
+                out.extend_from_slice(&[KEY_BYTES_ESC, KEY_BYTES_ESC_LITERAL]);
+            } else {
+                out.push(b);
+            }
         }
     }
     out.extend_from_slice(&[KEY_BYTES_ESC, KEY_BYTES_ESC_TERM]);
@@ -506,14 +535,14 @@ fn encode_escaped_bytes(src: &[u8], out: &mut Vec<u8>) -> Result<(), DbError> {
 
 #[inline]
 fn push_checked(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), DbError> {
-    try_reserve_exact_checked(out, bytes.len())?;
+    try_reserve_checked(out, bytes.len())?;
     out.extend_from_slice(bytes);
     Ok(())
 }
 
 #[inline]
 fn push_tagged(out: &mut Vec<u8>, tag: u8, payload: &[u8]) -> Result<(), DbError> {
-    try_reserve_exact_checked(
+    try_reserve_checked(
         out,
         payload.len().checked_add(1).ok_or(DbError::OutOfMemory)?,
     )?;
@@ -549,6 +578,25 @@ pub(crate) fn encode_pk_scalar(val: &ScalarValue, out: &mut Vec<u8>) -> Result<(
     }
 }
 
+fn pk_scalar_encoded_len(val: &ScalarValue) -> Option<usize> {
+    Some(match val {
+        ScalarValue::Null | ScalarValue::Absent => 1,
+        ScalarValue::Bool(_) => 2,
+        ScalarValue::Int32(_) | ScalarValue::Date32(_) => 5,
+        ScalarValue::Int64(_)
+        | ScalarValue::UInt64(_)
+        | ScalarValue::Float64(_)
+        | ScalarValue::Timestamp64 { .. } => 9,
+        ScalarValue::Int128(_) | ScalarValue::Decimal128 { .. } => 17,
+        ScalarValue::Utf8(s) => {
+            let b = s.as_bytes();
+            b.len() + 3 + b.iter().filter(|&&x| x == KEY_BYTES_ESC).count()
+        }
+        ScalarValue::Binary(b) => b.len() + 3 + b.iter().filter(|&&x| x == KEY_BYTES_ESC).count(),
+        _ => return None,
+    })
+}
+
 pub(crate) fn encode_pk_key(
     table_id: TableId,
     pk_vals: &[ScalarValue],
@@ -558,8 +606,135 @@ pub(crate) fn encode_pk_key(
         !pk_vals.is_empty(),
         DbError::InvalidArgument("PK cannot be empty")
     );
-    push_checked(out, &table_id.to_be_bytes())?;
+    let mut est = 4usize;
+    for v in pk_vals {
+        est = est.saturating_add(pk_scalar_encoded_len(v).unwrap_or(0));
+    }
+    try_reserve_exact_checked(out, est)?;
+    out.extend_from_slice(&table_id.to_be_bytes());
     pk_vals.iter().try_for_each(|v| encode_pk_scalar(v, out))
+}
+
+pub(crate) fn encode_pk_key_from_row(
+    table_id: TableId,
+    pk_cols: &[usize],
+    row: &[ScalarValue],
+    out: &mut Vec<u8>,
+) -> Result<(), DbError> {
+    ensure!(
+        !pk_cols.is_empty(),
+        DbError::InvalidArgument("PK cannot be empty")
+    );
+    let mut est = 4usize;
+    for &i in pk_cols {
+        est = est.saturating_add(pk_scalar_encoded_len(&row[i]).unwrap_or(0));
+    }
+    try_reserve_exact_checked(out, est)?;
+    out.extend_from_slice(&table_id.to_be_bytes());
+    pk_cols
+        .iter()
+        .try_for_each(|&i| encode_pk_scalar(&row[i], out))
+}
+
+/// Encodes a primary key directly into a 64-byte stack buffer when it fits, avoiding heap allocation.
+/// Returns `Ok(Some(len))` on fit, `Ok(None)` when caller must fall back to `encode_pk_key`.
+#[inline]
+pub(crate) fn encode_pk_key_inline(
+    table_id: TableId,
+    pk_vals: &[ScalarValue],
+    buf: &mut [u8; 64],
+) -> Result<Option<usize>, DbError> {
+    ensure!(
+        !pk_vals.is_empty(),
+        DbError::InvalidArgument("PK cannot be empty")
+    );
+    buf[0..4].copy_from_slice(&table_id.to_be_bytes());
+    let mut pos = 4usize;
+    for val in pk_vals {
+        match val {
+            ScalarValue::Null | ScalarValue::Absent => {
+                if pos + 1 > 64 {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NULL;
+                pos += 1;
+            }
+            ScalarValue::Bool(b) => {
+                if pos + 2 > 64 {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NON_NULL;
+                buf[pos + 1] = u8::from(*b);
+                pos += 2;
+            }
+            ScalarValue::Int32(v) | ScalarValue::Date32(v) => {
+                if pos + 5 > 64 {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NON_NULL;
+                buf[pos + 1..pos + 5].copy_from_slice(&((*v as u32) ^ (1u32 << 31)).to_be_bytes());
+                pos += 5;
+            }
+            ScalarValue::Int64(v) | ScalarValue::Timestamp64 { ticks: v, .. } => {
+                if pos + 9 > 64 {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NON_NULL;
+                buf[pos + 1..pos + 9].copy_from_slice(&((*v as u64) ^ (1u64 << 63)).to_be_bytes());
+                pos += 9;
+            }
+            ScalarValue::UInt64(v) => {
+                if pos + 9 > 64 {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NON_NULL;
+                buf[pos + 1..pos + 9].copy_from_slice(&v.to_be_bytes());
+                pos += 9;
+            }
+            ScalarValue::Float64(v) => {
+                if pos + 9 > 64 {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NON_NULL;
+                buf[pos + 1..pos + 9].copy_from_slice(&encode_f64_ordered(*v));
+                pos += 9;
+            }
+            ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => {
+                if pos + 17 > 64 {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NON_NULL;
+                buf[pos + 1..pos + 17]
+                    .copy_from_slice(&((*v as u128) ^ (1u128 << 127)).to_be_bytes());
+                pos += 17;
+            }
+            ScalarValue::Utf8(s) => {
+                let b = s.as_bytes();
+                let need = b.len() + 3;
+                if pos + need > 64 || b.contains(&KEY_BYTES_ESC) {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NON_NULL;
+                buf[pos + 1..pos + 1 + b.len()].copy_from_slice(b);
+                buf[pos + 1 + b.len()] = KEY_BYTES_ESC;
+                buf[pos + 2 + b.len()] = KEY_BYTES_ESC_TERM;
+                pos += need;
+            }
+            ScalarValue::Binary(b) => {
+                let need = b.len() + 3;
+                if pos + need > 64 || b.contains(&KEY_BYTES_ESC) {
+                    return Ok(None);
+                }
+                buf[pos] = KEY_TAG_NON_NULL;
+                buf[pos + 1..pos + 1 + b.len()].copy_from_slice(b);
+                buf[pos + 1 + b.len()] = KEY_BYTES_ESC;
+                buf[pos + 2 + b.len()] = KEY_BYTES_ESC_TERM;
+                pos += need;
+            }
+            _ => return Err(DbError::InvalidArgument("unsupported scalar type in PK")),
+        }
+    }
+    Ok(Some(pos))
 }
 
 pub(crate) fn encode_sec_user_key(
@@ -612,6 +787,21 @@ pub(crate) fn mvcc_key(uk: &[u8], seq: CommitSeq) -> Result<Vec<u8>, DbError> {
     out.extend_from_slice(uk);
     out.extend_from_slice(&(!seq).to_be_bytes());
     Ok(out)
+}
+
+#[inline]
+pub(crate) fn mvcc_key_inline<'a>(
+    uk: &[u8],
+    seq: CommitSeq,
+    buf: &'a mut [u8; 72],
+) -> Option<&'a [u8]> {
+    let n = uk.len().checked_add(8)?;
+    if n > buf.len() {
+        return None;
+    }
+    buf[..uk.len()].copy_from_slice(uk);
+    buf[uk.len()..n].copy_from_slice(&(!seq).to_be_bytes());
+    Some(&buf[..n])
 }
 
 pub(crate) fn split_mvcc_key(mk: &[u8]) -> Result<(&[u8], CommitSeq), DbError> {
@@ -767,10 +957,141 @@ fn decode_scalar_rec(c: &mut LeCursor<'_>, depth: usize) -> Result<ScalarValue, 
     }
 }
 
+fn scalar_encoded_len(val: &ScalarValue, depth: usize) -> Option<usize> {
+    if depth > MAX_NESTING_DEPTH {
+        return None;
+    }
+    Some(match val {
+        ScalarValue::Null | ScalarValue::Absent => 1,
+        ScalarValue::Bool(_) => 2,
+        ScalarValue::Int32(_) | ScalarValue::Date32(_) => 5,
+        ScalarValue::Int64(_) | ScalarValue::UInt64(_) | ScalarValue::Float64(_) => 9,
+        ScalarValue::Timestamp64 { .. } => 12,
+        ScalarValue::Int128(_) => 17,
+        ScalarValue::Decimal128 { .. } => 19,
+        ScalarValue::Utf8(s) => 5usize.checked_add(s.len())?,
+        ScalarValue::Binary(b) | ScalarValue::Variant(b) => 5usize.checked_add(b.len())?,
+        ScalarValue::Struct(fields) => {
+            let mut sum = 5usize;
+            for (name, v) in fields {
+                sum = sum
+                    .checked_add(2)?
+                    .checked_add(name.len())?
+                    .checked_add(scalar_encoded_len(v, depth + 1)?)?;
+            }
+            sum
+        }
+        ScalarValue::List(items) => {
+            let mut sum = 5usize;
+            for it in items {
+                sum = sum.checked_add(scalar_encoded_len(it, depth + 1)?)?;
+            }
+            sum
+        }
+    })
+}
+
+fn encode_scalar_prealloc(val: &ScalarValue, out: &mut Vec<u8>) -> Result<(), DbError> {
+    let big = DbError::InvalidArgument("scalar exceeds wire limit");
+    match val {
+        ScalarValue::Null => out.push(0),
+        ScalarValue::Absent => out.push(1),
+        ScalarValue::Bool(b) => out.extend_from_slice(&[2, u8::from(*b)]),
+        ScalarValue::Int32(v) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ScalarValue::Int64(v) => {
+            out.push(4);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ScalarValue::UInt64(v) => {
+            out.push(5);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ScalarValue::Int128(v) => {
+            out.push(6);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ScalarValue::Decimal128 {
+            value,
+            precision,
+            scale,
+        } => {
+            out.push(7);
+            out.extend_from_slice(&value.to_le_bytes());
+            out.extend_from_slice(&[*precision, *scale as u8]);
+        }
+        ScalarValue::Date32(v) => {
+            out.push(8);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
+            out.push(9);
+            out.extend_from_slice(&ticks.to_le_bytes());
+            let [t0, t1] = tz_id.to_le_bytes();
+            out.extend_from_slice(&[t0, t1, *unit as u8]);
+        }
+        ScalarValue::Float64(v) => {
+            out.push(10);
+            out.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        ScalarValue::Utf8(s) => {
+            let b = s.as_bytes();
+            let n = u32::try_from(b.len()).map_err(|_| big)?;
+            out.push(11);
+            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        ScalarValue::Binary(b) | ScalarValue::Variant(b) => {
+            let n = u32::try_from(b.len()).map_err(|_| big)?;
+            out.push(if matches!(val, ScalarValue::Binary(_)) {
+                12
+            } else {
+                13
+            });
+            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        ScalarValue::Struct(fields) => {
+            let n = u32::try_from(fields.len()).map_err(|_| big.clone())?;
+            out.push(14);
+            out.extend_from_slice(&n.to_le_bytes());
+            for (name, v) in fields {
+                let nl = u16::try_from(name.len()).map_err(|_| big.clone())?;
+                out.extend_from_slice(&nl.to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+                encode_scalar_prealloc(v, out)?;
+            }
+        }
+        ScalarValue::List(items) => {
+            let n = u32::try_from(items.len()).map_err(|_| big)?;
+            out.push(15);
+            out.extend_from_slice(&n.to_le_bytes());
+            for it in items {
+                encode_scalar_prealloc(it, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_row_payload(vals: &[ScalarValue], out: &mut Vec<u8>) -> Result<(), DbError> {
     let n = u32::try_from(vals.len()).map_err(|_| DbError::InvalidArgument("row cols overflow"))?;
-    push_checked(out, &n.to_le_bytes())?;
-    vals.iter().try_for_each(|v| encode_scalar_rec(v, out, 0))
+    let mut exact = Some(4usize);
+    for v in vals {
+        exact = exact
+            .zip(scalar_encoded_len(v, 0))
+            .and_then(|(a, b)| a.checked_add(b));
+    }
+    if let Some(len) = exact {
+        try_reserve_exact_checked(out, len)?;
+        out.extend_from_slice(&n.to_le_bytes());
+        vals.iter().try_for_each(|v| encode_scalar_prealloc(v, out))
+    } else {
+        push_checked(out, &n.to_le_bytes())?;
+        vals.iter().try_for_each(|v| encode_scalar_rec(v, out, 0))
+    }
 }
 
 pub(crate) fn decode_row_payload(

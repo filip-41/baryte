@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use stury::engine::EngineError;
 use stury::formats::dispatch::for_each_doc_tape;
-use stury::host::{ByteWrite, NeverCancel, StdRead};
+use stury::host::{ByteWrite, StdRead};
 use stury::model::columnar::{ColumnVector, OwnedBatch, ScalarValue as SV};
 use stury::model::format::FormatId as F;
 use stury::model::{SourceError, SourceErrorKind};
@@ -27,13 +27,19 @@ use stury::ops::schema::{
 
 use super::RunExit;
 use super::args::{CliOptions, OutputFormat, SchemaSubcmd};
+use super::baseline::CiSession;
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, EXIT_RUNTIME};
 use super::input::{
     Res, for_each_line, input_files, into_br, map_write_err, read_opts_from_cli, sf, ss, su,
-    table_source_from_input,
+    table_source_from_input_ex, validate_one_file,
 };
 use super::io::{InputSource, LazyExecutor, open_input_bounded, read_stream_bounded};
 use super::out::{OutWriter, compact_json_scalar};
+use super::quarantine::{QuarantineGuard, QuarantineProblem, is_circuit_breaker_error};
+use super::report_ci::CiFinding;
+use super::xinclude::maybe_expand_xinclude;
 
 const MAX_RESOLVED_BYTES: u64 = 16 * 1024 * 1024;
 const FS_BASE_URI: &str = "stury-fs://local/root/";
@@ -215,6 +221,11 @@ fn load_schema_doc(path: &str, o: &CliOptions) -> Result<SchemaDoc, E> {
     parse_schema(path, &raw, &opts, &resolver)
 }
 
+pub(crate) fn validate_schema_file(path: &str, o: &CliOptions) -> Result<(), E> {
+    let _ = load_schema_doc(path, o)?;
+    Ok(())
+}
+
 struct LoadedRaw {
     doc: SchemaDoc,
     raw: Vec<u8>,
@@ -305,6 +316,7 @@ fn is_syntax_source_err(e: &SourceError) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_col_checked(
     src: InputSource,
     f: F,
@@ -313,9 +325,12 @@ fn scan_col_checked(
     o: &CliOptions,
     pool: &LazyExecutor,
     syntax_as_finding: bool,
+    qg: Option<&mut QuarantineGuard>,
+    dsv_count_good: bool,
 ) -> Result<ScanColOutcome, E> {
-    let tbl = match table_source_from_input(src, f, o) {
+    let tbl = match table_source_from_input_ex(src, f, o, qg, dsv_count_good) {
         Ok(t) => t,
+        Err(e) if is_circuit_breaker_error(&e) => return Err(e),
         Err(e)
             if syntax_as_finding
                 && e.exit_code == EXIT_RUNTIME
@@ -334,8 +349,9 @@ fn scan_col_checked(
         .into_iter()
         .map(|c| c.name)
         .collect();
-    match tbl.scan(None, &[], pool.select(len), &NeverCancel) {
+    match tbl.scan(None, &[], pool.select(len), cancel::token()) {
         Ok(bs) => Ok(ScanColOutcome::Rows(names, bs)),
+        Err(e) if cancel::is_engine_cancelled(&e) => Err(cancel::cancelled_error()),
         Err(EngineError::Source(se)) if syntax_as_finding && is_syntax_source_err(&se) => {
             Ok(ScanColOutcome::Syntax(se.to_string()))
         }
@@ -386,64 +402,182 @@ fn push_fails(file: &str, rec: Option<u64>, rep: &ValidationReport, out: &mut Ve
     }
 }
 
-pub(crate) fn run_check_schema(o: &CliOptions) -> Res {
-    let sp = o
-        .schema_path
-        .as_deref()
-        .ok_or_else(|| E::usage("stury: --schema requires a path"))?;
+fn quarantine_validation_report(
+    g: &mut QuarantineGuard,
+    rec_no: u64,
+    at: &str,
+    raw: &[u8],
+    r: &ValidationReport,
+) -> Result<(), E> {
+    if r.valid {
+        g.record_good();
+        return Ok(());
+    }
+    let mut owned_msgs = Vec::new();
+    for (i, d) in r.details.iter().enumerate() {
+        let msg = r
+            .result
+            .findings
+            .get(i)
+            .map_or_else(|| d.rule_id.to_owned(), |f| f.message.clone());
+        owned_msgs.push((d.instance_path.clone(), d.rule_id, msg));
+    }
+    if owned_msgs.is_empty() {
+        owned_msgs.push((String::new(), "validation", "validation failed".into()));
+    }
+    let probs: Vec<QuarantineProblem<'_>> = owned_msgs
+        .iter()
+        .map(|(ptr, code, msg)| QuarantineProblem {
+            pointer: ptr,
+            code,
+            message: msg,
+        })
+        .collect();
+    g.record_bad(rec_no, at, raw, "Invalid input", 422, &probs)
+}
+
+pub(crate) fn run_check_schema(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
+    if o.walked && o.files.is_empty() {
+        if let Some(ci) = CiSession::start_if(CiSession::is_requested(o), o, cfg)? {
+            return ci.finish(o);
+        }
+        return Ok(RunExit::Code(EXIT_OK));
+    }
     if o.files.is_empty() && io::stdin().is_terminal() {
         return Err(E::usage(
             "stury: check --schema requires input file(s) or piped stdin",
         ));
     }
-    let doc = load_schema_doc(sp, o)?;
-    let vo = validate_opts(o);
-    let (pool, ro, mut sc) = (
-        LazyExecutor::new(o.threads),
-        read_opts_from_cli(o),
-        ValidateScratch::new(),
-    );
+    let mut schema_cache: BTreeMap<String, SchemaDoc> = BTreeMap::new();
+    if let Some(ref sp) = o.schema_path {
+        schema_cache.insert(sp.clone(), load_schema_doc(sp, o)?);
+    }
+    let mut ci = CiSession::start_if(CiSession::is_requested(o), o, cfg)?;
+    let mut qg = QuarantineGuard::open_if_enabled(o)?;
+
+    let (pool, mut sc) = (LazyExecutor::new(o.threads), ValidateScratch::new());
     let (mut fails, files) = (Vec::new(), input_files(o));
     let nfiles = files.len() as u64;
+    let mut primary_schema_path = o.schema_path.clone();
+    let mut primary_dialect = o
+        .schema_path
+        .as_ref()
+        .and_then(|sp| schema_cache.get(sp))
+        .map(|d| d.dialect.as_str());
+
     for fp in files {
-        let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
+        cancel::check_cancelled()?;
+        let eff = resolve_opt_for_file(o, cfg, fp);
+        let target_label = fp.unwrap_or("<stdin>");
+        if let Some(ref mut sess) = ci {
+            sess.report.add_target(target_label);
+        }
+
+        let Some(ref sp) = eff.schema_path else {
+            let ro = read_opts_from_cli(&eff);
+            if let Err(e) = validate_one_file(&eff, fp, &pool, &ro, qg.as_mut()) {
+                if e.exit_code == super::diag::EXIT_SIGINT || is_circuit_breaker_error(&e) {
+                    return Err(e);
+                }
+                push_syntax(target_label, e.message, &mut fails);
+            }
+            continue;
+        };
+        if !schema_cache.contains_key(sp) {
+            schema_cache.insert(sp.clone(), load_schema_doc(sp, &eff)?);
+        }
+        let doc = &schema_cache[sp];
+        if primary_schema_path.is_none() {
+            primary_schema_path = Some(sp.clone());
+            primary_dialect = Some(doc.dialect.as_str());
+        }
+        let vo = validate_opts(&eff);
+        let ro = read_opts_from_cli(&eff);
+
+        let mut src = open_input_bounded(fp, eff.max_memory, eff.from)?;
         let (nm, len, fmt) = (
             src.name().to_owned(),
             src.byte_len(),
-            src.detect_format(o.from, fp),
+            src.detect_format(eff.from, fp),
         );
         match fmt {
             F::Json | F::Xml => {
-                let raw = src.read_all_bounded(o.max_memory)?;
+                let raw =
+                    maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, fp, fmt, &eff)?;
                 let r = if fmt == F::Json {
-                    validate_json_bytes(&doc, &raw, &vo, &mut sc)
+                    validate_json_bytes(doc, &raw, &vo, &mut sc)
                 } else {
-                    validate_xml_bytes(&doc, &raw, &vo, &mut sc)
+                    validate_xml_bytes(doc, &raw, &vo, &mut sc)
                 };
                 push_fails(&nm, None, &r, &mut fails);
             }
             F::Ndjson => {
-                for_each_line(&mut *into_br(src), &nm, true, o.max_memory, |ln, line| {
-                    let r = validate_json_bytes(&doc, line, &vo, &mut sc);
-                    push_fails(&nm, Some(ln as u64), &r, &mut fails);
+                for_each_line(&mut *into_br(src), &nm, true, eff.max_memory, |ln, line| {
+                    cancel::check_cancelled()?;
+                    let r = validate_json_bytes(doc, line, &vo, &mut sc);
+                    if let Some(ref mut g) = qg {
+                        let at = format!("{nm}:{ln}:1");
+                        quarantine_validation_report(g, ln as u64, &at, line, &r)?;
+                    } else {
+                        push_fails(&nm, Some(ln as u64), &r, &mut fails);
+                    }
                     Ok(None)
                 })?;
             }
-            f if is_col(f) => match scan_col_checked(src, f, &nm, len, o, &pool, true)? {
-                ScanColOutcome::Rows(names, bs) => {
-                    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                    for (bi, b) in bs.iter().enumerate() {
-                        let r = validate_batch_named(&doc, b, &refs, &vo, &mut sc);
-                        push_fails(&nm, Some((bi + 1) as u64), &r, &mut fails);
+            f if is_col(f) => {
+                let q_on = qg.is_some();
+                match scan_col_checked(src, f, &nm, len, &eff, &pool, true, qg.as_mut(), !q_on)? {
+                    ScanColOutcome::Rows(names, bs) => {
+                        if let Some(ref mut g) = qg {
+                            let mut rec_no = 0u64;
+                            for b in &bs {
+                                for r in 0..b.len() {
+                                    cancel::check_cancelled()?;
+                                    rec_no += 1;
+                                    let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                                    let fs: Vec<(Box<str>, SV)> = b
+                                        .columns
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(ci, c)| {
+                                            let cname = names
+                                                .get(ci)
+                                                .cloned()
+                                                .unwrap_or_else(|| format!("col_{ci}"));
+                                            (cname.into_boxed_str(), c.slice_row_typed_scalar(p))
+                                        })
+                                        .collect();
+                                    let row_json = compact_json_scalar(&SV::Struct(fs));
+                                    let rep =
+                                        validate_json_bytes(doc, row_json.as_bytes(), &vo, &mut sc);
+                                    let at = format!("{nm}:{rec_no}:1");
+                                    quarantine_validation_report(
+                                        g,
+                                        rec_no,
+                                        &at,
+                                        row_json.as_bytes(),
+                                        &rep,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                            for (bi, b) in bs.iter().enumerate() {
+                                let r = validate_batch_named(doc, b, &refs, &vo, &mut sc);
+                                push_fails(&nm, Some((bi + 1) as u64), &r, &mut fails);
+                            }
+                        }
                     }
+                    ScanColOutcome::Syntax(msg) => push_syntax(&nm, msg, &mut fails),
                 }
-                ScanColOutcome::Syntax(msg) => push_syntax(&nm, msg, &mut fails),
-            },
+            }
             other => {
-                let (raw, mut idx) = (src.read_all_bounded(o.max_memory)?, 0u64);
+                let raw =
+                    maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, fp, other, &eff)?;
+                let mut idx = 0u64;
                 if let Err(e) = for_each_doc_tape::<SourceError>(&raw, other, &ro, |t, _| {
                     idx += 1;
-                    let r = validate_tape(&doc, t, &vo, &mut sc);
+                    let r = validate_tape(doc, t, &vo, &mut sc);
                     push_fails(&nm, (idx > 1).then_some(idx), &r, &mut fails);
                     Ok(())
                 }) {
@@ -456,6 +590,31 @@ pub(crate) fn run_check_schema(o: &CliOptions) -> Res {
             }
         }
     }
+    if let Some(ref mut g) = qg {
+        g.finish()?;
+    }
+
+    if let Some(mut sess) = ci {
+        for r in &fails {
+            let f = if r.rule == "syntax" {
+                let mut sf = CiFinding::syntax_error(&r.file, &r.message, EXIT_RUNTIME);
+                sf.schema_path = r.schema_path.clone();
+                sf
+            } else {
+                let mut sf = CiFinding::error(format!("schema.{}", r.rule), &r.file, &r.message);
+                sf.pointer = r.instance_path.clone();
+                sf.schema_path = r.schema_path.clone();
+                sf.record_id = r.record;
+                if let Some(rec) = r.record {
+                    sf.line = rec as usize;
+                }
+                sf
+            };
+            sess.report.push(f);
+        }
+        return sess.finish(o);
+    }
+
     let valid = fails.is_empty();
     if json_mode(o) {
         let errs = fails
@@ -476,8 +635,8 @@ pub(crate) fn run_check_schema(o: &CliOptions) -> Res {
             .collect();
         let rep = SV::Struct(vec![
             sf("valid", SV::Bool(valid)),
-            ss("schema", sp),
-            ss("dialect", doc.dialect.as_str()),
+            ss("schema", primary_schema_path.as_deref().unwrap_or("")),
+            ss("dialect", primary_dialect.unwrap_or("json-schema")),
             su("files_checked", nfiles),
             su("error_count", fails.len() as u64),
             sf("errors", SV::List(errs)),
@@ -593,7 +752,7 @@ fn run_infer(o: &CliOptions) -> Res {
             })?;
         } else if is_col(fmt) {
             let ScanColOutcome::Rows(names, batches) =
-                scan_col_checked(src, fmt, &nm, len, o, &pool, false)?
+                scan_col_checked(src, fmt, &nm, len, o, &pool, false, None, true)?
             else {
                 unreachable!()
             };

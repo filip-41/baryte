@@ -20,6 +20,12 @@ mod binary_arrow_conformance;
 #[cfg(feature = "cli")]
 mod cli_conformance;
 
+#[cfg(feature = "cli")]
+mod cli_m5_parity;
+
+#[cfg(feature = "cli")]
+mod cli_m5_parity_b;
+
 #[cfg(all(feature = "fmt-config", feature = "fmt-json"))]
 mod config_kv_lua_conformance;
 

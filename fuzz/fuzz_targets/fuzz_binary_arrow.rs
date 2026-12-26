@@ -784,6 +784,7 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         compression,
         alignment,
         use_string_view,
+        ..ArrowWriteOptions::default()
     };
     let mut fw = ArrowBatchWriter::new(file_opts);
     let mut file_bytes = Vec::new();
@@ -851,6 +852,7 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         compression,
         alignment,
         use_string_view,
+        ..ArrowWriteOptions::default()
     };
     let mut sw = ArrowBatchWriter::new(stream_opts);
     let mut stream_bytes = Vec::new();

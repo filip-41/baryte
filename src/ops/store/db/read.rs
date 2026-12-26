@@ -450,12 +450,18 @@ impl ReadTx {
     ) -> Result<Option<Vec<ScalarValue>>, DbError> {
         let def = self.table_req(table)?;
         validate_pk_len(pk, def)?;
-        let mut uk = Vec::new();
-        encode_pk_key(def.table_id, pk, &mut uk)?;
+        let mut stack_buf = [0u8; 64];
+        let mut heap_buf = Vec::new();
+        let uk: &[u8] = if let Some(n) = encode_pk_key_inline(def.table_id, pk, &mut stack_buf)? {
+            &stack_buf[..n]
+        } else {
+            encode_pk_key(def.table_id, pk, &mut heap_buf)?;
+            &heap_buf
+        };
         self.view.ctx(self.engine.vfs.as_ref()).get_row(
             &self.view.mem_layers,
             &def.columns,
-            &uk,
+            uk,
             self.read_seq,
             proj,
         )
@@ -573,14 +579,16 @@ impl ReadTx {
         if toks.is_empty() {
             return Ok(Vec::new());
         }
-        let mut eff = opts.clone();
-        if eff.field_weights.is_empty() && !idx.col_weights.is_empty() {
+        let eff_owned = (opts.field_weights.is_empty() && !idx.col_weights.is_empty()).then(|| {
+            let mut eff = opts.clone();
             eff.field_weights = idx
                 .col_weights
                 .iter()
                 .map(|&w| f64::from(w) / 16.0)
                 .collect();
-        }
+            eff
+        });
+        let eff = eff_owned.as_ref().unwrap_or(opts);
         let fnames: Vec<&str> = idx
             .cols
             .iter()
@@ -588,6 +596,41 @@ impl ReadTx {
             .collect();
         let fc = idx.cols.len();
         let vfs = self.engine.vfs.as_ref();
+
+        // SingleCleanSty fast path: zero B+Tree scan and zero intermediate BTreeMap when one
+        // clean `.sty` + bound `.sidx` covers all rows.
+        if let Some(seg) = self.view.single_clean_sty(def.table_id, self.read_seq)
+            && let Some(sr) = self
+                .view
+                .sidx_segments
+                .values()
+                .find(|s| {
+                    s.bound_sty_id == seg.seg_id
+                        && s.index_id == idx.index_id
+                        && s.table_id == def.table_id
+                })
+                .and_then(|s| self.view.sidx_readers.get(&s.sidx_id))
+        {
+            let scored = sr.search_bm25f(&toks, &fnames, eff)?;
+            if scored.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ords: Vec<u64> = scored.iter().map(|sd| u64::from(sd.key)).collect();
+            let rows = if let Some(entry) = self.view.sty_readers.get(&seg.seg_id) {
+                entry.fetch_many_rows(&ords, def.columns.len())?
+            } else {
+                self.view
+                    .ctx(vfs)
+                    .get_sty(seg.seg_id)?
+                    .fetch_many_rows(&ords, def.columns.len())?
+            };
+            return Ok(scored
+                .into_iter()
+                .zip(rows)
+                .map(|(sd, row)| make_search_hit(def, row, sd.score))
+                .collect());
+        }
+
         let sidx_by_sty: BTreeMap<SegmentId, Arc<SidxReader>> = self
             .view
             .sidx_segments
@@ -600,39 +643,6 @@ impl ReadTx {
                     .map(|r| (s.bound_sty_id, Arc::clone(r)))
             })
             .collect();
-
-        // SingleCleanSty fast path: zero B+Tree scan when one clean `.sty` + bound `.sidx` covers all rows.
-        if let Some(seg) = self.view.single_clean_sty(def.table_id, self.read_seq)
-            && let Some(sr) = sidx_by_sty.get(&seg.seg_id)
-        {
-            let dc = sr.header().doc_count;
-            if dc == 0 {
-                return Ok(Vec::new());
-            }
-            let (sdfs, scands) =
-                sr.collect_bm25f_candidates(&toks, &fnames, eff.require_all_terms)?;
-            if scands.is_empty() {
-                return Ok(Vec::new());
-            }
-            let avg_fl = sidx_avg_fl(sr, fc)?;
-            let scored = bm25f_merge_hits(u64::from(dc), &sdfs, &avg_fl, scands, &eff);
-            if scored.is_empty() {
-                return Ok(Vec::new());
-            }
-            let (_, sty) = self.view.ctx(vfs).get_sty(seg.seg_id)?;
-            let proj: Vec<usize> = (0..def.columns.len()).collect();
-            let ords: Vec<u64> = scored.iter().map(|sd| u64::from(sd.key)).collect();
-            let b = sty.fetch_rows(&ords, Some(&proj), &StyReadOptions::default(), &NeverCancel)?;
-            ensure!(
-                b.len() == scored.len(),
-                DbError::CorruptIndex("RowLocator ordinal OOB")
-            );
-            return Ok(scored
-                .into_iter()
-                .enumerate()
-                .map(|(i, sd)| make_search_hit(def, row_from_batch(&b, i), sd.score))
-                .collect());
-        }
 
         let vis_map = self
             .view
@@ -766,7 +776,7 @@ impl ReadTx {
             .into_iter()
             .map(|s| s / (total_docs as f64))
             .collect();
-        let scored = bm25f_merge_hits(total_docs, &term_dfs, &avg_fl, cands, &eff);
+        let scored = bm25f_merge_hits(total_docs, &term_dfs, &avg_fl, cands, eff);
         if scored.is_empty() {
             return Ok(Vec::new());
         }
@@ -823,7 +833,7 @@ impl ReadTx {
         if ords.is_empty() {
             return Ok(Vec::new());
         }
-        let (_, sty) = self.view.ctx(self.engine.vfs.as_ref()).get_sty(sty_id)?;
+        let entry = self.view.ctx(self.engine.vfs.as_ref()).get_sty(sty_id)?;
         let ropts = StyReadOptions {
             budget,
             ..Default::default()
@@ -834,7 +844,7 @@ impl ReadTx {
             .enumerate()
             .map(|(bi, ch)| {
                 ensure!(!cancel.is_cancelled(), DbError::Cancelled);
-                let mut b = sty.fetch_rows(ch, Some(proj), &ropts, cancel)?;
+                let mut b = entry.reader.fetch_rows(ch, Some(proj), &ropts, cancel)?;
                 b.batch_seq = bi as u64;
                 Ok(b)
             })
@@ -936,8 +946,8 @@ impl ReadTx {
             .values()
             .filter(|s| s.table_id == tid)
             .map(|sm| {
-                let (ra, sty) = self.view.ctx(self.engine.vfs.as_ref()).get_sty(sm.seg_id)?;
-                Ok((sm.clone(), ra, sty.meta_arc()))
+                let entry = self.view.ctx(self.engine.vfs.as_ref()).get_sty(sm.seg_id)?;
+                Ok((sm.clone(), entry.ra, entry.reader.meta_arc()))
             })
             .collect()
     }

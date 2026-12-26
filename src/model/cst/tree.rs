@@ -490,6 +490,11 @@ pub struct CstTree {
     pub(crate) dirty_origin_hi: BTreeMap<NodeId, u32>,
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<CstTree>();
+};
+
 #[inline]
 fn checked_u32_range(
     base: usize,

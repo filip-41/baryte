@@ -197,6 +197,28 @@ impl SearchSegmentTrailer {
 }
 
 pub(crate) fn tokenize_utf8(s: &str, out: &mut Vec<String>) {
+    if s.is_ascii() {
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            while i < b.len() && !b[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let start = i;
+            while i < b.len() && b[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let len = i - start;
+            if len > 0 && len <= MAX_TOKEN_BYTES {
+                let mut tok = String::with_capacity(len);
+                for &ch in &b[start..i] {
+                    tok.push(ch.to_ascii_lowercase() as char);
+                }
+                out.push(tok);
+            }
+        }
+        return;
+    }
     let (mut cur, mut over) = (String::new(), false);
     for ch in s.chars() {
         if ch.is_alphanumeric() {
@@ -750,11 +772,10 @@ impl SidxReader {
         Ok(())
     }
 
-    fn lookup_term(&self, key: &[u8]) -> SidxRes<Option<TermEntry>> {
+    fn lookup_term_in_dict(&self, dict: &[u8], key: &[u8]) -> SidxRes<Option<TermEntry>> {
         if !self.may_contain_term_key(key) {
             return Ok(None);
         }
-        let dict = self.load(0, self.trailer.term_dict, "term_dict")?;
         let blks = dict.as_chunks::<256>().0;
         let (mut lo, mut hi) = (0usize, blks.len());
         while lo < hi {
@@ -777,6 +798,14 @@ impl SidxReader {
             })?;
         }
         Ok(found)
+    }
+
+    fn lookup_term(&self, key: &[u8]) -> SidxRes<Option<TermEntry>> {
+        if !self.may_contain_term_key(key) {
+            return Ok(None);
+        }
+        let dict = self.load(0, self.trailer.term_dict, "term_dict")?;
+        self.lookup_term_in_dict(&dict, key)
     }
 
     #[cfg(any(feature = "query-core", test))]
@@ -891,6 +920,295 @@ impl SidxReader {
             acc = Some(ids);
         }
         Ok(acc.unwrap_or_default())
+    }
+
+    /// Fast direct single-segment BM25F scoring without intermediate `BTreeMap` or per-doc `Vec`
+    /// allocations, producing scores and ordering identical to `collect_bm25f_candidates` +
+    /// `bm25f_merge_hits`.
+    pub(crate) fn search_bm25f(
+        &self,
+        toks: &[String],
+        fields: &[&str],
+        opts: &SearchOptions,
+    ) -> SidxRes<Vec<ScoredDoc<u32>>> {
+        let dc = self.header.doc_count;
+        if toks.is_empty() || dc == 0 || self.header.term_cnt == 0 {
+            return Ok(Vec::new());
+        }
+        let p = self.postings()?;
+        let (fc, plen, norms) = self.norms(&p)?;
+        let fcu = usize::from(fc);
+        chk_arg(fcu == fields.len(), "fields")?;
+        let dict = self.load(0, self.trailer.term_dict, "term_dict")?;
+
+        let mut term_entries: Vec<Vec<(usize, TermEntry)>> = Vec::with_capacity(toks.len());
+        let mut key_buf = [0u8; MAX_KEY_BYTES + 16];
+        for tok in toks {
+            let tb = tok.as_bytes();
+            let mut per_field = Vec::with_capacity(fcu);
+            for (fi, &col) in fields.iter().enumerate() {
+                let kslice: &[u8] = if fcu > 1 {
+                    let cb = col.as_bytes();
+                    let need = tb.len() + 1 + cb.len();
+                    if need <= key_buf.len() {
+                        key_buf[..tb.len()].copy_from_slice(tb);
+                        key_buf[tb.len()] = 0;
+                        key_buf[tb.len() + 1..need].copy_from_slice(cb);
+                        &key_buf[..need]
+                    } else {
+                        continue;
+                    }
+                } else {
+                    tb
+                };
+                if let Some(e) = self.lookup_term_in_dict(&dict, kslice)? {
+                    per_field.push((fi, e));
+                }
+            }
+            if opts.require_all_terms && per_field.is_empty() {
+                return Ok(Vec::new());
+            }
+            term_entries.push(per_field);
+        }
+
+        let k1 = if opts.k1.is_finite() {
+            opts.k1.max(0.0)
+        } else {
+            1.2
+        };
+        let b = if opts.b.is_finite() {
+            opts.b.clamp(0.0, 1.0)
+        } else {
+            0.75
+        };
+        let fin =
+            |s: &[f64], i: usize, d: f64| s.get(i).copied().filter(|x| x.is_finite()).unwrap_or(d);
+        let mut weights = Vec::with_capacity(fcu);
+        let mut avg_fls = Vec::with_capacity(fcu);
+        for fi in 0..fcu {
+            weights.push(fin(&opts.field_weights, fi, 1.0).max(0.0));
+            avg_fls.push(f64::from(le_u32(&p, 4 + fi * 4)?) / 16.0);
+        }
+
+        let dcu = dc as usize;
+        let field_eff = |fi: usize, d: u32, tf: u32| -> f64 {
+            let w = weights[fi];
+            if tf == 0 || w == 0.0 {
+                return 0.0;
+            }
+            let dl = dec_dl(norms[fi * dcu + d as usize]).max(0.0);
+            let avg = avg_fls[fi];
+            let ratio = if avg > 0.0 { dl / avg } else { 1.0 };
+            w * f64::from(tf) / ((1.0 - b) + b * ratio).max(1e-9)
+        };
+
+        let n_f64 = f64::from(dc);
+        let idf_of = |df: u64| {
+            let df_c = df.min(u64::from(dc)) as f64;
+            libm::log(1.0 + ((n_f64 - df_c + 0.5) / (df_c + 0.5)).max(0.0))
+        };
+        let sat = |idf: f64, eff: f64| -> f64 {
+            if eff <= 0.0 {
+                0.0
+            } else if eff.is_infinite() {
+                idf
+            } else {
+                idf * eff / (k1 + eff)
+            }
+        };
+
+        let mut scratch = Vec::new();
+        let mut merged_tmp = Vec::new();
+        let mut term_scores: Vec<Vec<(u32, f64)>> = Vec::with_capacity(toks.len());
+        for per_field in term_entries {
+            if per_field.is_empty() {
+                continue;
+            }
+            let mut acc: Vec<(u32, f64)> = Vec::new();
+            for (fi, e) in per_field {
+                let off = posting_off(e, plen)?;
+                scratch.clear();
+                decode_postings_into(&p, off, e.doc_freq, dc, true, &mut scratch)?;
+                if acc.is_empty() {
+                    acc.reserve(scratch.len());
+                    for &(d, tf) in &scratch {
+                        acc.push((d, field_eff(fi, d, tf)));
+                    }
+                } else {
+                    merged_tmp.clear();
+                    merged_tmp.reserve(acc.len() + scratch.len());
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < acc.len() && j < scratch.len() {
+                        let (da, ea) = acc[i];
+                        let (db, tfb) = scratch[j];
+                        match da.cmp(&db) {
+                            Ordering::Less => {
+                                merged_tmp.push((da, ea));
+                                i += 1;
+                            }
+                            Ordering::Greater => {
+                                merged_tmp.push((db, field_eff(fi, db, tfb)));
+                                j += 1;
+                            }
+                            Ordering::Equal => {
+                                merged_tmp.push((da, ea + field_eff(fi, db, tfb)));
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                    merged_tmp.extend_from_slice(&acc[i..]);
+                    for &(db, tfb) in &scratch[j..] {
+                        merged_tmp.push((db, field_eff(fi, db, tfb)));
+                    }
+                    core::mem::swap(&mut acc, &mut merged_tmp);
+                }
+            }
+            let df = acc.len() as u64;
+            let idf = idf_of(df);
+            if opts.require_all_terms {
+                acc.retain_mut(|(_, eff)| {
+                    if *eff > 0.0 {
+                        *eff = sat(idf, *eff);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if acc.is_empty() {
+                    return Ok(Vec::new());
+                }
+            } else {
+                for (_, eff) in &mut acc {
+                    *eff = sat(idf, *eff);
+                }
+            }
+            term_scores.push(acc);
+        }
+
+        if term_scores.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut final_scores: Vec<(u32, f64)> = if opts.require_all_terms {
+            if term_scores.len() == 1 {
+                term_scores.pop().unwrap()
+            } else if term_scores.len() == 2 {
+                let mut it = term_scores.into_iter();
+                let (a, b) = (it.next().unwrap(), it.next().unwrap());
+                let (mut acc, other) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                let (mut i, mut j, mut w) = (0usize, 0usize, 0usize);
+                while i < acc.len() && j < other.len() {
+                    let (da, sa) = acc[i];
+                    let (db, sb) = other[j];
+                    match da.cmp(&db) {
+                        Ordering::Less => i += 1,
+                        Ordering::Greater => j += 1,
+                        Ordering::Equal => {
+                            acc[w] = (da, sa + sb);
+                            w += 1;
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                acc.truncate(w);
+                if acc.is_empty() {
+                    return Ok(Vec::new());
+                }
+                acc
+            } else {
+                let mut order: Vec<usize> = (0..term_scores.len()).collect();
+                order.sort_unstable_by_key(|&i| term_scores[i].len());
+                let mut surviving: Vec<u32> =
+                    term_scores[order[0]].iter().map(|&(d, _)| d).collect();
+                for &idx in &order[1..] {
+                    let other = &term_scores[idx];
+                    let (mut i, mut j, mut w) = (0usize, 0usize, 0usize);
+                    while i < surviving.len() && j < other.len() {
+                        let da = surviving[i];
+                        let db = other[j].0;
+                        match da.cmp(&db) {
+                            Ordering::Less => i += 1,
+                            Ordering::Greater => j += 1,
+                            Ordering::Equal => {
+                                surviving[w] = da;
+                                w += 1;
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                    surviving.truncate(w);
+                    if surviving.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                }
+                let mut acc: Vec<(u32, f64)> = Vec::with_capacity(surviving.len());
+                let first = &term_scores[0];
+                let mut j = 0usize;
+                for &d in &surviving {
+                    while first[j].0 < d {
+                        j += 1;
+                    }
+                    acc.push((d, first[j].1));
+                    j += 1;
+                }
+                for other in &term_scores[1..] {
+                    let mut j = 0usize;
+                    for (d, s) in &mut acc {
+                        while other[j].0 < *d {
+                            j += 1;
+                        }
+                        *s += other[j].1;
+                        j += 1;
+                    }
+                }
+                acc
+            }
+        } else {
+            let mut it = term_scores.into_iter();
+            let mut acc = it.next().unwrap();
+            let mut next = Vec::new();
+            for other in it {
+                next.clear();
+                next.reserve(acc.len() + other.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < acc.len() && j < other.len() {
+                    let (da, sa) = acc[i];
+                    let (db, sb) = other[j];
+                    match da.cmp(&db) {
+                        Ordering::Less => {
+                            next.push((da, sa));
+                            i += 1;
+                        }
+                        Ordering::Greater => {
+                            next.push((db, sb));
+                            j += 1;
+                        }
+                        Ordering::Equal => {
+                            next.push((da, sa + sb));
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                next.extend_from_slice(&acc[i..]);
+                next.extend_from_slice(&other[j..]);
+                core::mem::swap(&mut acc, &mut next);
+            }
+            acc
+        };
+
+        let mut hits: Vec<ScoredDoc<u32>> = final_scores
+            .drain(..)
+            .filter_map(|(key, score)| (score > 0.0).then_some(ScoredDoc { key, score }))
+            .collect();
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+        if let Some(lim) = opts.limit {
+            hits.truncate(lim);
+        }
+        Ok(hits)
     }
 
     pub(crate) fn collect_bm25f_candidates(
@@ -1157,6 +1475,56 @@ fn decode_block(
         for v in t.iter_mut() {
             *v = v.checked_add(1).ok_or(Corrupt("tf"))?;
         }
+    }
+    Ok(())
+}
+
+fn decode_postings_into(
+    p: &[u8],
+    rel_off: usize,
+    df: u32,
+    dc: u32,
+    has_tf: bool,
+    out: &mut Vec<(u32, u32)>,
+) -> SidxRes<()> {
+    let dfu = df as usize;
+    chk(dfu <= dc as usize, "df > dc")?;
+    let (full, rem) = (dfu / 128, dfu % 128);
+    let base = rel_off.checked_add(full * 8).ok_or(Corrupt("ovf"))?;
+    let min_body = (full + rem)
+        .checked_mul(1 + usize::from(has_tf))
+        .ok_or(Corrupt("ovf"))?;
+    chk(
+        base.checked_add(min_body).is_some_and(|e| e <= p.len()),
+        "postings eof",
+    )?;
+    out.try_reserve(dfu.min(4096)).map_err(|_| OutOfMemory)?;
+    let (mut pos, mut prev) = (base, None);
+    let (mut docs, mut tfs) = ([0u32; 128], [1u32; 128]);
+    for b in 0..full {
+        let slast = le_u32(p, rel_off + b * 8)?;
+        chk(slast < dc && prev.is_none_or(|pr| slast > pr), "skip order")?;
+        let soff = le_u32(p, rel_off + b * 8 + 4)? as usize;
+        let bstart = base.checked_add(soff).ok_or(Corrupt("ovf"))?;
+        chk(bstart == pos, "skip off")?;
+        let tbuf = has_tf.then_some(&mut tfs);
+        decode_block(p, &mut pos, prev, slast, dc, &mut docs, tbuf, None)?;
+        if has_tf {
+            out.extend(docs.iter().copied().zip(tfs.iter().copied()));
+        } else {
+            out.extend(docs.iter().copied().map(|d| (d, 1)));
+        }
+        prev = Some(slast);
+    }
+    for _ in 0..rem {
+        let d = step_doc(prev, uleb_u32(p, &mut pos)?, dc)?;
+        let tf = if has_tf {
+            uleb_u32(p, &mut pos)?.checked_add(1).ok_or(Corrupt("tf"))?
+        } else {
+            1
+        };
+        prev = Some(d);
+        out.push((d, tf));
     }
     Ok(())
 }

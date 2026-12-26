@@ -7,11 +7,13 @@ use std::io::{self, Write};
 use std::time::Instant;
 
 use stury::engine::EngineError;
-use stury::host::{Executor, IoError, MonotonicClock, NeverCancel};
+use stury::host::{Executor, IoError, MonotonicClock};
 use stury::ops::query::{QueryEngine, QueryError, QueryPlan};
 
 use super::RunExit;
 use super::args::CliOptions;
+use super::cancel;
+use super::config::ProjectConfig;
 use super::diag::{CliError as E, EXIT_OK, line_col};
 use super::input::{
     Res, attach_dbsty_files, existing_file_filter_hint, exit_status, prepare_engine, probe_primary,
@@ -38,11 +40,12 @@ pub(crate) fn exec_plan(
         scalar,
     )
     .map_err(E::use_err)?;
-    let res = match eng.execute_into_sink(plan, ex, &NeverCancel, clock, &mut sink) {
+    let res = match eng.execute_into_sink(plan, ex, cancel::token(), clock, &mut sink) {
         Ok(r) => r,
         Err(QueryError::Engine(EngineError::Io(IoError::BrokenPipe))) => {
             return Ok(RunExit::BrokenPipe);
         }
+        Err(ref e) if cancel::is_query_cancelled(e) => return Err(cancel::cancelled_error()),
         Err(QueryError::MissingParam(name)) => {
             return Err(
                 E::runtime(format!("stury: missing query parameter binding: '${name}'")).with_hint(
@@ -67,7 +70,7 @@ pub(crate) fn exec_plan(
     Ok(RunExit::Code(exit_status(o.exit_status, em, tr)))
 }
 
-pub(crate) fn run_sql(o: &CliOptions) -> Res {
+pub(crate) fn run_sql(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let (sql, _) = resolve_filter(o)?;
     let ex = LazyExecutor::new(o.threads);
     let eng0 = prepare_engine(o)?;
@@ -78,9 +81,9 @@ pub(crate) fn run_sql(o: &CliOptions) -> Res {
     } else if db_att.attached_any {
         let mut o_rem = o.clone();
         o_rem.files = db_att.remaining_files;
-        probe_primary(&o_rem, false)?
+        probe_primary(&o_rem, false, cfg)?
     } else {
-        probe_primary(o, false)?
+        probe_primary(o, false, cfg)?
     };
     let plen = pt.as_ref().and_then(|p| p.len);
     if let Some(p) = pt {

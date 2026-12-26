@@ -644,3 +644,157 @@ fn write_tx_is_owned_and_try_begin_write_returns_busy() {
     w2.commit().unwrap();
     assert!(db.try_begin_write().is_ok());
 }
+
+#[test]
+fn buffered_close_does_not_mark_clean_and_recovers_torn_wal_tail() {
+    let vfs: Arc<dyn StoreVfs> = Arc::new(MemStoreVfs::new());
+    let mut opts = test_opts();
+    opts.durability = Durability::Buffered;
+    let db = DbEngine::open(Arc::clone(&vfs), opts.clone()).unwrap();
+    let mut w = db.begin_write().unwrap();
+    w.create_table(
+        "t",
+        vec![
+            ColumnSpec {
+                name: String::from("id"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            },
+            ColumnSpec {
+                name: String::from("v"),
+                logical_type: LogicalType::Utf8,
+                nullable: false,
+            },
+        ],
+        vec![0],
+    )
+    .unwrap();
+    w.put(
+        "t",
+        vec![ScalarValue::Int64(1), ScalarValue::Utf8("alpha".into())],
+    )
+    .unwrap();
+    w.commit().unwrap();
+    db.close().unwrap();
+
+    let slot =
+        read_superblock_quorum(vfs.open_read_only(CURRENT_FILE_NAME).unwrap().as_ref()).unwrap();
+    assert_eq!(
+        slot.state_flags & SUPERBLOCK_FLAG_CLEAN_SHUTDOWN,
+        0,
+        "Buffered close must not write SUPERBLOCK_FLAG_CLEAN_SHUTDOWN with unsynced WAL"
+    );
+
+    // Simulate a torn WAL tail after crash-after-close.
+    let wal_name = vfs
+        .read_dir_names()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.starts_with("WAL-"))
+        .expect("live WAL file");
+    let wf = vfs.open_file(&wal_name).unwrap();
+    let cur_len = wf.len();
+    wf.write_all_at(cur_len, &[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03])
+        .unwrap();
+    drop(wf);
+
+    let db2 = DbEngine::open(Arc::clone(&vfs), opts).unwrap();
+    let rep = db2.verify().unwrap();
+    assert!(rep.generation >= 1);
+    let r = db2.begin_read().unwrap();
+    assert_eq!(
+        r.get("t", &[ScalarValue::Int64(1)]).unwrap(),
+        Some(vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("alpha".into())
+        ])
+    );
+}
+
+#[test]
+fn stripe_cache_budget_enforces_cap_and_releases_on_drop() {
+    let budget = StripeCacheBudget::new(8192);
+    let g1 = budget.try_reserve(4096).expect("first 4KiB fits");
+    assert_eq!(budget.used_bytes(), 4096);
+    let g2 = budget.try_reserve(4096).expect("second 4KiB fits");
+    assert_eq!(budget.used_bytes(), 8192);
+    assert!(budget.try_reserve(1).is_none(), "budget cap enforced");
+    drop(g1);
+    assert_eq!(budget.used_bytes(), 4096);
+    let g3 = budget.try_reserve(4096).expect("freed slot reusable");
+    assert_eq!(budget.used_bytes(), 8192);
+    drop(g2);
+    drop(g3);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn tx_overlay_lazy_ryow_index_handles_interleaved_gets_and_rollbacks() {
+    let vfs = Arc::new(MemStoreVfs::new());
+    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let mut w = db.begin_write().unwrap();
+    w.create_table(
+        "kv",
+        vec![
+            ColumnSpec {
+                name: String::from("k"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            },
+            ColumnSpec {
+                name: String::from("v"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            },
+        ],
+        vec![0],
+    )
+    .unwrap();
+    for i in 0..128i64 {
+        w.put(
+            "kv",
+            vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 10)],
+        )
+        .unwrap();
+    }
+    for i in 0..128i64 {
+        assert_eq!(
+            w.get("kv", &[ScalarValue::Int64(i)]).unwrap(),
+            Some(vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 10)])
+        );
+    }
+    let sp = w.savepoint();
+    w.put("kv", vec![ScalarValue::Int64(5), ScalarValue::Int64(999)])
+        .unwrap();
+    w.delete("kv", &[ScalarValue::Int64(6)]).unwrap();
+    assert_eq!(
+        w.get("kv", &[ScalarValue::Int64(5)]).unwrap(),
+        Some(vec![ScalarValue::Int64(5), ScalarValue::Int64(999)])
+    );
+    assert_eq!(w.get("kv", &[ScalarValue::Int64(6)]).unwrap(), None);
+    w.rollback_to(sp);
+    assert_eq!(
+        w.get("kv", &[ScalarValue::Int64(5)]).unwrap(),
+        Some(vec![ScalarValue::Int64(5), ScalarValue::Int64(50)])
+    );
+    assert_eq!(
+        w.get("kv", &[ScalarValue::Int64(6)]).unwrap(),
+        Some(vec![ScalarValue::Int64(6), ScalarValue::Int64(60)])
+    );
+    w.commit().unwrap();
+
+    let mut opt = db.begin_optimistic_tx().unwrap();
+    opt.put("kv", vec![ScalarValue::Int64(1), ScalarValue::Int64(777)])
+        .unwrap();
+    opt.delete("kv", &[ScalarValue::Int64(2)]).unwrap();
+    assert_eq!(
+        opt.get("kv", &[ScalarValue::Int64(1)]).unwrap(),
+        Some(vec![ScalarValue::Int64(1), ScalarValue::Int64(777)])
+    );
+    assert_eq!(opt.get("kv", &[ScalarValue::Int64(2)]).unwrap(), None);
+    assert_eq!(
+        opt.get("kv", &[ScalarValue::Int64(3)]).unwrap(),
+        Some(vec![ScalarValue::Int64(3), ScalarValue::Int64(30)])
+    );
+    opt.commit().unwrap();
+}

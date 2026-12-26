@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/stury-derive"]
-exclude = ["lab", "fuzz"]
+members = [".", "crates/stury-derive", "bindings/c"]
+exclude = ["lab", "fuzz", "bench", "bindings/python"]
 
 [package]
 name = "stury"
@@ -13,7 +13,7 @@ repository = "https://github.com/filip-41/stury-rs"
 readme = "README.md"
 keywords = ["json", "parquet", "sql", "jq", "csv"]
 categories = ["parsing", "encoding", "database", "command-line-utilities", "no-std"]
-include = ["src/**", "examples/**", "Cargo.toml", "LICENSE", "README.md"]
+include = ["src/**", "examples/**", "build.rs", "Cargo.toml", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -118,7 +118,7 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "dfa-build", "dfa-search", "dfa-onepass", "hybrid", "nfa-thompson", "nfa-pikevm", "perf-literal", "unicode-case", "unicode-perl", "unicode-gencat", "unicode-script", "unicode-word-boundary"], optional = true }
 ruzstd = { version = "0.8", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["alloc"], optional = true }
-stury-derive = { path = "crates/stury-derive", optional = true }
+stury-derive = { version = "0.0.1-dev", path = "crates/stury-derive", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 zlib-rs = { version = "0.6", default-features = false, features = ["rust-allocator"], optional = true }

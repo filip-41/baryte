@@ -15,6 +15,8 @@ use stury::model::{NodeKind, TreeTape};
 
 use super::RunExit;
 use super::args::{CliOptions, QueryLang};
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_OK};
 use super::input::{
     Res, check_tape_node_cap, emit_analyze, existing_file_filter_hint, finish_out, for_each_doc,
@@ -25,6 +27,7 @@ use super::inspect::logical_type_str;
 use super::io::open_input_bounded;
 use super::out::{OutWriter, build_write_options};
 use super::render::{SqValueSink, write_nav_result};
+use super::xinclude::maybe_expand_xinclude;
 
 fn tape_default_xml_ns(tape: &TreeTape<'_>) -> Option<String> {
     let ns = tape.ns_scopes()?;
@@ -43,7 +46,7 @@ fn tape_default_xml_ns(tape: &TreeTape<'_>) -> Option<String> {
     None
 }
 
-pub(crate) fn run_nav(o: &CliOptions) -> Res {
+pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let (q, _) = resolve_filter(o)?;
     let md = o.max_depth.unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH);
     let plan = match o.lang {
@@ -100,7 +103,6 @@ pub(crate) fn run_nav(o: &CliOptions) -> Res {
             .unwrap_or(DEFAULT_MAX_NAV_STEPS),
         ..Default::default()
     };
-    let ro = read_opts_from_cli(o);
     let (mut docs, mut total, mut tr) = (0u64, 0u64, None);
     let mut seen_default_xmlns: Option<String> = None;
 
@@ -127,8 +129,11 @@ pub(crate) fn run_nav(o: &CliOptions) -> Res {
     };
 
     for fp in input_files(o) {
-        let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
-        let (nm, fmt) = (src.name().to_owned(), src.detect_format(o.from, fp));
+        cancel::check_cancelled()?;
+        let eff = resolve_opt_for_file(o, cfg, fp);
+        let ro = read_opts_from_cli(&eff);
+        let mut src = open_input_bounded(fp, eff.max_memory, eff.from)?;
+        let (nm, fmt) = (src.name().to_owned(), src.detect_format(eff.from, fp));
         if !fmt.caps().flags.contains(C::READ_TREE) {
             return Err(E::usage(format!(
                 "stury: --{} does not support input format '{}'",
@@ -138,22 +143,22 @@ pub(crate) fn run_nav(o: &CliOptions) -> Res {
         }
         let exit = match fmt {
             F::Ndjson => {
-                let po = jopts(o.max_depth, false);
+                let po = jopts(eff.max_depth, false);
                 let mut r = into_br(src);
-                for_each_line(&mut *r, &nm, true, o.max_memory, |ln, b| {
+                for_each_line(&mut *r, &nm, true, eff.max_memory, |ln, b| {
                     let t = fjson::build_with_options(b, po)
                         .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
-                    check_tape_node_cap(&nm, o.max_nodes, &t)?;
+                    check_tape_node_cap(&nm, eff.max_nodes, &t)?;
                     run_on_tape(&t, fmt)
                 })?
             }
             F::Rfc7464 => {
-                let po = jopts(o.max_depth, false);
+                let po = jopts(eff.max_depth, false);
                 let mut r = into_br(src);
-                for_each_rs_stream(&mut *r, &nm, o.max_memory, true, |_, _, seg| {
+                for_each_rs_stream(&mut *r, &nm, eff.max_memory, true, |_, _, seg| {
                     match fjson::build_with_options(seg, po) {
                         Ok(t) => {
-                            check_tape_node_cap(&nm, o.max_nodes, &t)?;
+                            check_tape_node_cap(&nm, eff.max_nodes, &t)?;
                             run_on_tape(&t, fmt)
                         }
                         Err(e) => {
@@ -168,11 +173,13 @@ pub(crate) fn run_nav(o: &CliOptions) -> Res {
                 })?
             }
             f if f.caps().flags.contains(C::MULTI_DOC) => {
-                let raw = src.read_all_bounded(o.max_memory)?;
+                let raw =
+                    maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, fp, fmt, &eff)?;
                 for_each_doc(&raw, fmt, &nm, &ro, |t| run_on_tape(t, fmt))?
             }
             _ => {
-                let raw = src.read_all_bounded(o.max_memory)?;
+                let raw =
+                    maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, fp, fmt, &eff)?;
                 with_tape(&raw, fmt, &nm, Some(o.lang.name()), &ro, |t| {
                     run_on_tape(t, fmt)
                 })?
@@ -202,7 +209,7 @@ pub(crate) fn run_nav(o: &CliOptions) -> Res {
     finish_out(&mut out, o.exit_status, total, tr)
 }
 
-pub(crate) fn run_peg(o: &CliOptions) -> Res {
+pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let (g, _) = resolve_filter(o)?;
     let prog = stury::lang::peg::compile(&g).map_err(|e| {
         let mut err = E::compile(
@@ -314,18 +321,19 @@ pub(crate) fn run_peg(o: &CliOptions) -> Res {
     };
 
     for fp in input_files(o) {
-        let src = open_input_bounded(fp, o.max_memory, o.from)?;
+        let eff = resolve_opt_for_file(o, cfg, fp);
+        let src = open_input_bounded(fp, eff.max_memory, eff.from)?;
         let nm = src.name().to_owned();
-        if o.raw_input {
+        if eff.raw_input {
             let mut r = into_br(src);
-            if let Some(ex) = for_each_line(&mut *r, &nm, false, o.max_memory, |ln, line| {
+            if let Some(ex) = for_each_line(&mut *r, &nm, false, eff.max_memory, |ln, line| {
                 lines += 1;
                 parse_slice(line, &nm, Some(ln))
             })? {
                 return Ok(ex);
             }
         } else {
-            let raw = src.read_all_bounded(o.max_memory)?;
+            let raw = src.read_all_bounded(eff.max_memory)?;
             lines += raw.iter().filter(|&&b| b == b'\n').count() as u64
                 + u64::from(!raw.is_empty() && !raw.ends_with(b"\n"));
             if let Some(ex) = parse_slice(&raw, &nm, None)? {

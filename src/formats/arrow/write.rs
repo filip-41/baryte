@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::host::ByteWrite;
 use crate::model::columnar::{
-    BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView,
+    BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, TimezoneTable,
     VARIANT_EMPTY_METADATA, VariantColumn, VariantMeta, VectorBatch, decode_variant_framed,
 };
 use crate::model::facts::FactMask;
@@ -29,7 +29,7 @@ use super::{
 const ZERO_PAD_64: [u8; 64] = [0u8; 64];
 
 /// Options controlling Arrow IPC batch serialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArrowWriteOptions {
     /// Output framing: Arrow IPC [`ArrowFormat::File`] (default) or [`ArrowFormat::Stream`].
     pub format: ArrowFormat,
@@ -39,6 +39,8 @@ pub struct ArrowWriteOptions {
     pub alignment: usize,
     /// Emit `Utf8View`/`BinaryView` (`true`, default) or classic `Utf8`/`Binary` with `i32` offsets.
     pub use_string_view: bool,
+    /// Optional interned timezone name table resolving `tz_id >= 2` (`0` = naive, `1` = `"UTC"`).
+    pub timezones: TimezoneTable,
 }
 
 impl Default for ArrowWriteOptions {
@@ -49,6 +51,7 @@ impl Default for ArrowWriteOptions {
             compression: ArrowCompression::None,
             alignment: 8,
             use_string_view: true,
+            timezones: TimezoneTable::new(),
         }
     }
 }
@@ -324,7 +327,15 @@ impl FormatBatchWriter for ArrowBatchWriter {
         let fields = names
             .iter()
             .zip(schema)
-            .map(|(&n, t)| to_field(n, t, self.opts.use_string_view, &mut did))
+            .map(|(&n, t)| {
+                to_field(
+                    n,
+                    t,
+                    self.opts.use_string_view,
+                    &self.opts.timezones,
+                    &mut did,
+                )
+            })
             .collect();
         self.begin_arrow_schema(
             ArrowSchema {
@@ -355,6 +366,11 @@ impl FormatBatchWriter for ArrowBatchWriter {
         } else {
             batch
         };
+        if active.ensure_no_outliers().is_err() {
+            return Err(WriteError::UnsupportedValue(
+                "cannot export VectorBatch with unresolved outlier rows to Arrow IPC",
+            ));
+        }
         let (mut shifts, mut batch_dicts) = (BTreeMap::new(), BTreeMap::new());
         for (f, c) in sch.fields.iter().zip(&active.columns) {
             self.emit_dict_field(f, c, &mut shifts, &mut batch_dicts, out)?;
@@ -395,7 +411,13 @@ impl FormatBatchWriter for ArrowBatchWriter {
     }
 }
 
-fn to_field(name: &str, ty: &LogicalType, view: bool, did: &mut i64) -> ArrowField {
+fn to_field(
+    name: &str,
+    ty: &LogicalType,
+    view: bool,
+    tzs: &TimezoneTable,
+    did: &mut i64,
+) -> ArrowField {
     let mut dictionary = None;
     let data_type = match ty {
         LogicalType::Dict {
@@ -404,14 +426,14 @@ fn to_field(name: &str, ty: &LogicalType, view: bool, did: &mut i64) -> ArrowFie
         } => {
             let id = *did;
             *did += 1;
-            let bw = if *key_bits <= 16 { 16 } else { 32 };
+            let bw = if *key_bits <= 8 { 16 } else { 32 };
             dictionary = Some(ArrowDictEncoding {
                 id,
                 index_bit_width: bw,
-                index_signed: *key_bits > 16,
+                index_signed: true,
                 is_ordered: false,
             });
-            to_field(name, value_type, view, did).data_type
+            to_field(name, value_type, view, tzs, did).data_type
         }
         LogicalType::Null => ArrowType::Null,
         LogicalType::Bool => ArrowType::Bool,
@@ -422,7 +444,7 @@ fn to_field(name: &str, ty: &LogicalType, view: bool, did: &mut i64) -> ArrowFie
         LogicalType::Date32 => ArrowType::Date32,
         LogicalType::Timestamp64 { unit, tz_id } => ArrowType::Timestamp {
             unit: *unit,
-            timezone: (*tz_id != 0).then(|| String::from("UTC")),
+            timezone: tzs.resolve_or_utc(*tz_id).map(String::from),
         },
         LogicalType::Decimal { precision, scale } => ArrowType::Decimal128 {
             precision: *precision,
@@ -463,10 +485,12 @@ fn to_field(name: &str, ty: &LogicalType, view: bool, did: &mut i64) -> ArrowFie
                 },
             ])
         }
-        LogicalType::List(el) => ArrowType::List(Box::new(to_field("item", el, view, did))),
-        LogicalType::Struct(fs) => {
-            ArrowType::Struct(fs.iter().map(|(n, t)| to_field(n, t, view, did)).collect())
-        }
+        LogicalType::List(el) => ArrowType::List(Box::new(to_field("item", el, view, tzs, did))),
+        LogicalType::Struct(fs) => ArrowType::Struct(
+            fs.iter()
+                .map(|(n, t)| to_field(n, t, view, tzs, did))
+                .collect(),
+        ),
     };
     ArrowField {
         name: String::from(name),
@@ -992,7 +1016,7 @@ mod tests {
                 &["v"],
                 &[LogicalType::Variant],
                 core::slice::from_ref(&batch),
-                opts,
+                opts.clone(),
             )
             .unwrap();
             let rd = Arc::new(OwnedReadAt::new(Arc::from(file_bytes)));
@@ -1031,5 +1055,206 @@ mod tests {
             assert!(matches!(ssch.fields[0].data_type, ArrowType::Variant(_)));
             assert_eq!(sbatches[0].columns[0].logical_type, LogicalType::Variant);
         }
+    }
+
+    #[test]
+    fn named_timezones_naive_and_utc_roundtrip_file_and_stream() {
+        use super::super::read::{
+            ArrowFileSource, ArrowReadOptions, ArrowStreamReader, read_arrow_file,
+            read_arrow_stream,
+        };
+        use crate::host::{InlineExecutor, NeverCancel, OwnedReadAt};
+        use crate::model::columnar::TimeUnit;
+        use alloc::sync::Arc;
+
+        let mut tzs = TimezoneTable::new();
+        let tz_naive = tzs.intern(None);
+        let tz_utc = tzs.intern(Some("UTC"));
+        let tz_ny = tzs.intern(Some("America/New_York"));
+        let tz_zh = tzs.intern(Some("Europe/Zurich"));
+        let tz_ist = tzs.intern(Some("+05:30"));
+        assert_eq!(tz_naive, 0);
+        assert_eq!(tz_utc, 1);
+        assert_eq!(tz_ny, 2);
+        assert_eq!(tz_zh, 3);
+        assert_eq!(tz_ist, 4);
+
+        let ts_naive = LogicalType::Timestamp64 {
+            unit: TimeUnit::Microsecond,
+            tz_id: tz_naive,
+        };
+        let ts_utc = LogicalType::Timestamp64 {
+            unit: TimeUnit::Millisecond,
+            tz_id: tz_utc,
+        };
+        let ts_ny = LogicalType::Timestamp64 {
+            unit: TimeUnit::Microsecond,
+            tz_id: tz_ny,
+        };
+        let ts_zh = LogicalType::Timestamp64 {
+            unit: TimeUnit::Nanosecond,
+            tz_id: tz_zh,
+        };
+        let ts_ist_list = LogicalType::List(Box::new(LogicalType::Timestamp64 {
+            unit: TimeUnit::Second,
+            tz_id: tz_ist,
+        }));
+        let schema = [ts_naive, ts_utc, ts_ny, ts_zh, ts_ist_list];
+        let names = ["naive", "utc", "ny", "zurich", "ist_list"];
+
+        let list_col = ColumnVector::new(
+            schema[4].clone(),
+            ColumnData::List {
+                offsets: alloc::vec![0, 1, 2],
+                values: Box::new(ColumnVector::new(
+                    LogicalType::Timestamp64 {
+                        unit: TimeUnit::Second,
+                        tz_id: tz_ist,
+                    },
+                    ColumnData::FlatI64(alloc::vec![1_700_000_000, 1_700_000_060]),
+                )),
+            },
+        );
+        let batch = VectorBatch {
+            columns: alloc::vec![
+                ColumnVector::new(schema[0].clone(), ColumnData::FlatI64(alloc::vec![10, 20])),
+                ColumnVector::new(schema[1].clone(), ColumnData::FlatI64(alloc::vec![30, 40])),
+                ColumnVector::new(schema[2].clone(), ColumnData::FlatI64(alloc::vec![50, 60])),
+                ColumnVector::new(schema[3].clone(), ColumnData::FlatI64(alloc::vec![70, 80])),
+                list_col,
+            ],
+            sel: None,
+            raw_len: 2,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+
+        let opts = ArrowWriteOptions {
+            timezones: tzs.clone(),
+            ..Default::default()
+        };
+        let file_bytes =
+            write_arrow_file(&names, &schema, core::slice::from_ref(&batch), opts.clone()).unwrap();
+        let stream_bytes =
+            write_arrow_stream(&names, &schema, core::slice::from_ref(&batch), opts).unwrap();
+
+        let rd: Arc<dyn crate::host::ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(file_bytes)));
+        let src = ArrowFileSource::new(Arc::clone(&rd), ArrowReadOptions::default()).unwrap();
+        assert_eq!(src.timezone_table(), &tzs);
+        assert_eq!(src.projected_schema(), &schema);
+        let (fsch, fbatches) = read_arrow_file(
+            rd,
+            ArrowReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+
+        let sreader =
+            ArrowStreamReader::try_new(stream_bytes.as_slice(), ArrowReadOptions::default())
+                .unwrap();
+        assert_eq!(sreader.timezone_table(), &tzs);
+        let (ssch, sbatches) =
+            read_arrow_stream(stream_bytes.as_slice(), ArrowReadOptions::default()).unwrap();
+
+        for (sch, batches) in [(fsch, fbatches), (ssch, sbatches)] {
+            assert_eq!(sch.timezone_table(), tzs);
+            assert_eq!(sch.logical_types(), schema);
+            assert_eq!(
+                sch.fields[0].data_type,
+                ArrowType::Timestamp {
+                    unit: TimeUnit::Microsecond,
+                    timezone: None,
+                }
+            );
+            assert_eq!(
+                sch.fields[1].data_type,
+                ArrowType::Timestamp {
+                    unit: TimeUnit::Millisecond,
+                    timezone: Some(String::from("UTC")),
+                }
+            );
+            assert_eq!(
+                sch.fields[2].data_type,
+                ArrowType::Timestamp {
+                    unit: TimeUnit::Microsecond,
+                    timezone: Some(String::from("America/New_York")),
+                }
+            );
+            assert_eq!(
+                sch.fields[3].data_type,
+                ArrowType::Timestamp {
+                    unit: TimeUnit::Nanosecond,
+                    timezone: Some(String::from("Europe/Zurich")),
+                }
+            );
+            assert_eq!(batches.len(), 1);
+            for (ci, expected) in schema.iter().enumerate() {
+                assert_eq!(&batches[0].columns[ci].logical_type, expected);
+            }
+            assert_eq!(
+                batches[0].columns[2].slice_row_typed_scalar(1),
+                ScalarValue::Timestamp64 {
+                    ticks: 60,
+                    tz_id: tz_ny,
+                    unit: TimeUnit::Microsecond,
+                }
+            );
+        }
+
+        // Legacy compatibility: writing tz_id >= 2 without a timezone table falls back to "UTC".
+        let legacy_bytes = write_arrow_stream(
+            &["ny"],
+            &[LogicalType::Timestamp64 {
+                unit: TimeUnit::Microsecond,
+                tz_id: 2,
+            }],
+            &[VectorBatch {
+                columns: alloc::vec![ColumnVector::new(
+                    LogicalType::Timestamp64 {
+                        unit: TimeUnit::Microsecond,
+                        tz_id: 2,
+                    },
+                    ColumnData::FlatI64(alloc::vec![50]),
+                )],
+                sel: None,
+                raw_len: 1,
+                batch_seq: 0,
+                batch_sub_seq: 0,
+                outlier_mask: None,
+                outlier_rows: None,
+            }],
+            ArrowWriteOptions::default(),
+        )
+        .unwrap();
+        let (lsch, _) =
+            read_arrow_stream(legacy_bytes.as_slice(), ArrowReadOptions::default()).unwrap();
+        assert_eq!(
+            lsch.fields[0].data_type,
+            ArrowType::Timestamp {
+                unit: TimeUnit::Microsecond,
+                timezone: Some(String::from("UTC")),
+            }
+        );
+    }
+
+    #[test]
+    fn write_batch_rejects_unresolved_outliers() {
+        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 2);
+        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
+            v.extend_from_slice(&[1, 2]);
+        }
+        batch.raw_len = 2;
+        batch.mark_outlier(1);
+
+        let mut out = Vec::new();
+        let mut w = ArrowBatchWriter::new(ArrowWriteOptions::default());
+        w.begin(&["x"], &[LogicalType::Int64], &mut out).unwrap();
+        assert!(matches!(
+            w.write_batch(&batch, &mut out),
+            Err(WriteError::UnsupportedValue(_))
+        ));
     }
 }

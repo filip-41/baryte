@@ -377,7 +377,12 @@ impl DbEngine {
                     Some(LeafValue::encode_sty(seg_id, ord as u32)?),
                 ));
             }
-            open_sty(self.vfs.as_ref(), seg_id, Some(def))
+            open_sty(
+                self.vfs.as_ref(),
+                seg_id,
+                Some(def),
+                Arc::clone(&self.stripe_cache_budget),
+            )
         })();
         match res {
             Ok(entry) => {

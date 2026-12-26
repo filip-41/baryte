@@ -202,6 +202,7 @@ pub struct CompiledRegex {
     pikevm: PikeVM,
     prefilter: Option<Prefilter>,
     inner_prefilter: Option<Prefilter>,
+    matches_empty: bool,
     backend: RegexBackendKind,
     capture_backend: CaptureBackendKind,
 }
@@ -239,7 +240,10 @@ fn push_nfa_succs(states: &[thompson::State], u: usize, out: &mut Vec<usize>) {
 /// parsed HIR, all escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\pX`, `\PX`), flags (`(?i)`, `(?x)`),
 /// character classes, and alternations are already resolved. Used to accelerate
 /// [`CompiledRegex::count_matching_lines`] and [`CompiledRegex::for_each_matching_line`].
-fn extract_required_inner_literal(nfa: &thompson::NFA) -> Option<Prefilter> {
+fn extract_required_inner_literal(
+    nfa: &thompson::NFA,
+    has_prefix_prefilter: bool,
+) -> Option<Prefilter> {
     const MAX_NFA_STATES: usize = 4096;
     const UNDEF: usize = usize::MAX;
 
@@ -348,9 +352,23 @@ fn extract_required_inner_literal(nfa: &thompson::NFA) -> Option<Prefilter> {
     doms.reverse();
 
     // 5. Follow forced deterministic single-byte chains from each dominator (splitting on `\n`).
+    //    Track whether the best chain begins right at `start_anchored()` (skipping only Look/Capture),
+    //    in which case `Prefilter::from_hir_prefix` already covers the exact required prefix.
+    let mut prefix_start = start;
+    let mut psteps = 0usize;
+    while psteps < n_states {
+        psteps += 1;
+        match &states[prefix_start] {
+            thompson::State::Capture { next, .. } | thompson::State::Look { next, .. } => {
+                prefix_start = next.as_usize();
+            }
+            _ => break,
+        }
+    }
     let mut consumed = alloc::vec![false; n_states];
     let mut cur = Vec::new();
     let mut best = Vec::new();
+    let mut best_is_prefix = false;
     for &dom_sid in &doms {
         if consumed[dom_sid] {
             continue;
@@ -386,9 +404,13 @@ fn extract_required_inner_literal(nfa: &thompson::NFA) -> Option<Prefilter> {
         if cur.len() > best.len() {
             best.clear();
             best.extend_from_slice(&cur);
+            best_is_prefix = dom_sid == prefix_start;
         }
     }
-    (best.len() >= 3).then(|| Prefilter::new(MatchKind::LeftmostFirst, &[best.as_slice()]))?
+    if best.len() < 3 || (best_is_prefix && has_prefix_prefilter) {
+        return None;
+    }
+    Prefilter::new(MatchKind::LeftmostFirst, &[best.as_slice()])
 }
 
 fn regex_owner_hash(pattern: &str, o: &RegexOptions, is_iregexp: bool) -> u64 {
@@ -487,7 +509,7 @@ impl CompiledRegex {
             .configure(nc.clone())
             .build_from_hir(&hir)
             .map_err(lim_err)?;
-        let inner_prefilter = extract_required_inner_literal(&nfa);
+        let inner_prefilter = extract_required_inner_literal(&nfa, pre.is_some());
         let pc = pikevm::Config::new().prefilter(pre.clone());
         let pikevm = PikeVM::builder()
             .configure(pc)
@@ -521,6 +543,16 @@ impl CompiledRegex {
                 .ok()?;
             build_dfa_tier(&rnfa, MatchKind::All, None, o)
         });
+        let matches_empty = {
+            let inp = Input::new(b"").earliest(true);
+            match &fwd {
+                Some(DfaTier::Dense(d)) => d.try_search_fwd(&inp).map_or_else(
+                    |_| pikevm.is_match(&mut pikevm.create_cache(), inp),
+                    |m| m.is_some(),
+                ),
+                _ => pikevm.is_match(&mut pikevm.create_cache(), inp),
+            }
+        };
         Ok(Self {
             owner,
             fwd,
@@ -529,6 +561,7 @@ impl CompiledRegex {
             pikevm,
             prefilter: pre,
             inner_prefilter,
+            matches_empty,
             backend,
             capture_backend,
         })
@@ -638,7 +671,12 @@ impl CompiledRegex {
 
     /// Returns `true` if the pattern matches anywhere in `hay`.
     pub fn is_match(&self, hay: &[u8], sc: &mut RegexScratch) -> bool {
-        let inp = Input::new(hay).earliest(true);
+        self.is_match_from(hay, 0, sc)
+    }
+
+    #[inline(always)]
+    fn is_match_from(&self, hay: &[u8], start: usize, sc: &mut RegexScratch) -> bool {
+        let inp = Input::new(hay).span(start..hay.len()).earliest(true);
         Self::try_dfa(self.owner, &self.fwd, &mut sc.fwd_hybrid, &inp, false).map_or_else(
             |()| self.pikevm.is_match(self.pv_cache(sc), inp),
             |m| m.is_some(),
@@ -663,9 +701,13 @@ impl CompiledRegex {
         if buf.is_empty() {
             return Ok(());
         }
-        let pre = self.inner_prefilter.as_ref().or(self.prefilter.as_ref());
-        if let Some(pre) = pre
-            && !self.is_match(b"", scratch)
+        let pre_choice = match (self.inner_prefilter.as_ref(), self.prefilter.as_ref()) {
+            (Some(p), _) => Some((p, false)),
+            (None, Some(p)) => Some((p, true)),
+            (None, None) => None,
+        };
+        if let Some((pre, is_prefix)) = pre_choice
+            && !self.matches_empty
         {
             let mut pos = 0usize;
             while pos < buf.len() {
@@ -677,7 +719,12 @@ impl CompiledRegex {
                 let line_end =
                     memchr::memchr(b'\n', &buf[span.start..]).map_or(buf.len(), |r| span.start + r);
                 let line = &buf[line_start..line_end];
-                if self.is_match(line, scratch) {
+                let verify_start = if is_prefix {
+                    span.start - line_start
+                } else {
+                    0
+                };
+                if self.is_match_from(line, verify_start, scratch) {
                     f(line)?;
                 }
                 if line_end == buf.len() {

@@ -1,0 +1,11 @@
+# production services
+services:
+  - name: api
+    team: core
+    replicas: 3
+  - name: web          # behind the CDN
+    team: core
+    replicas: 2
+  - name: worker
+    team: data
+    replicas: "4"      # scaled by hand

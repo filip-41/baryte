@@ -96,6 +96,26 @@ pub struct Error {
     source: Option<Box<dyn core::error::Error + Send + Sync + 'static>>,
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<Error>();
+    #[cfg(feature = "query-core")]
+    assert_send_sync::<QueryEngine>();
+    #[cfg(feature = "cst")]
+    {
+        assert_send_sync::<EditSession>();
+        assert_send_sync::<crate::model::cst::CstTree>();
+    }
+    #[cfg(feature = "schema-validate")]
+    assert_send_sync::<SchemaDoc>();
+    #[cfg(feature = "dbsty")]
+    {
+        assert_send_sync::<crate::ops::store::DbEngine>();
+        assert_send_sync::<crate::ops::store::ReadTx>();
+        assert_send_sync::<crate::ops::store::OptimisticTx>();
+    }
+};
+
 impl Error {
     fn msg(kind: ErrorKind, format: Option<FormatId>, message: &'static str) -> Self {
         Self {

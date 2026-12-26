@@ -1,0 +1,140 @@
+name: nightly
+
+# Nightly deep tests, full Miri sweep (Stacked + Tree Borrows), and Wasm SIMD / playground verification.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NO_STD_ALL: cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sty,dbsty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,schema,io-gzip,io-zstd
+
+jobs:
+  deep-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-deep
+      - name: Release-mode full workspace & all-features tests
+        run: |
+          set -euo pipefail
+          cargo test --release --workspace --all-features
+          cargo test --release --test guard_page
+          cargo test --release --test dbsty_dst
+          cargo test --release --lib --no-default-features --features "${NO_STD_ALL}"
+      - name: Test C ABI bindings (Rust integration + C99 smoke)
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path bindings/c/Cargo.toml --release
+          cargo build --manifest-path bindings/c/Cargo.toml --release --lib
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            -I bindings/c/include \
+            bindings/c/tests/smoke.c \
+            bindings/c/target/release/libstury_c.a \
+            -lpthread -ldl -lm \
+            -o /tmp/stury_c_smoke
+          /tmp/stury_c_smoke /tmp/stury_c_smoke_nightly_db
+          rm -rf /tmp/stury_c_smoke /tmp/stury_c_smoke_nightly_db
+
+  miri-full:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          - name: stacked
+            flags: ""
+          - name: tree-borrows
+            flags: -Zmiri-strict-provenance -Zmiri-tree-borrows
+        shard:
+          - name: kern
+            filter: "kern::"
+          - name: model
+            filter: "model::"
+          - name: formats-core
+            filter: "formats:: --skip formats::sty::"
+          - name: formats-sty
+            filter: "formats::sty::"
+          - name: engine
+            filter: "engine::"
+          - name: host-io-ir-lang
+            filter: "host:: io:: ir:: lang:: api:: serde_bridge:: --skip ops::schema::"
+          - name: ops-core
+            filter: "ops:: --skip ops::store:: --skip ops::schema:: --skip engine::"
+          - name: ops-store-core
+            filter: "ops::store::wire:: ops::store::wal:: ops::store::vlog:: ops::store::manifest:: ops::store::btree:: ops::store::sidx::"
+          - name: ops-store-db
+            filter: "ops::store::db:: ops::store::query:: ops::store::tests::"
+          - name: ops-schema-core
+            filter: "ops::schema::ir:: ops::schema::parse_ ops::schema::validate::"
+          - name: ops-schema-tools
+            filter: "ops::schema:: --skip ops::schema::ir:: --skip ops::schema::parse_ --skip ops::schema::validate::"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-miri-${{ matrix.mode.name }}-${{ matrix.shard.name }}
+      - name: Run Miri (${{ matrix.mode.name }} / ${{ matrix.shard.name }})
+        env:
+          MIRIFLAGS: ${{ matrix.mode.flags }}
+        run: |
+          set -euo pipefail
+          cargo +nightly miri test --lib --no-default-features \
+            --features "std,${NO_STD_ALL},serde,libm/force-soft-floats" \
+            -- ${{ matrix.shard.filter }}
+      - name: Run Miri no_std model slice
+        if: matrix.shard.name == 'model'
+        env:
+          MIRIFLAGS: ${{ matrix.mode.flags }}
+        run: |
+          cargo +nightly miri test --lib --no-default-features \
+            --features cst,fmt-json,fmt-yaml,fmt-xml -- model::
+
+  wasm-simd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-wasm-simd
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasmtime
+      - name: Test wasm32-wasip1 scalar and SIMD128 under wasmtime
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime \
+            cargo test --lib --target wasm32-wasip1
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C target-feature=+simd128" \
+            CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime \
+            cargo test --lib --target wasm32-wasip1
+      - name: Build wasm32-wasip1 SIMD128 CLI and run playground check
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          set -euo pipefail
+          cargo build --target wasm32-wasip1 --bin stury --profile release-cli
+          node playground/check.mjs

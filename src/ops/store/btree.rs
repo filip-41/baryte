@@ -12,7 +12,7 @@ use crate::host::{IoError, ReadAt, StoreFile, SyncLock};
 use crate::io::checksum::{Crc32c, mask_crc32c};
 
 use super::wire::{
-    LeCursor, MAX_PAGE_SIZE_EXP, MIN_PAGE_SIZE_EXP, copy_vec, mvcc_key, split_mvcc_key,
+    LeCursor, LeafValue, MAX_PAGE_SIZE_EXP, MIN_PAGE_SIZE_EXP, copy_vec, mvcc_key_inline,
     try_reserve_exact_checked, vec_zeroed, wire_usize,
 };
 use super::{CommitSeq, DbError, PageId};
@@ -540,11 +540,13 @@ fn decode_branch_all(hdr: &PageHeader, page: &[u8]) -> Result<BranchContents, Db
     Ok((seps, hdr.right_most))
 }
 
+#[cfg(test)]
 enum SeekStep {
     Found(Option<KvEntry>),
     Next(PagePtr, u8),
 }
 
+#[cfg(test)]
 fn seek_step(
     hdr: &PageHeader,
     buf: &[u8],
@@ -576,34 +578,117 @@ fn seek_step(
     }
 }
 
-/// Seeks the newest MVCC version of `user_key` with `commit_seq <= read_seq` using `cache`,
-/// skipping both `pread` and CRC recomputation on verified page-cache hits.
-pub(crate) fn seek_mvcc_cached(
+/// Decodes `(user_key_matches, commit_seq)` from a split `(common_prefix, key_suffix)` MVCC leaf
+/// key without allocating a combined `Vec<u8>`.
+#[inline]
+fn match_split_mvcc_key(
+    pfx: &[u8],
+    ks: &[u8],
+    user_key: &[u8],
+) -> Result<(bool, CommitSeq), DbError> {
+    let total = pfx.len() + ks.len();
+    let split = total
+        .checked_sub(8)
+        .ok_or(DbError::CorruptIndex("short MVCC key"))?;
+    let seq = if ks.len() >= 8 {
+        !u64::from_be_bytes(ks[ks.len() - 8..].as_chunks::<8>().0[0])
+    } else {
+        let mut tail = [0u8; 8];
+        let from_pfx = 8 - ks.len();
+        tail[..from_pfx].copy_from_slice(&pfx[pfx.len() - from_pfx..]);
+        tail[from_pfx..].copy_from_slice(ks);
+        !u64::from_be_bytes(tail)
+    };
+    if split != user_key.len() {
+        return Ok((false, seq));
+    }
+    let uk_match = if pfx.len() <= split {
+        pfx == &user_key[..pfx.len()] && ks[..split - pfx.len()] == user_key[pfx.len()..]
+    } else {
+        &pfx[..split] == user_key
+    };
+    Ok((uk_match, seq))
+}
+
+/// Core zero-alloc MVCC B+Tree seek invoking `on_val` on the matched leaf value slice.
+fn seek_mvcc_cached_with<T>(
     cache: &IdxPageCache,
     domain: PageDomain,
     mut cur: (PageId, u32),
     user_key: &[u8],
     read_seq: CommitSeq,
-) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
+    on_val: impl FnOnce(&[u8]) -> Result<T, DbError>,
+) -> Result<Option<(CommitSeq, T)>, DbError> {
     if cur.0 == 0 {
         return Ok(None);
     }
-    let probe = mvcc_key(user_key, read_seq)?;
+    let mut stack_buf = [0u8; 72];
+    let heap_buf;
+    let probe: &[u8] = if let Some(s) = mvcc_key_inline(user_key, read_seq, &mut stack_buf) {
+        s
+    } else {
+        heap_buf = super::wire::mvcc_key(user_key, read_seq)?;
+        &heap_buf
+    };
     let max_pages = cache.len() / (cache.ps as u64);
     let mut exp_lvl = None::<u8>;
     for _ in 0..=MAX_TREE_LEVEL {
         ensure_idx(cur.0 > 0 && cur.0 < max_pages, "B+Tree page_id OOB")?;
         let (hdr, page) = read_verified_page_cached(cache, cur.0, cur.1)?;
-        match seek_step(&hdr, &page, domain, exp_lvl, &probe)? {
-            SeekStep::Found(Some((fk, val))) => {
-                let (fuk, fseq) = split_mvcc_key(&fk)?;
-                return Ok((fuk == user_key && fseq <= read_seq).then_some((fseq, val)));
+        check_tree_node(&hdr, domain, exp_lvl)?;
+        match hdr.kind {
+            KIND_LEAF => {
+                let idx = lower_bound_slot(&hdr, &page, probe)?;
+                if idx >= usize::from(hdr.slot_count) {
+                    return Ok(None);
+                }
+                let (ks, val) = leaf_slot(&page, hdr.slot(&page, idx)?)?;
+                let pfx = hdr.common_prefix(&page)?;
+                let (matched, fseq) = match_split_mvcc_key(pfx, ks, user_key)?;
+                return if matched && fseq <= read_seq {
+                    Ok(Some((fseq, on_val(val)?)))
+                } else {
+                    Ok(None)
+                };
             }
-            SeekStep::Found(None) => return Ok(None),
-            SeekStep::Next(next, lvl) => (cur, exp_lvl) = (next, Some(lvl)),
+            KIND_BRANCH => {
+                let idx = lower_bound_slot(&hdr, &page, probe)?;
+                cur = branch_child_at(&hdr, &page, idx)?;
+                exp_lvl = Some(hdr.level - 1);
+            }
+            _ => return Err(DbError::CorruptIndex("unexpected page kind")),
         }
     }
     Err(DbError::CorruptIndex("B+Tree depth exceeded"))
+}
+
+/// Seeks the newest MVCC version of `user_key` with `commit_seq <= read_seq` using `cache`,
+/// skipping both `pread` and CRC recomputation on verified page-cache hits.
+pub(crate) fn seek_mvcc_cached(
+    cache: &IdxPageCache,
+    domain: PageDomain,
+    cur: (PageId, u32),
+    user_key: &[u8],
+    read_seq: CommitSeq,
+) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
+    seek_mvcc_cached_with(cache, domain, cur, user_key, read_seq, copy_vec)
+}
+
+/// Zero-allocation PK MVCC lookup decoding `LeafValue` directly from the cached leaf page.
+pub(crate) fn seek_mvcc_pk_cached(
+    cache: &IdxPageCache,
+    cur: (PageId, u32),
+    user_key: &[u8],
+    read_seq: CommitSeq,
+) -> Result<Option<(CommitSeq, LeafValue)>, DbError> {
+    seek_mvcc_cached_with(
+        cache,
+        PageDomain::Pk,
+        cur,
+        user_key,
+        read_seq,
+        LeafValue::decode,
+    )
 }
 
 pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -1279,10 +1364,11 @@ pub(crate) struct CowBTreeStore {
 
 impl CowBTreeStore {
     /// Bootstraps a fresh `INDEX-*.idx` with Page 0 header and Page 1 `FreeBitmap` (`alloc = 2`).
-    pub(crate) fn bootstrap(
+    pub(crate) fn bootstrap_opt_sync(
         file: Arc<dyn StoreFile>,
         reader: Arc<dyn ReadAt>,
         page_size_exp: u8,
+        sync: bool,
     ) -> Result<(Self, CowRoots, u64), DbError> {
         let ps = page_size_from_exp(page_size_exp)?;
         let mut pg = vec_zeroed(ps)?;
@@ -1300,7 +1386,9 @@ impl CowBTreeStore {
         };
         init_page(KIND_HEADER, 0)?;
         let crc1 = init_page(KIND_FREE_BITMAP, 1)?;
-        file.sync_data()?;
+        if sync {
+            file.sync_data()?;
+        }
         let mut roots = CowRoots::default();
         roots.set_root(3, (1, crc1));
         Ok((
@@ -1314,6 +1402,16 @@ impl CowBTreeStore {
             roots,
             2,
         ))
+    }
+
+    /// Bootstraps a fresh `INDEX-*.idx` with Page 0 header and Page 1 `FreeBitmap` (`alloc = 2`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bootstrap(
+        file: Arc<dyn StoreFile>,
+        reader: Arc<dyn ReadAt>,
+        page_size_exp: u8,
+    ) -> Result<(Self, CowRoots, u64), DbError> {
+        Self::bootstrap_opt_sync(file, reader, page_size_exp, true)
     }
 
     /// Opens an existing `INDEX-*.idx`, truncating any uncheckpointed CoW tail (P2) and verifying roots.
@@ -1607,7 +1705,7 @@ mod tests {
     use crate::host::StoreVfs;
     use crate::model::columnar::ScalarValue;
     use crate::ops::store::test_vfs::MemStoreVfs;
-    use crate::ops::store::wire::{encode_pk_key, encode_pk_scalar};
+    use crate::ops::store::wire::{encode_pk_key, encode_pk_scalar, mvcc_key, split_mvcc_key};
     use crate::ops::store::{SegmentKind, TableId};
 
     fn seek_first_ge(

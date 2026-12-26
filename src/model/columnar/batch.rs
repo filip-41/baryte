@@ -179,14 +179,9 @@ const _: () = {
 
 impl<'src> VectorBatch<'src> {
     /// Constructs a dense batch (`sel == None`, no outliers) from `columns`, `raw_len`, and `batch_seq`.
-    #[allow(dead_code)]
     #[inline]
     #[must_use]
-    pub(crate) const fn dense(
-        columns: Vec<ColumnVector<'src>>,
-        raw_len: usize,
-        batch_seq: u64,
-    ) -> Self {
+    pub const fn dense(columns: Vec<ColumnVector<'src>>, raw_len: usize, batch_seq: u64) -> Self {
         Self {
             columns,
             sel: None,
@@ -303,6 +298,33 @@ impl<'src> VectorBatch<'src> {
     #[must_use]
     pub fn outlier_raw_bytes(&self, row: u32) -> Option<&[u8]> {
         self.outlier_rows.as_ref()?.raw_bytes(row)
+    }
+
+    /// Refuses export when any active row is marked as an unresolved outlier whose typed column
+    /// slots hold placeholders (e.g. before Arrow C-Data FFI or Arrow IPC export).
+    #[inline]
+    pub fn ensure_no_outliers(&self) -> Result<(), crate::model::SourceError> {
+        let active_outliers = match (&self.outlier_mask, &self.sel) {
+            (None, _) => 0,
+            (Some(bm), None) => bm.count_valid(),
+            (Some(bm), Some(sel)) => sel
+                .iter()
+                .filter(|&&r| {
+                    let idx = r as usize;
+                    idx < bm.len() && bm.is_valid(idx)
+                })
+                .count(),
+        };
+        if active_outliers == 0 {
+            return Ok(());
+        }
+        Err(crate::model::SourceError::new(
+            "columnar",
+            crate::model::SourceErrorKind::TypeMismatch,
+            alloc::format!(
+                "cannot export VectorBatch with {active_outliers} unresolved outlier row(s)"
+            ),
+        ))
     }
 
     /// Attaches a selection vector of physical row indices into `0..self.raw_len`.
@@ -587,5 +609,33 @@ mod tests {
         );
         drop(owned2);
         assert_eq!(tight.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn ensure_no_outliers_guards_active_outliers_and_respects_selection() {
+        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
+        if let ColumnData::FlatI64(nums) = &mut batch.columns[0].data {
+            nums.extend_from_slice(&[1, 2, 3]);
+        }
+        batch.raw_len = 3;
+        batch.ensure_no_outliers().unwrap();
+
+        batch.mark_outlier(1);
+        let err = batch.ensure_no_outliers().unwrap_err();
+        assert_eq!(err.kind, crate::model::SourceErrorKind::TypeMismatch);
+        assert!(err.message.contains("1 unresolved outlier"));
+
+        // Selection filtering out the outlier row passes; selecting it fails.
+        batch.apply_selection(vec![0, 2]);
+        batch.ensure_no_outliers().unwrap();
+
+        batch.apply_selection(vec![0, 1]);
+        assert!(batch.ensure_no_outliers().is_err());
+
+        // Compacting away the outlier row clears outlier_mask and passes.
+        batch.apply_selection(vec![0, 2]);
+        batch.compact();
+        assert!(!batch.has_outliers());
+        batch.ensure_no_outliers().unwrap();
     }
 }

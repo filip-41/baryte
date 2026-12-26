@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stury playground</title>
+<meta name="description" content="Run stury in the browser: query, convert, edit, diff and validate JSON, YAML, TOML, HCL, INI, dotenv, properties, Lua, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet, spreadsheets and .sty with sq, jq, SQL, ~peg, JSONPath, XPath and CSS.">
+<link rel="icon" type="image/png" href="icon-light.png" media="(prefers-color-scheme: light)">
+<link rel="icon" type="image/png" href="icon.png" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="playground.css">
+<script type="module" src="playground.js"></script>
+</head>
+<body>
+
+<header class="top">
+  <h1>
+    <a href="https://github.com/filip-41/stury" aria-label="stury">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="header.png">
+        <img class="brand" src="header-light.png" alt="stury">
+      </picture>
+    </a>
+  </h1>
+  <nav class="links" aria-label="Documentation">
+    <a href="https://github.com/filip-41/stury#readme">README</a>
+    <a href="https://github.com/filip-41/stury/blob/main/docs/sq/README.md">sq</a>
+    <a href="https://github.com/filip-41/stury/blob/main/docs/cli.md">Command line</a>
+    <a href="https://github.com/filip-41/stury#install">Install</a>
+  </nav>
+</header>
+
+<p class="intro">
+  stury is a fast native CLI for JSON, YAML, TOML, HCL, INI, dotenv, properties, Lua, XML, HTML, CSV, CBOR, MessagePack, Arrow, Parquet,
+  Excel, ODS and native .sty — with sq, jq, SQL, inline ~peg, JSONPath, XPath and CSS. Pick an example, edit its
+  files or commands, and the output follows as you type. Everything runs locally in your browser via WASI.
+</p>
+
+<main class="layout">
+
+  <aside class="pane examples" aria-label="Examples">
+    <div class="pane-head examples-head">
+      <h2>Examples</h2>
+    </div>
+    <label class="examples-pick">
+      <span>Example</span>
+      <select id="example-select"></select>
+    </label>
+    <nav id="example-list"></nav>
+  </aside>
+
+  <section class="pane files" aria-label="Files">
+    <div class="pane-head">
+      <div class="tabs" id="tabs" role="tablist" aria-label="Files"></div>
+      <button class="ghost icon" id="rename-file" type="button" title="Rename this file (F2)" aria-label="Rename this file">✎</button>
+      <button class="ghost icon" id="remove-file" type="button" title="Remove this file" aria-label="Remove this file">×</button>
+      <button class="ghost icon" id="add-file" type="button" title="Add a file" aria-label="Add a file">+</button>
+    </div>
+    <div class="editor" id="editor" role="tabpanel">
+      <pre class="gutter" id="gutter" aria-hidden="true"></pre>
+      <p class="no-files">No files are open. Add one with the + button.</p>
+    </div>
+  </section>
+
+  <section class="pane commands" aria-label="Commands">
+    <div class="pane-head">
+      <h2>Commands</h2>
+      <p class="hint">They run in order as you type. # starts a note.</p>
+      <button class="ghost" id="reset" type="button" title="Restore the files and commands this address opened with" disabled>Reset</button>
+      <button class="ghost" id="share" type="button" title="Copy a link holding these files and commands">Copy link</button>
+      <button class="primary" id="run" type="button" title="Ctrl+Enter or ⌘+Enter">Run</button>
+    </div>
+    <div class="editor wrapped">
+      <div class="line-numbers" id="script-lines" aria-hidden="true"></div>
+      <textarea id="script" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off"
+                aria-label="Commands to run"></textarea>
+    </div>
+  </section>
+
+  <section class="pane output" aria-label="Output">
+    <div class="pane-head">
+      <h2>Output</h2>
+      <p class="hint" id="timing"></p>
+    </div>
+    <div class="results" id="output"><p class="empty">The output shows here once stury has loaded.</p></div>
+  </section>
+
+</main>
+
+<div class="toasts" id="toasts" role="status"></div>
+<p class="unseen" id="announce" role="status"></p>
+
+</body>
+</html>

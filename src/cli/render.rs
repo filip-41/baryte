@@ -11,7 +11,7 @@ use stury::engine::vm::{
 };
 use stury::engine::{BatchSink, EngineError, WriterBatchSink};
 use stury::formats::{make_batch_writer, make_tree_writer};
-use stury::host::{ByteWrite, Executor, InlineExecutor, IoError, NeverCancel};
+use stury::host::{ByteWrite, Executor, InlineExecutor, IoError};
 use stury::ir::nav::DisplaySuffix;
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue, VectorBatch};
@@ -21,6 +21,7 @@ use stury::model::{NodeKind, TreeTape};
 use stury::ops::query::{BatchTableSource, TableSource};
 
 use super::args::{CliOptions, OutputFormat};
+use super::cancel;
 use super::out::{
     OutWriter, build_write_options, compact_json_scalar, is_batch_only, is_table_output,
     resolve_stdout_color,
@@ -375,7 +376,7 @@ pub(crate) fn write_scalars_as_table(
     let tbl = BatchTableSource::from_rows(sh, &trows)
         .map_err(|_| WriteError::UnsupportedValue("materialize rows failed"))?;
     let bs = tbl
-        .scan(None, &[], &InlineExecutor, &NeverCancel)
+        .scan(None, &[], &InlineExecutor, cancel::token())
         .map_err(|_| WriteError::UnsupportedValue("scan rows failed"))?;
     let mut w = make_batch_writer(fmt, wo)?;
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -531,14 +532,26 @@ impl CliBatchSink {
         exit_status_flag: bool,
     ) -> super::input::Res {
         let ms = src
-            .open_source(None, &[], None, None, ex, &NeverCancel)
-            .map_err(|e| super::diag::CliError::rt_at(ctx, e))?;
+            .open_source(None, &[], None, None, ex, cancel::token())
+            .map_err(|e| {
+                if cancel::is_engine_cancelled(&e) {
+                    cancel::cancelled_error()
+                } else {
+                    super::diag::CliError::rt_at(ctx, e)
+                }
+            })?;
         let types = ms.schema().to_vec();
         let mut cursor = ms.new_cursor();
         let mut batch = VectorBatch::new_with_schema(&types, 0);
         while cursor
-            .next_batch(&mut batch, &NeverCancel)
-            .map_err(|e| super::diag::CliError::rt_at(ctx, e))?
+            .next_batch(&mut batch, cancel::token())
+            .map_err(|e| {
+                if cancel::is_source_cancelled(&e) {
+                    cancel::cancelled_error()
+                } else {
+                    super::diag::CliError::rt_at(ctx, e)
+                }
+            })?
         {
             if batch.is_empty() {
                 continue;

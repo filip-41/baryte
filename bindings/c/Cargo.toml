@@ -1,0 +1,46 @@
+[package]
+name = "stury-c"
+version = "0.0.1-dev"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Versioned C99/C11 ABI and zero-copy Apache Arrow C Data/Stream bindings for stury"
+
+[lib]
+name = "stury_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["io-zstd-c"]
+io-zstd-c = ["stury/io-zstd-c"]
+
+[dependencies]
+stury = { path = "../..", default-features = false, features = [
+    "std",
+    "cst",
+    "fmt-json",
+    "fmt-csv",
+    "fmt-parquet",
+    "fmt-arrow",
+    "fmt-sty",
+    "dbsty",
+    "fmt-sheet",
+    "fmt-yaml",
+    "fmt-xml",
+    "fmt-html",
+    "fmt-config",
+    "fmt-binary",
+    "query-nav",
+    "query-peg",
+    "query-core",
+    "schema",
+    "io-gzip",
+    "io-zstd",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+all = { level = "warn", priority = -1 }

@@ -299,3 +299,21 @@ pub(crate) fn compact_json_scalar(v: &ScalarValue) -> String {
         .trim_end_matches('\n')
         .to_owned()
 }
+
+/// Serializes any [`ScalarValue`] as pretty 2-space indented JSON ending with `\n`.
+pub(crate) fn pretty_json_scalar(v: &ScalarValue) -> String {
+    let mut buf = Vec::new();
+    let wo = WriteOptions {
+        indent: 2,
+        compact: false,
+        ..Default::default()
+    };
+    if let Ok(mut w) = make_tree_writer(FormatId::Json, wo) {
+        let _ = w.write_scalar(v, &mut buf);
+    }
+    let mut s = String::from_utf8(buf).unwrap_or_default();
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}

@@ -422,7 +422,10 @@ fn build_type(fb: &mut FbBuilder, ty: &ArrowType) -> (u8, u32, Vec<u32>) {
             (tag, fb.end_table(), Vec::new())
         }
         ArrowType::Timestamp { unit, timezone } => {
-            let tz = timezone.as_deref().map(|s| fb.create_string(s));
+            let tz = timezone
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| fb.create_string(s));
             fb.start_table(2);
             fb.slot(0, 2, &(*unit as i16).to_le_bytes());
             fb.opt_uoffset(1, tz);

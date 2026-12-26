@@ -13,10 +13,11 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt::{self, Write as _};
 
-use regex_automata::dfa::dense;
+use regex_automata::dfa::{Automaton as _, StartKind, dense};
 use regex_automata::nfa::thompson::{self, pikevm::PikeVM};
-use regex_automata::util::syntax;
-use regex_automata::{MatchKind, dfa::StartKind};
+use regex_automata::util::primitives::StateID;
+use regex_automata::util::{start, syntax};
+use regex_automata::{Anchored, MatchKind};
 
 use super::{SchemaDialect, SchemaError};
 
@@ -131,6 +132,10 @@ pub(crate) mod node_flags {
     pub(crate) const IS_RESOURCE_ROOT: u32 = 1 << 6;
     pub(crate) const HAS_DYNAMIC_ANCHOR: u32 = 1 << 7;
     pub(crate) const SYNTH_ALL_OF: u32 = 1 << 8;
+    pub(crate) const CAN_STREAM: u32 = 1 << 9;
+    pub(crate) const IS_TRUE: u32 = 1 << 10;
+    pub(crate) const UNCONSTRAINED_OBJ: u32 = 1 << 11;
+    pub(crate) const UNCONSTRAINED_ARR: u32 = 1 << 12;
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -614,9 +619,16 @@ impl SymbolPool {
         self.index.get(s).copied()
     }
     /// Resolves `id` back to its interned string slice.
+    #[inline]
     #[must_use]
     pub fn get(&self, id: SymbolId) -> Option<&str> {
         (!id.is_none()).then(|| self.strings.get(id.0 as usize).map(String::as_str))?
+    }
+    /// Resolves `id` back to its interned UTF-8 byte slice.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get_bytes(&self, id: SymbolId) -> Option<&[u8]> {
+        (!id.is_none()).then(|| self.strings.get(id.0 as usize).map(String::as_bytes))?
     }
     /// Number of distinct interned symbols.
     #[must_use]
@@ -684,6 +696,167 @@ pub(crate) struct NumSpec {
     pub(crate) multiple_of: Option<Decimal128>,
     pub(crate) max_total_digits: Option<u8>,
     pub(crate) max_fraction_digits: Option<u8>,
+}
+
+/// Pre-normalized, fast-path numeric bounds built during [`SchemaDoc::compile`].
+#[derive(Copy, Clone, Default, Debug)]
+pub(crate) struct CompiledNum {
+    pub(crate) min: Option<Decimal128>,
+    pub(crate) max: Option<Decimal128>,
+    pub(crate) fast_min_i64: Option<i64>,
+    pub(crate) fast_max_i64: Option<i64>,
+    pub(crate) min_exclusive: bool,
+    pub(crate) max_exclusive: bool,
+    pub(crate) simple_bounds: bool,
+    pub(crate) i64_fast_ok: bool,
+}
+
+impl CompiledNum {
+    pub(crate) fn from_spec(spec: &NumSpec) -> Self {
+        let min = spec.min.map(Decimal128::normalize);
+        let max = spec.max.map(Decimal128::normalize);
+        let fast_min_i64 = min.and_then(|lo| {
+            if lo.scale != 0 {
+                return None;
+            }
+            let v = i64::try_from(lo.mantissa).ok()?;
+            if spec.min_exclusive {
+                v.checked_add(1)
+            } else {
+                Some(v)
+            }
+        });
+        let fast_max_i64 = max.and_then(|hi| {
+            if hi.scale != 0 {
+                return None;
+            }
+            let v = i64::try_from(hi.mantissa).ok()?;
+            if spec.max_exclusive {
+                v.checked_sub(1)
+            } else {
+                Some(v)
+            }
+        });
+        let simple_bounds = spec.multiple_of.is_none()
+            && spec.max_total_digits.is_none()
+            && spec.max_fraction_digits.is_none();
+        let i64_fast_ok = simple_bounds
+            && (min.is_none() || fast_min_i64.is_some())
+            && (max.is_none() || fast_max_i64.is_some());
+        Self {
+            min,
+            max,
+            fast_min_i64,
+            fast_max_i64,
+            min_exclusive: spec.min_exclusive,
+            max_exclusive: spec.max_exclusive,
+            simple_bounds,
+            i64_fast_ok,
+        }
+    }
+}
+
+/// Seeded 64-bit SplitMix-based hash folded to 32 bits for JSON object property key probing.
+#[inline]
+pub(crate) fn key_hash32(bytes: &[u8], seed: u64) -> u32 {
+    let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h = (h ^ w).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = (h ^ tail).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    (h ^ (h >> 32)) as u32
+}
+
+const MAX_PROP_PROBE: usize = 16;
+
+#[inline]
+fn mix_obj_seed(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PropHashSlot {
+    pub(crate) hash: u32,
+    pub(crate) sym: SymbolId,
+    pub(crate) schema: SchemaNodeId,
+    pub(crate) req_idx: u32,
+}
+
+impl Default for PropHashSlot {
+    fn default() -> Self {
+        Self {
+            hash: 0,
+            sym: SymbolId::NONE,
+            schema: SchemaNodeId::NONE,
+            req_idx: u32::MAX,
+        }
+    }
+}
+
+/// Precompiled open-addressed key lookup (with sorted binary-search fallback when probe chains
+/// exceed `MAX_PROP_PROBE`) and required-mask acceleration table for [`ObjectSpec`].
+#[derive(Clone, Default, Debug)]
+pub(crate) struct CompiledObj {
+    pub(crate) table: Vec<PropHashSlot>,
+    pub(crate) mask: usize,
+    pub(crate) seed: u64,
+    pub(crate) req_mask_u64: u64,
+    pub(crate) req_len_le64: bool,
+    pub(crate) add_props: Option<SchemaNodeId>,
+    pub(crate) add_props_is_true: bool,
+}
+
+impl CompiledObj {
+    #[cold]
+    fn lookup_sorted(&self, symbols: &SymbolPool, key: &[u8]) -> Option<(SchemaNodeId, u32)> {
+        let idx = self
+            .table
+            .binary_search_by(|slot| symbols.get_bytes(slot.sym).unwrap_or(&[]).cmp(key))
+            .ok()?;
+        let slot = self.table[idx];
+        Some((slot.schema, slot.req_idx))
+    }
+
+    #[inline]
+    pub(crate) fn lookup_bytes(
+        &self,
+        symbols: &SymbolPool,
+        key: &[u8],
+    ) -> Option<(SchemaNodeId, u32)> {
+        if self.table.is_empty() {
+            return None;
+        }
+        if self.mask == 0 {
+            return self.lookup_sorted(symbols, key);
+        }
+        let h = key_hash32(key, self.seed);
+        let mut idx = (h as usize) & self.mask;
+        loop {
+            let slot = self.table[idx];
+            if slot.sym.is_none() {
+                return None;
+            }
+            if slot.hash == h && symbols.get_bytes(slot.sym) == Some(key) {
+                return Some((slot.schema, slot.req_idx));
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
@@ -1132,6 +1305,8 @@ pub struct SchemaDoc {
     #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
     pub(crate) automata: Vec<CountingAutomaton>,
     pub(crate) regex_specs: Vec<NormalizedPattern>,
+    pub(crate) compiled_nums: Vec<CompiledNum>,
+    pub(crate) compiled_objs: Vec<CompiledObj>,
     /// `true` once [`Self::compile`] has completed sorting, fusion, SCC tiering, and regex build.
     pub compiled: bool,
 }
@@ -1440,7 +1615,7 @@ impl SchemaDoc {
         }
     }
     /// Finalizes the schema IR: sorts lookup tables, runs peephole scalar fusion, compiles regex
-    /// DFAs, and classifies execution tiers via Tarjan SCC.
+    /// DFAs, classifies execution tiers via Tarjan SCC, and builds fast-path validation tables.
     pub fn compile(&mut self) -> Result<(), SchemaError> {
         self.sort_tables();
         self.peephole_fuse();
@@ -1448,8 +1623,280 @@ impl SchemaDoc {
             pat.compile_automaton()?;
         }
         self.classify_tiers_tarjan();
+        self.build_fast_tables();
         self.compiled = true;
         Ok(())
+    }
+    fn build_fast_tables(&mut self) {
+        self.compiled_nums = self.num_specs.iter().map(CompiledNum::from_spec).collect();
+
+        let is_c =
+            |l: &SchemaLiteral| matches!(l, SchemaLiteral::Array(_) | SchemaLiteral::Object(_));
+        let is_true_id = |doc: &Self, id: SchemaNodeId| -> bool {
+            let d = doc.deref_static(id);
+            doc.node(d).is_some_and(|n| n.kind == NodeKind::True)
+        };
+        let n_nodes = self.nodes.len();
+        let mut extra_flags = vec![0u32; n_nodes];
+        for (i, slot) in extra_flags.iter_mut().enumerate() {
+            let id = SchemaNodeId(i as u32);
+            let deref_id = self.deref_static(id);
+            let Some(&dn) = self.node(deref_id) else {
+                continue;
+            };
+            let mut fl = 0u32;
+            if dn.kind == NodeKind::True {
+                fl |= node_flags::IS_TRUE;
+            }
+            let can_stream = match dn.kind {
+                NodeKind::True
+                | NodeKind::False
+                | NodeKind::TypeGuard
+                | NodeKind::Numeric
+                | NodeKind::String
+                | NodeKind::Binary => dn.tier == ExecTier::Tier1Stream,
+                NodeKind::Const => {
+                    dn.tier == ExecTier::Tier1Stream
+                        && self
+                            .literals
+                            .get(dn.payload_a as usize)
+                            .is_none_or(|l| !is_c(l))
+                }
+                NodeKind::Enum => {
+                    dn.tier == ExecTier::Tier1Stream
+                        && !matches!(self.constraint(deref_id), Constraint::Enum(ls) if ls.iter().any(is_c))
+                }
+                NodeKind::Object => {
+                    dn.tier == ExecTier::Tier1Stream && {
+                        let o = &self.obj_specs[dn.payload_a as usize];
+                        o.dep_required.is_empty()
+                            && o.dep_schemas.is_empty()
+                            && o.unevaluated_props.is_none()
+                            && o.pattern_props.is_empty()
+                            && o.property_names.is_none()
+                    }
+                }
+                NodeKind::Array => {
+                    let a = &self.arr_specs[dn.payload_a as usize];
+                    a.contains.is_none()
+                        && a.unevaluated_items.is_none()
+                        && (dn.tier == ExecTier::Tier1Stream
+                            || (a.unique_items && dn.tier == ExecTier::Tier2TapeVec))
+                }
+                _ => false,
+            };
+            if can_stream {
+                fl |= node_flags::CAN_STREAM;
+            }
+            for (bit, is_obj) in [
+                (node_flags::UNCONSTRAINED_OBJ, true),
+                (node_flags::UNCONSTRAINED_ARR, false),
+            ] {
+                let want = if is_obj {
+                    SchemaType::OBJECT
+                } else {
+                    SchemaType::ARRAY
+                };
+                if dn.types.contains(want) || dn.kind == NodeKind::True {
+                    let unc = match dn.kind {
+                        NodeKind::True
+                        | NodeKind::TypeGuard
+                        | NodeKind::Numeric
+                        | NodeKind::String
+                        | NodeKind::Binary => true,
+                        NodeKind::Object => {
+                            !is_obj || {
+                                let o = &self.obj_specs[dn.payload_a as usize];
+                                o.props.is_empty()
+                                    && o.required.is_empty()
+                                    && o.pattern_props.is_empty()
+                                    && o.property_names.is_none()
+                                    && o.additional_props.is_none_or(|x| is_true_id(self, x))
+                                    && o.unevaluated_props.is_none()
+                                    && o.dep_required.is_empty()
+                                    && o.dep_schemas.is_empty()
+                                    && o.min_props == 0
+                                    && o.max_props.is_none()
+                            }
+                        }
+                        NodeKind::Array => {
+                            is_obj || {
+                                let a = &self.arr_specs[dn.payload_a as usize];
+                                a.prefix_items_len == 0
+                                    && a.items.is_none_or(|x| is_true_id(self, x))
+                                    && a.contains.is_none()
+                                    && a.unevaluated_items.is_none()
+                                    && a.min_items == 0
+                                    && a.max_items.is_none()
+                                    && !a.unique_items
+                            }
+                        }
+                        _ => false,
+                    };
+                    if unc {
+                        fl |= bit;
+                    }
+                }
+            }
+            *slot = fl;
+        }
+        for (node, fl) in self.nodes.iter_mut().zip(extra_flags) {
+            node.flags |= fl;
+        }
+
+        let mut compiled_objs = Vec::with_capacity(self.obj_specs.len());
+        for (obj_idx, obj) in self.obj_specs.iter().enumerate() {
+            let total_keys = obj.props.len() + obj.required.len();
+            let mut table = Vec::new();
+            let mut mask = 0usize;
+            let mut seed = mix_obj_seed(
+                (obj_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (total_keys as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    ^ (self.nodes.len() as u64),
+            );
+            if total_keys > 0 {
+                let cap = (total_keys * 2).max(4).next_power_of_two();
+                let try_mask = cap - 1;
+                let mut built = false;
+                for attempt in 0..2u64 {
+                    let cur_seed = if attempt == 0 {
+                        seed
+                    } else {
+                        mix_obj_seed(seed ^ 0x94D0_49BB_1331_11EB)
+                    };
+                    let mut cand = vec![PropHashSlot::default(); cap];
+                    let mut ok = true;
+                    let mut insert_slot =
+                        |sym: SymbolId, schema: SchemaNodeId, req_idx: u32| -> bool {
+                            let Some(bytes) = self.symbols.get_bytes(sym) else {
+                                return true;
+                            };
+                            let h = key_hash32(bytes, cur_seed);
+                            let mut idx = (h as usize) & try_mask;
+                            for _ in 0..MAX_PROP_PROBE {
+                                if cand[idx].sym.is_none() {
+                                    cand[idx] = PropHashSlot {
+                                        hash: h,
+                                        sym,
+                                        schema,
+                                        req_idx,
+                                    };
+                                    return true;
+                                }
+                                if cand[idx].sym == sym {
+                                    if !schema.is_none() {
+                                        cand[idx].schema = schema;
+                                    }
+                                    if req_idx != u32::MAX {
+                                        cand[idx].req_idx = req_idx;
+                                    }
+                                    return true;
+                                }
+                                idx = (idx + 1) & try_mask;
+                            }
+                            false
+                        };
+                    for p in &obj.props {
+                        let resolved = self.deref_static(p.schema);
+                        let req_idx = obj
+                            .required
+                            .binary_search(&p.name)
+                            .ok()
+                            .map_or(u32::MAX, |r| r as u32);
+                        if !insert_slot(p.name, resolved, req_idx) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        for (ri, &sym) in obj.required.iter().enumerate() {
+                            if !insert_slot(sym, SchemaNodeId::NONE, ri as u32) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        table = cand;
+                        mask = try_mask;
+                        seed = cur_seed;
+                        built = true;
+                        break;
+                    }
+                }
+                if !built {
+                    let mut sorted = Vec::with_capacity(total_keys);
+                    for p in &obj.props {
+                        let resolved = self.deref_static(p.schema);
+                        let req_idx = obj
+                            .required
+                            .binary_search(&p.name)
+                            .ok()
+                            .map_or(u32::MAX, |r| r as u32);
+                        sorted.push(PropHashSlot {
+                            hash: 0,
+                            sym: p.name,
+                            schema: resolved,
+                            req_idx,
+                        });
+                    }
+                    for (ri, &sym) in obj.required.iter().enumerate() {
+                        sorted.push(PropHashSlot {
+                            hash: 0,
+                            sym,
+                            schema: SchemaNodeId::NONE,
+                            req_idx: ri as u32,
+                        });
+                    }
+                    sorted.sort_unstable_by(|a, b| {
+                        self.symbols
+                            .get_bytes(a.sym)
+                            .unwrap_or(&[])
+                            .cmp(self.symbols.get_bytes(b.sym).unwrap_or(&[]))
+                    });
+                    let mut deduped: Vec<PropHashSlot> = Vec::with_capacity(sorted.len());
+                    for slot in sorted {
+                        if let Some(last) = deduped.last_mut()
+                            && last.sym == slot.sym
+                        {
+                            if !slot.schema.is_none() {
+                                last.schema = slot.schema;
+                            }
+                            if slot.req_idx != u32::MAX {
+                                last.req_idx = slot.req_idx;
+                            }
+                        } else {
+                            deduped.push(slot);
+                        }
+                    }
+                    table = deduped;
+                    mask = 0;
+                }
+            }
+            let req_len_le64 = obj.required.len() <= 64;
+            let req_mask_u64 = if !req_len_le64 || obj.required.is_empty() {
+                0
+            } else if obj.required.len() == 64 {
+                u64::MAX
+            } else {
+                (1u64 << obj.required.len()) - 1
+            };
+            let add_props = obj.additional_props.map(|id| self.deref_static(id));
+            let add_props_is_true = add_props.is_none_or(|id| {
+                self.node(id)
+                    .is_some_and(|n| (n.flags & node_flags::IS_TRUE) != 0)
+            });
+            compiled_objs.push(CompiledObj {
+                table,
+                mask,
+                seed,
+                req_mask_u64,
+                req_len_le64,
+                add_props,
+                add_props_is_true,
+            });
+        }
+        self.compiled_objs = compiled_objs;
     }
     fn sort_tables(&mut self) {
         for res in &mut self.resources {
@@ -1892,6 +2339,7 @@ pub(crate) struct NormalizedPattern {
     pub(crate) anchored: bool,
     pub(crate) capability: RegexCapability,
     pub(crate) dfa: Option<Arc<dense::DFA<Vec<u32>>>>,
+    pub(crate) anchored_start: Option<StateID>,
     pub(crate) pikevm: Option<Arc<PikeVM>>,
 }
 
@@ -1924,6 +2372,7 @@ impl NormalizedPattern {
             anchored,
             capability,
             dfa: None,
+            anchored_start: None,
             pikevm: None,
         }
     }
@@ -1950,6 +2399,12 @@ impl NormalizedPattern {
             .thompson(th_cfg.clone())
             .build(&self.normalized)
         {
+            self.anchored_start = if self.anchored {
+                dfa.start_state(&start::Config::new().anchored(Anchored::Yes))
+                    .ok()
+            } else {
+                None
+            };
             self.dfa = Some(Arc::new(dfa));
             self.capability = if self.anchored {
                 RegexCapability::AnchoredDfa

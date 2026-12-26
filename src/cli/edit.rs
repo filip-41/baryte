@@ -20,6 +20,8 @@ use stury::ops::edit::{
 
 use super::RunExit;
 use super::args::{CliFactsPolicy, CliOptions, OutputFormat, QueryLang};
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_diff};
 use super::input::{Res, emit_bytes, input_files, map_write_err, resolve_filter};
 use super::io::{open_input_raw, read_text_file, refuse_compressed_in_place};
@@ -391,6 +393,7 @@ fn parse_edit_script(script: &str) -> Result<Vec<EditOp>, E> {
 
 pub(crate) fn run_cst_edit_loop(
     o: &CliOptions,
+    cfg: Option<&ProjectConfig>,
     mut edit_one: impl FnMut(&str, &[u8], F, EditOptions) -> Result<Result<CommitResult, RunExit>, E>,
 ) -> Result<(RunExit, u64, bool), E> {
     if o.in_place && (o.files.is_empty() || o.files.iter().any(|f| f == "-")) {
@@ -407,23 +410,21 @@ pub(crate) fn run_cst_edit_loop(
         }
         None => None,
     };
-    let (eo, mut dirty_any, mut docs, mut out) = (
-        EditOptions {
-            target_format: tf,
-            verify: o.verify,
-            edit_anchors: o.edit_anchors,
-            ..Default::default()
-        },
-        false,
-        0u64,
-        OutWriter::for_options(o)?,
-    );
+    let (mut dirty_any, mut docs, mut out) = (false, 0u64, OutWriter::for_options(o)?);
     let diff_color = resolve_diff_color(o);
     for fp in input_files(o) {
-        let mut src = open_input_raw(fp, o.max_memory, o.from)?;
-        refuse_compressed_in_place(&src, o)?;
-        let (nm, fmt) = (src.name().to_owned(), src.detect_format(o.from, fp));
-        let raw = src.read_all_bounded(o.max_memory)?;
+        cancel::check_cancelled()?;
+        let eff = resolve_opt_for_file(o, cfg, fp);
+        let eo = EditOptions {
+            target_format: tf,
+            verify: eff.verify,
+            edit_anchors: eff.edit_anchors,
+            ..Default::default()
+        };
+        let mut src = open_input_raw(fp, eff.max_memory, eff.from)?;
+        refuse_compressed_in_place(&src, &eff)?;
+        let (nm, fmt) = (src.name().to_owned(), src.detect_format(eff.from, fp));
+        let raw = src.read_all_bounded(eff.max_memory)?;
         if !fmt.caps().flags.contains(C::HAS_CST) {
             return Err(E::rt_at(
                 &nm,
@@ -436,7 +437,7 @@ pub(crate) fn run_cst_edit_loop(
             Err(ex) => return Ok((ex, docs, dirty_any)),
         };
         if !commit.dropped.is_empty() {
-            match o.facts_policy {
+            match eff.facts_policy {
                 CliFactsPolicy::Strict => {
                     return Err(E::rt_at(
                         &nm,
@@ -575,9 +576,9 @@ pub(crate) fn is_sq_edit_script(o: &CliOptions, script: &str) -> bool {
         || t.starts_with("rename("))
 }
 
-pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str) -> Res {
+pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str, cfg: Option<&ProjectConfig>) -> Res {
     let ops = parse_edit_script(script)?;
-    let (ex, _, _) = run_cst_edit_loop(o, |nm, raw, fmt, eo| {
+    let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
         let ee = |e: EditError| E::rt_at(nm, e);
         if !o.create
             && matches!(fmt, F::Json | F::Hcl)
@@ -653,7 +654,7 @@ pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str) -> Res {
     Ok(ex)
 }
 
-pub(crate) fn run_patch(o: &CliOptions) -> Res {
+pub(crate) fn run_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let raw_patch = if let Some(ref fp) = o.filter_file {
         read_text_file(fp, o.max_memory)?
     } else if let Some(ref arg) = o.filter {
@@ -675,7 +676,7 @@ pub(crate) fn run_patch(o: &CliOptions) -> Res {
             Some(0),
         )
     })?;
-    let (ex, _, _) = run_cst_edit_loop(o, |nm, raw, fmt, eo| {
+    let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
         let mut s = EditSession::parse_encoded(raw, None, fmt).map_err(|e| E::rt_at(nm, e))?;
         s.set_edit_anchors(eo.edit_anchors);
         apply_patch_to_session(&mut s, &patch_ops).map_err(|e| E::rt_at(nm, e))?;

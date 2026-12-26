@@ -1,0 +1,2 @@
+image: web:1.4
+replicas: 3

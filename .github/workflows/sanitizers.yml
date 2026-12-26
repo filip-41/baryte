@@ -1,0 +1,123 @@
+name: sanitizers
+
+# AddressSanitizer, ThreadSanitizer, and UndefinedBehaviorSanitizer sweeps (including C99 bindings/c smoke).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "crates/**"
+      - "bindings/c/**"
+      - "tests/**"
+      - ".github/workflows/sanitizers.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "crates/**"
+      - "bindings/c/**"
+      - "tests/**"
+      - ".github/workflows/sanitizers.yml"
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  asan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sanitizers-asan
+      - name: Run AddressSanitizer (Rust library, integration, DST, guard pages)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
+        run: |
+          set -euo pipefail
+          cargo +nightly test --lib --test it --test dbsty_dst --test guard_page \
+            -Zbuild-std --target x86_64-unknown-linux-gnu
+
+  tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sanitizers-tsan
+      - name: Run ThreadSanitizer (parallel parsers, morsel engine, .dbsty MVCC)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Zsanitizer=thread
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          set -euo pipefail
+          cargo +nightly test --lib --test it --test dbsty_dst \
+            -Zbuild-std --target x86_64-unknown-linux-gnu
+
+  capi-asan-ubsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "bindings/c -> bindings/c/target"
+          key: sanitizers-capi-asan-ubsan
+      - name: Install clang for C99 ASan + UBSan smoke
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang
+      - name: Run bindings/c Rust integration tests under ASan
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
+        run: |
+          set -euo pipefail
+          cargo +nightly test --manifest-path bindings/c/Cargo.toml \
+            -Zbuild-std --target x86_64-unknown-linux-gnu
+      - name: Run C99 smoke.c under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          # Build libstury_c.a without -Zsanitizer=address so apt clang supplies a single consistent
+          # ASan + UBSan runtime (the preceding step already runs bindings/c Rust tests under rustc ASan).
+          cargo +nightly build --manifest-path bindings/c/Cargo.toml --lib \
+            --target x86_64-unknown-linux-gnu
+          clang -std=c99 -Wall -Wextra -Werror -pedantic \
+            -g -O1 -fno-omit-frame-pointer \
+            -fsanitize=address,undefined \
+            -I bindings/c/include \
+            bindings/c/tests/smoke.c \
+            bindings/c/target/x86_64-unknown-linux-gnu/debug/libstury_c.a \
+            -lpthread -ldl -lm \
+            -o /tmp/stury_c_smoke_asan_ubsan
+          rm -rf /tmp/stury_c_smoke_asan_db
+          /tmp/stury_c_smoke_asan_ubsan /tmp/stury_c_smoke_asan_db
+          rm -rf /tmp/stury_c_smoke_asan_ubsan /tmp/stury_c_smoke_asan_db

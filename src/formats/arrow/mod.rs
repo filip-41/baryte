@@ -16,9 +16,10 @@ use core::fmt;
 
 use crate::host::IoError;
 use crate::io::compress::{CompressError, DEFAULT_MAX_DECOMPRESSED_BYTES};
-use crate::model::columnar::{LogicalType, TimeUnit};
+use crate::model::columnar::{LogicalType, TimeUnit, TimezoneTable};
 use crate::model::{SourceError, SourceErrorKind};
 
+pub use crate::model::columnar::TimezoneTable as ArrowTimezoneTable;
 pub use read::{
     ArrowFileSource, ArrowReadOptions, ArrowStreamReader, read_arrow_file, read_arrow_stream,
 };
@@ -159,6 +160,25 @@ impl ArrowField {
     #[must_use]
     pub fn logical_type(&self) -> LogicalType {
         let base = self.data_type.logical_type();
+        self.wrap_dict_logical_type(base)
+    }
+
+    /// Maps this Arrow field to stury's columnar [`LogicalType`], interning any named timestamp
+    /// timezones into `tzs` (`0` = naive, `1` = `"UTC"`, `>= 2` = index in `tzs`).
+    #[must_use]
+    pub fn logical_type_with_tz(&self, tzs: &mut TimezoneTable) -> LogicalType {
+        let base = self.data_type.logical_type_with_tz(tzs);
+        self.wrap_dict_logical_type(base)
+    }
+
+    #[must_use]
+    pub(crate) fn logical_type_with_tz_lookup(&self, tzs: &TimezoneTable) -> LogicalType {
+        let base = self.data_type.logical_type_with_tz_lookup(tzs);
+        self.wrap_dict_logical_type(base)
+    }
+
+    #[inline]
+    fn wrap_dict_logical_type(&self, base: LogicalType) -> LogicalType {
         match &self.dictionary {
             Some(d) => LogicalType::Dict {
                 key_bits: if d.index_bit_width <= 16 { 16 } else { 32 },
@@ -170,9 +190,30 @@ impl ArrowField {
 }
 
 impl ArrowType {
-    /// Maps this [`ArrowType`] to stury's columnar [`LogicalType`].
+    /// Maps this [`ArrowType`] to stury's columnar [`LogicalType`] (mapping any non-empty
+    /// timezone string to `tz_id = 1`; use [`Self::logical_type_with_tz`] to preserve named
+    /// timezones).
     #[must_use]
     pub fn logical_type(&self) -> LogicalType {
+        self.map_logical_type(&mut |tz| u16::from(tz.is_some_and(|s| !s.is_empty())))
+    }
+
+    /// Maps this [`ArrowType`] to stury's columnar [`LogicalType`], interning named timestamp
+    /// timezones into `tzs` (`0` = naive, `1` = `"UTC"`, `>= 2` = custom zone index).
+    #[must_use]
+    pub fn logical_type_with_tz(&self, tzs: &mut TimezoneTable) -> LogicalType {
+        self.map_logical_type(&mut |tz| tzs.intern(tz))
+    }
+
+    #[must_use]
+    pub(crate) fn logical_type_with_tz_lookup(&self, tzs: &TimezoneTable) -> LogicalType {
+        self.map_logical_type(&mut |tz| {
+            tzs.lookup(tz)
+                .unwrap_or_else(|| u16::from(tz.is_some_and(|s| !s.is_empty())))
+        })
+    }
+
+    fn map_logical_type(&self, tz_map: &mut impl FnMut(Option<&str>) -> u16) -> LogicalType {
         match self {
             Self::Null => LogicalType::Null,
             Self::Bool => LogicalType::Bool,
@@ -185,16 +226,25 @@ impl ArrowType {
             Self::Date32 => LogicalType::Date32,
             Self::Timestamp { unit, timezone } => LogicalType::Timestamp64 {
                 unit: *unit,
-                tz_id: u16::from(timezone.is_some()),
+                tz_id: tz_map(timezone.as_deref()),
             },
             Self::Decimal128 { precision, scale } => LogicalType::Decimal {
                 precision: *precision,
                 scale: *scale,
             },
-            Self::List(c) => LogicalType::List(Box::new(c.logical_type())),
+            Self::List(c) => {
+                let inner = c.data_type.map_logical_type(tz_map);
+                LogicalType::List(Box::new(c.wrap_dict_logical_type(inner)))
+            }
             Self::Struct(cs) => LogicalType::Struct(
                 cs.iter()
-                    .map(|c| (c.name.clone().into_boxed_str(), c.logical_type()))
+                    .map(|c| {
+                        let inner = c.data_type.map_logical_type(tz_map);
+                        (
+                            c.name.clone().into_boxed_str(),
+                            c.wrap_dict_logical_type(inner),
+                        )
+                    })
                     .collect(),
             ),
             Self::Variant(_) => LogicalType::Variant,
@@ -217,10 +267,32 @@ impl ArrowSchema {
     pub fn column_names(&self) -> Vec<String> {
         self.fields.iter().map(|f| f.name.clone()).collect()
     }
-    /// Returns columnar [`LogicalType`]s in schema order.
+
+    /// Returns the interned [`TimezoneTable`] collecting all named timestamp timezones in schema
+    /// order (`0` = naive, `1` = `"UTC"`, `>= 2` = custom zone index).
+    #[must_use]
+    pub fn timezone_table(&self) -> TimezoneTable {
+        self.logical_types_with_tz().1
+    }
+
+    /// Returns columnar [`LogicalType`]s in schema order together with their interned
+    /// [`TimezoneTable`].
+    #[must_use]
+    pub fn logical_types_with_tz(&self) -> (Vec<LogicalType>, TimezoneTable) {
+        let mut tzs = TimezoneTable::new();
+        let types = self
+            .fields
+            .iter()
+            .map(|f| f.logical_type_with_tz(&mut tzs))
+            .collect();
+        (types, tzs)
+    }
+
+    /// Returns columnar [`LogicalType`]s in schema order with named timestamp timezones interned
+    /// consistently with [`Self::timezone_table`].
     #[must_use]
     pub fn logical_types(&self) -> Vec<LogicalType> {
-        self.fields.iter().map(ArrowField::logical_type).collect()
+        self.logical_types_with_tz().0
     }
 }
 

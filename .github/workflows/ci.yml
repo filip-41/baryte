@@ -74,6 +74,18 @@ jobs:
       - run: cargo test --lib --no-default-features --features serde,fmt-json
       - run: cargo test --lib --no-default-features --features ${{ env.NO_STD_TEST }}
       - run: cargo test --lib --no-default-features
+      - if: matrix.os == 'ubuntu-latest'
+        name: Test C99 bindings (stury-c + smoke.c)
+        shell: bash
+        run: |
+          cargo test -p stury-c
+          cargo build -p stury-c
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            -Ibindings/c/include bindings/c/tests/smoke.c \
+            target/debug/libstury_c.a -lpthread -ldl -lm \
+            -o target/debug/stury_c_smoke
+          ./target/debug/stury_c_smoke /tmp/stury_ci_smoke_db
+          rm -rf /tmp/stury_ci_smoke_db
 
   msrv:
     runs-on: ubuntu-latest
@@ -149,8 +161,10 @@ jobs:
             filter: "host:: io:: ir:: lang:: api:: serde_bridge:: --skip ops::schema::"
           - name: ops-core
             filter: "ops:: --skip ops::store:: --skip ops::schema:: --skip engine::"
-          - name: ops-store
-            filter: "ops::store::"
+          - name: ops-store-core
+            filter: "ops::store::wire:: ops::store::wal:: ops::store::vlog:: ops::store::manifest:: ops::store::btree:: ops::store::sidx::"
+          - name: ops-store-db
+            filter: "ops::store:: --skip ops::store::wire:: --skip ops::store::wal:: --skip ops::store::vlog:: --skip ops::store::manifest:: --skip ops::store::btree:: --skip ops::store::sidx::"
           - name: ops-schema-core
             filter: "ops::schema::ir:: ops::schema::parse_ ops::schema::validate::"
           - name: ops-schema-tools

@@ -25,8 +25,8 @@ use crate::model::columnar::{
     VectorBatch,
 };
 use crate::model::{
-    DemandSink, NodeIdx, NodeKind, NodeRole, SinkAction, SourceError, SourceErrorKind, TapeSink,
-    TreeTape, node_flags,
+    DemandSink, Node, NodeIdx, NodeKind, NodeRole, SinkAction, SourceError, SourceErrorKind,
+    TapeSink, TreeTape, node_flags,
 };
 
 use super::regex::{CompiledRegex, RegexError, RegexOptions, RegexScratch};
@@ -310,7 +310,6 @@ enum ParsedCapVal {
 const INLINE_COERCED_CAP: usize = 16;
 
 /// Reusable caller-owned execution scratch for [`PegEngine`] (zero global state).
-#[derive(Default)]
 pub struct PegScratch {
     calls: Vec<CallFrame>,
     choices: Vec<ChoiceFrame>,
@@ -324,6 +323,31 @@ pub struct PegScratch {
     regex_scratch: RegexScratch,
     batch_seen: Vec<Option<usize>>,
     batch_full_buf: Vec<Option<u32>>,
+    lin_spans: [(u32, u32); MAX_LINEAR_FIELDS],
+    lin_parsed: [ParsedCapVal; MAX_LINEAR_FIELDS],
+    lin_lits: [u32; MAX_LINEAR_FIELDS],
+}
+
+impl Default for PegScratch {
+    fn default() -> Self {
+        Self {
+            calls: Vec::new(),
+            choices: Vec::new(),
+            caps: Vec::new(),
+            cap_ends: Vec::new(),
+            coerced_vals: [(0, ParsedCapVal::None); INLINE_COERCED_CAP],
+            coerced_len: 0,
+            open_caps: Vec::new(),
+            memo: Vec::new(),
+            memo_epoch: 0,
+            regex_scratch: RegexScratch::new(),
+            batch_seen: Vec::new(),
+            batch_full_buf: Vec::new(),
+            lin_spans: [(0, 0); MAX_LINEAR_FIELDS],
+            lin_parsed: [ParsedCapVal::None; MAX_LINEAR_FIELDS],
+            lin_lits: [0; MAX_LINEAR_FIELDS],
+        }
+    }
 }
 
 impl PegScratch {
@@ -447,13 +471,97 @@ const MAX_LINEAR_FIELDS: usize = 32;
 #[derive(Debug, Clone, Copy)]
 enum LinearOp {
     Char(u8),
-    Literal(u32, u32),
+    Literal(u32, u32, u8),
+    LitSmall([u8; 8], u8, u8),
+    Lit8To16(u64, u64, u8, u8),
     ShuftiSpan(u32, u8),
+    ShuftiSpanChar(u32, u8, u8),
     Skip(u8, [u8; 3], u8, u32),
     OpenCap,
     CloseCap(u16, CoerceKind),
+    CapUint(u16, u8),
     CapShufti(u16, CoerceKind, u32, u8),
     CapSkip(u16, CoerceKind, u8, [u8; 3], u8, u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LinearKeySrc {
+    SrcLit {
+        lit_slot: u8,
+        sub_off: u32,
+        len: u32,
+        flags: u16,
+    },
+    Arena {
+        off: u32,
+        len: u32,
+        flags: u16,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LinearFieldOut {
+    field_idx: u16,
+    coerce: CoerceKind,
+    key: LinearKeySrc,
+}
+
+#[inline(always)]
+fn match_lit_small(tail: &[u8], lit: &[u8; 8], len: usize) -> bool {
+    if tail.len() < len {
+        return false;
+    }
+    if len >= 4 {
+        let a0 = u32::from_ne_bytes(tail[..4].try_into().unwrap());
+        let b0 = u32::from_ne_bytes(lit[..4].try_into().unwrap());
+        let a1 = u32::from_ne_bytes(tail[len - 4..len].try_into().unwrap());
+        let b1 = u32::from_ne_bytes(lit[len - 4..len].try_into().unwrap());
+        return (a0 ^ b0) | (a1 ^ b1) == 0;
+    }
+    if len >= 2 {
+        let a0 = u16::from_ne_bytes(tail[..2].try_into().unwrap());
+        let b0 = u16::from_ne_bytes(lit[..2].try_into().unwrap());
+        let a1 = u16::from_ne_bytes(tail[len - 2..len].try_into().unwrap());
+        let b1 = u16::from_ne_bytes(lit[len - 2..len].try_into().unwrap());
+        return (a0 ^ b0) | (a1 ^ b1) == 0;
+    }
+    len == 0 || tail[0] == lit[0]
+}
+
+#[inline(always)]
+fn match_lit_8_16(tail: &[u8], w0: u64, w1: u64, len: usize) -> bool {
+    if tail.len() < len {
+        return false;
+    }
+    let a0 = u64::from_ne_bytes(tail[..8].try_into().unwrap());
+    let a1 = u64::from_ne_bytes(tail[len - 8..len].try_into().unwrap());
+    (a0 ^ w0) | (a1 ^ w1) == 0
+}
+
+#[inline(always)]
+fn scan_parse_uint(bytes: &[u8], min: usize) -> Option<(usize, i64)> {
+    let mut i = 0usize;
+    let mut val = 0u64;
+    let len = bytes.len();
+    while i < len {
+        let d = bytes[i].wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        if i < 18 {
+            val = val * 10 + u64::from(d);
+        }
+        i += 1;
+    }
+    if i < min || i == 0 {
+        return None;
+    }
+    let parsed = if i <= 18 {
+        val as i64
+    } else {
+        parse_i64_fast(&bytes[..i])?
+    };
+    Some((i, parsed))
 }
 
 #[inline(always)]
@@ -465,12 +573,15 @@ fn memchr_small(n: u8, bs: [u8; 3], hay: &[u8]) -> Option<usize> {
     }
 }
 
-/// Precompiled straight-line record plan bypassing VM stack/capture-slot overhead in batch scans.
+/// Precompiled straight-line record plan bypassing VM stack/capture-slot overhead in tape and batch scans.
 #[derive(Debug)]
 struct LinearPlan {
     ops: Vec<LinearOp>,
+    cap_order: Vec<LinearFieldOut>,
+    key_arena: Vec<u8>,
     step_count: u64,
     cap_count: usize,
+    depth_needed: usize,
     all_fields_present: bool,
 }
 
@@ -712,6 +823,23 @@ impl PegEngine {
     }
     /// Returns `true` if `input` matches the entry rule in full with zero capture materialization.
     pub fn matches(&self, input: &[u8], sc: &mut PegScratch) -> bool {
+        if let Some(ref plan) = self.linear_plan
+            && input.len() <= u32::MAX as usize
+            && plan.step_count <= DEFAULT_MAX_STEPS
+            && plan.cap_count <= DEFAULT_MAX_CAPTURES
+            && plan.depth_needed <= DEFAULT_MAX_DEPTH
+        {
+            return self
+                .exec_linear_line(
+                    plan,
+                    input,
+                    false,
+                    &mut sc.lin_spans,
+                    &mut sc.lin_parsed,
+                    &mut sc.lin_lits,
+                )
+                .is_some();
+        }
         self.run_rule(
             input,
             self.program.entry_rule,
@@ -760,6 +888,15 @@ impl PegEngine {
         lim: &PegLimits,
         sc: &mut PegScratch,
     ) -> Result<PegTapeResult<'src>, PegError> {
+        let rlim = lim.resolved();
+        if let Some(ref plan) = self.linear_plan
+            && plan.step_count <= rlim.max_steps
+            && plan.cap_count <= rlim.max_captures
+            && plan.depth_needed <= rlim.max_depth
+            && let Some(res) = self.exec_linear_to_tape(plan, input, partial, sc)
+        {
+            return Ok(res);
+        }
         let m = self.parse(input, partial, lim, sc)?;
         self.caps_to_tape(input, m.end_pos, &sc.caps, &sc.cap_ends)
     }
@@ -773,7 +910,11 @@ impl PegEngine {
         lim: &PegLimits,
         sc: &mut PegScratch,
     ) -> Result<PegTapeResult<'src>, PegError> {
-        let m = self.parse_with_rule(input, rule, partial, lim, sc)?;
+        let rid = self.program.find_rule(rule).ok_or(PegError::InvalidRule)?;
+        if rid == self.program.entry_rule {
+            return self.parse_to_tape(input, partial, lim, sc);
+        }
+        let m = self.run_rule(input, rid, partial, true, true, lim, sc)?;
         self.caps_to_tape(input, m.end_pos, &sc.caps, &sc.cap_ends)
     }
     /// Parses newline-delimited records in `input` directly into typed columnar [`VectorBatch`]es.
@@ -1394,21 +1535,45 @@ impl PegEngine {
         partial: bool,
         spans: &mut [(u32, u32); MAX_LINEAR_FIELDS],
         parsed: &mut [ParsedCapVal; MAX_LINEAR_FIELDS],
+        lit_offsets: &mut [u32; MAX_LINEAR_FIELDS],
     ) -> Option<usize> {
         let mut pos = 0usize;
         let mut cap_lo = 0usize;
-        for &op in &plan.ops {
-            match op {
+        for op in &plan.ops {
+            match *op {
                 LinearOp::Char(b) => {
                     if line.get(pos) != Some(&b) {
                         return None;
                     }
                     pos += 1;
                 }
-                LinearOp::Literal(o, l) => {
+                LinearOp::Lit8To16(w0, w1, len, lit_slot) => {
+                    let l = usize::from(len);
+                    if !match_lit_8_16(&line[pos..], w0, w1, l) {
+                        return None;
+                    }
+                    if lit_slot != u8::MAX {
+                        lit_offsets[lit_slot as usize] = pos as u32;
+                    }
+                    pos += l;
+                }
+                LinearOp::LitSmall(ref bytes, len, lit_slot) => {
+                    let l = usize::from(len);
+                    if !match_lit_small(&line[pos..], bytes, l) {
+                        return None;
+                    }
+                    if lit_slot != u8::MAX {
+                        lit_offsets[lit_slot as usize] = pos as u32;
+                    }
+                    pos += l;
+                }
+                LinearOp::Literal(o, l, lit_slot) => {
                     let lit = self.program.literal_bytes(o, l);
                     if !line[pos..].starts_with(lit) {
                         return None;
+                    }
+                    if lit_slot != u8::MAX {
+                        lit_offsets[lit_slot as usize] = pos as u32;
                     }
                     pos += lit.len();
                 }
@@ -1418,6 +1583,13 @@ impl PegEngine {
                         return None;
                     }
                     pos = end;
+                }
+                LinearOp::ShuftiSpanChar(c, m, delim) => {
+                    let end = self.scan_shufti(c, line, pos);
+                    if end - pos < usize::from(m) || line.get(end) != Some(&delim) {
+                        return None;
+                    }
+                    pos = end + 1;
                 }
                 LinearOp::Skip(n, bs, m, c) => {
                     pos =
@@ -1430,6 +1602,13 @@ impl PegEngine {
                     if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
                         parsed[f] = parse_coercion(&line[cap_lo..pos], coerce)?;
                     }
+                }
+                LinearOp::CapUint(fi, m) => {
+                    let (n, val) = scan_parse_uint(&line[pos..], usize::from(m))?;
+                    let f = fi as usize;
+                    spans[f] = (pos as u32, (pos + n) as u32);
+                    parsed[f] = ParsedCapVal::Int(val);
+                    pos += n;
                 }
                 LinearOp::CapShufti(fi, coerce, c, m) => {
                     let (lo, end) = (pos, self.scan_shufti(c, line, pos));
@@ -1462,6 +1641,159 @@ impl PegEngine {
         Some(pos)
     }
 
+    #[inline(always)]
+    fn build_linear_field_nodes(
+        input: &[u8],
+        f: LinearFieldOut,
+        sp: (u32, u32),
+        parsed: ParsedCapVal,
+        lit_offsets: &[u32; MAX_LINEAR_FIELDS],
+    ) -> (Node, Node) {
+        let key_node = match f.key {
+            LinearKeySrc::SrcLit {
+                lit_slot,
+                sub_off,
+                len,
+                flags,
+            } => Node::new_raw(
+                u64::from(lit_offsets[lit_slot as usize]) + u64::from(sub_off),
+                len,
+                NodeKind::String,
+                NodeRole::Key,
+                flags,
+            ),
+            LinearKeySrc::Arena { off, len, flags } => {
+                Node::new_raw(u64::from(off), len, NodeKind::String, NodeRole::Key, flags)
+            }
+        };
+        let val_node = match (f.coerce, parsed) {
+            (CoerceKind::Int, ParsedCapVal::Int(n)) => {
+                Node::new_raw(n as u64, 0, NodeKind::Int, NodeRole::Value, 0)
+            }
+            (CoerceKind::Float, ParsedCapVal::Float(v)) => {
+                Node::new_raw(v.to_bits(), 0, NodeKind::Float, NodeRole::Value, 0)
+            }
+            (CoerceKind::Date, ParsedCapVal::Date(d)) => {
+                Node::new_raw(i64::from(d) as u64, 0, NodeKind::Date32, NodeRole::Value, 0)
+            }
+            (CoerceKind::Timestamp, ParsedCapVal::Timestamp(ts)) => Node::new_raw(
+                ts as u64,
+                u32::from(TimeUnit::Microsecond as u8) << 16,
+                NodeKind::Timestamp64,
+                NodeRole::Value,
+                0,
+            ),
+            (CoerceKind::Bool, ParsedCapVal::Bool(b)) => Node::new_raw(
+                u64::from(sp.0),
+                sp.1 - sp.0,
+                if b { NodeKind::True } else { NodeKind::False },
+                NodeRole::Value,
+                0,
+            ),
+            (CoerceKind::Null, _) => Node::new_raw(
+                u64::from(sp.0),
+                sp.1 - sp.0,
+                NodeKind::Null,
+                NodeRole::Value,
+                0,
+            ),
+            _ => Node::new_raw(
+                u64::from(sp.0),
+                sp.1 - sp.0,
+                NodeKind::String,
+                NodeRole::Value,
+                ascii_flag(&input[sp.0 as usize..sp.1 as usize]),
+            ),
+        };
+        (key_node, val_node)
+    }
+
+    #[inline]
+    fn exec_linear_to_tape<'src>(
+        &self,
+        plan: &LinearPlan,
+        input: &'src [u8],
+        partial: bool,
+        sc: &mut PegScratch,
+    ) -> Option<PegTapeResult<'src>> {
+        if input.len() > u32::MAX as usize {
+            return None;
+        }
+        let end_pos = self.exec_linear_line(
+            plan,
+            input,
+            partial,
+            &mut sc.lin_spans,
+            &mut sc.lin_parsed,
+            &mut sc.lin_lits,
+        )?;
+        let root_sp = (0, end_pos as u32);
+        let (nodes, spans) = match plan.cap_order.as_slice() {
+            &[f0] => {
+                let i0 = f0.field_idx as usize;
+                let sp0 = sc.lin_spans[i0];
+                let (k0, v0) =
+                    Self::build_linear_field_nodes(input, f0, sp0, sc.lin_parsed[i0], &sc.lin_lits);
+                let root = Node::new_raw(0, 3, NodeKind::Object, NodeRole::Value, 1);
+                (vec![root, k0, v0], vec![root_sp, sp0, sp0])
+            }
+            &[f0, f1] => {
+                let (i0, i1) = (f0.field_idx as usize, f1.field_idx as usize);
+                let (sp0, sp1) = (sc.lin_spans[i0], sc.lin_spans[i1]);
+                let (k0, v0) =
+                    Self::build_linear_field_nodes(input, f0, sp0, sc.lin_parsed[i0], &sc.lin_lits);
+                let (k1, v1) =
+                    Self::build_linear_field_nodes(input, f1, sp1, sc.lin_parsed[i1], &sc.lin_lits);
+                let root = Node::new_raw(0, 5, NodeKind::Object, NodeRole::Value, 2);
+                (
+                    vec![root, k0, v0, k1, v1],
+                    vec![root_sp, sp0, sp0, sp1, sp1],
+                )
+            }
+            fields => {
+                let nf = fields.len();
+                let total_nodes = 1 + 2 * nf;
+                let mut nodes = Vec::with_capacity(total_nodes);
+                let mut spans = Vec::with_capacity(total_nodes);
+                nodes.push(Node::new_raw(
+                    0,
+                    total_nodes as u32,
+                    NodeKind::Object,
+                    NodeRole::Value,
+                    nf as u16,
+                ));
+                spans.push(root_sp);
+                for &f in fields {
+                    let fi = f.field_idx as usize;
+                    let sp = sc.lin_spans[fi];
+                    let (k, v) = Self::build_linear_field_nodes(
+                        input,
+                        f,
+                        sp,
+                        sc.lin_parsed[fi],
+                        &sc.lin_lits,
+                    );
+                    nodes.push(k);
+                    spans.push(sp);
+                    nodes.push(v);
+                    spans.push(sp);
+                }
+                (nodes, spans)
+            }
+        };
+        let arena = if plan.key_arena.is_empty() {
+            Vec::new()
+        } else {
+            plan.key_arena.clone()
+        };
+        let tape = TreeTape::from_parallel_parts(input, nodes, arena, Vec::new(), end_pos as u64);
+        Some(PegTapeResult {
+            tape,
+            spans,
+            end_pos,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fill_lines_batch<'out>(
         &self,
@@ -1480,10 +1812,11 @@ impl PegEngine {
         sc.batch_full_buf.resize(nf, None);
         let lim = opts.limits.resolved();
         let linear = self.linear_plan.as_ref().filter(|p| {
-            p.all_fields_present && p.step_count <= lim.max_steps && p.cap_count <= lim.max_captures
+            p.all_fields_present
+                && p.step_count <= lim.max_steps
+                && p.cap_count <= lim.max_captures
+                && p.depth_needed <= lim.max_depth
         });
-        let mut spans = [(0u32, 0u32); MAX_LINEAR_FIELDS];
-        let mut parsed = [ParsedCapVal::None; MAX_LINEAR_FIELDS];
         if linear.is_none() {
             sc.batch_seen.resize(nf, None);
         }
@@ -1502,19 +1835,27 @@ impl PegEngine {
             let row = out.raw_len;
             let matched_end = if let Some(plan) = linear {
                 if line.len() <= u32::MAX as usize
-                    && let Some(ep) =
-                        self.exec_linear_line(plan, line, opts.partial, &mut spans, &mut parsed)
+                    && let Some(ep) = self.exec_linear_line(
+                        plan,
+                        line,
+                        opts.partial,
+                        &mut sc.lin_spans,
+                        &mut sc.lin_parsed,
+                        &mut sc.lin_lits,
+                    )
                 {
                     for (fi, col) in out.columns.iter_mut().take(nf).enumerate() {
-                        let (abs_lo, abs_hi) =
-                            (st + spans[fi].0 as usize, st + spans[fi].1 as usize);
+                        let (abs_lo, abs_hi) = (
+                            st + sc.lin_spans[fi].0 as usize,
+                            st + sc.lin_spans[fi].1 as usize,
+                        );
                         append_slice_col(
                             col,
                             row,
                             src,
                             abs_lo,
                             &src[abs_lo..abs_hi],
-                            parsed[fi],
+                            sc.lin_parsed[fi],
                             &mut sc.batch_full_buf[fi],
                         );
                     }
@@ -2182,7 +2523,20 @@ fn compile_exec_insts(prog: &PegProgram) -> Vec<ExecInstr> {
     out
 }
 
+fn is_ascii_digit_class(cls: &CharClass) -> bool {
+    cls.is_ascii_only() && cls.ascii == [0x03FF_0000_0000_0000, 0]
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
 fn compile_linear_plan(prog: &PegProgram, exec_insts: &[ExecInstr]) -> Option<LinearPlan> {
+    const MAX_INLINE_DEPTH: usize = 8;
+
     let nf = prog.fields.len();
     if prog.skip_pc.is_some()
         || prog.memo_count > 0
@@ -2192,85 +2546,264 @@ fn compile_linear_plan(prog: &PegProgram, exec_insts: &[ExecInstr]) -> Option<Li
     {
         return None;
     }
-    let mut pc = prog.rules[prog.entry_rule as usize].entry_pc as usize;
-    let mut ops = Vec::new();
+
+    let mut raw_ops: Vec<LinearOp> = Vec::new();
+    let mut cap_fields: Vec<(u16, CoerceKind)> = Vec::new();
     let mut step_count = 0u64;
     let mut cap_count = 0usize;
-    let mut open_field: Option<(u16, CoerceKind)> = None;
+    let mut depth_needed = 1usize;
     let mut seen_mask = 0u32;
+
+    let mut in_obj = false;
+    let mut obj_closed = false;
+    let mut open_field: Option<(u16, CoerceKind, usize)> = None;
+    // Tracks one redundant inner `OpenCap(UNNAMED, c) ... CloseCap` matching the exact outer span.
+    let mut inner_unnamed: Option<(CoerceKind, Option<usize>)> = None;
+
+    let mut inline_stack: Vec<(u16, usize)> = Vec::new();
+    let mut cur_rule = prog.entry_rule;
+    let mut pc = prog.rules[cur_rule as usize].entry_pc as usize;
 
     while pc < exec_insts.len() {
         step_count += 1;
-        match exec_insts[pc] {
+        if step_count > 2048 {
+            return None;
+        }
+        let inst = exec_insts[pc];
+        if obj_closed && !matches!(inst, ExecInstr::Raw(PegInstr::Return)) {
+            return None;
+        }
+        if matches!(inner_unnamed, Some((_, Some(_))))
+            && !matches!(inst, ExecInstr::Raw(PegInstr::Return | PegInstr::CloseCap))
+        {
+            return None;
+        }
+        match inst {
             ExecInstr::Raw(PegInstr::Return) => {
-                if open_field.is_some() {
+                if let Some((prev_rule, ret_pc)) = inline_stack.pop() {
+                    cur_rule = prev_rule;
+                    pc = ret_pc;
+                    continue;
+                }
+                if open_field.is_some() || inner_unnamed.is_some() || (in_obj && !obj_closed) {
                     return None;
                 }
-                let full_mask = if nf == 32 { u32::MAX } else { (1u32 << nf) - 1 };
-                return Some(LinearPlan {
-                    ops,
-                    step_count,
-                    cap_count,
-                    all_fields_present: seen_mask == full_mask,
-                });
+                break;
+            }
+            ExecInstr::Raw(PegInstr::Call(rid)) => {
+                if inline_stack.len() >= MAX_INLINE_DEPTH
+                    || (rid as usize) >= prog.rules.len()
+                    || rid == cur_rule
+                    || inline_stack.iter().any(|&(r, _)| r == rid)
+                {
+                    return None;
+                }
+                inline_stack.push((cur_rule, pc + 1));
+                depth_needed = depth_needed.max(1 + inline_stack.len());
+                cur_rule = rid;
+                pc = prog.rules[rid as usize].entry_pc as usize;
+            }
+            ExecInstr::Raw(PegInstr::OpenObj) => {
+                if in_obj || !raw_ops.is_empty() || open_field.is_some() || !inline_stack.is_empty()
+                {
+                    return None;
+                }
+                in_obj = true;
+                cap_count += 1;
+                pc += 1;
+            }
+            ExecInstr::Raw(PegInstr::CloseContainer) => {
+                if !in_obj || obj_closed || open_field.is_some() || !inline_stack.is_empty() {
+                    return None;
+                }
+                obj_closed = true;
+                cap_count += 1;
+                pc += 1;
             }
             ExecInstr::Raw(PegInstr::OpenCap(fi, coerce)) => {
-                if open_field.is_some()
-                    || fi == UNNAMED_FIELD
-                    || (fi as usize) >= nf
-                    || (seen_mask & (1u32 << fi)) != 0
-                {
+                if fi == UNNAMED_FIELD {
+                    let (_, _, ops_at_open) = open_field?;
+                    if inner_unnamed.is_some() || raw_ops.len() != ops_at_open {
+                        return None;
+                    }
+                    inner_unnamed = Some((coerce, None));
+                    cap_count += 1;
+                    pc += 1;
+                    continue;
+                }
+                if open_field.is_some() || (fi as usize) >= nf || (seen_mask & (1u32 << fi)) != 0 {
                     return None;
                 }
                 seen_mask |= 1u32 << fi;
                 cap_count += 1;
-                // Fuse `OpenCap + single span/skip + CloseCap` into one op.
-                if pc + 2 < exec_insts.len()
-                    && matches!(exec_insts[pc + 2], ExecInstr::Raw(PegInstr::CloseCap))
-                {
-                    let fused = match exec_insts[pc + 1] {
-                        ExecInstr::ShuftiSpan(c, m) => Some(LinearOp::CapShufti(fi, coerce, c, m)),
-                        ExecInstr::SkipToBytes(n, bs, m, c) => {
-                            Some(LinearOp::CapSkip(fi, coerce, n, bs, m, c))
-                        }
-                        _ => None,
-                    };
-                    if let Some(fop) = fused {
-                        ops.push(fop);
-                        step_count += 2;
-                        pc += 3;
-                        continue;
-                    }
-                }
-                open_field = Some((fi, coerce));
-                ops.push(LinearOp::OpenCap);
+                raw_ops.push(LinearOp::OpenCap);
+                open_field = Some((fi, coerce, raw_ops.len()));
                 pc += 1;
             }
             ExecInstr::Raw(PegInstr::CloseCap) => {
-                let (fi, coerce) = open_field.take()?;
-                ops.push(LinearOp::CloseCap(fi, coerce));
+                if let Some((inner_c, None)) = inner_unnamed {
+                    inner_unnamed = Some((inner_c, Some(raw_ops.len())));
+                    pc += 1;
+                    continue;
+                }
+                let (fi, outer_c, _) = open_field.take()?;
+                let eff_c = match inner_unnamed.take() {
+                    None => outer_c,
+                    Some((inner_c, Some(close_len))) if close_len == raw_ops.len() => {
+                        match (outer_c, inner_c) {
+                            (CoerceKind::None, c) | (c, CoerceKind::None) => c,
+                            (a, b) if a == b => a,
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                cap_fields.push((fi, eff_c));
+                raw_ops.push(LinearOp::CloseCap(fi, eff_c));
                 pc += 1;
             }
             ExecInstr::Raw(PegInstr::Char(b)) => {
-                ops.push(LinearOp::Char(b));
+                raw_ops.push(LinearOp::Char(b));
                 pc += 1;
             }
             ExecInstr::Raw(PegInstr::Literal(o, l)) => {
-                ops.push(LinearOp::Literal(o, l));
+                let lit = prog.literal_bytes(o, l);
+                if (8..=16).contains(&lit.len()) {
+                    let w0 = u64::from_ne_bytes(lit[..8].try_into().unwrap());
+                    let w1 = u64::from_ne_bytes(lit[lit.len() - 8..].try_into().unwrap());
+                    raw_ops.push(LinearOp::Lit8To16(w0, w1, lit.len() as u8, u8::MAX));
+                } else if lit.len() < 8 {
+                    let mut buf = [0u8; 8];
+                    buf[..lit.len()].copy_from_slice(lit);
+                    raw_ops.push(LinearOp::LitSmall(buf, lit.len() as u8, u8::MAX));
+                } else {
+                    raw_ops.push(LinearOp::Literal(o, l, u8::MAX));
+                }
                 pc += 1;
             }
             ExecInstr::ShuftiSpan(c, m) => {
-                ops.push(LinearOp::ShuftiSpan(c, m));
+                raw_ops.push(LinearOp::ShuftiSpan(c, m));
                 pc += 1;
             }
             ExecInstr::SkipToBytes(n, bs, m, c) => {
-                ops.push(LinearOp::Skip(n, bs, m, c));
+                raw_ops.push(LinearOp::Skip(n, bs, m, c));
                 pc += 1;
             }
             _ => return None,
         }
     }
-    None
+
+    if cap_fields.is_empty() || !inline_stack.is_empty() {
+        return None;
+    }
+
+    // Pass 2: Peephole-fuse capture spans, ASCII digit ints, and span+delimiter pairs.
+    let mut ops = Vec::with_capacity(raw_ops.len());
+    let mut i = 0usize;
+    while i < raw_ops.len() {
+        if i + 2 < raw_ops.len()
+            && matches!(raw_ops[i], LinearOp::OpenCap)
+            && let LinearOp::CloseCap(fi, coerce) = raw_ops[i + 2]
+        {
+            match raw_ops[i + 1] {
+                LinearOp::ShuftiSpan(c, m) => {
+                    if coerce == CoerceKind::Int && is_ascii_digit_class(&prog.classes[c as usize])
+                    {
+                        ops.push(LinearOp::CapUint(fi, m));
+                    } else {
+                        ops.push(LinearOp::CapShufti(fi, coerce, c, m));
+                    }
+                    i += 3;
+                    continue;
+                }
+                LinearOp::Skip(n, bs, m, c) => {
+                    ops.push(LinearOp::CapSkip(fi, coerce, n, bs, m, c));
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if i + 1 < raw_ops.len()
+            && let LinearOp::ShuftiSpan(c, m) = raw_ops[i]
+            && let LinearOp::Char(delim) = raw_ops[i + 1]
+        {
+            ops.push(LinearOp::ShuftiSpanChar(c, m, delim));
+            i += 2;
+            continue;
+        }
+        ops.push(raw_ops[i]);
+        i += 1;
+    }
+
+    // Pass 3: Resolve each captured field key to zero-copy `SrcLit` (when present in a matched
+    // literal) or packed `key_arena`.
+    let mut key_arena = Vec::new();
+    let mut cap_order = Vec::with_capacity(cap_fields.len());
+    let mut next_lit_slot = 0u8;
+    for &(fi, coerce) in &cap_fields {
+        let kb = prog.fields[fi as usize].name.as_bytes();
+        let flags = ascii_flag(kb);
+        let mut key_src = None;
+        for op in &mut ops {
+            let mut tmp16 = [0u8; 16];
+            let (lit_bytes, slot_ref): (&[u8], &mut u8) = match op {
+                LinearOp::Lit8To16(w0, w1, len, slot) => {
+                    let l = usize::from(*len);
+                    tmp16[..8].copy_from_slice(&w0.to_ne_bytes());
+                    tmp16[l - 8..l].copy_from_slice(&w1.to_ne_bytes());
+                    (&tmp16[..l], slot)
+                }
+                LinearOp::LitSmall(buf, len, slot) => (&buf[..usize::from(*len)], slot),
+                LinearOp::Literal(o, l, slot) => (prog.literal_bytes(*o, *l), slot),
+                _ => continue,
+            };
+            if let Some(sub_off) = find_subslice(lit_bytes, kb) {
+                let slot = if *slot_ref != u8::MAX {
+                    *slot_ref
+                } else if (next_lit_slot as usize) < MAX_LINEAR_FIELDS {
+                    let s = next_lit_slot;
+                    next_lit_slot += 1;
+                    *slot_ref = s;
+                    s
+                } else {
+                    continue;
+                };
+                key_src = Some(LinearKeySrc::SrcLit {
+                    lit_slot: slot,
+                    sub_off: sub_off as u32,
+                    len: kb.len() as u32,
+                    flags,
+                });
+                break;
+            }
+        }
+        let key = key_src.unwrap_or_else(|| {
+            let off = key_arena.len() as u32;
+            key_arena.extend_from_slice(kb);
+            LinearKeySrc::Arena {
+                off,
+                len: kb.len() as u32,
+                flags: flags | node_flags::IN_ARENA,
+            }
+        });
+        cap_order.push(LinearFieldOut {
+            field_idx: fi,
+            coerce,
+            key,
+        });
+    }
+
+    let full_mask = if nf == 32 { u32::MAX } else { (1u32 << nf) - 1 };
+    Some(LinearPlan {
+        ops,
+        cap_order,
+        key_arena,
+        step_count,
+        cap_count,
+        depth_needed,
+        all_fields_present: seen_mask == full_mask,
+    })
 }
 
 fn match_class_at(inp: &[u8], pos: usize, cls: &CharClass) -> Option<usize> {
@@ -2514,5 +3047,120 @@ mod tests {
             panic!("expected FlatI64 offset");
         };
         assert_eq!(offs[0], big_off as i64);
+    }
+
+    #[test]
+    fn linear_plan_obj_call_and_direct_tape_match_vm_exactly() {
+        // Simulates `{ [0-9]+ ' status=' status: num ' latency_ms=' lat: num }; num := [0-9]+ :int`
+        let mut dig_cls = CharClass::default();
+        for b in b'0'..=b'9' {
+            dig_cls.ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+        let mut bytes = Vec::new();
+        let o0 = bytes.len() as u32;
+        bytes.extend_from_slice(b" status=");
+        let o1 = bytes.len() as u32;
+        bytes.extend_from_slice(b" latency_ms=");
+        let prog = PegProgram {
+            rules: vec![
+                PegRuleInfo {
+                    name: String::from("line"),
+                    entry_pc: 0,
+                    is_lexical: false,
+                    is_silent: false,
+                    emits_captures: true,
+                    memo_slot: None,
+                    first: FirstSet::EMPTY,
+                },
+                PegRuleInfo {
+                    name: String::from("num"),
+                    entry_pc: 11,
+                    is_lexical: true,
+                    is_silent: false,
+                    emits_captures: true,
+                    memo_slot: None,
+                    first: FirstSet::EMPTY,
+                },
+            ],
+            entry_rule: 0,
+            skip_rule: None,
+            skip_pc: None,
+            insts: vec![
+                PegInstr::OpenObj,
+                PegInstr::SimdSpan(0, 1),
+                PegInstr::Literal(o0, 8),
+                PegInstr::OpenCap(0, CoerceKind::Int),
+                PegInstr::Call(1),
+                PegInstr::CloseCap,
+                PegInstr::Literal(o1, 12),
+                PegInstr::OpenCap(1, CoerceKind::Int),
+                PegInstr::Call(1),
+                PegInstr::CloseCap,
+                PegInstr::CloseContainer,
+                PegInstr::Return,
+                // rule 1 (`num`)
+                PegInstr::OpenCap(UNNAMED_FIELD, CoerceKind::Int),
+                PegInstr::SimdSpan(0, 1),
+                PegInstr::CloseCap,
+                PegInstr::Return,
+            ],
+            bytes,
+            classes: vec![dig_cls],
+            regexes: Vec::new(),
+            fields: vec![
+                CapField {
+                    name: String::from("status"),
+                    ty: LogicalType::Int64,
+                    coerce: CoerceKind::Int,
+                },
+                CapField {
+                    name: String::from("lat"),
+                    ty: LogicalType::Int64,
+                    coerce: CoerceKind::Int,
+                },
+            ],
+            consts: Vec::new(),
+            memo_count: 0,
+            auto_cuts: 0,
+        };
+        let mut prog_fixed = prog;
+        prog_fixed.rules[1].entry_pc = 12;
+        let eng = PegEngine::new(prog_fixed).unwrap();
+        let plan = eng.linear_plan.as_ref().expect("linear plan compiled");
+        assert!(plan.key_arena.is_empty(), "keys should be zero-copy SrcLit");
+        assert!(
+            plan.ops
+                .iter()
+                .any(|op| matches!(op, LinearOp::CapUint(..)))
+        );
+
+        let line = b"42 status=503 latency_ms=142";
+        let mut sc = PegScratch::new();
+        let lim = PegLimits::default();
+        let fast = eng.parse_to_tape(line, false, &lim, &mut sc).unwrap();
+        let m = eng.parse(line, false, &lim, &mut sc).unwrap();
+        let slow = eng
+            .caps_to_tape(line, m.end_pos, &sc.caps, &sc.cap_ends)
+            .unwrap();
+        assert_eq!(fast.end_pos, slow.end_pos);
+        assert_eq!(fast.spans, slow.spans);
+        assert_eq!(fast.tape.to_scalar(0), slow.tape.to_scalar(0));
+        assert!(fast.tape.arena().is_empty());
+
+        // Overflow (> i64::MAX) must fail identically via fallback diagnostics.
+        let bad = b"42 status=99999999999999999999 latency_ms=1";
+        assert!(eng.parse_to_tape(bad, false, &lim, &mut sc).is_err());
+
+        // Arena-key fallback (`kv_test_engine` has no literals matching "k"/"v") must match VM too.
+        let kv = kv_test_engine();
+        assert!(kv.linear_plan.is_some());
+        let kv_in = b"alpha=987654321012345678";
+        let kv_fast = kv.parse_to_tape(kv_in, false, &lim, &mut sc).unwrap();
+        let kv_m = kv.parse(kv_in, false, &lim, &mut sc).unwrap();
+        let kv_slow = kv
+            .caps_to_tape(kv_in, kv_m.end_pos, &sc.caps, &sc.cap_ends)
+            .unwrap();
+        assert_eq!(kv_fast.spans, kv_slow.spans);
+        assert_eq!(kv_fast.tape.to_scalar(0), kv_slow.tape.to_scalar(0));
     }
 }

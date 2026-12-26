@@ -1,0 +1,3 @@
+[[rules]]
+files = ["deploy/*.yaml"]
+schema = "schemas/deploy.schema.json"

@@ -1,0 +1,53 @@
+# Temporary standalone workspace marker so `bindings/python` builds independently during Wave 2.
+# Root workspace integration will remove this `[workspace]` table after Wave 1+2 merge.
+[workspace]
+
+[package]
+name = "stury-py"
+version = "0.0.1-dev"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Free-threaded Python bindings for stury with zero-copy Apache Arrow PyCapsule interop"
+repository = "https://github.com/filip-41/stury-rs"
+
+[lib]
+name = "_stury"
+crate-type = ["cdylib"]
+
+[features]
+default = ["io-zstd-c"]
+io-zstd-c = ["stury/io-zstd-c", "stury-c/io-zstd-c"]
+
+[dependencies]
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py39"] }
+stury = { path = "../..", default-features = false, features = [
+    "std",
+    "cst",
+    "fmt-json",
+    "fmt-csv",
+    "fmt-parquet",
+    "fmt-arrow",
+    "fmt-sty",
+    "dbsty",
+    "fmt-sheet",
+    "fmt-yaml",
+    "fmt-xml",
+    "fmt-html",
+    "fmt-config",
+    "fmt-binary",
+    "query-nav",
+    "query-peg",
+    "query-core",
+    "schema",
+    "io-gzip",
+    "io-zstd",
+] }
+stury-c = { path = "../c", default-features = false }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,788 @@
+.TH STURY 1 "2026-12-26" "stury 1.0.0" "General Commands Manual"
+.SH NAME
+stury \- multi\-format structured data query, validation, conversion, and
+lossless edit CLI
+.SH SYNOPSIS
+.B stury
+[\fIOPTIONS\fR] [\fIFILTER\fR] [\fIFILE\fR...] [\-\-args \fISTRING\fR... |
+\-\-jsonargs \fIJSON\fR...]
+.br
+.B stury validate\fR|\fBcheck
+[\fIOPTIONS\fR] [\fIFILE\fR...]
+.br
+.B stury check \-\-schema
+.I SCHEMA
+[\fIOPTIONS\fR] [\fIFILE\fR...]
+.br
+.B stury check \-\-sq
+[\fIOPTIONS\fR] \fIFILTER\fR [\fIFILE\fR...]
+.br
+.B stury schema
+\fIinfer\fR|\fIimpact\fR|\fImigrate\fR|\fIcodegen\fR [\fIOPTIONS\fR] ...
+.br
+.B stury fmt
+[\fIOPTIONS\fR] [\fIFILE\fR...]
+.br
+.B stury edit
+[\fIOPTIONS\fR] [\fIFILTER\fR] [\fIFILE\fR...]
+.br
+.B stury patch
+[\fIOPTIONS\fR] \fIPATCH\fR [\fIFILE\fR...]
+.br
+.B stury diff
+[\fIOPTIONS\fR] \fIOLD NEW\fR
+.br
+.B stury merge
+[\fIOPTIONS\fR] \fIBASE OURS THEIRS\fR
+.br
+.B stury inspect
+[\fIOPTIONS\fR] [\fIFILE\fR...]
+.br
+.B stury db
+\fIinit\fR|\fIimport\fR|\fIexport\fR|\fIcompact\fR|\fIverify\fR|\fIstatus\fR|\fIindex\fR
+[\fIOPTIONS\fR] ...
+.br
+.B stury config
+[\fIshow\fR|\fIvalidate\fR|\fIschema\fR] [\fIOPTIONS\fR]
+.br
+.B stury repl
+[\fIOPTIONS\fR] [\fIFILE\fR]
+.br
+.B stury serve
+(\-\-stdio | \-\-socket \fIPATH\fR) [\fIOPTIONS\fR]
+.br
+.B stury mcp
+[\fIOPTIONS\fR]
+.br
+.B stury completions
+\fIbash\fR|\fIzsh\fR|\fIfish\fR|\fIpowershell\fR|\fIelvish\fR [\-o \fIFILE\fR]
+.br
+.B stury help
+[\fISUBCOMMAND\fR|\fIformats\fR|\fIlanguages\fR|\fIconfig\fR|\fIexit\-codes\fR|\fIall\fR]
+.br
+.B stury
+\-h | \-\-help | \-V | \-\-version
+.SH DESCRIPTION
+.B stury
+queries, validates, formats, converts, diffs, merges, inspects, and losslessly
+edits structured
+data across 23 formats using 7 mutually exclusive query languages: Stury Query
+(\fB\-\-sq\fR,
+default), jq 1.8.2 (\fB\-\-jq\fR), stateless SQL (\fB\-\-sql\fR), RFC 9535
+JSONPath
+(\fB\-\-jsonpath\fR), W3C XPath 1.0 (\fB\-\-xpath\fR), CSS selectors
+(\fB\-\-css\fR), and
+cut\-bounded PEG grammars (\fB\-\-peg\fR).
+.PP
+Subcommands are recognized when one appears as the first non\-option argument
+(unless
+\fB\-f\fR/\fB\-\-from\-file\fR or an explicit language flag appeared earlier).
+When no \fIFILE\fR is given (or \fB\-\fR is passed), \fBstury\fR reads standard
+input.
+When no \fIFILTER\fR is given in query mode, each language evaluates its
+default identity
+expression (\fBinput\fR for \fBsq\fR, \fB.\fR for \fBjq\fR, \fBSELECT * FROM
+_\fR for
+\fBsql\fR, \fB$\fR for \fBjsonpath\fR, \fB/*\fR for \fBxpath\fR, \fB*\fR for
+\fBcss\fR;
+\fB\-\-peg\fR requires an explicit grammar).
+.SH QUERY LANGUAGES
+Query language flags are mutually exclusive; \fB\-\-sq\fR is the default.
+Passing a file to \fB\-f\fR/\fB\-\-from\-file\fR without an explicit language
+flag detects
+the language from its extension (\fB.sq\fR, \fB.jq\fR, \fB.sql\fR,
+\fB.jsonpath\fR/\fB.jp\fR,
+\fB.xpath\fR/\fB.xp\fR, \fB.css\fR, \fB.peg\fR).
+.TP
+.B \-\-sq
+Evaluate as Stury Query (default). Supports pipelines, joins, grouping/windows,
+declarative \fBshape\fR/\fBcheck\fR validation, lossless \fBupdate { ... }\fR
+edits, and
+inline cross\-language embeds \fB~lang[(target)][:mode][#...]{...}[#...]\fR for
+\fB~sq\fR, \fB~jq\fR, \fB~sql\fR, \fB~jsonpath\fR, \fB~xpath\fR, \fB~css\fR,
+and \fB~peg\fR.
+.TP
+.BI \-\-sq\-shadowing\-keywords " MODE"
+Set \fBsq\fR keyword shadowing policy: \fBwarn\fR (default), \fBdisabled\fR,
+\fBenforce\fR, or \fBstrict\-enforce\fR. Implies \fB\-\-sq\fR.
+.TP
+.B \-\-jq
+Evaluate as jq 1.8.2 compatible filter. Supports \fB\-\-stream\fR,
+\fB\-\-stream\-errors\fR,
+\fB\-L\fR modules, and variable/positional bindings.
+.TP
+.B \-\-sql
+Evaluate as stateless vectorized SQL over any format (primary input bound as
+\fB_\fR or
+\fBinput\fR; attach auxiliary sources with \fB\-\-with\fR or query
+\fB.dbsty/\fR tables directly).
+.TP
+.B \-\-jsonpath
+Evaluate as RFC 9535 JSONPath over tree formats (streams NDJSON and RFC 7464
+sequences).
+.TP
+.B \-\-xpath
+Evaluate as W3C XPath 1.0 over XML/HTML and tree formats.
+.TP
+.BI \-\-xpath\-ns " PREFIX=URI"
+Bind an XML namespace prefix for \fB\-\-xpath\fR and \fB\-\-css\fR (repeatable).
+.TP
+.B \-\-css
+Evaluate as CSS selectors over HTML/XML. Supports display suffixes:
+\fBtext{}\fR, \fBattr{name}\fR, \fBhtml{}\fR, \fBjson{}\fR, and \fBtable{}\fR.
+.TP
+.B \-\-peg
+Evaluate a cut\-bounded PEG grammar over raw text (\fB\-R\fR streams
+line\-by\-line) or documents.
+.SH FORMATS
+Format names are case\-insensitive.
+When \fB\-\-from\fR is omitted, formats are inferred from file extensions
+(after stripping
+optional \fB.gz\fR/\fB.gzip\fR, \fB.zst\fR/\fB.zstd\fR, or \fB.lz4\fR suffixes)
+or content
+sniffing.
+Gzip, Zstandard, and LZ4 inputs are decompressed transparently within
+\fB\-\-max\-memory\fR,
+and UTF\-16/UTF\-32 BOM inputs are transcoded to UTF\-8.
+.TP
+.B Text & document formats
+\fBjson\fR, \fBjsonc\fR, \fBjson5\fR, \fBndjson\fR (\fBjsonl\fR, \fBldjson\fR,
+\fBjsonlines\fR),
+\fBjson\-seq\fR (\fBjsonseq\fR, \fBrfc7464\fR, \fBseq\fR), \fByaml\fR
+(\fByml\fR),
+\fBtoml\fR (\fBtoml:1.1\fR, \fBtoml1.1\fR, \fBtoml:1.0\fR, \fBtoml1.0\fR),
+\fBhcl\fR (\fBhcl2\fR, \fBtf\fR, \fBtfvars\fR), \fBxml\fR, \fBhtml\fR
+(\fBhtm\fR, \fBhtml5\fR),
+\fBini\fR (\fBcfg\fR), \fBdotenv\fR (\fBenv\fR), \fBproperties\fR (\fBprops\fR,
+\fBjava\-properties\fR),
+\fBlua\fR (\fBlua5.4\fR, \fBlua\-config\fR).
+.TP
+.B Tabular, columnar, spreadsheet & binary formats
+\fBcsv\fR, \fBtsv\fR (\fBtab\fR), \fBcbor\fR, \fBmsgpack\fR (\fBmp\fR,
+\fBmpk\fR, \fBmsgpk\fR),
+\fBparquet\fR (\fBpq\fR, \fBparq\fR), \fBarrow\fR (\fBarrow\-ipc\fR,
+\fBarrow:file\fR,
+\fBarrow:stream\fR, \fBarrows\fR, \fBipc\fR, \fBfeather\fR), \fBsty\fR
+(\fBstyf\fR),
+\fBxlsx\fR (\fBxlsm\fR, \fBexcel\fR), \fBods\fR (\fBodf\fR, \fBopendocument\fR).
+.TP
+.B Output\-only renderers (\-\-to)
+\fBtable\fR (aligned terminal table, shorthand \fB\-\-table\fR) and \fBraw\fR
+(unquoted raw strings).
+.PP
+Writing binary formats (\fBcbor\fR, \fBmsgpack\fR, \fBparquet\fR, \fBarrow\fR,
+\fBsty\fR,
+\fBxlsx\fR, \fBods\fR) directly to a TTY is refused unless \fB\-\-force\fR is
+set or output
+is redirected / written via \fB\-o\fR.
+.SH OPTIONS
+.SS General & Output Formatting
+.TP
+.BR \-h ", " \-\-help
+Show top\-level or subcommand\-specific help and exit 0.
+.TP
+.BR \-V ", " \-\-version
+Print version and detected SIMD ISA tier and exit 0.
+.TP
+.BI \-\-from " FORMAT"
+Force input format (including \fBtoml:1.0\fR / \fBtoml:1.1\fR).
+.TP
+.BI \-\-to " FORMAT"
+Set output format (any writable format, \fBarrow:stream\fR, \fBraw\fR, or
+\fBtable\fR).
+Cannot be combined with \fB\-\-table\fR unless both select \fBtable\fR.
+\fBndjson\fR and \fBjson\-seq\fR refuse \fB\-\-tab\fR and \fB\-\-indent\fR > 0.
+.TP
+.B \-\-table
+Render an aligned terminal table (shorthand for \fB\-\-to table\fR).
+Under \fBstury schema\fR (\fBinfer\fR, \fBmigrate\fR, \fBcodegen\fR),
+\fB\-\-table\fR \fINAME\fR
+instead specifies the SQL table name.
+.TP
+.BR \-o ", " \-\-output ", " \-\-out " " \fIFILE\fR
+Write output to \fIFILE\fR instead of stdout (atomic rename on overwrite).
+Cannot be combined with \fB\-i\fR/\fB\-\-in\-place\fR or \fB\-\-check\fR.
+.TP
+.B \-\-force
+Allow writing binary formats directly to an interactive terminal.
+.TP
+.BR \-c ", " \-\-compact\-output
+Compact single\-line output.
+.TP
+.BR \-r ", " \-\-raw\-output
+Emit raw unquoted strings (note: \fB\-r\fR selects \fB\-\-recursive\fR on
+\fBfmt\fR and \fBedit\fR).
+.TP
+.BR \-j ", " \-\-join\-output
+Like \fB\-r\fR, without a trailing newline after each value.
+.TP
+.B \-\-raw\-output0
+Like \fB\-r\fR, terminating each emitted value with a NUL byte.
+.TP
+.BR \-S ", " \-\-sort\-keys
+Sort object/map keys lexicographically.
+.TP
+.BR \-a ", " \-\-ascii\-output
+Escape non\-ASCII characters in output.
+.TP
+.BR \-C ", " \-\-color\-output
+Force ANSI colored output.
+.TP
+.BR \-M ", " \-\-monochrome\-output
+Disable ANSI colored output.
+.TP
+.BI \-\-color " MODE"
+Set color policy: \fBauto\fR (default), \fBalways\fR (\fBtrue\fR/\fB1\fR), or
+\fBnever\fR (\fBfalse\fR/\fB0\fR).
+.TP
+.BI \-\-indent " N"
+Set indentation width between \fB\-1\fR and \fB7\fR (\fB\-1\fR selects tab
+indentation).
+.TP
+.B \-\-tab
+Indent output with tabs (equivalent to \fB\-\-indent \-1\fR).
+.TP
+.B \-\-unbuffered
+Flush output after each emitted value.
+.SS Input, Framing & Query Bindings
+.TP
+.BR \-n ", " \-\-null\-input
+Use \fBnull\fR as the single input value instead of reading files/stdin.
+.TP
+.BR \-R ", " \-\-raw\-input
+Read input lines as raw strings.
+.TP
+.BR \-s ", " \-\-slurp
+Collect all input values into an array before running the filter.
+.TP
+.BR \-e ", " \-\-exit\-status
+Set exit code from output truthiness (1 for \fBfalse\fR/\fBnull\fR, 4 for no
+output, 0 otherwise).
+.TP
+.BR \-f ", " \-\-from\-file " " \fIFILE\fR
+Read filter, edit script, or JSON Patch from \fIFILE\fR.
+.TP
+.BR \-L ", " \-\-library\-path " " \fIDIR\fR
+Add \fIDIR\fR to the module search path (repeatable).
+.TP
+.BI \-\-arg " NAME VALUE"
+Bind string variable \fB$NAME\fR (repeatable).
+.TP
+.BI \-\-argjson " NAME JSON"
+Bind JSON variable \fB$NAME\fR (repeatable).
+.TP
+.BI \-\-rawfile " NAME FILE"
+Bind \fB$NAME\fR to the raw UTF\-8 contents of \fIFILE\fR (repeatable).
+.TP
+.BI \-\-slurpfile " NAME FILE"
+Bind \fB$NAME\fR to an array of JSON values read from \fIFILE\fR (repeatable).
+.TP
+.B \-\-args
+Pass remaining positional arguments as \fB$ARGS.positional\fR strings.
+.TP
+.B \-\-jsonargs
+Pass remaining positional arguments as \fB$ARGS.positional\fR parsed JSON
+values.
+.TP
+.B \-\-seq
+Read and write RFC 7464 JSON text sequences (defaults \fB\-\-from\fR and
+\fB\-\-to\fR to \fBjson\-seq\fR).
+.TP
+.B \-\-stream
+Emit jq streaming \fB[path, leaf]\fR events (\fB\-\-jq\fR only).
+.TP
+.B \-\-stream\-errors
+Implies \fB\-\-stream\fR; emit parse errors as values (\fB\-\-jq\fR only).
+.TP
+.BI \-\-with " NAME=[FORMAT:]PATH"
+Register an auxiliary table or variable (repeatable; names must be unique
+case\-insensitively).
+.TP
+.B \-\-with\-filename
+Include a \fB_filename\fR provenance column on SQL/relational queries.
+.TP
+.B \-\-null\-missing\-columns
+Treat missing columns as \fBNULL\fR when unioning heterogeneous SQL/relational
+inputs.
+.TP
+.B \-\-explain
+Print the compiled query/navigation execution plan to stderr and exit 0.
+.TP
+.B \-\-explain\-analyze
+Execute the query and print the plan with runtime timings to stderr.
+.SS Format\-Specific Options
+.TP
+.BI \-\-facts\-policy " MODE"
+Cross\-format semantic fact handling: \fBpreserve\fR (default), \fBdrop\fR,
+\fBstrict\fR, or \fBwarn\fR.
+.TP
+.BI \-\-binary\-format " MODE"
+Binary scalar text encoding: \fBbase64\fR (default) or \fBhex\fR.
+.TP
+.B \-\-show\-tags
+Emit CBOR, YAML, or MessagePack tags as JSON wrapper objects.
+.TP
+.BI \-\-sheet " NAME_OR_INDEX"
+Select worksheet for XLSX/ODS inputs.
+.TP
+.B \-\-eval\-formulas
+Re\-evaluate spreadsheet formulas instead of reading cached values.
+.TP
+.B \-\-expand\-env
+Expand \fB$VAR\fR and \fB${VAR}\fR references in Dotenv inputs.
+.TP
+.BR \-\-header ", " \-\-no\-header
+Force CSV/TSV header row interpretation on or off.
+.TP
+.BI \-\-delimiter " CHAR"
+Single ASCII byte CSV/TSV delimiter (accepts \fB\\t\fR or \fBtab\fR).
+.TP
+.BI \-\-quote " CHAR"
+Single ASCII byte CSV/TSV quote character (default \fB"\fR).
+.TP
+.B \-\-all\-strings
+Disable CSV/TSV type inference and read all cells as strings.
+.TP
+.BI \-\-comment " CHAR"
+Single ASCII byte CSV/TSV line\-comment prefix.
+.TP
+.B \-\-ragged
+Tolerate ragged CSV/TSV rows (pad/truncate instead of error).
+.TP
+.B \-\-xinclude
+Expand sandboxed W3C XInclude 1.0 \fB<xi:include>\fR directives on XML inputs
+(not valid with
+\fBedit\fR, \fBpatch\fR, \fBinspect\fR, or \fBconfig\fR).
+Rejects URI schemes and escaping/dangling symlinks; bounded to depth 32, 256
+includes, and
+\fBmin(max_memory, 16 MiB)\fR.
+.TP
+.BI \-\-xinclude\-base " DIR"
+Override the sandbox root directory for \fB\-\-xinclude\fR (requires
+\fB\-\-xinclude\fR).
+.SS Rewrite, Edit, Diff & Merge Options
+.TP
+.BR \-i ", " \-\-in\-place
+Atomically update file(s) in place (\fBfmt\fR, \fBedit\fR, \fBpatch\fR,
+\fBmerge\fR).
+Refuses compressed files; requires \fB\-r\fR/\fB\-\-recursive\fR for directory
+arguments.
+Cannot combine with \fB\-\-check\fR, \fB\-\-diff\fR, or \fB\-o\fR.
+.TP
+.B \-\-check
+Exit 1 if any file would change (\fBfmt\fR, \fBedit\fR, \fBpatch\fR); alias for
+\fBconfig validate\fR on \fBconfig\fR.
+.TP
+.B \-\-diff
+Preview unified diff without writing (\fBfmt\fR, \fBedit\fR, \fBpatch\fR; exits
+1 if changed).
+.TP
+.BR \-\-create ", " \-\-upsert
+Create missing parent/leaf keys when setting paths in \fBedit\fR.
+.TP
+.B \-\-verify
+Run post\-commit CST verification in \fBedit\fR and \fBpatch\fR.
+.TP
+.B \-\-edit\-anchors
+Allow unsharing YAML anchors/aliases during \fBedit\fR and \fBpatch\fR.
+.TP
+.B \-\-emit\-patch
+Emit an RFC 6902 JSON Patch array from \fBdiff\fR.
+.TP
+.B \-\-stat
+Print summary counts (\fB+added\fR, \fB\-removed\fR, \fB~modified\fR) in
+\fBdiff\fR.
+.TP
+.B \-\-no\-moves
+Disable move detection on tree \fBdiff\fR.
+.TP
+.BI \-\-key " COLS"
+Comma\-separated primary key column(s) for \fBdiff\fR, \fBmerge\fR (single
+column), or \fBdb import\fR.
+.TP
+.BI \-\-strategy " MODE"
+Conflict resolution strategy for \fBmerge\fR: \fBstrict\fR (default, alias
+\fBfail\fR),
+\fBours\fR, \fBtheirs\fR, or \fBconflict\-markers\fR (alias \fBmarkers\fR; CST
+formats only).
+.SS Schema & Database Options
+.TP
+.BI \-\-schema " PATH"
+Validate inputs against a JSON Schema, SQL DDL, or XSD 1.0 schema
+(\fBcheck\fR/\fBvalidate\fR only).
+.TP
+.BI \-\-dialect " NAME"
+Output schema dialect for \fBschema infer\fR: \fBjson\-schema\fR (default) or
+\fBsql\-ddl\fR.
+.TP
+.B \-\-two\-pass
+Re\-validate inputs and widen constraints during \fBschema infer\fR.
+.TP
+.BI \-\-mode " MODE"
+Compatibility direction for \fBschema impact\fR: \fBbackward\fR (default),
+\fBforward\fR, or \fBfull\fR.
+.TP
+.BI \-\-format " text|json"
+Output format for \fBcheck \-\-schema\fR, \fBschema impact\fR, and \fBschema
+migrate\fR (default \fBtext\fR).
+.TP
+.BI \-\-target " TARGET"
+Target language for \fBschema codegen\fR: \fBrust\fR,
+\fBts\fR|\fBtypescript\fR, \fBpython\fR,
+\fBsql\fR, or \fBjson\-schema\fR.
+.TP
+.BI \-\-name " NAME"
+Root type or schema name for \fBschema infer\fR and \fBschema codegen\fR.
+.TP
+.BR \-\-serde ", " \-\-no\-serde
+Enable or disable Rust \fBserde\fR derives in \fBschema codegen\fR (default
+off).
+.TP
+.BI \-\-python\-style " MODE"
+Python codegen style: \fBdataclass\fR (default) or \fBtypeddict\fR.
+.TP
+.BI \-\-budget\-bytes " N"
+Incremental maintenance byte budget for \fBdb compact\fR.
+.TP
+.BI \-\-cols " COLS"
+Comma\-separated indexed column(s) for \fBdb index create\fR.
+.TP
+.BR \-\-unique ", " \-\-secondary ", " \-\-search
+Mutually exclusive index kind for \fBdb index create\fR (default
+\fB\-\-unique\fR).
+.TP
+.BI \-\-weights " W[,W...]"
+Per\-column positive finite BM25F weights in \fB(0, 4095]\fR for \fBdb index
+create \-\-search\fR.
+.SS Resource Budgets & Concurrency
+.TP
+.BI \-\-threads " N"
+Worker thread count (>= 1; inputs below 256 KiB run inline).
+.TP
+.BI \-\-max\-depth " N"
+Maximum nesting depth (>= 1).
+.TP
+.BI \-\-max\-steps " N"
+Maximum query evaluation steps (>= 1; also supported on \fBcheck \-\-sq\fR and
+\fBcheck \-\-schema\fR).
+.TP
+.BI \-\-max\-nodes " N"
+Maximum tape/tree nodes per document (>= 1).
+.TP
+.BI \-\-max\-memory " N"
+Hard memory budget in bytes (plain positive integer, no suffix).
+.SH SUBCOMMANDS
+.TP
+.BR validate ", " check
+Validate syntax, schemas (\fB\-\-schema\fR), or declarative \fBsq\fR rules
+(\fB\-\-sq\fR).
+.TP
+.B schema
+Run \fBinfer\fR, \fBimpact\fR, \fBmigrate\fR, or \fBcodegen\fR.
+.TP
+.B fmt
+Format or transcode between structured formats with optional \fB\-i\fR,
+\fB\-\-check\fR, or \fB\-\-diff\fR.
+.TP
+.B edit
+Apply lossless CST edits using default/\fB\-\-jq\fR edit syntax (\fB.a.b =
+v\fR, \fBadd\fR,
+\fBdel\fR, \fBrename\fR, JSON Patch arrays, \fB|\fR pipelines) or \fB\-\-sq\fR
+update blocks.
+.TP
+.B patch
+Apply an RFC 6902 JSON Patch losslessly via CST.
+.TP
+.B diff
+Compute semantic tree diffs (or RFC 6902 patches via \fB\-\-emit\-patch\fR) and
+keyed columnar diffs.
+.TP
+.B merge
+Perform guarded 3\-way semantic CST merge of \fIBASE OURS THEIRS\fR.
+.TP
+.B inspect
+Zero\-scan O(1) metadata and schema inspection of footers/headers.
+.TP
+.B db
+Manage embedded ACID/MVCC \fB.dbsty/\fR databases: \fBinit\fR, \fBimport\fR,
+\fBexport\fR,
+\fBcompact\fR, \fBverify\fR, \fBstatus\fR, and \fBindex\fR (\fBcreate\fR,
+\fBlist\fR, \fBdrop\fR).
+.TP
+.B config
+Show resolved \fBstury.toml\fR (\fBshow\fR, default; supports \fB\-\-to
+json\fR), validate
+config and referenced schemas/baselines (\fBvalidate\fR), or emit JSON Schema
+(\fBschema\fR).
+.TP
+.B repl
+Interactive cancellable multi\-language query REPL (also \fB\-\-repl\fR).
+.TP
+.B serve
+Persistent NDJSON / JSON\-RPC 2.0 daemon over \fB\-\-stdio\fR or
+\fB\-\-socket\fR.
+.TP
+.B mcp
+Model Context Protocol (MCP) JSON\-RPC 2.0 stdio server (also \fB\-\-mcp\fR).
+.TP
+.B completions
+Generate shell completions for \fBbash\fR, \fBzsh\fR, \fBfish\fR,
+\fBpowershell\fR, or \fBelvish\fR.
+.TP
+.B help
+Show focused help for any subcommand or topic (\fBformats\fR, \fBlanguages\fR,
+\fBexit\-codes\fR, \fBall\fR).
+.SH DIRECTORY WALK AND IGNORE RULES
+Multi\-file commands (\fBquery\fR, \fBvalidate\fR/\fBcheck\fR, \fBfmt\fR,
+\fBedit\fR,
+\fBinspect\fR, \fBschema infer\fR) recursively walk directory arguments in
+deterministic sorted
+order using \fBlstat\fR only (never following symlinks, max depth 256, skipping
+VCS directories
+and \fB.dbsty/\fR databases).
+Hierarchical \fB.gitignore\fR (inside git work trees), \fB.ignore\fR, and
+\fB.sturyignore\fR
+files are honored by default.
+.TP
+.BR \-g ", " \-\-glob " " \fIPAT\fR
+Filter walked files with gitignore\-style globs (\fB*\fR, \fB?\fR, \fB**\fR,
+\fB[abc]\fR,
+\fB{a,b}\fR, \fB!\fR negation; repeatable).
+.TP
+.BI \-\-include " PAT"
+Add a positive glob pattern.
+.TP
+.BI \-\-exclude " PAT"
+Add a negated glob pattern.
+.TP
+.B \-\-no\-ignore
+Do not honor \fB.gitignore\fR, \fB.ignore\fR, or \fB.sturyignore\fR.
+.TP
+.B \-\-hidden
+Include hidden dotfiles/dotdirectories (VCS directories remain skipped).
+.TP
+.B \-\-recursive
+Allow \fB\-i\fR/\fB\-\-in\-place\fR rewrites across directory arguments
+(\fB\-r\fR is a short
+alias on \fBfmt\fR and \fBedit\fR).
+.TP
+.BI \-\-files\-from " FILE"
+Read newline\- or NUL\-delimited input paths from \fIFILE\fR (or \fB\-\fR for
+stdin; bounded
+by \fBmin(max_memory, 64 MiB)\fR).
+.SH CONFIGURATION
+Unless \fB\-\-no\-config\fR is set, \fBstury\fR loads configuration from
+\fB\-\-config\fR,
+else \fBSTURY_CONFIG\fR, else by searching upward for \fBstury.toml\fR until a
+\fB.git\fR
+boundary.
+Supported top\-level keys: \fBversion = 1\fR, \fB[defaults]\fR, \fB[files]\fR,
+\fB[check]\fR,
+\fB[fmt]\fR, and \fB[[rules]]\fR.
+Auto\-discovered configs strictly jail all referenced paths (\fBlib_dirs\fR,
+\fBbaseline\fR,
+\fBschema\fR) to the config root directory, rejecting absolute paths, \fB..\fR,
+\fB$ORIGIN\fR,
+URI schemes, and escaping or dangling symlinks.
+Explicit CLI flags always take precedence.
+.TP
+.BI \-\-config " FILE"
+Load an explicit \fBstury.toml\fR file (cannot combine with
+\fB\-\-no\-config\fR).
+.TP
+.B \-\-no\-config
+Ignore discovered \fBstury.toml\fR files and \fBSTURY_CONFIG\fR.
+.TP
+.B \-\-explain\-config
+Print active config path/root and per\-file resolved policy to stderr.
+.SH CI REPORTING, BASELINES, AND QUARANTINE
+.TP
+.BR \-\-report ", " \-\-ci\-format " " \fIFORMAT\fR
+Emit CI findings as \fBlines\fR (\fBtext\fR), \fBjson\fR, \fBsarif\fR (SARIF
+v2.1.0),
+\fBgithub\fR (\fBgithub\-actions\fR), \fBgitlab\fR, or \fBjunit\fR
+(\fBjunit\-xml\fR).
+Findings carry line\-independent SHA\-256 fingerprints.
+.TP
+.BI \-\-baseline " FILE"
+Suppress count\-matched findings present in \fIFILE\fR; exit non\-zero only on
+new findings.
+.TP
+.BR \-\-update\-baseline ", " \-\-write\-baseline " " \fIFILE\fR
+Atomically write current findings to \fIFILE\fR as a version\-1 JSON baseline
+and exit 0.
+.TP
+.BI \-\-baseline\-root " DIR"
+Base directory for normalizing relative paths in reports and baselines.
+.TP
+.B \-\-no\-baseline
+Ignore any baseline configured in \fBstury.toml\fR.
+.TP
+.BI \-\-max\-errors " N"
+Cap emitted active findings per file to \fIN\fR.
+.TP
+.BI \-\-quarantine " FILE"
+Implies \fB\-\-skip\-bad\fR. Write malformed NDJSON/CSV/TSV records as NDJSON
+envelopes to
+\fIFILE\fR (or \fB/dev/stderr\fR, \fB/dev/stdout\fR; refuses \fB\-\fR).
+.TP
+.B \-\-skip\-bad
+Skip malformed records/rows instead of aborting immediately.
+.TP
+.BI \-\-max\-bad\-rows " N"
+Circuit breaker: abort with exit 5 if cumulative bad rows exceed \fIN\fR (>= 0).
+.TP
+.BI \-\-max\-bad\-ratio " R"
+Circuit breaker: abort with exit 5 if bad\-row ratio exceeds \fIR\fR in
+\fB0.0..=1.0\fR.
+.SH INTERACTIVE REPL AND FOLLOW MODE
+.TP
+.B \-\-repl
+Start the interactive cancellable REPL (same as \fBstury repl\fR).
+REPL commands: \fB:lang\fR, \fB:load\fR, \fB:to\fR, \fB:from\fR, \fB:schema\fR,
+\fB:history\fR, \fB:clear\fR, \fB:help\fR, \fB:quit\fR/\fB:q\fR.
+.TP
+.BR \-F ", " \-\-follow
+Incrementally tail one or more named NDJSON, RFC 7464 JSON\-seq, or raw\-line
+(\fB\-R\fR)
+files with truncation and Unix inode/unlink rotation detection.
+.TP
+.BI \-\-follow\-poll\-ms " N"
+Idle poll interval in milliseconds for \fB\-\-follow\fR (default 25).
+.TP
+.B \-\-from\-start
+Read followed files from byte 0 instead of tailing from EOF.
+.TP
+.BI \-\-follow\-max\-events " N"
+Stop \fB\-\-follow\fR cleanly with exit 0 after emitting \fIN\fR events.
+.SH DAEMON AND MCP SERVER
+.TP
+.B \-\-stdio
+Serve NDJSON / JSON\-RPC 2.0 requests over stdin/stdout (\fBstury serve\fR).
+.TP
+.BI \-\-socket " PATH"
+Listen on a Unix domain socket (mode 0600, cleaned up on exit; Unix \fBstury
+serve\fR only).
+.TP
+.BI \-\-max\-cache " N"
+Maximum cached compiled queries and schemas in \fBserve\fR/\fBmcp\fR (default
+128; 0 disables).
+.TP
+.BI \-\-max\-request\-bytes " N"
+Maximum request payload bytes in \fBserve\fR/\fBmcp\fR (default 4194304).
+.TP
+.B \-\-mcp
+Run the Model Context Protocol JSON\-RPC 2.0 stdio server (same as \fBstury
+mcp\fR).
+Supports newline and \fBContent\-Length\fR framing, methods \fBinitialize\fR,
+\fBnotifications/initialized\fR, \fBping\fR, \fBtools/list\fR,
+\fBtools/call\fR, and tools
+\fBstury_query\fR, \fBstury_validate\fR, \fBstury_convert\fR, \fBstury_diff\fR,
+\fBstury_inspect\fR, \fBstury_schema_check\fR, and \fBstury_schema_infer\fR.
+.PP
+\fBstury serve\fR operations: \fBping\fR, \fBversion\fR, \fBstats\fR,
+\fBquery\fR,
+\fBvalidate\fR/\fBcheck\fR, \fBconvert\fR/\fBfmt\fR, \fBdiff\fR, \fBedit\fR,
+\fBinspect\fR,
+\fBschema.check\fR, and \fBschema.infer\fR.
+.SH EXIT STATUS
+.TP
+.B 0
+Success (valid input, equal documents, clean \fB\-\-check\fR, or updated
+baseline).
+.TP
+.B 1
+Falsy result under \fB\-e\fR, differences found (\fBdiff\fR), merge conflict
+(\fBmerge\fR),
+schema/\fBcheck \-\-sq\fR findings, breaking \fBschema impact\fR, or dirty
+files under
+\fB\-\-check\fR/\fB\-\-diff\fR.
+.TP
+.B 2
+CLI usage error, invalid/conflicting option, \fBstury.toml\fR error, schema
+parse error, or
+I/O open error.
+.TP
+.B 3
+Query, edit script, or PEG grammar compile error.
+.TP
+.B 4
+No output produced under \fB\-e\fR/\fB\-\-exit\-status\fR.
+.TP
+.B 5
+Runtime error, syntax parse error (\fBvalidate\fR), quarantine circuit\-breaker
+trip, or
+resource\-limit error.
+.TP
+.B 130
+Interrupted by \fBSIGINT\fR / Ctrl\-C.
+.TP
+.B 141
+Broken stdout pipe (Unix \fBSIGPIPE\fR).
+.SH ENVIRONMENT
+.TP
+.B STURY_CONFIG
+Explicit path to \fBstury.toml\fR when \fB\-\-config\fR and
+\fB\-\-no\-config\fR are unset.
+.TP
+.B NO_COLOR
+When non\-empty, disables automatic ANSI color.
+.TP
+.B CLICOLOR_FORCE
+When non\-empty and not \fB0\fR, enables automatic ANSI color (unless
+\fBNO_COLOR\fR is set).
+.TP
+.B CLICOLOR
+When \fB0\fR, disables automatic ANSI color.
+.TP
+.B JQ_COLORS
+Colon\-separated SGR color palette for colorized JSON output.
+.TP
+.B COLUMNS
+Terminal width override (>= 20, default 120) for \fB\-\-table\fR rendering.
+.TP
+.BR LC_ALL ", " LC_CTYPE ", " LANG
+Checked for \fBUTF\-8\fR to choose Unicode vs.\& ASCII borders in
+\fB\-\-table\fR.
+.SH EXAMPLES
+Query JSON with Stury Query (\fBsq\fR):
+.RS
+.EX
+stury 'for x in input.items where x.n > 5 { yield x.name }' data.json
+.EE
+.RE
+.PP
+Aggregate CSV with SQL and print a terminal table:
+.RS
+.EX
+stury \-\-sql 'SELECT team, COUNT(*) AS n FROM _ GROUP BY team' \-\-table metrics.csv
+.EE
+.RE
+.PP
+Validate a directory against a schema and emit SARIF:
+.RS
+.EX
+stury check \-\-schema deploy.schema.json \-\-report sarif deploy/ > results.sarif
+.EE
+.RE
+.PP
+Losslessly edit a JSONC file in place while preserving comments:
+.RS
+.EX
+stury edit \-i '.server.port = 9090' config.jsonc
+.EE
+.RE
+.PP
+Start an MCP stdio server or Unix socket daemon:
+.RS
+.EX
+stury mcp
+stury serve \-\-socket /tmp/stury.sock \-\-max\-cache 256
+.EE
+.RE
+.SH SEE ALSO
+.BR jq (1),
+\fBdocs/cli.md\fR,
+\fBdocs/sq/README.md\fR,
+\fBdocs/guide.md\fR,
+\fBdocs/native.md\fR

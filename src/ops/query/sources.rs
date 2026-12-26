@@ -1804,6 +1804,7 @@ impl TableSource for NdjsonTableSource {
 pub struct ArrowTableSource {
     backing: ArrowBacking,
     table_schema: TableSchema,
+    timezones: crate::model::columnar::TimezoneTable,
 }
 
 #[cfg(feature = "fmt-arrow")]
@@ -1840,14 +1841,27 @@ impl ArrowTableSource {
                 .map_err(SourceError::from)?;
             (sh, ArrowBacking::Stream(Arc::from(bs)))
         };
-        let table_schema = TableSchema::from_pairs(schema.fields.into_iter().map(|f| {
-            let ty = f.logical_type();
-            (f.name, ty)
-        }));
+        let (ltypes, timezones) = schema.logical_types_with_tz();
+        let table_schema = TableSchema::from_pairs(
+            schema
+                .fields
+                .into_iter()
+                .zip(ltypes)
+                .map(|(f, ty)| (f.name, ty)),
+        );
         Ok(Self {
             backing,
             table_schema,
+            timezones,
         })
+    }
+
+    /// Returns the interned [`crate::model::columnar::TimezoneTable`] for timestamp columns in
+    /// this Arrow source (`0` = naive, `1` = `"UTC"`, `>= 2` = named zone).
+    #[inline]
+    #[must_use]
+    pub fn timezones(&self) -> &crate::model::columnar::TimezoneTable {
+        &self.timezones
     }
 }
 

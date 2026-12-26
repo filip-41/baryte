@@ -1,0 +1,11 @@
+{
+  "required": [
+    "image"
+  ],
+  "properties": {
+    "replicas": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

@@ -207,6 +207,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stury-c"
+version = "0.0.1-dev"
+dependencies = [
+ "stury",
+]
+
+[[package]]
 name = "stury-derive"
 version = "0.0.1-dev"
 

@@ -1,0 +1,89 @@
+name: Peer Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: "Run quick smoke profile"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-peer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench-peer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-peer-${{ matrix.os }}
+
+      - name: Install external CLI peers
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq ripgrep libxml2-utils xmlstarlet sqlite3 miller
+          curl -fsSL https://install.duckdb.org | sh
+          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
+
+      - name: Check bench crate formatting, clippy, and unit tests
+        run: |
+          cargo fmt --manifest-path bench/Cargo.toml -- --check
+          cargo clippy --manifest-path bench/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path bench/Cargo.toml
+
+      - name: Build stury CLI and stury-bench
+        run: |
+          cargo build --profile release-cli
+          cargo build --release --manifest-path bench/Cargo.toml
+
+      - name: Generate and verify deterministic fixtures
+        run: |
+          bench/target/release/stury-bench fixtures
+          bench/target/release/stury-bench fixtures --check
+
+      - name: Run library peer benchmarks
+        run: |
+          QUICK_FLAG=""
+          if [ "${{ inputs.quick }}" != "false" ]; then
+            QUICK_FLAG="--quick"
+          fi
+          bench/target/release/stury-bench lib $QUICK_FLAG \
+            --json bench/results/lib-${{ matrix.os }}.json \
+            --md bench/results/lib-${{ matrix.os }}.md
+
+      - name: Run CLI peer benchmarks
+        run: |
+          QUICK_FLAG=""
+          if [ "${{ inputs.quick }}" != "false" ]; then
+            QUICK_FLAG="--quick"
+          fi
+          bench/target/release/stury-bench cli $QUICK_FLAG \
+            --stury target/release-cli/stury \
+            --json bench/results/cli-${{ matrix.os }}.json \
+            --md bench/results/cli-${{ matrix.os }}.md
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ matrix.os }}
+          path: bench/results/

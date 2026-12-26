@@ -61,6 +61,9 @@ fn io_use(ctx: &str, e: impl Display) -> E {
 }
 
 pub(crate) fn map_stream_err(ctx: &str, e: IoError) -> E {
+    if super::cancel::is_cancelled() {
+        return super::cancel::cancelled_error();
+    }
     match e {
         IoError::OutOfMemory => E::runtime(format!("stury: {ctx}: input exceeds memory limit")),
         IoError::Corrupt | IoError::UnexpectedEof => {
@@ -154,7 +157,12 @@ impl<R: Read> Read for GzipReader<R> {
                 match self.inner.read(&mut self.buf) {
                     Ok(0) => self.eof = true,
                     Ok(n) => (self.pos, self.len) = (0, n),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Interrupted
+                            && !super::cancel::is_cancelled() =>
+                    {
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -184,7 +192,12 @@ impl<R: Read> Read for GzipReader<R> {
                                 (self.pos, self.len) = (0, n);
                                 break;
                             }
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if e.kind() == io::ErrorKind::Interrupted
+                                    && !super::cancel::is_cancelled() =>
+                            {
+                                continue;
+                            }
                             Err(e) => return Err(e),
                         }
                     }
@@ -302,7 +315,7 @@ fn probe_head(
                 head.extend_from_slice(&tmp[..n]);
                 break;
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && !super::cancel::is_cancelled() => {}
             Err(e) => return Err(e),
         }
     }
@@ -316,7 +329,7 @@ fn probe_head(
         match inner.read(&mut tmp[..(16 - head.len()).min(256)]) {
             Ok(0) => eof = true,
             Ok(n) => head.extend_from_slice(&tmp[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && !super::cancel::is_cancelled() => {}
             Err(e) => return Err(e),
         }
     }
@@ -766,7 +779,7 @@ pub(crate) fn read_text_file(path: &str, max_memory: Option<usize>) -> Result<St
     String::from_utf8(bytes).map_err(|_| io_use(path, "file is not valid UTF-8"))
 }
 
-fn strip_win_verbatim(s: String) -> String {
+pub(crate) fn strip_win_verbatim(s: String) -> String {
     if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
@@ -774,6 +787,35 @@ fn strip_win_verbatim(s: String) -> String {
     } else {
         s
     }
+}
+
+pub(crate) fn strip_win_verbatim_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.starts_with(r"\\?\") {
+        PathBuf::from(strip_win_verbatim(s.into_owned()))
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Normalizes `.` and `..` lexically without touching the filesystem.
+pub(crate) fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(c),
+            },
+            other => stack.push(other),
+        }
+    }
+    stack.iter().collect()
 }
 
 pub(crate) fn resolve_library_paths(raw_paths: &[String]) -> Vec<String> {
@@ -807,6 +849,18 @@ impl ModuleLoader for FsModuleLoader {
     fn load(&self, path: &str) -> Option<String> {
         fs::read_to_string(path).ok()
     }
+}
+
+#[cfg(target_family = "wasm")]
+#[inline]
+const fn current_pid() -> u32 {
+    0
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn current_pid() -> u32 {
+    std::process::id()
 }
 
 /// Reusable atomic temp-file + rename writer shared by `--in-place` and lazy `-o/--output`.
@@ -846,7 +900,7 @@ impl AtomicFileWriter {
             .and_then(|n| n.to_str())
             .unwrap_or("stury");
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
+        let pid = current_pid();
         for _ in 0..64 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let cand = parent.join(format!(".{fname}.stury.tmp.{pid}.{seq}"));

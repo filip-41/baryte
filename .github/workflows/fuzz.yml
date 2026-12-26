@@ -1,0 +1,149 @@
+name: fuzz
+
+# Scheduled and manual libFuzzer campaign across all 24 fuzz targets in fuzz/.
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: "Fuzzing duration in seconds per target"
+        default: "60"
+      target:
+        description: "Single fuzz target name (leave empty to run all 24 targets across 4 shards)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  libfuzzer:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: json-csv-parquet
+            specs: >-
+              json_parallel:json:4096
+              json_stream_and_skip:json:4096
+              csv_parse::4096
+              parquet_parse:parquet:4096
+              ndjson_project:json:4096
+              hash_join::4096
+          - shard: query-langs
+            specs: >-
+              nav_parse:nav:4096
+              sql_parse:sql:4096
+              peg_parse:peg:4096
+              jq_parse:jq:4096
+              sq_parse:sq:8192
+              fuzz_schema:json:8192
+          - shard: cst-edit-markup
+            specs: >-
+              cst_roundtrip_and_edit:cst:8192
+              write_and_escape:json:8192
+              fuzz_diff_merge:cst:8192
+              fuzz_html_parse_rewrite::8192
+              fuzz_config_cst_edit:cst:8192
+              fuzz_writers_transcode:json:8192
+          - shard: binary-storage-io
+            specs: >-
+              fuzz_sheet_zip_formula::8192
+              fuzz_binary_arrow::8192
+              fuzz_sty::8192
+              fuzz_dbsty::8192
+              fuzz_compress::16384
+              fuzz_cursor_serde:json:8192
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> fuzz/target"
+          key: fuzz-${{ matrix.shard }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Run libFuzzer (${{ matrix.shard }})
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
+          SPECS: ${{ matrix.specs }}
+        run: |
+          set -euo pipefail
+          for spec in $SPECS; do
+            target="${spec%%:*}"
+            rest="${spec#*:}"
+            dict="${rest%%:*}"
+            maxlen="${rest#*:}"
+            args=(-max_total_time="$FUZZ_SECONDS" -max_len="$maxlen")
+            if [ -n "$dict" ] && [ -f "fuzz/dicts/${dict}.dict" ]; then
+              args+=("-dict=fuzz/dicts/${dict}.dict")
+            fi
+            echo "=== Fuzzing ${target} (${FUZZ_SECONDS}s, max_len=${maxlen}) ==="
+            cargo +nightly fuzz run "$target" -- "${args[@]}"
+          done
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.shard }}
+          if-no-files-found: ignore
+          path: fuzz/artifacts/
+
+  libfuzzer-single:
+    if: github.event_name == 'workflow_dispatch' && inputs.target != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> fuzz/target"
+          key: fuzz-single
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Run libFuzzer (${{ inputs.target }})
+        env:
+          FUZZ_TARGET: ${{ inputs.target }}
+          FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
+        run: |
+          set -euo pipefail
+          dict=""
+          maxlen="8192"
+          case "$FUZZ_TARGET" in
+            json_parallel|json_stream_and_skip|ndjson_project) dict="json"; maxlen="4096" ;;
+            csv_parse|hash_join) maxlen="4096" ;;
+            parquet_parse) dict="parquet"; maxlen="4096" ;;
+            nav_parse) dict="nav"; maxlen="4096" ;;
+            sql_parse) dict="sql"; maxlen="4096" ;;
+            peg_parse) dict="peg"; maxlen="4096" ;;
+            jq_parse) dict="jq"; maxlen="4096" ;;
+            sq_parse) dict="sq"; maxlen="8192" ;;
+            fuzz_schema|write_and_escape|fuzz_writers_transcode|fuzz_cursor_serde) dict="json"; maxlen="8192" ;;
+            cst_roundtrip_and_edit|fuzz_diff_merge|fuzz_config_cst_edit) dict="cst"; maxlen="8192" ;;
+            fuzz_compress) maxlen="16384" ;;
+          esac
+          args=(-max_total_time="$FUZZ_SECONDS" -max_len="$maxlen")
+          if [ -n "$dict" ] && [ -f "fuzz/dicts/${dict}.dict" ]; then
+            args+=("-dict=fuzz/dicts/${dict}.dict")
+          fi
+          cargo +nightly fuzz run "$FUZZ_TARGET" -- "${args[@]}"
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ inputs.target }}
+          if-no-files-found: ignore
+          path: fuzz/artifacts/

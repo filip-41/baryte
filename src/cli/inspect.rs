@@ -17,6 +17,8 @@ use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::model::format::FormatId as F;
 
 use super::args::CliOptions;
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::CliError as E;
 use super::input::{Res, emit_scalar_report, input_files, into_ra, sf, ss, su};
 use super::io::{compression_name, open_input_bounded};
@@ -101,6 +103,7 @@ fn pq_codec_name(c: stury::formats::parquet::CompressionCodec) -> &'static str {
 }
 
 fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
+    cancel::check_cancelled()?;
     if let Some(path) = fp
         && super::db::is_dbsty_dir(path)
     {
@@ -297,7 +300,10 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
     Ok(ScalarValue::Struct(fields))
 }
 
-pub(crate) fn run_inspect(o: &CliOptions) -> Res {
+pub(crate) fn run_inspect(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
+    if o.walked && o.files.is_empty() {
+        return Err(E::usage("stury: no supported files found in directory"));
+    }
     if o.files.is_empty() && io::stdin().is_terminal() {
         return Err(E::usage(
             "stury: inspect requires input file(s) or piped stdin",
@@ -305,7 +311,10 @@ pub(crate) fn run_inspect(o: &CliOptions) -> Res {
     }
     let vals: Vec<ScalarValue> = input_files(o)
         .into_iter()
-        .map(|fp| inspect_one(fp, o))
+        .map(|fp| {
+            let eff = resolve_opt_for_file(o, cfg, fp);
+            inspect_one(fp, &eff)
+        })
         .collect::<Result<_, _>>()?;
     emit_scalar_report(o, &vals)
 }

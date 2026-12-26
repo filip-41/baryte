@@ -1,0 +1,90 @@
+# Auto-installing hooks: pre-commit creates an isolated virtualenv and installs
+# the prebuilt `stury` package from PyPI (macOS, Linux manylinux/musllinux, Windows).
+# Pin `additional_dependencies: ["stury==1.0.0"]` in `.pre-commit-config.yaml` if desired.
+
+- id: stury-check
+  name: Validate structured data with stury
+  description: Validate syntax, duplicate keys, and optional JSON Schema, SQL DDL, or XSD contracts with stury check.
+  entry: stury check
+  language: python
+  additional_dependencies: ["stury"]
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+- id: stury-fmt
+  name: Format structured data with stury
+  description: Verify canonical formatting of structured data files with stury fmt --check (pass -i in args to rewrite in place).
+  entry: stury fmt --check
+  language: python
+  additional_dependencies: ["stury"]
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+- id: stury-fmt-check
+  name: Check structured data formatting with stury
+  description: Verify canonical formatting of structured data files with stury fmt --check.
+  entry: stury fmt --check
+  language: python
+  additional_dependencies: ["stury"]
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+- id: stury-edit-check
+  name: Verify structured data edits with stury
+  description: Check that structured data files match a configured stury edit filter or JSON Patch (pass filter or --from-file in args).
+  entry: stury edit --check
+  language: python
+  additional_dependencies: ["stury"]
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+- id: stury-schema
+  name: Validate structured data against a schema with stury
+  description: Validate files against a JSON Schema, SQL DDL, or XSD contract (pass --schema PATH in args, or configure [[rules]] in stury.toml).
+  entry: stury check
+  language: python
+  additional_dependencies: ["stury"]
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+# System-installed variants for air-gapped environments or Homebrew/Nix/cargo installs.
+
+- id: stury-check-system
+  name: Validate structured data with stury (system)
+  description: Validate syntax, duplicate keys, and optional JSON Schema, SQL DDL, or XSD contracts using a pre-installed stury binary.
+  entry: stury check
+  language: system
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+- id: stury-fmt-system
+  name: Format structured data with stury (system)
+  description: Verify canonical formatting of structured data files using a pre-installed stury binary.
+  entry: stury fmt --check
+  language: system
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+- id: stury-fmt-check-system
+  name: Check structured data formatting with stury (system)
+  description: Verify canonical formatting of structured data files using a pre-installed stury binary.
+  entry: stury fmt --check
+  language: system
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+- id: stury-edit-check-system
+  name: Verify structured data edits with stury (system)
+  description: Check that structured data files match a configured stury edit filter or JSON Patch using a pre-installed stury binary.
+  entry: stury edit --check
+  language: system
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+
+- id: stury-schema-system
+  name: Validate structured data against a schema with stury (system)
+  description: Validate files against a JSON Schema, SQL DDL, or XSD contract using a pre-installed stury binary.
+  entry: stury check
+  language: system
+  types: [file]
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'

@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use stury::host::{IoError, NeverCancel, OsStoreVfs};
+use stury::host::{IoError, OsStoreVfs};
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 use stury::ops::query::TableSource;
@@ -19,6 +19,7 @@ use stury::ops::store::{
 };
 
 use super::args::{CliOptions, DbIndexKindArg, DbIndexSubcmd, DbSubcmd, OutputFormat};
+use super::cancel;
 use super::diag::CliError as E;
 use super::input::{Res, emit_scalar_report, load_table, sf, ss, su};
 use super::inspect::{col_meta_scalar, logical_type_str};
@@ -575,14 +576,26 @@ fn run_db_import(o: &CliOptions) -> Res {
 
     let ex = LazyExecutor::new(o.threads);
     let ms = src
-        .open_source(None, &[], None, None, ex.select(None), &NeverCancel)
-        .map_err(|e| E::rt_at(file_path, e))?;
+        .open_source(None, &[], None, None, ex.select(None), cancel::token())
+        .map_err(|e| {
+            if cancel::is_engine_cancelled(&e) {
+                cancel::cancelled_error()
+            } else {
+                E::rt_at(file_path, e)
+            }
+        })?;
     let mut cursor = ms.new_cursor();
     let mut batch = VectorBatch::new_with_schema(ms.schema(), 0);
     let (mut rows_imported, mut chunk_rows, mut chunk_bytes) = (0u64, 0usize, 0usize);
     while cursor
-        .next_batch(&mut batch, &NeverCancel)
-        .map_err(|e| E::rt_at(file_path, e))?
+        .next_batch(&mut batch, cancel::token())
+        .map_err(|e| {
+            if cancel::is_source_cancelled(&e) {
+                cancel::cancelled_error()
+            } else {
+                E::rt_at(file_path, e)
+            }
+        })?
     {
         for r in 0..batch.len() {
             let phys = batch.sel.as_ref().map_or(r, |s| s[r] as usize);

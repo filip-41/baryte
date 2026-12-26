@@ -14,7 +14,7 @@ use stury::engine::vm::{
     ArenaSlotKind, JqRunConfig, JqRuntimeHooks, JqSession, SqHostHook, ValueHandle, ValueTag,
     VmStore, handle_to_scalar,
 };
-use stury::host::{CancelToken, IoError, MonotonicClock, NeverCancel};
+use stury::host::{CancelToken, IoError, MonotonicClock};
 use stury::lang::sq::{CompiledSq, SqProgramMode, SqWrapMode};
 use stury::model::TreeTape;
 use stury::model::columnar::ScalarValue;
@@ -24,6 +24,9 @@ use stury::ops::query::{QueryEngine, QueryError, QueryPlan, SqRunOptions, SqSeve
 
 use super::RunExit;
 use super::args::{CliOptions, OutputFormat};
+use super::baseline::CiSession;
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{
     CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_snippet, should_color_stderr,
 };
@@ -42,7 +45,9 @@ use super::io::{
 use super::jq::ReusableVmStore;
 use super::out::{OutWriter, compact_json_scalar};
 use super::render::SqValueSink;
+use super::report_ci::{CiFinding, CiLevel};
 use super::sql::exec_plan;
+use super::xinclude::maybe_expand_xinclude;
 
 fn cross_dialect_hint(o: &CliOptions, src: &str) -> Option<String> {
     if let Some(h) = existing_file_filter_hint(o, src) {
@@ -93,6 +98,7 @@ fn map_sq_err(o: &CliOptions, err: QueryError, src: &str) -> Res {
             "bind '${name}' with --arg {name} VALUE or --argjson {name} JSON"
         ))),
         QueryError::Engine(EngineError::Io(IoError::BrokenPipe)) => Ok(RunExit::BrokenPipe),
+        ref e if cancel::is_query_cancelled(e) => Err(cancel::cancelled_error()),
         other => Err(E::rt(other)),
     }
 }
@@ -129,13 +135,14 @@ fn sq_ro<'a>(
         ro.max_mem_bytes = m;
     }
     ro.clock = Some(ck);
-    ro.cancel = Some(&NeverCancel);
+    ro.cancel = Some(cancel::token());
     ro
 }
 
 impl SqPrep {
     fn compile(
         o: &CliOptions,
+        cfg: Option<&ProjectConfig>,
         src: &str,
         lbl: &str,
         wrap: SqWrapMode,
@@ -157,9 +164,9 @@ impl SqPrep {
             } else if db.attached_any {
                 let mut o_rem = o.clone();
                 o_rem.files = db.remaining_files;
-                probe_primary(&o_rem, true)?
+                probe_primary(&o_rem, true, cfg)?
             } else {
-                probe_primary(o, true)?
+                probe_primary(o, true, cfg)?
             };
             (db.eng, db.attached_any, pt)
         };
@@ -514,15 +521,15 @@ impl SqSessionRunner {
     }
 }
 
-pub(crate) fn run_sq(o: &CliOptions) -> Res {
+pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let (flt, lbl) = resolve_filter(o)?;
-    let prep = match SqPrep::compile(o, &flt, &lbl, SqWrapMode::Query, true)? {
+    let prep = match SqPrep::compile(o, cfg, &flt, &lbl, SqWrapMode::Query, true)? {
         Ok(p) => p,
         Err(ex) => return Ok(ex),
     };
     match prep.c.mode {
-        SqProgramMode::Check => return run_sq_check_body(o, &flt, &prep),
-        SqProgramMode::Update => return run_sq_edit_body(o, &flt, &prep),
+        SqProgramMode::Check => return run_sq_check_body(o, cfg, &flt, &prep),
+        SqProgramMode::Update => return run_sq_edit_body(o, cfg, &flt, &prep),
         SqProgramMode::Query => {}
     }
     let t0 = Instant::now();
@@ -629,7 +636,7 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
             return Ok(ex);
         }
     } else if uses_in && !(o.raw_input && o.slurp) {
-        let all = collect_inputs(o, &prep.exec, prep.pt.as_ref())?;
+        let all = collect_inputs(o, &prep.exec, prep.pt.as_ref(), cfg)?;
         docs = all.len() as u64;
         if let Some(ex) = emit_v(eval_sc(
             &mut sq_runner,
@@ -639,65 +646,73 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
         ))? {
             return Ok(ex);
         }
-    } else if let Some(ex) = drive_inputs(o, &prep.exec, prep.pt.as_ref(), iters, |it, ctx| {
-        let mut dr = ro.clone();
-        dr.compile.file_name = ctx.0;
-        docs += 1;
-        let res = match it {
-            Item::Raw(s) => {
-                if let Some(ref mut runner) = sq_runner {
-                    runner.eval_owned(
-                        &prep.eng,
-                        |st| (st.alloc_owned_str(s.as_bytes()), Vec::new()),
-                        &dr,
-                    )
-                } else {
-                    eval_sc(&mut sq_runner, ScalarValue::Utf8(s.into()), &[], &dr)
-                }
-            }
-            Item::Json(s, t) => {
-                let slice = &s[..(t.root_close() as usize).max(1).min(s.len())];
-                if let Some(ref mut runner) = sq_runner {
-                    runner.eval_tape(&prep.eng, slice, t, &dr)
-                } else {
-                    prep.eng
-                        .eval_compiled_sq_tape(&prep.c, slice, t, F::Json, &dr)
-                        .map(|x| x.values)
-                }
-            }
-            Item::Scalar(sc) => {
-                let ex = match &sc {
-                    ScalarValue::List(v) if o.slurp => v.as_slice(),
-                    _ => &[],
-                };
-                eval_sc(&mut sq_runner, sc.clone(), ex, &dr)
-            }
-            Item::Table(t) => {
-                let mut rows = Vec::new();
-                scan_table_to_scalar_rows(t.as_ref(), prep.exec.select(None), ctx.0, &mut rows)?;
-                eval_sc(&mut sq_runner, ScalarValue::List(rows), &[], &dr)
-            }
-            Item::Doc(raw, f) => {
-                let ro = read_opts_from_cli(o);
-                let bypass_cst =
-                    (f == F::Dotenv && o.expand_env) || (f == F::Toml && o.toml_spec == Some(0));
-                if !bypass_cst && f.caps().flags.contains(C::HAS_CST) {
-                    if o.max_depth.is_some() || o.max_nodes.is_some() {
-                        for_each_doc(raw, f, ctx.0, &ro, |_| Ok(None))?;
+    } else if let Some(ex) =
+        drive_inputs(o, &prep.exec, prep.pt.as_ref(), iters, cfg, |it, ctx| {
+            let mut dr = ro.clone();
+            dr.compile.file_name = ctx.0;
+            docs += 1;
+            let res = match it {
+                Item::Raw(s) => {
+                    if let Some(ref mut runner) = sq_runner {
+                        runner.eval_owned(
+                            &prep.eng,
+                            |st| (st.alloc_owned_str(s.as_bytes()), Vec::new()),
+                            &dr,
+                        )
+                    } else {
+                        eval_sc(&mut sq_runner, ScalarValue::Utf8(s.into()), &[], &dr)
                     }
-                    return emit_v(
-                        prep.eng
-                            .eval_compiled_sq_doc(&prep.c, raw, f, &dr)
-                            .map(|x| x.values),
-                    );
                 }
-                return for_each_doc(raw, f, ctx.0, &ro, |t| {
-                    emit_v(eval_sc(&mut sq_runner, t.to_scalar(0), &[], &dr))
-                });
-            }
-        };
-        emit_v(res)
-    })? {
+                Item::Json(s, t) => {
+                    let slice = &s[..(t.root_close() as usize).max(1).min(s.len())];
+                    if let Some(ref mut runner) = sq_runner {
+                        runner.eval_tape(&prep.eng, slice, t, &dr)
+                    } else {
+                        prep.eng
+                            .eval_compiled_sq_tape(&prep.c, slice, t, F::Json, &dr)
+                            .map(|x| x.values)
+                    }
+                }
+                Item::Scalar(sc) => {
+                    let ex = match &sc {
+                        ScalarValue::List(v) if o.slurp => v.as_slice(),
+                        _ => &[],
+                    };
+                    eval_sc(&mut sq_runner, sc.clone(), ex, &dr)
+                }
+                Item::Table(t) => {
+                    let mut rows = Vec::new();
+                    scan_table_to_scalar_rows(
+                        t.as_ref(),
+                        prep.exec.select(None),
+                        ctx.0,
+                        &mut rows,
+                    )?;
+                    eval_sc(&mut sq_runner, ScalarValue::List(rows), &[], &dr)
+                }
+                Item::Doc(raw, f) => {
+                    let eff = resolve_opt_for_file(o, cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
+                    let ro = read_opts_from_cli(&eff);
+                    let bypass_cst = (f == F::Dotenv && eff.expand_env)
+                        || (f == F::Toml && eff.toml_spec == Some(0));
+                    if !bypass_cst && f.caps().flags.contains(C::HAS_CST) {
+                        if eff.max_depth.is_some() || eff.max_nodes.is_some() {
+                            for_each_doc(raw, f, ctx.0, &ro, |_| Ok(None))?;
+                        }
+                        return emit_v(
+                            prep.eng
+                                .eval_compiled_sq_doc(&prep.c, raw, f, &dr)
+                                .map(|x| x.values),
+                        );
+                    }
+                    return for_each_doc(raw, f, ctx.0, &ro, |t| {
+                        emit_v(eval_sc(&mut sq_runner, t.to_scalar(0), &[], &dr))
+                    });
+                }
+            };
+            emit_v(res)
+        })?
+    {
         return Ok(ex);
     }
     if let Err(e) = sink.finish(&mut out) {
@@ -712,7 +727,13 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
     finish_out(&mut out, o.exit_status, em, tr)
 }
 
-pub(crate) fn run_check_sq(o: &CliOptions) -> Res {
+pub(crate) fn run_check_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
+    if o.walked && o.files.is_empty() {
+        if let Some(ci) = CiSession::start_if(CiSession::is_requested(o), o, cfg)? {
+            return ci.finish(o);
+        }
+        return Ok(RunExit::Code(EXIT_OK));
+    }
     let (s, lbl) = if let Some(ref fp) = o.filter_file {
         (read_text_file(fp, o.max_memory)?, fp.clone())
     } else if let Some(ref f) = o.filter {
@@ -722,13 +743,18 @@ pub(crate) fn run_check_sq(o: &CliOptions) -> Res {
             "stury: check --sq requires a check expression or -f FILE",
         ));
     };
-    match SqPrep::compile(o, &s, &lbl, SqWrapMode::Check, false)? {
-        Ok(p) => run_sq_check_body(o, &s, &p),
+    match SqPrep::compile(o, cfg, &s, &lbl, SqWrapMode::Check, false)? {
+        Ok(p) => run_sq_check_body(o, cfg, &s, &p),
         Err(e) => Ok(e),
     }
 }
 
-pub(crate) fn run_edit_sq(o: &CliOptions, script: &str, lbl: &str) -> Res {
+pub(crate) fn run_edit_sq(
+    o: &CliOptions,
+    script: &str,
+    lbl: &str,
+    cfg: Option<&ProjectConfig>,
+) -> Res {
     let eff = script
         .trim_start()
         .strip_prefix("input")
@@ -739,13 +765,18 @@ pub(crate) fn run_edit_sq(o: &CliOptions, script: &str, lbl: &str) -> Res {
                 .is_some_and(|u| u.trim_start().starts_with('{'))
         })
         .unwrap_or(script);
-    match SqPrep::compile(o, eff, lbl, SqWrapMode::Edit, false)? {
-        Ok(p) => run_sq_edit_body(o, eff, &p),
+    match SqPrep::compile(o, cfg, eff, lbl, SqWrapMode::Edit, false)? {
+        Ok(p) => run_sq_edit_body(o, cfg, eff, &p),
         Err(e) => Ok(e),
     }
 }
 
-fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
+fn run_sq_check_body(
+    o: &CliOptions,
+    cfg: Option<&ProjectConfig>,
+    script: &str,
+    prep: &SqPrep,
+) -> Res {
     if explain_sq(o, "Check", &prep.c, None) {
         return Ok(RunExit::Code(EXIT_OK));
     }
@@ -754,15 +785,25 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
             "stury: check --sq requires input file(s) or piped stdin",
         ));
     }
+    let mut ci = CiSession::start_if(CiSession::is_requested(o), o, cfg)?;
+    let ci_mode = ci.is_some();
+    let files = input_files(o);
+    if let Some(ref mut sess) = ci {
+        for fp in &files {
+            sess.report.add_target(fp.unwrap_or("<stdin>"));
+        }
+    }
+
     let (t0, ld, refs) = (
         Instant::now(),
         SqLoader,
         prep.paths.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let json_out = matches!(
-        o.to,
-        Some(OutputFormat::Format(F::Json | F::Ndjson) | OutputFormat::Table)
-    );
+    let json_out = !ci_mode
+        && matches!(
+            o.to,
+            Some(OutputFormat::Format(F::Json | F::Ndjson) | OutputFormat::Table)
+        );
     let color_err = should_color_stderr(o.color);
     let (mut errs, mut warns, mut docs) = (0usize, 0usize, 0u64);
     let mut json_findings: Vec<ScalarValue> = Vec::new();
@@ -774,6 +815,7 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
                    loff: usize,
                    retry: bool|
      -> Result<Result<Option<RunExit>, ()>, E> {
+        cancel::check_cancelled()?;
         let c = match prep.eng.check_compiled_sq_doc(
             &prep.c,
             b,
@@ -792,6 +834,27 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
         for fnd in &c.findings {
             let is_err = fnd.severity == SqSeverity::Error;
             let sv = if is_err { "error" } else { "warning" };
+            if let Some(ref mut sess) = ci {
+                let fl = fnd
+                    .loc
+                    .as_ref()
+                    .and_then(|l| l.file.clone())
+                    .unwrap_or_else(|| nm.to_owned());
+                let code = if is_err { "sq.check" } else { "sq.warning" };
+                let mut cf = CiFinding::error(code, fl, fnd.message.clone());
+                cf.level = if is_err {
+                    CiLevel::Error
+                } else {
+                    CiLevel::Warning
+                };
+                if let Some(ref loc) = fnd.loc {
+                    cf.line = loc.line.map_or(0, |l| l.saturating_add(loff));
+                    cf.col = loc.column.unwrap_or(0);
+                    cf.offset = Some(loc.offset);
+                }
+                sess.report.push(cf);
+                continue;
+            }
             if json_out {
                 let mut row = vec![
                     ss(
@@ -860,57 +923,67 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
         Ok(Ok(None))
     };
 
-    for fp in input_files(o) {
-        let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
-        let (nm, fmt) = (src.name().to_owned(), src.detect_format(o.from, fp));
+    for fp in files {
+        cancel::check_cancelled()?;
+        let eff = resolve_opt_for_file(o, cfg, fp);
+        let mut src = open_input_bounded(fp, eff.max_memory, eff.from)?;
+        let (nm, fmt) = (src.name().to_owned(), src.detect_format(eff.from, fp));
         let ex = match fmt {
-            F::Ndjson => for_each_line(&mut *into_br(src), &nm, true, o.max_memory, |ln, b| {
+            F::Ndjson => for_each_line(&mut *into_br(src), &nm, true, eff.max_memory, |ln, b| {
                 chk(b, F::Json, &nm, (ln as usize).saturating_sub(1), false)
                     .map(|r| r.unwrap_or(None))
             })?,
             F::Rfc7464 => {
                 let mut r = into_br(src);
-                for_each_rs_stream(&mut *r, &nm, o.max_memory, false, |_, start_ln, seg| {
+                for_each_rs_stream(&mut *r, &nm, eff.max_memory, false, |_, start_ln, seg| {
                     chk(seg, F::Json, &nm, start_ln.saturating_sub(1), false)
                         .map(|r| r.unwrap_or(None))
                 })?
             }
             f if f == F::Json || f.caps().flags.contains(C::HAS_CST) => {
-                let raw = src.read_all_bounded(o.max_memory)?;
+                let raw =
+                    maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, fp, f, &eff)?;
                 if raw.iter().all(u8::is_ascii_whitespace) {
                     let _ = se.flush();
                     return Err(E::rt_at(&nm, "empty input"));
                 }
                 if f == F::Json
-                    && o.max_depth.is_none()
-                    && o.max_nodes.is_none()
+                    && eff.max_depth.is_none()
+                    && eff.max_nodes.is_none()
                     && let Ok(ex) = chk(&raw, F::Json, &nm, 0, true)?
                 {
                     ex
                 } else if f == F::Json {
-                    for_each_json(&raw, &nm, o.max_depth, o.max_nodes, false, |s, t, ln| {
-                        let n = (t.root_close() as usize).max(1).min(s.len());
-                        chk(
-                            &s[..n],
-                            F::Json,
-                            &nm,
-                            (ln as usize).saturating_sub(1),
-                            false,
-                        )
-                        .map(|r| r.unwrap_or(None))
-                    })?
-                } else if f == F::Dotenv && o.expand_env {
-                    let ro = read_opts_from_cli(o);
+                    for_each_json(
+                        &raw,
+                        &nm,
+                        eff.max_depth,
+                        eff.max_nodes,
+                        false,
+                        |s, t, ln| {
+                            let n = (t.root_close() as usize).max(1).min(s.len());
+                            chk(
+                                &s[..n],
+                                F::Json,
+                                &nm,
+                                (ln as usize).saturating_sub(1),
+                                false,
+                            )
+                            .map(|r| r.unwrap_or(None))
+                        },
+                    )?
+                } else if f == F::Dotenv && eff.expand_env {
+                    let ro = read_opts_from_cli(&eff);
                     for_each_doc(&raw, f, &nm, &ro, |t| {
                         let json = compact_json_scalar(&t.to_scalar(0));
                         chk(json.as_bytes(), F::Json, &nm, 0, false).map(|r| r.unwrap_or(None))
                     })?
                 } else {
-                    if o.max_depth.is_some()
-                        || o.max_nodes.is_some()
-                        || (f == F::Toml && o.toml_spec == Some(0))
+                    if eff.max_depth.is_some()
+                        || eff.max_nodes.is_some()
+                        || (f == F::Toml && eff.toml_spec == Some(0))
                     {
-                        let ro = read_opts_from_cli(o);
+                        let ro = read_opts_from_cli(&eff);
                         for_each_doc(&raw, f, &nm, &ro, |_| Ok(None))?;
                     }
                     chk(&raw, f, &nm, 0, false)?.unwrap_or(None)
@@ -931,6 +1004,9 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
     }
     let _ = se.flush();
     drop(se);
+    if let Some(sess) = ci {
+        return sess.finish(o);
+    }
     if json_out {
         let single;
         let vals = if matches!(o.to, Some(OutputFormat::Format(F::Json))) {
@@ -956,7 +1032,12 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
     }))
 }
 
-fn run_sq_edit_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
+fn run_sq_edit_body(
+    o: &CliOptions,
+    cfg: Option<&ProjectConfig>,
+    script: &str,
+    prep: &SqPrep,
+) -> Res {
     if explain_sq(o, "Update", &prep.c, None) {
         return Ok(RunExit::Code(EXIT_OK));
     }
@@ -965,7 +1046,7 @@ fn run_sq_edit_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
         SqLoader,
         prep.paths.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let (ex, docs, dirty) = run_cst_edit_loop(o, |nm, raw, fmt, eo| {
+    let (ex, docs, dirty) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
         match prep.eng.update_compiled_doc_sq(
             &prep.c,
             raw,

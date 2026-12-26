@@ -1,0 +1,110 @@
+name: pages
+
+# Builds the WASI browser playground and deploys it to GitHub Pages.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "src/**"
+      - "crates/**"
+      - "playground/**"
+      - "!playground/README.md"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pages-wasm
+      - name: Cache Binaryen
+        uses: actions/cache@v4
+        with:
+          path: build/tools/binaryen
+          key: binaryen-version_123-linux-x86_64
+      - name: Install Binaryen (wasm-opt)
+        run: |
+          set -euo pipefail
+          if [ ! -x build/tools/binaryen/bin/wasm-opt ]; then
+            mkdir -p build/tools/binaryen
+            curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz" -o build/tools/binaryen.tar.gz
+            echo "e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe  build/tools/binaryen.tar.gz" | sha256sum -c -
+            tar -xzf build/tools/binaryen.tar.gz --strip-components=1 -C build/tools/binaryen
+            rm -f build/tools/binaryen.tar.gz
+          fi
+          echo "$PWD/build/tools/binaryen/bin" >> "$GITHUB_PATH"
+      - name: Build and optimize stury.wasm (wasm32-wasip1 + SIMD128)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          set -euo pipefail
+          cargo build --locked --target wasm32-wasip1 --bin stury --profile release-cli
+          mkdir -p build/wasm
+          wasm-opt -Oz \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            --enable-mutable-globals \
+            target/wasm32-wasip1/release-cli/stury.wasm \
+            -o build/wasm/stury.wasm
+          ls -lh target/wasm32-wasip1/release-cli/stury.wasm build/wasm/stury.wasm
+      - name: Assemble versioned playground bundle
+        run: |
+          set -euo pipefail
+          rm -rf dist/playground
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp playground/*.js playground/*.css playground/*.png "$stage/"
+          cp -R playground/files "$stage/files"
+          cp build/wasm/stury.wasm "$stage/stury.wasm"
+          hash=$(find "$stage" -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)
+          mkdir -p "dist/playground/${hash}"
+          cp -R "$stage"/. "dist/playground/${hash}/"
+          python3 - "$hash" <<'PY'
+          import re, sys
+          h = sys.argv[1]
+          html = open("playground/index.html", encoding="utf-8").read()
+          for asset in ("playground.css", "playground.js", "header.png", "header-light.png", "icon.png", "icon-light.png"):
+              html = re.sub(rf'((?:href|src|srcset)="){re.escape(asset)}(")', rf'\1{h}/{asset}\2', html)
+          open("dist/playground/index.html", "w", encoding="utf-8").write(html)
+          PY
+      - name: Verify playground examples in Node
+        run: node playground/check.mjs dist/playground
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/playground
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

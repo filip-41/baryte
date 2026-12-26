@@ -1,0 +1,12 @@
+# Build, wheel, and test artifacts
+/target/
+/Cargo.lock
+/.pytest_cache/
+/dist/
+/build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.dylib

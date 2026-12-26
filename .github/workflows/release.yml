@@ -1,0 +1,495 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            name: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            musl: false
+            pgo: true
+          - os: ubuntu-22.04-arm
+            name: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            musl: false
+            pgo: true
+          - os: ubuntu-22.04
+            name: linux-x86_64-musl
+            target: x86_64-unknown-linux-musl
+            musl: true
+            pgo: true
+          - os: ubuntu-22.04-arm
+            name: linux-aarch64-musl
+            target: aarch64-unknown-linux-musl
+            musl: true
+            pgo: true
+          - os: macos-15
+            name: macos-aarch64
+            target: aarch64-apple-darwin
+            musl: false
+            pgo: true
+          - os: macos-15
+            name: macos-x86_64
+            target: x86_64-apple-darwin
+            musl: false
+            pgo: false
+          - os: windows-2025
+            name: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            musl: false
+            pgo: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ github.ref_name }}
+      TARGET: ${{ matrix.target }}
+      IS_MUSL: ${{ matrix.musl }}
+      ENABLE_PGO: ${{ matrix.pgo }}
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build CLI (PGO when native) and C ABI library
+        run: |
+          set -euo pipefail
+          base_flags=""
+          if [ "$IS_MUSL" = "true" ]; then
+            export CC="musl-gcc"
+            base_flags="-C target-feature=+crt-static"
+          fi
+
+          if [ "$ENABLE_PGO" = "true" ]; then
+            tmp_base="${RUNNER_TEMP:-/tmp}"
+            if [ "$RUNNER_OS" = Windows ] && command -v cygpath >/dev/null 2>&1; then
+              tmp_base=$(cygpath -u "$tmp_base")
+            fi
+            pgo_dir="${tmp_base}/stury-pgo-${TARGET}"
+            rm -rf "$pgo_dir"
+            mkdir -p "$pgo_dir"
+            pgo_dir_native="$pgo_dir"
+            if [ "$RUNNER_OS" = Windows ] && command -v cygpath >/dev/null 2>&1; then
+              pgo_dir_native=$(cygpath -m "$pgo_dir")
+            fi
+
+            # Stage 1: build instrumented CLI binary.
+            RUSTFLAGS="${base_flags} -Cprofile-generate=${pgo_dir_native}" \
+              cargo build --locked --profile release-cli --target "$TARGET" --bin stury
+
+            # Stage 2: run representative multi-format PGO training workload.
+            bin="target/${TARGET}/release-cli/stury${EXE}"
+            train_dir="${pgo_dir}/data"
+            train_dir_native="${pgo_dir_native}/data"
+            mkdir -p "$train_dir"
+            py=python3
+            [ "$RUNNER_OS" != Windows ] || py=python
+            "$py" - "$train_dir_native" <<'PY'
+          import json, os, sys
+          d = sys.argv[1]
+          rows = [{"id": i, "team": ["core", "data", "infra"][i % 3], "val": i * 3, "name": f"svc-{i}"} for i in range(4000)]
+          open(os.path.join(d, "data.json"), "w").write(json.dumps({"items": rows}))
+          open(os.path.join(d, "data.ndjson"), "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
+          open(os.path.join(d, "data.csv"), "w").write("id,team,val,name\n" + "\n".join(f"{r['id']},{r['team']},{r['val']},{r['name']}" for r in rows) + "\n")
+          open(os.path.join(d, "data.yaml"), "w").write("# header\nservices:\n" + "".join(f"  - name: svc-{i}\n    replicas: {i % 5 + 1}\n" for i in range(400)))
+          open(os.path.join(d, "schema.json"), "w").write(json.dumps({"type": "object", "required": ["id", "name"], "properties": {"id": {"type": "integer"}, "val": {"type": "integer"}, "name": {"type": "string"}}}))
+          PY
+            "$bin" validate "$train_dir/data.json"
+            "$bin" --jq -c '.items[] | select(.val > 500) | .name' "$train_dir/data.json" > /dev/null
+            "$bin" --sq 'for r in input.items where r.team == "core" { yield r.val }' "$train_dir/data.json" > /dev/null
+            "$bin" --sql 'SELECT team, COUNT(*) AS n, SUM(val) AS s FROM input GROUP BY team ORDER BY s DESC' "$train_dir/data.csv" > /dev/null
+            "$bin" fmt --to parquet "$train_dir/data.csv" -o "$train_dir/data.parquet"
+            "$bin" --sql 'SELECT team, SUM(val) FROM input GROUP BY team' "$train_dir/data.parquet" > /dev/null
+            "$bin" fmt --to sty "$train_dir/data.csv" -o "$train_dir/data.sty"
+            "$bin" --sql 'SELECT team, COUNT(*) FROM input GROUP BY team' "$train_dir/data.sty" > /dev/null
+            "$bin" edit '.services[0].replicas = 9' "$train_dir/data.yaml" > /dev/null
+            "$bin" check --schema "$train_dir/schema.json" "$train_dir/data.ndjson" > /dev/null
+
+            # Stage 3: merge profile data and build final PGO-optimized binary.
+            sysroot=$(rustc --print sysroot)
+            if [ "$RUNNER_OS" = Windows ] && command -v cygpath >/dev/null 2>&1; then
+              sysroot=$(cygpath -u "$sysroot")
+            fi
+            profdata=$(find "$sysroot" -name "llvm-profdata${EXE}" -type f | head -n 1)
+            [ -n "$profdata" ] || { echo "::error::llvm-profdata not found in rustc sysroot" >&2; exit 1; }
+            shopt -s nullglob
+            profraws=("${pgo_dir}"/*.profraw)
+            [ "${#profraws[@]}" -gt 0 ] || { echo "::error::No .profraw files generated in ${pgo_dir}" >&2; exit 1; }
+            if [ "$RUNNER_OS" = Windows ] && command -v cygpath >/dev/null 2>&1; then
+              for i in "${!profraws[@]}"; do
+                profraws[i]=$(cygpath -m "${profraws[i]}")
+              done
+            fi
+            "$profdata" merge -o "${pgo_dir_native}/merged.profdata" "${profraws[@]}"
+
+            RUSTFLAGS="${base_flags} -Cprofile-use=${pgo_dir_native}/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
+              cargo build --locked --profile release-cli --target "$TARGET" --bin stury
+          else
+            RUSTFLAGS="${base_flags}" \
+              cargo build --locked --profile release-cli --target "$TARGET" --bin stury
+          fi
+
+          # Build versioned C99/C11 ABI library (staticlib only on musl, cdylib + staticlib elsewhere).
+          if [ "$IS_MUSL" = "true" ]; then
+            RUSTFLAGS="${base_flags}" \
+              cargo rustc --manifest-path bindings/c/Cargo.toml --release --target "$TARGET" \
+                --lib --crate-type staticlib
+          else
+            RUSTFLAGS="${base_flags}" \
+              cargo build --manifest-path bindings/c/Cargo.toml --release --target "$TARGET"
+          fi
+
+          mkdir -p build/capi
+          cp "target/${TARGET}/release-cli/stury${EXE}" "build/stury${EXE}"
+          cp bindings/c/include/stury.h build/capi/stury.h
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "bindings/c/target/${TARGET}/release/stury_c.dll" build/capi/stury.dll
+            cp "bindings/c/target/${TARGET}/release/stury_c.dll.lib" build/capi/stury.dll.lib || true
+            cp "bindings/c/target/${TARGET}/release/stury_c.lib" build/capi/stury.lib || true
+          elif [ "$RUNNER_OS" = macOS ]; then
+            strip -x build/stury
+            cp "bindings/c/target/${TARGET}/release/libstury_c.dylib" build/capi/libstury.dylib
+            cp "bindings/c/target/${TARGET}/release/libstury_c.a" build/capi/libstury.a
+          else
+            strip build/stury
+            cp "bindings/c/target/${TARGET}/release/libstury_c.a" build/capi/libstury.a
+            if [ -f "bindings/c/target/${TARGET}/release/libstury_c.so" ]; then
+              cp "bindings/c/target/${TARGET}/release/libstury_c.so" build/capi/libstury.so
+            fi
+          fi
+      - name: Smoke test release binary and C library
+        run: |
+          set -euo pipefail
+          run_bin() {
+            if [ "${{ matrix.name }}" = "macos-x86_64" ]; then
+              arch -x86_64 ./build/stury "$@"
+            else
+              "./build/stury${EXE}" "$@"
+            fi
+          }
+
+          if [ "$IS_MUSL" = "true" ]; then
+            ldd_out=$(ldd ./build/stury 2>&1 || true)
+            printf '%s\n' "$ldd_out" | grep -qiE 'not a dynamic executable|statically linked' || {
+              echo "expected static musl binary, got: $ldd_out" >&2
+              exit 1
+            }
+            if readelf -l ./build/stury | grep -q 'INTERP'; then
+              echo "expected static musl binary without PT_INTERP" >&2
+              exit 1
+            fi
+            ar t build/capi/libstury.a | grep -q '\.o'
+          elif [ "${{ matrix.name }}" = "macos-x86_64" ]; then
+            file build/stury | grep -q x86_64
+            file build/capi/libstury.dylib | grep -q x86_64
+          else
+            py=python3
+            [ "$RUNNER_OS" != Windows ] || py=python
+            if [ "$RUNNER_OS" = Windows ]; then
+              capi_lib="$(cygpath -w "$(pwd)/build/capi/stury.dll")"
+            elif [ "$RUNNER_OS" = macOS ]; then
+              capi_lib="build/capi/libstury.dylib"
+            else
+              capi_lib="build/capi/libstury.so"
+            fi
+            "$py" -c 'import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); lib.stury_version.restype = ctypes.c_char_p; v = lib.stury_version().decode(); assert len(v) > 0, v' "$capi_lib"
+          fi
+
+          run_bin --version | grep -q '^stury '
+          [ "$(printf '{"a":1,"b":[2,3]}' | run_bin --jq '.b | add' | tr -d '\r')" = "5" ]
+          [ "$(printf '{"a":2}' | run_bin 'input.a' | tr -d '\r')" = "2" ]
+          [ "$(printf '{"items":[{"v":7},{"v":9}]}' | run_bin --jsonpath '$.items[*].v' | tr -d '\r' | paste -sd, -)" = "7,9" ]
+          [ "$(printf '[{"v":10},{"v":30},{"v":20}]' | run_bin --sql -c 'SELECT SUM(v) AS s FROM input' | tr -d '\r')" = '{"s":60}' ]
+          [ "$(printf 'name: ada\nage: 36\n' | run_bin --from yaml --jq -c '.' | tr -d '\r')" = '{"name":"ada","age":36}' ]
+          [ "$(printf 'a = 10\nb = "hi"\n' | run_bin --from toml --jq -c '.' | tr -d '\r')" = '{"a":10,"b":"hi"}' ]
+          cbor_rt=$(printf '{"k":42}' | run_bin fmt --to cbor | run_bin --from cbor --jq -c '.' | tr -d '\r')
+          [ "$cbor_rt" = '{"k":42}' ]
+          edited=$(printf '// keep\n{"a":1}\n' | run_bin edit --from jsonc '.a = 2' | tr -d '\r')
+          printf '%s\n' "$edited" | grep -q '// keep'
+          printf '%s\n' "$edited" | grep -q '"a":2'
+          printf '{"a":1}\n' | run_bin check --from json
+          if printf '{"a":}\n' | run_bin check --from json 2>/dev/null; then
+            echo "expected invalid JSON to fail check" >&2
+            exit 1
+          fi
+      - name: Package archive and checksum
+        run: |
+          set -euo pipefail
+          ver="${VERSION#v}"
+          d="stury-${ver}-${{ matrix.name }}"
+          mkdir -p "$d/capi"
+          cp "build/stury${EXE}" LICENSE THIRD_PARTY_NOTICES.md README.md "$d/"
+          cp -R build/capi/. "$d/capi/"
+          if [ -d docs ]; then
+            cp -R docs "$d/"
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="${d}.zip"
+            7z a -tzip "$archive" "$d" > /dev/null
+            sha256sum "$archive" > "${archive}.sha256"
+          else
+            archive="${d}.tar.gz"
+            tar -czf "$archive" "$d"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$archive" > "${archive}.sha256"
+            else
+              shasum -a 256 "$archive" > "${archive}.sha256"
+            fi
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.name }}
+          path: |
+            stury-*.tar.gz*
+            stury-*.zip*
+
+  build-wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm
+      - name: Build WASI stury.wasm
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          set -euo pipefail
+          cargo build --locked --target wasm32-wasip1 --bin stury --profile release-cli
+          ver="${VERSION#v}"
+          out="stury-${ver}-wasm32-wasip1.wasm"
+          cp target/wasm32-wasip1/release-cli/stury.wasm "$out"
+          STURY_WASM="$PWD/$out" node playground/check.mjs
+          sha256sum "$out" > "${out}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: |
+            stury-*-wasm32-wasip1.wasm*
+
+  build-python:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64
+            manylinux: auto
+          - os: ubuntu-22.04-arm
+            target: aarch64
+            manylinux: auto
+          - os: macos-15
+            target: aarch64
+            manylinux: ""
+          - os: macos-15
+            target: x86_64
+            manylinux: ""
+          - os: windows-2025
+            target: x64
+            manylinux: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check bindings/python manifest
+        id: check-py
+        shell: bash
+        run: |
+          if [ -f bindings/python/pyproject.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.check-py.outputs.exists == 'true'
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check-py.outputs.exists == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check-py.outputs.exists == 'true'
+        with:
+          key: release-python-${{ matrix.os }}-${{ matrix.target }}
+      - name: Build Python wheels (standard abi3-py39; Linux manylinux includes cp313t/cp314t)
+        if: steps.check-py.outputs.exists == 'true'
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist --find-interpreter
+          sccache: "false"
+      - uses: actions/setup-python@v5
+        if: steps.check-py.outputs.exists == 'true' && matrix.manylinux == ''
+        with:
+          python-version: "3.13t"
+      - name: Build free-threaded cp313t wheel (macOS / Windows)
+        if: steps.check-py.outputs.exists == 'true' && matrix.manylinux == ''
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: ""
+          args: --release --out dist -i python
+          sccache: "false"
+      - uses: actions/setup-python@v5
+        if: steps.check-py.outputs.exists == 'true' && matrix.manylinux == ''
+        with:
+          python-version: "3.14t"
+      - name: Build free-threaded cp314t wheel (macOS / Windows)
+        if: steps.check-py.outputs.exists == 'true' && matrix.manylinux == ''
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: ""
+          args: --release --out dist -i python
+          sccache: "false"
+      - name: Checksum wheels
+        if: steps.check-py.outputs.exists == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd bindings/python/dist
+          for whl in *.whl; do
+            [ -f "$whl" ] || continue
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$whl" > "${whl}.sha256"
+            else
+              shasum -a 256 "$whl" > "${whl}.sha256"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: steps.check-py.outputs.exists == 'true'
+        with:
+          name: python-wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: |
+            bindings/python/dist/*.whl
+            bindings/python/dist/*.whl.sha256
+
+  build-pyodide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check bindings/python manifest
+        id: check-py
+        run: |
+          if [ -f bindings/python/pyproject.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.check-py.outputs.exists == 'true'
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@nightly
+        if: steps.check-py.outputs.exists == 'true'
+        with:
+          targets: wasm32-unknown-emscripten
+          components: rust-src
+      - uses: mymindstorm/setup-emsdk@v14
+        if: steps.check-py.outputs.exists == 'true'
+        with:
+          version: "3.1.58"
+      - name: Build Pyodide wheel
+        if: steps.check-py.outputs.exists == 'true'
+        env:
+          MATURIN_PEP517_ARGS: --no-default-features
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip pyodide-build maturin
+          mkdir -p wheels-pyodide
+          pyodide build bindings/python --outdir wheels-pyodide
+          (cd wheels-pyodide && for whl in *.whl; do [ -f "$whl" ] && sha256sum "$whl" > "${whl}.sha256"; done)
+      - uses: actions/upload-artifact@v4
+        if: steps.check-py.outputs.exists == 'true'
+        with:
+          name: python-wheels-pyodide
+          path: wheels-pyodide/
+
+  release:
+    needs: [build-cli, build-wasm, build-python, build-pyodide]
+    if: ${{ !cancelled() && needs.build-cli.result == 'success' && needs.build-wasm.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f SHA256SUMS.txt
+          for f in *.tar.gz *.zip *.wasm *.whl; do
+            [ -f "$f" ] || continue
+            sha256sum "$f" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.wasm
+            dist/*.whl
+      - name: Create draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          ver="${VERSION#v}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v v="$ver" '$1 == "##" { if (found) exit; found = ($2 == v) } found && !/^## /' CHANGELOG.md > notes.md
+          fi
+          if [ -s notes.md ]; then
+            gh release create "$VERSION" dist/* --draft --title "stury ${ver}" --notes-file notes.md
+          else
+            gh release create "$VERSION" dist/* --draft --title "stury ${ver}" --generate-notes
+          fi

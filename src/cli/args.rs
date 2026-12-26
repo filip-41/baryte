@@ -11,9 +11,54 @@ use stury::lang::did_you_mean;
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::BinaryFormat;
 
+use super::completions::{
+    HELP_COMPLETIONS, HELP_EXIT_CODES, HELP_FOLLOW, HELP_FORMATS, HELP_LANGUAGES, HELP_MCP,
+    HELP_REPL, HELP_SERVE, Shell, validate_shell_or_err,
+};
 use super::diag::CliError;
 
 pub(crate) const HELP_TEXT: &str = "\
+stury - multi-format structured data query, validation, and lossless edit CLI
+
+USAGE:
+  stury [OPTIONS] [FILTER] [FILE...]
+  stury <SUBCOMMAND> [OPTIONS] ...
+  stury help [SUBCOMMAND|formats|languages|config|exit-codes|all]
+
+SUBCOMMANDS:
+  validate|check  Validate syntax, schemas (--schema), or sq assertions (--sq)
+  fmt             Format or convert between structured formats (--from / --to)
+  edit | patch    Lossless byte-preserving CST editing and RFC 6902 patching
+  diff | merge    Semantic tree / keyed columnar diff and guarded 3-way merge
+  inspect         Zero-scan O(1) metadata and schema inspection
+  schema          Infer, impact, migrate, or codegen schemas
+  config          Inspect, validate, or emit JSON Schema for stury.toml
+  db              Manage .dbsty/ databases (init, import, export, compact, verify, status, index)
+  repl            Interactive cancellable query REPL (also: stury --repl)
+  serve | mcp     Persistent JSON-RPC/NDJSON daemon (--stdio/--socket) & MCP server (--mcp)
+  completions     Generate shell completions (bash, zsh, fish, powershell, elvish)
+  help            Show focused help for a subcommand or topic
+
+COMMON OPTIONS:
+  --sq | --jq | --sql | --jsonpath | --xpath | --css | --peg
+                               Select query language (default: sq)
+  --from FORMAT / --to FORMAT  Force input or output format (run 'stury help formats')
+  --table                      Render aligned terminal table (--to table)
+  -o/--output FILE             Write output to FILE (atomic on overwrite)
+  -i/--in-place, --check, --diff
+                               Rewrite in place, check cleanliness, or preview diff
+  -c/--compact-output, -r/--raw-output, -S/--sort-keys, -C/-M/--color
+  -n/--null-input, -R/--raw-input, -s/--slurp, -e/--exit-status, -f/--from-file FILE
+  -F/--follow                  Tail growing NDJSON/JSON-seq/line files (--from-start)
+  --repl / --mcp               Start interactive REPL or Model Context Protocol server
+  --key COLS, --budget-bytes N Keyed diff/merge/db import & incremental db compact budget
+  --threads N, --max-depth N, --max-steps N, --max-nodes N, --max-memory N
+  -h/--help, -V/--version
+
+Run 'stury help <subcommand|formats|languages|config|exit-codes|all>' for detailed help.
+";
+
+const HELP_ALL_TEXT: &str = "\
 stury - multi-format structured data query, validation, and lossless edit CLI
 
 USAGE:
@@ -28,8 +73,13 @@ USAGE:
   stury diff [OPTIONS] OLD NEW
   stury merge [OPTIONS] BASE OURS THEIRS
   stury inspect [OPTIONS] [FILE...]
+  stury config [show|validate|schema] [OPTIONS]
   stury db <init|import|export|compact|verify|status|index> [OPTIONS] ...
-  stury help [SUBCOMMAND]
+  stury repl [OPTIONS] [FILE]
+  stury serve <--stdio|--socket PATH> [OPTIONS]
+  stury mcp [OPTIONS]
+  stury completions <bash|zsh|fish|powershell|elvish>
+  stury help [SUBCOMMAND|formats|languages|config|exit-codes|all]
 
 QUERY LANGUAGES (mutually exclusive; default: sq):
   --sq                         Stury Query language (default)
@@ -76,6 +126,15 @@ INPUT, OUTPUT & SUBCOMMAND OPTIONS:
   --edit-anchors               Allow unsharing YAML anchors/aliases during edit/patch
   --seq                        Read and write RFC 7464 JSON text sequences
   --stream / --stream-errors   Emit jq [path, leaf] stream events (--jq only)
+  --repl                       Interactive cancellable REPL (same as 'stury repl')
+  -F/--follow                  Incrementally tail NDJSON/JSON-seq/line files
+  --follow-poll-ms N           Poll interval in ms for --follow (default: 25)
+  --from-start                 Read followed files from byte 0
+  --follow-max-events N        Stop --follow cleanly after N records
+  --stdio / --socket PATH      Transport for 'stury serve' (stdio or Unix domain socket)
+  --max-cache N                Compiled query/schema LRU cap in serve/mcp (default: 128)
+  --max-request-bytes N        Max request payload bytes in serve/mcp (default: 4194304)
+  --mcp                        Run Model Context Protocol stdio server (same as 'stury mcp')
   -n/--null-input, -R/--raw-input, -s/--slurp, -e/--exit-status
   -c/--compact-output, -r/--raw-output, -j/--join-output, --raw-output0
   -S/--sort-keys, -a/--ascii-output, -C/--color-output, -M/--monochrome-output
@@ -85,6 +144,20 @@ INPUT, OUTPUT & SUBCOMMAND OPTIONS:
   --args, --jsonargs, --explain, --explain-analyze, -i/--in-place, --check
   --threads N, --max-depth N, --max-steps N, --max-nodes N
   --max-memory N               Memory budget in bytes (plain integer, no suffix)
+  -g/--glob PAT, --include PAT, --exclude PAT
+                               Filter directory walk with gitignore-style globs
+  --no-ignore, --hidden, -r/--recursive, --files-from FILE
+                               Directory walk & ignore controls
+  --config FILE, --no-config, --explain-config
+                               Project stury.toml discovery & policy tracing
+  --report/--ci-format FORMAT  CI report: lines, json, sarif, github, gitlab, junit
+  --baseline FILE, --update-baseline/--write-baseline FILE, --baseline-root DIR, --no-baseline
+                               Baseline drift tracking
+  --max-errors N               Cap emitted findings per file
+  --quarantine FILE, --skip-bad, --max-bad-rows N, --max-bad-ratio R
+                               Quarantine bad rows as NDJSON & circuit-breaker thresholds
+  --xinclude, --xinclude-base DIR
+                               Safe sandboxed XML XInclude 1.0 expansion
   -h/--help, -V/--version
 
 EXIT CODES:
@@ -94,6 +167,7 @@ EXIT CODES:
   3  Query / edit / grammar compile error
   4  No output produced under -e
   5  Runtime, parse, validation, or resource-limit error
+  130 Interrupted by SIGINT / Ctrl-C
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,8 +179,18 @@ pub(crate) enum HelpTopic {
     Diff,
     Merge,
     Inspect,
+    Config,
     Db,
     Schema,
+    Repl,
+    Follow,
+    Serve,
+    Mcp,
+    Completions,
+    Formats,
+    Languages,
+    ExitCodes,
+    All,
 }
 
 pub(crate) fn subcommand_help(topic: Option<HelpTopic>) -> &'static str {
@@ -271,6 +355,23 @@ OPTIONS:
   -c/--compact-output, -C/--color-output, -M/--monochrome-output
 "
         }
+        Some(HelpTopic::Config) => {
+            "\
+stury config - inspect, validate, or emit JSON Schema for stury.toml
+
+USAGE:
+  stury config [show] [--to json] [--config FILE]
+  stury config validate [--config FILE]
+  stury config schema
+
+OPTIONS:
+  --config FILE        Load an explicit stury.toml file
+  --no-config          Ignore discovered stury.toml files
+  --check              Alias for 'stury config validate'
+  --to json            Emit effective config as JSON
+  -o/--output FILE     Write output to FILE instead of stdout
+"
+        }
         Some(HelpTopic::Db) => {
             "\
 stury db - embedded ACID/MVCC .dbsty/ directory database management
@@ -336,6 +437,15 @@ EXIT CODES:
   5  Runtime, input parse, or resource-limit error
 "
         }
+        Some(HelpTopic::Repl) => HELP_REPL,
+        Some(HelpTopic::Follow) => HELP_FOLLOW,
+        Some(HelpTopic::Serve) => HELP_SERVE,
+        Some(HelpTopic::Mcp) => HELP_MCP,
+        Some(HelpTopic::Completions) => HELP_COMPLETIONS,
+        Some(HelpTopic::Formats) => HELP_FORMATS,
+        Some(HelpTopic::Languages) => HELP_LANGUAGES,
+        Some(HelpTopic::ExitCodes) => HELP_EXIT_CODES,
+        Some(HelpTopic::All) => HELP_ALL_TEXT,
     }
 }
 
@@ -373,6 +483,84 @@ pub(crate) enum DbSubcmd {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ConfigSubcmd {
+    #[default]
+    Show,
+    Validate,
+    Schema,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportFormat {
+    Lines,
+    Json,
+    Sarif,
+    Github,
+    Gitlab,
+    Junit,
+}
+
+impl ReportFormat {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "lines" | "text" => Some(Self::Lines),
+            "json" => Some(Self::Json),
+            "sarif" => Some(Self::Sarif),
+            "github" | "github-actions" => Some(Self::Github),
+            "gitlab" => Some(Self::Gitlab),
+            "junit" | "junit-xml" => Some(Self::Junit),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Lines => "lines",
+            Self::Json => "json",
+            Self::Sarif => "sarif",
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+            Self::Junit => "junit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CliFlagsSet {
+    pub(crate) from: bool,
+    pub(crate) schema: bool,
+    pub(crate) color: bool,
+    pub(crate) layout: bool,
+    pub(crate) sort_keys: bool,
+    pub(crate) ascii: bool,
+    pub(crate) facts_policy: bool,
+    pub(crate) sq_shadowing: bool,
+    pub(crate) threads: bool,
+    pub(crate) max_depth: bool,
+    pub(crate) max_memory: bool,
+    pub(crate) max_steps: bool,
+    pub(crate) max_nodes: bool,
+    pub(crate) delimiter: bool,
+    pub(crate) comment: bool,
+    pub(crate) quote: bool,
+    pub(crate) header: bool,
+    pub(crate) ragged: bool,
+    pub(crate) all_strings: bool,
+    pub(crate) sheet: bool,
+    pub(crate) eval_formulas: bool,
+    pub(crate) expand_env: bool,
+    pub(crate) no_ignore: bool,
+    pub(crate) hidden: bool,
+    pub(crate) report: bool,
+    pub(crate) baseline: bool,
+    pub(crate) max_errors: bool,
+    pub(crate) quarantine: bool,
+    pub(crate) skip_bad: bool,
+    pub(crate) max_bad_rows: bool,
+    pub(crate) max_bad_ratio: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Subcommand {
     #[default]
     Query,
@@ -383,8 +571,13 @@ pub(crate) enum Subcommand {
     Diff,
     Merge,
     Inspect,
+    Config(ConfigSubcmd),
     Db(Option<DbSubcmd>),
     Schema(Option<SchemaSubcmd>),
+    Repl,
+    Serve,
+    Mcp,
+    Completions(Option<Shell>),
     Help(Option<HelpTopic>),
 }
 
@@ -398,8 +591,13 @@ impl Subcommand {
             Self::Diff => Some(HelpTopic::Diff),
             Self::Merge => Some(HelpTopic::Merge),
             Self::Inspect => Some(HelpTopic::Inspect),
+            Self::Config(_) => Some(HelpTopic::Config),
             Self::Db(_) => Some(HelpTopic::Db),
             Self::Schema(_) => Some(HelpTopic::Schema),
+            Self::Repl => Some(HelpTopic::Repl),
+            Self::Serve => Some(HelpTopic::Serve),
+            Self::Mcp => Some(HelpTopic::Mcp),
+            Self::Completions(_) => Some(HelpTopic::Completions),
             Self::Query | Self::Help(_) => None,
         }
     }
@@ -577,9 +775,41 @@ pub(crate) struct CliOptions {
     pub(crate) schema_name: Option<String>,
     pub(crate) schema_serde: Option<bool>,
     pub(crate) schema_python_style: Option<stury::ops::schema::PythonStyle>,
+    pub(crate) globs: Vec<String>,
+    pub(crate) no_ignore: bool,
+    pub(crate) hidden: bool,
+    pub(crate) recursive: bool,
+    pub(crate) files_from: Option<String>,
+    pub(crate) walked: bool,
+    pub(crate) config_file: Option<String>,
+    pub(crate) no_config: bool,
+    pub(crate) explain_config: bool,
+    pub(crate) report: Option<ReportFormat>,
+    pub(crate) baseline: Option<String>,
+    pub(crate) update_baseline: Option<String>,
+    pub(crate) baseline_root: Option<String>,
+    pub(crate) no_baseline: bool,
+    pub(crate) max_errors: Option<usize>,
+    pub(crate) quarantine: Option<String>,
+    pub(crate) skip_bad: bool,
+    pub(crate) max_bad_rows: Option<u64>,
+    pub(crate) max_bad_ratio: Option<f64>,
+    pub(crate) xinclude: bool,
+    pub(crate) xinclude_base: Option<String>,
+    pub(crate) repl: bool,
+    pub(crate) follow: bool,
+    pub(crate) follow_poll_ms: Option<u64>,
+    pub(crate) from_start: bool,
+    pub(crate) follow_max_events: Option<u64>,
+    pub(crate) serve_stdio: bool,
+    pub(crate) serve_socket: Option<String>,
+    pub(crate) serve_max_cache: Option<usize>,
+    pub(crate) serve_max_request_bytes: Option<usize>,
+    pub(crate) mcp: bool,
+    pub(crate) cli_set: CliFlagsSet,
 }
 
-const KNOWN_FLAGS: &[&str] = &[
+pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "help",
     "version",
     "sq",
@@ -675,9 +905,43 @@ const KNOWN_FLAGS: &[&str] = &[
     "serde",
     "no-serde",
     "python-style",
+    "glob",
+    "include",
+    "exclude",
+    "no-ignore",
+    "hidden",
+    "recursive",
+    "files-from",
+    "config",
+    "no-config",
+    "explain-config",
+    "report",
+    "ci-format",
+    "baseline",
+    "update-baseline",
+    "write-baseline",
+    "baseline-root",
+    "no-baseline",
+    "max-errors",
+    "quarantine",
+    "skip-bad",
+    "max-bad-rows",
+    "max-bad-ratio",
+    "xinclude",
+    "xinclude-base",
+    "repl",
+    "follow",
+    "follow-poll-ms",
+    "from-start",
+    "follow-max-events",
+    "stdio",
+    "socket",
+    "max-cache",
+    "max-request-bytes",
+    "mcp",
 ];
 
-const KNOWN_FORMATS: &[&str] = &[
+pub(crate) const KNOWN_FORMATS: &[&str] = &[
     "json",
     "jsonc",
     "json5",
@@ -807,8 +1071,27 @@ fn parse_fmt(raw: &str, flag: &str, caps: CapFlags) -> Result<FormatId, CliError
     Ok(f)
 }
 
-const HELP_TOPICS: &[&str] = &[
-    "validate", "check", "edit", "patch", "fmt", "diff", "merge", "inspect", "db", "schema",
+pub(crate) const HELP_TOPICS: &[&str] = &[
+    "validate",
+    "check",
+    "edit",
+    "patch",
+    "fmt",
+    "diff",
+    "merge",
+    "inspect",
+    "config",
+    "db",
+    "schema",
+    "repl",
+    "follow",
+    "serve",
+    "mcp",
+    "completions",
+    "formats",
+    "languages",
+    "exit-codes",
+    "all",
 ];
 
 fn parse_help_topic(s: &str) -> Option<HelpTopic> {
@@ -820,15 +1103,27 @@ fn parse_help_topic(s: &str) -> Option<HelpTopic> {
         "diff" => Some(HelpTopic::Diff),
         "merge" => Some(HelpTopic::Merge),
         "inspect" => Some(HelpTopic::Inspect),
+        "config" => Some(HelpTopic::Config),
         "db" => Some(HelpTopic::Db),
         "schema" => Some(HelpTopic::Schema),
+        "repl" => Some(HelpTopic::Repl),
+        "follow" => Some(HelpTopic::Follow),
+        "serve" => Some(HelpTopic::Serve),
+        "mcp" => Some(HelpTopic::Mcp),
+        "completions" | "completion" => Some(HelpTopic::Completions),
+        "formats" | "format" => Some(HelpTopic::Formats),
+        "languages" | "language" | "lang" => Some(HelpTopic::Languages),
+        "exit-codes" | "exit_codes" | "exits" => Some(HelpTopic::ExitCodes),
+        "all" => Some(HelpTopic::All),
         _ => None,
     }
 }
 
-const SCHEMA_SUBCMDS: &[&str] = &["infer", "impact", "migrate", "codegen"];
+pub(crate) const CONFIG_SUBCMDS: &[&str] = &["show", "validate", "schema"];
 
-const DB_SUBCMDS: &[&str] = &[
+pub(crate) const SCHEMA_SUBCMDS: &[&str] = &["infer", "impact", "migrate", "codegen"];
+
+pub(crate) const DB_SUBCMDS: &[&str] = &[
     "init", "import", "export", "compact", "verify", "status", "index",
 ];
 const DB_INDEX_SUBCMDS: &[&str] = &["create", "list", "drop"];
@@ -855,13 +1150,21 @@ fn parse_db_index_subcmd(s: &str) -> Option<DbIndexSubcmd> {
     }
 }
 
-pub(crate) fn parse_args() -> Result<CliOptions, CliError> {
-    parse_args_from(lexopt::Parser::from_env())
+pub(crate) fn parse_args_raw() -> Result<CliOptions, CliError> {
+    parse_args_from_raw(lexopt::Parser::from_env())
 }
 
-pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
+#[cfg(test)]
+pub(crate) fn parse_args_from(p: lexopt::Parser) -> Result<CliOptions, CliError> {
+    let mut o = parse_args_from_raw(p)?;
+    validate_option_matrix(&mut o)?;
+    Ok(o)
+}
+
+fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
     let mut o = CliOptions::default();
     let mut seen_pos = false;
+    let mut config_sub_set = false;
     let mut amode = ArgsMode::None;
     let set_lang = |o: &mut CliOptions, l: QueryLang| -> Result<(), CliError> {
         if o.explicit_lang && o.lang != l {
@@ -879,7 +1182,16 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
     while let Some(arg) = p.next().map_err(uerr)? {
         match arg {
             Short('h') | Long("help") => {
-                o.subcommand = Subcommand::Help(o.subcommand.help_topic());
+                let topic = o.subcommand.help_topic().or(if o.repl {
+                    Some(HelpTopic::Repl)
+                } else if o.mcp {
+                    Some(HelpTopic::Mcp)
+                } else if o.follow {
+                    Some(HelpTopic::Follow)
+                } else {
+                    None
+                });
+                o.subcommand = Subcommand::Help(topic);
                 return Ok(o);
             }
             Short('V') | Long("version") => {
@@ -905,6 +1217,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     }
                     _ => return Err(uerr(format!("--sq-shadowing-keywords: invalid '{v}'"))),
                 }
+                o.cli_set.sq_shadowing = true;
             }
             Long("xpath-ns") => {
                 let raw = next_val(&mut p, "--xpath-ns")?;
@@ -917,6 +1230,10 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                 o.compact = true;
                 o.tab = false;
                 o.explicit_indent = None;
+                o.cli_set.layout = true;
+            }
+            Short('r') if matches!(o.subcommand, Subcommand::Fmt | Subcommand::Edit) => {
+                o.recursive = true;
             }
             Short('r') | Long("raw-output") => o.raw_output = true,
             Short('j') | Long("join-output") => {
@@ -928,10 +1245,22 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                 o.join_output = true;
                 o.raw_output0 = true;
             }
-            Short('S') | Long("sort-keys") => o.sort_keys = true,
-            Short('a') | Long("ascii-output") => o.ascii_output = true,
-            Short('C') | Long("color-output") => o.color = ColorMode::Always,
-            Short('M') | Long("monochrome-output") => o.color = ColorMode::Never,
+            Short('S') | Long("sort-keys") => {
+                o.sort_keys = true;
+                o.cli_set.sort_keys = true;
+            }
+            Short('a') | Long("ascii-output") => {
+                o.ascii_output = true;
+                o.cli_set.ascii = true;
+            }
+            Short('C') | Long("color-output") => {
+                o.color = ColorMode::Always;
+                o.cli_set.color = true;
+            }
+            Short('M') | Long("monochrome-output") => {
+                o.color = ColorMode::Never;
+                o.cli_set.color = true;
+            }
             Long("color") => {
                 let v = next_val(&mut p, "--color")?;
                 o.color = match v.to_ascii_lowercase().as_str() {
@@ -944,11 +1273,13 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                         )));
                     }
                 };
+                o.cli_set.color = true;
             }
             Long("tab") => {
                 o.tab = true;
                 o.compact = false;
                 o.explicit_indent = Some(-1);
+                o.cli_set.layout = true;
             }
             Long("indent") => {
                 let raw = next_val(&mut p, "--indent")?;
@@ -962,6 +1293,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                 o.compact = false;
                 o.tab = n == -1;
                 o.explicit_indent = Some(n);
+                o.cli_set.layout = true;
             }
             Long("unbuffered") => o.unbuffered = true,
             Short('n') | Long("null-input") => o.null_input = true,
@@ -1011,6 +1343,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     "--from",
                     CapFlags::READ_TREE | CapFlags::READ_TABLE,
                 )?);
+                o.cli_set.from = true;
             }
             Long("to") => {
                 let raw = next_val(&mut p, "--to")?;
@@ -1046,7 +1379,10 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             Short('o') | Long("output") | Long("out") => {
                 o.output_file = Some(next_val(&mut p, "-o/--output")?);
             }
-            Long("schema") => o.schema_path = Some(next_val(&mut p, "--schema")?),
+            Long("schema") => {
+                o.schema_path = Some(next_val(&mut p, "--schema")?);
+                o.cli_set.schema = true;
+            }
             Long("dialect") => o.schema_dialect = Some(next_val(&mut p, "--dialect")?),
             Long("two-pass") => o.schema_two_pass = true,
             Long("mode") => o.schema_mode = Some(next_val(&mut p, "--mode")?),
@@ -1086,6 +1422,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                         )));
                     }
                 };
+                o.cli_set.facts_policy = true;
             }
             Long("binary-format") => {
                 let v = next_val(&mut p, "--binary-format")?;
@@ -1100,9 +1437,18 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                 };
             }
             Long("show-tags") => o.show_tags = true,
-            Long("sheet") => o.sheet = Some(next_val(&mut p, "--sheet")?),
-            Long("eval-formulas") => o.eval_formulas = true,
-            Long("expand-env") => o.expand_env = true,
+            Long("sheet") => {
+                o.sheet = Some(next_val(&mut p, "--sheet")?);
+                o.cli_set.sheet = true;
+            }
+            Long("eval-formulas") => {
+                o.eval_formulas = true;
+                o.cli_set.eval_formulas = true;
+            }
+            Long("expand-env") => {
+                o.expand_env = true;
+                o.cli_set.expand_env = true;
+            }
             Long("emit-patch") => o.emit_patch = true,
             Long("stat") => o.stat = true,
             Long("no-moves") => o.no_moves = true,
@@ -1155,34 +1501,197 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     &next_val(&mut p, "--delimiter")?,
                     "--delimiter",
                 )?);
+                o.cli_set.delimiter = true;
             }
             Long("header") => {
                 o.header = Some(true);
                 o.no_header = false;
+                o.cli_set.header = true;
             }
             Long("no-header") => {
                 o.header = Some(false);
                 o.no_header = true;
+                o.cli_set.header = true;
             }
             Long("quote") => {
                 o.quote = Some(parse_single_ascii(
                     &next_val(&mut p, "--quote")?,
                     "--quote",
                 )?);
+                o.cli_set.quote = true;
             }
-            Long("all-strings") => o.all_strings = true,
+            Long("all-strings") => {
+                o.all_strings = true;
+                o.cli_set.all_strings = true;
+            }
             Long("comment") => {
                 o.comment = Some(parse_single_ascii(
                     &next_val(&mut p, "--comment")?,
                     "--comment",
                 )?);
+                o.cli_set.comment = true;
             }
-            Long("ragged") => o.ragged = true,
-            Long("threads") => o.threads = Some(parse_pos(&mut p, "--threads")?),
-            Long("max-depth") => o.max_depth = Some(parse_pos(&mut p, "--max-depth")?),
-            Long("max-memory") => o.max_memory = Some(parse_pos(&mut p, "--max-memory")?),
-            Long("max-steps") => o.max_steps = Some(parse_pos(&mut p, "--max-steps")?),
-            Long("max-nodes") => o.max_nodes = Some(parse_pos(&mut p, "--max-nodes")?),
+            Long("ragged") => {
+                o.ragged = true;
+                o.cli_set.ragged = true;
+            }
+            Long("threads") => {
+                o.threads = Some(parse_pos(&mut p, "--threads")?);
+                o.cli_set.threads = true;
+            }
+            Long("max-depth") => {
+                o.max_depth = Some(parse_pos(&mut p, "--max-depth")?);
+                o.cli_set.max_depth = true;
+            }
+            Long("max-memory") => {
+                o.max_memory = Some(parse_pos(&mut p, "--max-memory")?);
+                o.cli_set.max_memory = true;
+            }
+            Long("max-steps") => {
+                o.max_steps = Some(parse_pos(&mut p, "--max-steps")?);
+                o.cli_set.max_steps = true;
+            }
+            Long("max-nodes") => {
+                o.max_nodes = Some(parse_pos(&mut p, "--max-nodes")?);
+                o.cli_set.max_nodes = true;
+            }
+            Short('g') | Long("glob") => {
+                let pat = next_val(&mut p, "--glob")?;
+                if pat.is_empty() {
+                    return Err(uerr("--glob takes a non-empty pattern"));
+                }
+                o.globs.push(pat);
+            }
+            Long("include") => {
+                let pat = next_val(&mut p, "--include")?;
+                if pat.is_empty() {
+                    return Err(uerr("--include takes a non-empty pattern"));
+                }
+                o.globs.push(pat);
+            }
+            Long("exclude") => {
+                let pat = next_val(&mut p, "--exclude")?;
+                if pat.is_empty() {
+                    return Err(uerr("--exclude takes a non-empty pattern"));
+                }
+                let neg = if pat.starts_with('!') {
+                    pat
+                } else {
+                    format!("!{pat}")
+                };
+                o.globs.push(neg);
+            }
+            Long("no-ignore") => {
+                o.no_ignore = true;
+                o.cli_set.no_ignore = true;
+            }
+            Long("hidden") => {
+                o.hidden = true;
+                o.cli_set.hidden = true;
+            }
+            Long("recursive") => o.recursive = true,
+            Long("files-from") => o.files_from = Some(next_val(&mut p, "--files-from")?),
+            Long("config") => o.config_file = Some(next_val(&mut p, "--config")?),
+            Long("no-config") => o.no_config = true,
+            Long("explain-config") => o.explain_config = true,
+            Long(f @ ("report" | "ci-format")) => {
+                let flag = if f == "report" {
+                    "--report"
+                } else {
+                    "--ci-format"
+                };
+                let raw = next_val(&mut p, flag)?;
+                let rf = ReportFormat::parse(&raw).ok_or_else(|| {
+                    uerr(format!(
+                        "invalid {flag} '{raw}' (expected lines, json, sarif, github, gitlab, or junit)"
+                    ))
+                })?;
+                o.report = Some(rf);
+                o.cli_set.report = true;
+            }
+            Long("baseline") => {
+                o.baseline = Some(next_val(&mut p, "--baseline")?);
+                o.cli_set.baseline = true;
+            }
+            Long(f @ ("update-baseline" | "write-baseline")) => {
+                let flag = if f == "update-baseline" {
+                    "--update-baseline"
+                } else {
+                    "--write-baseline"
+                };
+                o.update_baseline = Some(next_val(&mut p, flag)?);
+            }
+            Long("baseline-root") => {
+                o.baseline_root = Some(next_val(&mut p, "--baseline-root")?);
+            }
+            Long("no-baseline") => o.no_baseline = true,
+            Long("max-errors") => {
+                o.max_errors = Some(parse_pos(&mut p, "--max-errors")?);
+                o.cli_set.max_errors = true;
+            }
+            Long("quarantine") => {
+                o.quarantine = Some(next_val(&mut p, "--quarantine")?);
+                o.skip_bad = true;
+                o.cli_set.quarantine = true;
+                o.cli_set.skip_bad = true;
+            }
+            Long("skip-bad") => {
+                o.skip_bad = true;
+                o.cli_set.skip_bad = true;
+            }
+            Long("max-bad-rows") => {
+                let raw = next_val(&mut p, "--max-bad-rows")?;
+                let n: u64 = raw.parse().map_err(|_| {
+                    uerr(format!(
+                        "--max-bad-rows: expected non-negative integer, got '{raw}'"
+                    ))
+                })?;
+                o.max_bad_rows = Some(n);
+                o.cli_set.max_bad_rows = true;
+            }
+            Long("max-bad-ratio") => {
+                let raw = next_val(&mut p, "--max-bad-ratio")?;
+                let r: f64 = raw.parse().map_err(|_| {
+                    uerr(format!(
+                        "--max-bad-ratio: expected number in 0.0..=1.0, got '{raw}'"
+                    ))
+                })?;
+                if !r.is_finite() || !(0.0..=1.0).contains(&r) {
+                    return Err(uerr(format!(
+                        "--max-bad-ratio: must be in 0.0..=1.0, got '{raw}'"
+                    )));
+                }
+                o.max_bad_ratio = Some(r);
+                o.cli_set.max_bad_ratio = true;
+            }
+            Long("xinclude") => o.xinclude = true,
+            Long("xinclude-base") => {
+                o.xinclude_base = Some(next_val(&mut p, "--xinclude-base")?);
+            }
+            Long("repl") => o.repl = true,
+            Short('F') | Long("follow") => o.follow = true,
+            Long("follow-poll-ms") => {
+                o.follow_poll_ms = Some(parse_pos(&mut p, "--follow-poll-ms")?);
+            }
+            Long("from-start") => o.from_start = true,
+            Long("follow-max-events") => {
+                o.follow_max_events = Some(parse_pos(&mut p, "--follow-max-events")?);
+            }
+            Long("stdio") => o.serve_stdio = true,
+            Long("socket") => o.serve_socket = Some(next_val(&mut p, "--socket")?),
+            Long("max-cache") => {
+                let raw = next_val(&mut p, "--max-cache")?;
+                let n: usize = raw.parse().map_err(|_| {
+                    uerr(format!(
+                        "--max-cache: expected non-negative integer, got '{raw}'"
+                    ))
+                })?;
+                o.serve_max_cache = Some(n);
+            }
+            Long("max-request-bytes") => {
+                o.serve_max_request_bytes = Some(parse_pos(&mut p, "--max-request-bytes")?);
+            }
+            Long("mcp") => o.mcp = true,
             Long("budget-bytes") => o.budget_bytes = Some(parse_pos(&mut p, "--budget-bytes")?),
             Long("cols") => {
                 let raw = next_val(&mut p, "--cols")?;
@@ -1268,8 +1777,13 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                         "diff" => Some(Subcommand::Diff),
                         "merge" => Some(Subcommand::Merge),
                         "inspect" => Some(Subcommand::Inspect),
+                        "config" => Some(Subcommand::Config(ConfigSubcmd::Show)),
                         "db" => Some(Subcommand::Db(None)),
                         "schema" => Some(Subcommand::Schema(None)),
+                        "repl" => Some(Subcommand::Repl),
+                        "serve" => Some(Subcommand::Serve),
+                        "mcp" => Some(Subcommand::Mcp),
+                        "completions" => Some(Subcommand::Completions(None)),
                         _ => None,
                     };
                     if let Some(sc) = sub {
@@ -1280,6 +1794,20 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                 }
                 seen_pos = true;
                 match o.subcommand {
+                    Subcommand::Completions(None) => {
+                        o.subcommand = Subcommand::Completions(Some(validate_shell_or_err(&s)?));
+                    }
+                    Subcommand::Completions(Some(_)) => {
+                        return Err(uerr(format!(
+                            "completions takes a single shell argument, unexpected '{s}'"
+                        )));
+                    }
+                    Subcommand::Serve | Subcommand::Mcp => {
+                        return Err(uerr(format!("unexpected positional argument '{s}'")));
+                    }
+                    Subcommand::Repl => {
+                        o.files.push(s);
+                    }
                     Subcommand::Db(None) => {
                         let Some(db_sub) = parse_db_subcmd(&s) else {
                             let hint = did_you_mean(&s, DB_SUBCMDS.iter().copied())
@@ -1313,6 +1841,29 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                         };
                         o.subcommand = Subcommand::Schema(Some(sc));
                     }
+                    Subcommand::Config(_) => {
+                        if !config_sub_set {
+                            let next = match s.as_str() {
+                                "show" => ConfigSubcmd::Show,
+                                "validate" | "check" => ConfigSubcmd::Validate,
+                                "schema" => ConfigSubcmd::Schema,
+                                _ => {
+                                    let hint = did_you_mean(&s, CONFIG_SUBCMDS.iter().copied())
+                                        .map(|c| format!(" (did you mean '{c}'?)"))
+                                        .unwrap_or_default();
+                                    return Err(uerr(format!(
+                                        "unknown config subcommand '{s}'{hint}"
+                                    )));
+                                }
+                            };
+                            o.subcommand = Subcommand::Config(next);
+                            config_sub_set = true;
+                        } else {
+                            return Err(uerr(format!(
+                                "config takes no positional arguments, got '{s}'"
+                            )));
+                        }
+                    }
                     Subcommand::Db(Some(_))
                     | Subcommand::Schema(Some(_))
                     | Subcommand::Validate
@@ -1323,7 +1874,9 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                         o.files.push(s);
                     }
                     Subcommand::Query | Subcommand::Edit | Subcommand::Patch => {
-                        if o.filter.is_none() && o.filter_file.is_none() {
+                        if o.subcommand == Subcommand::Query && o.repl {
+                            o.files.push(s);
+                        } else if o.filter.is_none() && o.filter_file.is_none() {
                             o.filter = Some(s);
                             if amode != ArgsMode::None {
                                 drain_pos(&mut p, amode, &mut o)?;
@@ -1368,11 +1921,27 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
     {
         o.filter = Some(o.files.remove(0));
     }
-    validate_option_matrix(&mut o)?;
+    if o.no_config && o.config_file.is_some() {
+        return Err(uerr("--no-config and --config cannot be combined"));
+    }
     Ok(o)
 }
 
-fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
+pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
+    if o.repl {
+        if o.subcommand == Subcommand::Query {
+            o.subcommand = Subcommand::Repl;
+        } else if o.subcommand != Subcommand::Repl {
+            return Err(uerr("--repl cannot be combined with another subcommand"));
+        }
+    }
+    if o.mcp {
+        if o.subcommand == Subcommand::Query {
+            o.subcommand = Subcommand::Mcp;
+        } else if o.subcommand != Subcommand::Mcp {
+            return Err(uerr("--mcp cannot be combined with another subcommand"));
+        }
+    }
     if o.in_place && o.check {
         return Err(uerr("--in-place and --check cannot be combined"));
     }
@@ -1396,7 +1965,7 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
             if o.check {
                 return Err(uerr("--check is not supported with 'validate'/'check'"));
             }
-            if o.output_file.is_some() && o.schema_path.is_none() {
+            if o.output_file.is_some() && o.schema_path.is_none() && o.report.is_none() {
                 return Err(uerr("--output is not supported with 'validate'/'check'"));
             }
             let sq_check = (o.filter_file.is_some() || o.explicit_lang) && o.lang == QueryLang::Sq;
@@ -1408,7 +1977,7 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
                     "-n/--null-input is not supported with 'check --schema'",
                 ));
             }
-            if o.max_steps.is_some() && !sq_check && o.schema_path.is_none() {
+            if o.cli_set.max_steps && !sq_check && o.schema_path.is_none() {
                 return Err(uerr("--max-steps is only supported with 'check --sq'"));
             }
         }
@@ -1536,7 +2105,100 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
                 )));
             }
         }
+        Subcommand::Completions(None) => {
+            return Err(uerr(
+                "completions requires a shell argument (bash, zsh, fish, powershell, elvish)",
+            ));
+        }
+        Subcommand::Serve => {
+            if o.in_place || o.check || o.diff_preview {
+                return Err(uerr("--in-place/--check/--diff not supported with 'serve'"));
+            }
+            if o.serve_stdio && o.serve_socket.is_some() {
+                return Err(uerr("--stdio and --socket cannot be combined"));
+            }
+            if !o.serve_stdio && o.serve_socket.is_none() {
+                return Err(uerr("serve requires either --stdio or --socket PATH"));
+            }
+        }
+        Subcommand::Mcp => {
+            if o.in_place || o.check || o.diff_preview || o.follow || o.repl {
+                return Err(uerr(
+                    "--in-place/--check/--diff/--follow/--repl not supported with 'mcp'",
+                ));
+            }
+            if o.serve_socket.is_some() {
+                return Err(uerr(
+                    "--socket is not supported with 'mcp' (MCP uses stdio)",
+                ));
+            }
+        }
+        Subcommand::Repl => {
+            if o.in_place || o.check || o.diff_preview || o.follow || o.mcp {
+                return Err(uerr(
+                    "--in-place/--check/--diff/--follow/--mcp not supported with 'repl'",
+                ));
+            }
+            if o.files.len() > 1 {
+                return Err(uerr(
+                    "repl accepts at most one initial FILE (use :load inside REPL to switch files)",
+                ));
+            }
+        }
         _ => {}
+    }
+    let is_serve_or_mcp = matches!(o.subcommand, Subcommand::Serve | Subcommand::Mcp);
+    if !is_serve_or_mcp
+        && (o.serve_stdio
+            || o.serve_socket.is_some()
+            || o.serve_max_cache.is_some()
+            || o.serve_max_request_bytes.is_some())
+    {
+        return Err(uerr(
+            "--stdio/--socket/--max-cache/--max-request-bytes require 'serve' or 'mcp'",
+        ));
+    }
+    if !o.follow && (o.follow_poll_ms.is_some() || o.from_start || o.follow_max_events.is_some()) {
+        return Err(uerr(
+            "--follow-poll-ms/--from-start/--follow-max-events require -F/--follow",
+        ));
+    }
+    if o.follow {
+        if o.subcommand != Subcommand::Query {
+            return Err(uerr("--follow cannot be combined with subcommands"));
+        }
+        if o.slurp || o.null_input || o.stream || o.in_place || o.check || o.diff_preview {
+            return Err(uerr(
+                "--follow cannot be combined with --slurp, --null-input, --stream, --in-place, --check, or --diff",
+            ));
+        }
+        if o.files.is_empty()
+            && o.filter_file.is_none()
+            && let Some(ref f) = o.filter
+        {
+            if f == "-" {
+                return Err(uerr("--follow follows named files, not stdin ('-')"));
+            }
+            let p = Path::new(f);
+            let is_existing_file = p.is_file();
+            let looks_like_path = !p.is_dir()
+                && !f.starts_with('.')
+                && (f.contains('/')
+                    || f.contains('\\')
+                    || super::io::detect_format_from_path(Some(f)).is_some()
+                    || f.ends_with(".log")
+                    || f.ends_with(".txt"));
+            if o.lang.default_identity().is_some() && (is_existing_file || looks_like_path) {
+                o.files.push(f.clone());
+                o.filter = None;
+            }
+        }
+        if o.files.is_empty() {
+            return Err(uerr("--follow requires at least one file path"));
+        }
+        if o.files.iter().any(|p| p == "-") {
+            return Err(uerr("--follow follows named files, not stdin ('-')"));
+        }
     }
     if o.schema_path.is_some() && o.subcommand != Subcommand::Validate {
         return Err(uerr("--schema is only supported with 'check'/'validate'"));
@@ -1583,6 +2245,25 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
             "--to {} cannot be combined with --tab or --indent > 0",
             fmt.name()
         )));
+    }
+    if o.baseline.is_some() && o.update_baseline.is_some() {
+        return Err(uerr("--baseline and --update-baseline cannot be combined"));
+    }
+    if o.no_config && o.config_file.is_some() {
+        return Err(uerr("--no-config and --config cannot be combined"));
+    }
+    if o.xinclude_base.is_some() && !o.xinclude {
+        return Err(uerr("--xinclude-base requires --xinclude"));
+    }
+    if o.xinclude
+        && matches!(
+            o.subcommand,
+            Subcommand::Edit | Subcommand::Patch | Subcommand::Inspect | Subcommand::Config(_)
+        )
+    {
+        return Err(uerr(
+            "--xinclude is not supported with 'edit', 'patch', 'inspect', or 'config'",
+        ));
     }
     if o.seq {
         o.from.get_or_insert(FormatId::Rfc7464);

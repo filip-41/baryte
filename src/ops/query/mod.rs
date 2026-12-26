@@ -16,6 +16,9 @@ mod sq_wire;
 
 #[cfg(feature = "fmt-json")]
 pub use crate::formats::json::stream::{fromstream_json_truncated, stream_json_zero_dom};
+pub use crate::model::columnar::{
+    StreamSchemaPolicy, align_batch_to_schema, resolve_stream_schema,
+};
 pub use crate::model::stream::{FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep};
 pub use embed::{EmbedProvider, EmbedRegistry};
 #[doc(hidden)]
@@ -228,6 +231,23 @@ impl QueryPlan {
             format_opt_stats(&self.optimized.stats)
         )
     }
+
+    /// Resolves fixed `(column_name, LogicalType)` stream fields from [`Self::output_names`] and
+    /// [`Self::output_schema`] according to `policy`, ready for fixed-schema exporters such as
+    /// Arrow C-Data `ArrowArrayStream::get_schema`.
+    pub fn resolve_stream_schema(
+        &self,
+        first_batch: Option<&VectorBatch<'_>>,
+        may_drift: bool,
+        policy: StreamSchemaPolicy,
+    ) -> Result<Vec<(String, LogicalType)>, crate::model::SourceError> {
+        let types = resolve_stream_schema(&self.output_schema, first_batch, may_drift, policy)?;
+        Ok(types
+            .into_iter()
+            .enumerate()
+            .map(|(i, ty)| (col_name(&self.output_names, i), ty))
+            .collect())
+    }
 }
 
 /// Materialized output of executing a [`QueryPlan`].
@@ -292,6 +312,13 @@ pub struct QueryEngine {
     embeds: EmbedRegistry,
     options: QueryOptions,
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<QueryEngine>();
+    assert_send_sync::<QueryPlan>();
+    assert_send_sync::<QueryError>();
+};
 
 impl Default for QueryEngine {
     fn default() -> Self {
@@ -550,5 +577,145 @@ mod sty_tests {
                 scale: 0,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_schema_tests {
+    use super::*;
+    use crate::lang::sql::TableSchema;
+    use crate::model::columnar::{ColumnData, ColumnVector};
+
+    #[test]
+    fn query_plan_stream_schema_and_heterogeneous_batch_alignment() {
+        let src = BatchTableSource::new(
+            TableSchema::from_pairs([("id", LogicalType::Int64), ("val", LogicalType::Float64)]),
+            Vec::new(),
+        );
+        let eng = QueryEngine::new().with_primary(Arc::new(src));
+        let plan = eng.compile_sql("SELECT id, val FROM input").unwrap();
+
+        let b_i32 = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![1, 2])),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20])),
+            ],
+            2,
+            0,
+        );
+        let b_drift = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![3])),
+                ColumnVector::try_from_scalars(
+                    LogicalType::Utf8,
+                    &[ScalarValue::Utf8(String::from("nan_text"))],
+                )
+                .unwrap(),
+            ],
+            1,
+            1,
+        );
+
+        // PinFromPlan keeps plan names & types and widens numeric batches, rejecting Utf8 drift.
+        let plan_fields = plan
+            .resolve_stream_schema(None, false, StreamSchemaPolicy::PinFromPlan)
+            .unwrap();
+        assert_eq!(
+            plan_fields,
+            vec![
+                (String::from("id"), LogicalType::Int64),
+                (String::from("val"), LogicalType::Float64),
+            ]
+        );
+        let target: Vec<LogicalType> = plan_fields.iter().map(|(_, t)| t.clone()).collect();
+        let aligned =
+            align_batch_to_schema(b_i32.clone(), &target, StreamSchemaPolicy::PinFromPlan).unwrap();
+        assert_eq!(aligned.columns[0].logical_type, LogicalType::Int64);
+        assert_eq!(aligned.columns[1].logical_type, LogicalType::Float64);
+        assert_eq!(
+            aligned.columns[1].slice_row_typed_scalar(1),
+            ScalarValue::Float64(20.0)
+        );
+        assert!(
+            align_batch_to_schema(b_drift.clone(), &target, StreamSchemaPolicy::PinFromPlan)
+                .is_err()
+        );
+
+        // PinFromFirstBatch derives types from first batch while keeping QueryPlan::output_names.
+        let first_fields = plan
+            .resolve_stream_schema(Some(&b_i32), true, StreamSchemaPolicy::PinFromFirstBatch)
+            .unwrap();
+        assert_eq!(
+            first_fields,
+            vec![
+                (String::from("id"), LogicalType::Int32),
+                (String::from("val"), LogicalType::Int64),
+            ]
+        );
+
+        // PromoteToVariant pins drifting sources to Variant upfront so heterogeneous batches fit.
+        let var_fields = plan
+            .resolve_stream_schema(Some(&b_i32), true, StreamSchemaPolicy::PromoteToVariant)
+            .unwrap();
+        assert_eq!(
+            var_fields,
+            vec![
+                (String::from("id"), LogicalType::Variant),
+                (String::from("val"), LogicalType::Variant),
+            ]
+        );
+        let var_target: Vec<LogicalType> = var_fields.iter().map(|(_, t)| t.clone()).collect();
+        let v0 = align_batch_to_schema(
+            b_i32.clone(),
+            &var_target,
+            StreamSchemaPolicy::PromoteToVariant,
+        )
+        .unwrap();
+        let v1 = align_batch_to_schema(b_drift, &var_target, StreamSchemaPolicy::PromoteToVariant)
+            .unwrap();
+        assert_eq!(v0.columns[1].logical_type, LogicalType::Variant);
+        assert_eq!(v1.columns[1].logical_type, LogicalType::Variant);
+
+        // StrictError rejects non-identical batch schemas.
+        assert!(
+            plan.resolve_stream_schema(Some(&b_i32), false, StreamSchemaPolicy::StrictError)
+                .is_err()
+        );
+        assert!(align_batch_to_schema(b_i32, &target, StreamSchemaPolicy::StrictError).is_err());
+    }
+
+    #[cfg(feature = "fmt-json")]
+    #[test]
+    fn ndjson_may_drift_promotes_cleanly_to_fixed_stream_schema() {
+        let ndjson = b"{\"k\":1,\"v\":10}\n{\"k\":2,\"v\":\"drifted\"}\n".to_vec();
+        let src = Arc::new(NdjsonTableSource::from_bytes(ndjson).unwrap());
+        assert!(src.may_drift_schema());
+        let eng = QueryEngine::new().with_primary(Arc::clone(&src) as Arc<dyn TableSource>);
+        let plan = eng.compile_sql("SELECT k, v FROM input").unwrap();
+        let res = eng
+            .execute(&plan, &InlineExecutor, &NeverCancel, &NoopClock)
+            .unwrap();
+        assert!(!res.batches.is_empty());
+
+        let fields = plan
+            .resolve_stream_schema(
+                res.batches.first(),
+                src.may_drift_schema(),
+                StreamSchemaPolicy::PromoteToVariant,
+            )
+            .unwrap();
+        assert_eq!(fields[0].0, "k");
+        assert_eq!(fields[1].0, "v");
+        assert_eq!(fields[0].1, LogicalType::Variant);
+        assert_eq!(fields[1].1, LogicalType::Variant);
+        let target: Vec<LogicalType> = fields.iter().map(|(_, t)| t.clone()).collect();
+        for batch in res.batches {
+            let aligned =
+                align_batch_to_schema(batch, &target, StreamSchemaPolicy::PromoteToVariant)
+                    .unwrap();
+            aligned.ensure_no_outliers().unwrap();
+            assert_eq!(aligned.columns[0].logical_type, LogicalType::Variant);
+            assert_eq!(aligned.columns[1].logical_type, LogicalType::Variant);
+        }
     }
 }

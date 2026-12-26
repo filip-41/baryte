@@ -34,15 +34,21 @@ fn open_live_segments(
     vfs: &dyn StoreVfs,
     cat: &CatalogState,
     validate_all: bool,
+    cache_budget: &Arc<StripeCacheBudget>,
 ) -> Result<LiveSegs, DbError> {
     let (mut sty_readers, mut sidx_readers) = (BTreeMap::new(), BTreeMap::new());
     for (&sid, smeta) in &cat.segments {
-        let entry = open_sty(vfs, sid, cat.tables.get(&smeta.table_id))?;
+        let entry = open_sty(
+            vfs,
+            sid,
+            cat.tables.get(&smeta.table_id),
+            Arc::clone(cache_budget),
+        )?;
         if validate_all {
-            entry.1.validate(&InlineExecutor, &NeverCancel)?;
+            entry.reader.validate(&InlineExecutor, &NeverCancel)?;
         }
         ensure!(
-            smeta.row_count == entry.1.meta().row_count(),
+            smeta.row_count == entry.reader.meta().row_count(),
             DbError::CorruptManifest("segment row_count mismatch")
         );
         sty_readers.insert(sid, entry);
@@ -50,7 +56,7 @@ fn open_live_segments(
     for (&sid, smeta) in &cat.sidx_segments {
         let sty_rc = sty_readers
             .get(&smeta.bound_sty_id)
-            .map(|(_, s)| s.meta().row_count())
+            .map(|e| e.reader.meta().row_count())
             .ok_or(DbError::CorruptSearch("sidx bound to missing .sty"))?;
         let exp_fc = cat.indexes.get(&smeta.index_id).map(|i| i.cols.len());
         let sr = open_sidx(vfs, sid, smeta, sty_rc, exp_fc)?;
@@ -303,7 +309,9 @@ impl DbEngine {
         )?;
         let (mut catalog, manifest_log) = (replay.state, replay.log);
         let (mut pending_wal_edits, mut pending_maint_edits) = (Vec::new(), Vec::new());
-        let (sty_readers, mut sidx_readers) = open_live_segments(vfs.as_ref(), &catalog, false)?;
+        let stripe_cache_budget = StripeCacheBudget::new(DEFAULT_MAX_STRIPE_CACHE_BYTES);
+        let (sty_readers, mut sidx_readers) =
+            open_live_segments(vfs.as_ref(), &catalog, false, &stripe_cache_budget)?;
         let (mut vlog_readers, mut vlog_floors) = open_vlogs(vfs.as_ref(), &catalog)?;
         let mut tables_mvcc: BTreeMap<TableId, Versioned<TableDef>> = catalog
             .tables
@@ -552,10 +560,9 @@ impl DbEngine {
         let eng = Self::finish_open(
             vfs,
             opts,
+            stripe_cache_budget,
             ws,
-            pub_seq,
-            next_tx_id,
-            slot.logical_clock_watermark,
+            (pub_seq, next_tx_id, slot.logical_clock_watermark),
             if ro { STATE_READ_ONLY } else { STATE_READY },
         );
         if dur_changed {
@@ -585,16 +592,16 @@ impl DbEngine {
     fn finish_open(
         vfs: Arc<dyn StoreVfs>,
         opts: DbOptions,
+        stripe_cache_budget: Arc<StripeCacheBudget>,
         ws: WriterState,
-        pub_seq: CommitSeq,
-        next_tx_id: u64,
-        clock: u64,
+        (pub_seq, next_tx_id, clock): (CommitSeq, u64, u64),
         state: u8,
     ) -> Arc<Self> {
         let view = ws.build_published_view();
         Arc::new(Self {
             vfs,
             opts,
+            stripe_cache_budget,
             state_flag: AtomicU8::new(state),
             published_commit_seq: AtomicU64::new(pub_seq),
             next_tx_id: AtomicU64::new(next_tx_id.max(1)),
@@ -619,19 +626,25 @@ impl DbEngine {
             min_live_wal_id: wid,
             ..CatalogState::default()
         };
-        let (mlog, mlen, mcrc) = ManifestLog::bootstrap(vfs.as_ref(), mid, &init_cat)?;
+        let sync = opts.durability == Durability::Immediate;
+        let (mlog, mlen, mcrc) =
+            ManifestLog::create_snapshot_unsynced(vfs.as_ref(), mid, &init_cat)?;
+        if sync {
+            mlog.sync_data()?;
+        }
         let idx_f: Arc<dyn StoreFile> =
             Arc::from(vfs.create_file(&SegmentKind::Index.file_name(iid))?);
         let idx_r: Arc<dyn ReadAt> = Arc::clone(&idx_f) as Arc<dyn ReadAt>;
         let (btree, roots, alloc_pages) =
-            CowBTreeStore::bootstrap(idx_f, idx_r, opts.page_size_exp)?;
-        vfs.sync_dir()?;
+            CowBTreeStore::bootstrap_opt_sync(idx_f, idx_r, opts.page_size_exp, sync)?;
         let wal = BlockLogWriter::create(vfs.as_ref(), &SegmentKind::Wal.file_name(wid), wid)?;
-        wal.sync_data()?;
-        vfs.sync_dir()?;
+        if sync {
+            wal.sync_data()?;
+            vfs.sync_dir()?;
+        }
         let slot = SuperblockSlot {
             slot_index: 0,
-            state_flags: if opts.durability == Durability::Immediate {
+            state_flags: if sync {
                 SUPERBLOCK_FLAG_STRICT_DURABILITY
             } else {
                 0
@@ -654,13 +667,14 @@ impl DbEngine {
             logical_clock_watermark: 0,
             live_rows: 0,
         };
-        let cur = bootstrap_current_file(vfs.as_ref(), &slot)?;
-        write_lock_frame(
+        let cur = bootstrap_current_file_opt_sync(vfs.as_ref(), &slot, sync)?;
+        write_lock_frame_opt_sync(
             lock.as_ref(),
             db_uuid,
             opts.init_seed ^ 0x4442_5354_5901_0001,
             1,
             0,
+            sync,
         )?;
         let ws = WriterState {
             current_slot: slot,
@@ -680,7 +694,14 @@ impl DbEngine {
                 ..WriterRuntime::default()
             },
         };
-        Ok(Self::finish_open(vfs, opts, ws, 0, 1, 0, STATE_READY))
+        Ok(Self::finish_open(
+            vfs,
+            opts,
+            StripeCacheBudget::new(DEFAULT_MAX_STRIPE_CACHE_BYTES),
+            ws,
+            (0, 1, 0),
+            STATE_READY,
+        ))
     }
 
     /// Performs a full CRC32C and structural integrity audit across `CURRENT`, `MANIFEST`,
@@ -727,7 +748,8 @@ impl DbEngine {
             None,
             |_, _, _, _, _| Ok(()),
         )?;
-        let (sty_readers, _) = open_live_segments(vfs, &cat, true)?;
+        let verify_budget = StripeCacheBudget::new(0);
+        let (sty_readers, _) = open_live_segments(vfs, &cat, true, &verify_budget)?;
         if roots.pages[1] != 0 {
             for (mk, val) in scan_prefix_in(
                 idx_ro.as_ref(),
@@ -742,7 +764,7 @@ impl DbEngine {
                     STORAGE_TIER_STY_SEG => {
                         let rc = sty_readers
                             .get(&lv.segment_id)
-                            .map(|(_, s)| s.meta().row_count())
+                            .map(|e| e.reader.meta().row_count())
                             .ok_or(DbError::CorruptIndex("B+Tree leaf references missing .sty"))?;
                         ensure!(
                             u64::from(lv.row_ordinal) < rc,

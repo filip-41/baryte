@@ -13,7 +13,7 @@ use super::wal::{BlockLogWriter, WAL_BLOCK_SIZE, scan_block_log};
 use super::wire::{
     LeCursor, SUPERBLOCK_FILE_LEN, SUPERBLOCK_SLOT_LEN, SuperblockSlot, decode_index_def,
     decode_table_def, encode_index_def, encode_table_def, push_le, push_len_bytes,
-    try_reserve_exact_checked, vec_zeroed, wire_usize,
+    try_reserve_checked, try_reserve_exact_checked, vec_zeroed, wire_usize,
 };
 use super::{
     CURRENT_FILE_NAME, CommitSeq, DbError, IndexDef, IndexId, SegmentId, SegmentKind, TableDef,
@@ -268,7 +268,7 @@ impl VersionEdit {
             };
             let blen =
                 u32::try_from(b.len()).map_err(|_| DbError::InvalidArgument("edit body > u32"))?;
-            try_reserve_exact_checked(
+            try_reserve_checked(
                 out,
                 6usize.checked_add(b.len()).ok_or(DbError::OutOfMemory)?,
             )?;
@@ -609,16 +609,27 @@ pub(crate) fn write_superblock_slot(
 }
 
 /// Preallocates `CURRENT` to 8,192 bytes, writes `initial_slot`, syncs file data, and syncs dir.
-pub(crate) fn bootstrap_current_file(
+pub(crate) fn bootstrap_current_file_opt_sync(
     vfs: &dyn StoreVfs,
     initial_slot: &SuperblockSlot,
+    sync: bool,
 ) -> Result<Box<dyn StoreFile>, DbError> {
     let file = vfs.create_file(CURRENT_FILE_NAME)?;
     file.set_len(SUPERBLOCK_FILE_LEN as u64)?;
     write_superblock_slot(file.as_ref(), initial_slot)?;
-    file.sync_data()?;
-    vfs.sync_dir()?;
+    if sync {
+        file.sync_data()?;
+        vfs.sync_dir()?;
+    }
     Ok(file)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn bootstrap_current_file(
+    vfs: &dyn StoreVfs,
+    initial_slot: &SuperblockSlot,
+) -> Result<Box<dyn StoreFile>, DbError> {
+    bootstrap_current_file_opt_sync(vfs, initial_slot, true)
 }
 
 fn hash_file_range(file: &dyn ReadAt, end: u64, crc: &mut Crc32c) -> Result<(), DbError> {
@@ -688,6 +699,7 @@ impl ManifestLog {
         Ok((log, valid_len, crc_masked))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bootstrap(
         vfs: &dyn StoreVfs,
         manifest_id: SegmentId,

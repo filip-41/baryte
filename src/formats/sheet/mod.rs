@@ -114,7 +114,7 @@ use crate::model::{
 
 use dates::{MICROS_PER_DAY, format_date32_iso, format_timestamp_us_iso};
 use formula::recalculate_workbook;
-use ods::{list_ods_sheets, read_ods_workbook};
+use ods::{open_ods_content, parse_ods_content_xml, read_ods_batches_bytes};
 use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
 
 pub use formula::{BinaryOp, CellRef, Expr, RecalcReport, UnaryOp, eval_expr, parse_formula};
@@ -595,6 +595,7 @@ pub struct SheetReader<'a> {
     format: SheetFormat,
     date_1904: bool,
     sheets: Vec<SheetInfo>,
+    ods_content: Option<Vec<u8>>,
     limits: SheetLimits,
 }
 
@@ -607,21 +608,24 @@ impl<'a> SheetReader<'a> {
     /// Opens an `.xlsx`, `.xlsm`, or `.ods` workbook with explicit [`SheetLimits`].
     pub fn open_with_limits(bytes: &'a [u8], limits: SheetLimits) -> Result<Self, SheetError> {
         let archive = IoZipArchive::open(bytes, limits.zip_limits())?;
-        let (format, date_1904, sheets) = if archive.find_entry("xl/workbook.xml").is_some() {
-            let (d, s) = parse_workbook_meta(&archive, &limits)?;
-            (SheetFormat::Xlsx, d, s)
-        } else if archive.find_entry("content.xml").is_some() {
-            (SheetFormat::Ods, false, list_ods_sheets(&archive, &limits)?)
-        } else {
-            return Err(SheetError::InvalidFormat(
-                "ZIP archive is neither XLSX nor ODS",
-            ));
-        };
+        let (format, date_1904, sheets, ods_content) =
+            if archive.find_entry("xl/workbook.xml").is_some() {
+                let (d, s) = parse_workbook_meta(&archive, &limits)?;
+                (SheetFormat::Xlsx, d, s, None)
+            } else if archive.find_entry("content.xml").is_some() {
+                let (content, s) = open_ods_content(&archive, &limits)?;
+                (SheetFormat::Ods, false, s, Some(content))
+            } else {
+                return Err(SheetError::InvalidFormat(
+                    "ZIP archive is neither XLSX nor ODS",
+                ));
+            };
         Ok(Self {
             archive,
             format,
             date_1904,
             sheets,
+            ods_content,
             limits,
         })
     }
@@ -678,13 +682,33 @@ impl<'a> SheetReader<'a> {
         }
     }
 
+    fn ods_content_checked(&self, limits: &SheetLimits) -> Result<&[u8], SheetError> {
+        let bytes = self
+            .ods_content
+            .as_deref()
+            .ok_or(SheetError::InvalidFormat("ODS archive missing content.xml"))?;
+        if bytes.len() > limits.max_uncompressed_bytes {
+            return Err(SheetError::LimitExceeded(
+                "ODS content.xml exceeds decompression budget",
+            ));
+        }
+        Ok(bytes)
+    }
+
     /// Reads all worksheets in the workbook (optionally evaluating formulas).
     pub fn read_workbook(&self, opts: &SheetReadOptions) -> Result<WorkbookData, SheetError> {
         let mut wb = match self.format {
             SheetFormat::Xlsx => {
                 read_xlsx_workbook(&self.archive, opts.date_1904_override, &opts.limits)?
             }
-            SheetFormat::Ods => read_ods_workbook(&self.archive, None, &opts.limits)?,
+            SheetFormat::Ods => {
+                let bytes = self.ods_content_checked(&opts.limits)?;
+                WorkbookData {
+                    format: SheetFormat::Ods,
+                    date_1904: false,
+                    sheets: parse_ods_content_xml(bytes, None, &opts.limits)?,
+                }
+            }
         };
         if opts.evaluate_formulas {
             let _ = recalculate_workbook(&mut wb, None, &opts.limits)?;
@@ -705,10 +729,12 @@ impl<'a> SheetReader<'a> {
                 opts.date_1904_override.unwrap_or(self.date_1904),
                 &opts.limits,
             ),
-            SheetFormat::Ods => read_ods_workbook(&self.archive, Some(idx), &opts.limits)?
-                .sheets
-                .pop()
-                .ok_or_else(|| SheetError::SheetNotFound(format!("index {idx}"))),
+            SheetFormat::Ods => {
+                let bytes = self.ods_content_checked(&opts.limits)?;
+                parse_ods_content_xml(bytes, Some(idx), &opts.limits)?
+                    .pop()
+                    .ok_or_else(|| SheetError::SheetNotFound(format!("index {idx}")))
+            }
         }
     }
 
@@ -717,15 +743,29 @@ impl<'a> SheetReader<'a> {
         &self,
         opts: &SheetReadOptions,
     ) -> Result<(SheetSchema, Vec<OwnedBatch>), SheetError> {
-        if self.format == SheetFormat::Xlsx && !opts.evaluate_formulas {
+        if !opts.evaluate_formulas {
             let idx = self.resolve_sheet(&opts.sheet)?;
-            return xlsx::read_xlsx_batches(
-                &self.archive,
-                &self.sheets[idx],
-                opts.date_1904_override.unwrap_or(self.date_1904),
-                opts.has_header,
-                &opts.limits,
-            );
+            match self.format {
+                SheetFormat::Xlsx => {
+                    return xlsx::read_xlsx_batches(
+                        &self.archive,
+                        &self.sheets[idx],
+                        opts.date_1904_override.unwrap_or(self.date_1904),
+                        opts.has_header,
+                        &opts.limits,
+                    );
+                }
+                SheetFormat::Ods => {
+                    let bytes = self.ods_content_checked(&opts.limits)?;
+                    return read_ods_batches_bytes(
+                        bytes,
+                        idx,
+                        &self.sheets[idx].name,
+                        opts.has_header,
+                        &opts.limits,
+                    );
+                }
+            }
         }
         let sheet = self.read_sheet(opts)?;
         sheet_to_batches(&sheet, opts.has_header, &opts.limits)

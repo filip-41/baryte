@@ -15,7 +15,7 @@ use stury::engine::vm::{
     JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle, VmConstWatermark, VmStore,
 };
 use stury::formats::{json as fjson, make_tree_writer};
-use stury::host::{ByteRead, ByteWrite, InlineExecutor, IoError, MonotonicClock, NeverCancel};
+use stury::host::{ByteRead, ByteWrite, InlineExecutor, IoError, MonotonicClock};
 use stury::ir::BinaryOp;
 use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
 use stury::model::TreeTape;
@@ -26,6 +26,8 @@ use stury::ops::query::{NdjsonTableSource, QueryEngine, QueryError, TableSource}
 
 use super::RunExit;
 use super::args::CliOptions;
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_OK, EXIT_RUNTIME};
 use super::input::{
     DocCtx, Item, OptExit, Res, collect_inputs, drive_inputs, emit_analyze,
@@ -38,6 +40,7 @@ use super::io::{
     resolve_library_paths,
 };
 use super::out::{OutWriter, build_write_options, is_table_output, resolve_stdout_color};
+use super::quarantine::QuarantineGuard;
 use super::render::HandleFormatter;
 
 // ============================================================================
@@ -337,6 +340,9 @@ fn map_jq_out(o: &stury::ops::query::JqStreamOutcome, out: &mut OutWriter) -> Op
     }
     if let Some(ref e) = o.error {
         let _ = out.flush_final();
+        if cancel::is_cancelled() {
+            return Err(cancel::cancelled_error());
+        }
         return Err(E::with_code(e.exit_code as u8, format!("{e}")));
     }
     Ok(None)
@@ -494,7 +500,7 @@ impl JqRunner {
         let (fname, fidx, ln) = ctx.map_or((None, 0, 1), |c| (Some(c.0.into()), c.1, c.2));
         let mut hooks = JqRuntimeHooks {
             clock: Some(&self.clock),
-            cancel: Some(&NeverCancel),
+            cancel: Some(cancel::token()),
             env: if self.env_map.is_empty() {
                 BTreeMap::new()
             } else {
@@ -1024,7 +1030,7 @@ fn explain_jq(o: &CliOptions, c: &CompiledJq, hybrid_elig: Result<bool, &'static
     o.explain && !o.explain_analyze
 }
 
-pub(crate) fn run_jq(o: &CliOptions) -> Res {
+pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res {
     let (flt, lbl) = resolve_filter(o)?;
     let (out_f, wopts) = build_write_options(o);
     let ex = LazyExecutor::new(o.threads);
@@ -1070,22 +1076,24 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
     );
     let mut route = "jq-vm";
     let fast_json = fast_json_skip_reason(out_f, &wopts, o).is_none();
-    if hybrid_elig == Ok(false) {
+    if hybrid_elig == Ok(false) && !QuarantineGuard::is_enabled(o) {
         let fp = Some(o.files[0].as_str());
-        if o.from
+        let eff = resolve_opt_for_file(o, project_cfg, fp);
+        if eff
+            .from
             .or_else(|| detect_format_from_path(fp))
             .is_none_or(|f| f == F::Ndjson)
-            && let Ok(mut src) = open_input_bounded(fp, o.max_memory, o.from)
+            && let Ok(mut src) = open_input_bounded(fp, eff.max_memory, eff.from)
             && let InputSource::Random {
                 ref reader,
                 ref name,
                 len,
                 ..
             } = src
-            && o.max_memory.is_none_or(|m| len < (m as u64) / 2)
+            && eff.max_memory.is_none_or(|m| len < (m as u64) / 2)
         {
             let (reader, name) = (Arc::clone(reader), name.clone());
-            if src.detect_format(o.from, fp) == F::Ndjson
+            if src.detect_format(eff.from, fp) == F::Ndjson
                 && let Ok(tbl) = NdjsonTableSource::from_read_at(reader)
             {
                 let est = tbl.row_count_hint().unwrap_or(0) as u64;
@@ -1094,7 +1102,7 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
                     &c,
                     cfg,
                     ex.select(Some(len)),
-                    &NeverCancel,
+                    cancel::token(),
                     &clock,
                     &mut out,
                 ) {
@@ -1119,6 +1127,10 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
                     | Err(QueryError::Engine(EngineError::Source(_) | EngineError::OutOfMemory)) => {
                         route = "jq-vm-fallback"
                     }
+                    Err(e) if cancel::is_query_cancelled(&e) => {
+                        let _ = out.flush_final();
+                        return Err(cancel::cancelled_error());
+                    }
                     Err(e) => {
                         let _ = out.flush_final();
                         return Err(E::rt_at(&name, e));
@@ -1137,11 +1149,11 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
             return Ok(ex);
         }
     } else if uses_in {
-        let vals = collect_inputs(o, &ex, None)?;
+        let vals = collect_inputs(o, &ex, None, project_cfg)?;
         if let Some(ex) = r.run_with_inputs(o, &vals, &mut out)? {
             return Ok(ex);
         }
-    } else if let Some(ex) = drive_inputs(o, &ex, None, false, |it, ctx| match it {
+    } else if let Some(ex) = drive_inputs(o, &ex, None, false, project_cfg, |it, ctx| match it {
         Item::Json(s, t) => r.run_one_tape(s, t, Some(ctx), &mut out),
         Item::Table(tbl) => {
             if hybrid_elig == Ok(true)
@@ -1157,11 +1169,17 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
                         &r.c,
                         r.cfg,
                         ex.select(None),
-                        &NeverCancel,
+                        cancel::token(),
                         &r.clock,
                         &mut out,
                     )
-                    .map_err(|e| E::rt_at(ctx.0, e))?;
+                    .map_err(|e| {
+                        if cancel::is_query_cancelled(&e) {
+                            cancel::cancelled_error()
+                        } else {
+                            E::rt_at(ctx.0, e)
+                        }
+                    })?;
                 if oc.used_hybrid_prefix {
                     route = "hybrid-columnar-prefix";
                 }
@@ -1187,7 +1205,8 @@ pub(crate) fn run_jq(o: &CliOptions) -> Res {
         }
         Item::Doc(raw, f) => {
             let mut idx = 0i64;
-            let ro = read_opts_from_cli(o);
+            let eff = resolve_opt_for_file(o, project_cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
+            let ro = read_opts_from_cli(&eff);
             for_each_doc(raw, f, ctx.0, &ro, |t| {
                 idx += 1;
                 if matches!(

@@ -12,13 +12,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{ByteRead, CancelToken, Executor, IoError, ReadAt};
 use crate::io::compress::BlockDecompressor;
-use crate::kern::utf8::validate_utf8;
+use crate::kern::utf8::{is_all_ascii, validate_utf8};
 use crate::model::SourceError;
 use crate::model::columnar::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
     DynMorselSource, LogicalType, MAX_BUFFER_CHUNK_BYTES, MorselSource, OwnedBatch, ScalarValue,
-    ScanPredicate, StringView, TrackedBuf, ValidityBitmap, VariantColumn, VariantMeta, VectorBatch,
-    eval_column_predicate,
+    ScanPredicate, StringView, TimezoneTable, TrackedBuf, ValidityBitmap, VariantColumn,
+    VariantMeta, VectorBatch, eval_column_predicate,
 };
 
 use super::compress::decode_compressed_buffer;
@@ -68,13 +68,27 @@ impl Default for ArrowReadOptions {
 pub struct ArrowMorsel(Option<usize>);
 
 /// Reusable worker-local scratch state for [`ArrowFileSource`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArrowWorkerState {
     decomp: BlockDecompressor,
     meta_buf: Vec<u8>,
     body_buf: Vec<u8>,
     sel_a: Vec<u32>,
     sel_b: Vec<u32>,
+    inline_cache: [(u64, u64, StringView); 64],
+}
+
+impl Default for ArrowWorkerState {
+    fn default() -> Self {
+        Self {
+            decomp: BlockDecompressor::new(),
+            meta_buf: Vec::new(),
+            body_buf: Vec::new(),
+            sel_a: Vec::new(),
+            sel_b: Vec::new(),
+            inline_cache: [(u64::MAX, 0u64, StringView::EMPTY); 64],
+        }
+    }
 }
 
 fn owned_batch(columns: Vec<ColumnVector<'static>>, raw_len: usize, batch_seq: u64) -> OwnedBatch {
@@ -91,17 +105,22 @@ fn owned_batch(columns: Vec<ColumnVector<'static>>, raw_len: usize, batch_seq: u
 
 fn validate_proj(
     schema: &ArrowSchema,
+    tzs: &TimezoneTable,
     proj: Option<&[usize]>,
 ) -> Result<Vec<LogicalType>, ArrowError> {
     let Some(p) = proj else {
-        return Ok(schema.logical_types());
+        return Ok(schema
+            .fields
+            .iter()
+            .map(|f| f.logical_type_with_tz_lookup(tzs))
+            .collect());
     };
     p.iter()
         .map(|&i| {
             schema
                 .fields
                 .get(i)
-                .map(ArrowField::logical_type)
+                .map(|f| f.logical_type_with_tz_lookup(tzs))
                 .ok_or(ArrowError::InvalidArgument("proj OOB"))
         })
         .collect()
@@ -113,6 +132,7 @@ pub struct ArrowFileSource {
     reader: Arc<dyn ReadAt>,
     shared: Option<Arc<TrackedBuf>>,
     schema: ArrowSchema,
+    timezones: TimezoneTable,
     batches: Vec<IpcBlock>,
     dicts: BTreeMap<i64, Arc<ColumnVector<'static>>>,
     opts: ArrowReadOptions,
@@ -121,10 +141,36 @@ pub struct ArrowFileSource {
     next: AtomicUsize,
 }
 
+struct ReadAtSliceOwner(Arc<dyn ReadAt>);
+
+impl AsRef<[u8]> for ReadAtSliceOwner {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice().unwrap_or(&[])
+    }
+}
+
 impl ArrowFileSource {
     /// Opens an Arrow IPC File from any random-access [`ReadAt`] reader.
     pub fn new(reader: Arc<dyn ReadAt>, opts: ArrowReadOptions) -> Result<Self, ArrowError> {
-        Self::open(reader, None, opts)
+        let sh = if let Some(slice) = reader.as_slice() {
+            let len = slice.len();
+            let owner = Arc::new(ReadAtSliceOwner(Arc::clone(&reader)));
+            let tb = if let Some(acct) = &opts.budget
+                && len > 0
+            {
+                if !acct.try_reserve(len) {
+                    return Err(ArrowError::OutOfMemory);
+                }
+                TrackedBuf::from_foreign_with_budget(owner, len, Arc::clone(acct))
+            } else {
+                TrackedBuf::from_foreign(owner)
+            };
+            Some(Arc::new(tb))
+        } else {
+            None
+        };
+        Self::open(reader, sh, opts)
     }
 
     /// Opens an Arrow IPC File from a shared `Arc<[u8]>`, enabling zero-copy
@@ -145,57 +191,93 @@ impl ArrowFileSource {
     ) -> Result<Self, ArrowError> {
         let total = rd.len();
         ensure(total >= 18, "file too small")?;
-        let (mut head, mut tail) = ([0u8; 8], [0u8; 10]);
-        rd.read_exact_at(0, &mut head)?;
-        rd.read_exact_at(total - 10, &mut tail)?;
-        ensure(
-            &head == b"ARROW1\0\0" && &tail[4..10] == ARROW_MAGIC,
-            "ARROW1 magic",
-        )?;
-        let flen = i32::from_le_bytes(tail[0..4].try_into().unwrap());
-        ensure(
-            flen > 0 && (flen as u64) <= total - 18 && (flen as usize) <= opts.max_buffer_bytes,
-            "Footer",
-        )?;
-        let mut fbuf = vec![0u8; flen as usize];
-        rd.read_exact_at(total - 10 - flen as u64, &mut fbuf)?;
-        let (schema, dictionaries, batches) = decode_footer(&fbuf)?;
-        validate_dict_schema(&schema)?;
-        validate_blocks_non_overlapping(&dictionaries, &batches, total)?;
-        let proj_schema = validate_proj(&schema, opts.projection.as_deref())?;
-        let (mut ds, mut decomp) = (DictStore::default(), BlockDecompressor::new());
-        for blk in &dictionaries {
-            let (MessagePayload::DictionaryBatch { id, data, is_delta }, body_off, blen) =
-                read_block_meta(rd.as_ref(), *blk, &opts, &mut Vec::new())?
-            else {
-                return Err(bad("expected Dict"));
-            };
-            let body = if let Some(s) = &sh {
-                Body::from_shared_at(s, body_off, blen)?
-            } else {
-                let mut raw = Vec::new();
-                reserve_exact(&mut raw, blen)?;
-                raw.resize(blen, 0);
-                if blen > 0 {
-                    rd.read_exact_at(body_off, &mut raw)?;
-                }
-                Body::owned(raw, &opts)?
-            };
-            apply_dict(
-                &schema,
-                &data,
-                id,
-                is_delta,
-                &body,
-                &mut ds,
-                &opts,
-                &mut decomp,
+        let (schema, dictionaries, batches) = if let Some(s) = &sh {
+            let bytes = s.as_slice();
+            ensure(bytes.len() as u64 == total, "file too small")?;
+            let tail = &bytes[bytes.len() - 10..];
+            ensure(
+                &bytes[..8] == b"ARROW1\0\0" && &tail[4..10] == ARROW_MAGIC,
+                "ARROW1 magic",
             )?;
+            let flen = i32::from_le_bytes(tail[0..4].try_into().unwrap());
+            ensure(
+                flen > 0 && (flen as u64) <= total - 18 && (flen as usize) <= opts.max_buffer_bytes,
+                "Footer",
+            )?;
+            let fstart = bytes.len() - 10 - flen as usize;
+            decode_footer(&bytes[fstart..bytes.len() - 10])?
+        } else {
+            let (mut head, mut tail) = ([0u8; 8], [0u8; 10]);
+            rd.read_exact_at(0, &mut head)?;
+            rd.read_exact_at(total - 10, &mut tail)?;
+            ensure(
+                &head == b"ARROW1\0\0" && &tail[4..10] == ARROW_MAGIC,
+                "ARROW1 magic",
+            )?;
+            let flen = i32::from_le_bytes(tail[0..4].try_into().unwrap());
+            ensure(
+                flen > 0 && (flen as u64) <= total - 18 && (flen as usize) <= opts.max_buffer_bytes,
+                "Footer",
+            )?;
+            let mut fbuf = vec![0u8; flen as usize];
+            rd.read_exact_at(total - 10 - flen as u64, &mut fbuf)?;
+            decode_footer(&fbuf)?
+        };
+        if schema.fields.iter().any(|f| {
+            f.dictionary.is_some()
+                || matches!(
+                    f.data_type,
+                    ArrowType::List(_) | ArrowType::Struct(_) | ArrowType::Variant(_)
+                )
+        }) {
+            validate_dict_schema(&schema)?;
+        }
+        validate_blocks_non_overlapping(&dictionaries, &batches, total)?;
+        let (proj_schema, timezones) = if opts.projection.is_none() {
+            schema.logical_types_with_tz()
+        } else {
+            let tzs = schema.timezone_table();
+            let ps = validate_proj(&schema, &tzs, opts.projection.as_deref())?;
+            (ps, tzs)
+        };
+        let mut ds = DictStore::default();
+        if !dictionaries.is_empty() {
+            let mut decomp = BlockDecompressor::new();
+            for blk in &dictionaries {
+                let (MessagePayload::DictionaryBatch { id, data, is_delta }, body_off, blen) =
+                    read_block_meta(rd.as_ref(), sh.as_deref(), *blk, &opts, &mut Vec::new())?
+                else {
+                    return Err(bad("expected Dict"));
+                };
+                let body = if let Some(s) = &sh {
+                    Body::from_shared_at(s, body_off, blen)?
+                } else {
+                    let mut raw = Vec::new();
+                    reserve_exact(&mut raw, blen)?;
+                    raw.resize(blen, 0);
+                    if blen > 0 {
+                        rd.read_exact_at(body_off, &mut raw)?;
+                    }
+                    Body::owned(raw, &opts)?
+                };
+                apply_dict(
+                    &schema,
+                    &timezones,
+                    &data,
+                    id,
+                    is_delta,
+                    &body,
+                    &mut ds,
+                    &opts,
+                    &mut decomp,
+                )?;
+            }
         }
         Ok(Self {
             reader: rd,
             shared: sh,
             schema,
+            timezones,
             batches,
             dicts: ds.map,
             opts,
@@ -218,6 +300,12 @@ impl ArrowFileSource {
     #[must_use]
     pub fn arrow_schema(&self) -> &ArrowSchema {
         &self.schema
+    }
+    /// Returns the schema's interned [`TimezoneTable`] (`0` = naive, `1` = `"UTC"`, `>= 2` = named).
+    #[inline]
+    #[must_use]
+    pub fn timezone_table(&self) -> &TimezoneTable {
+        &self.timezones
     }
     /// Returns the projected columnar [`LogicalType`]s.
     #[inline]
@@ -244,6 +332,7 @@ impl ArrowFileSource {
         };
         let (MessagePayload::RecordBatch(rb), body_off, blen) = read_block_meta(
             self.reader.as_ref(),
+            self.shared.as_deref(),
             self.batches[idx],
             &self.opts,
             &mut st.meta_buf,
@@ -256,11 +345,34 @@ impl ArrowFileSource {
             .as_ref()
             .map(|s| Body::from_shared_at(s, body_off, blen))
             .transpose()?;
-        let (slots, proj, nf) = (
-            plan_fields(&self.schema, &rb)?,
-            self.opts.projection.as_deref(),
-            self.schema.fields.len(),
-        );
+        let proj = self.opts.projection.as_deref();
+        let nf = self.schema.fields.len();
+        if self.predicates.is_empty()
+            && proj.is_none()
+            && let Some(body) = &shared
+        {
+            let mut mb = 0usize;
+            let mut ctx = Ctx::new(
+                &rb,
+                self.schema.big_endian,
+                &self.timezones,
+                BodyView::Full(body),
+                &self.dicts,
+                &self.opts,
+                &mut st.decomp,
+                Some(&mut st.inline_cache),
+                &mut mb,
+            );
+            let mut cols = Vec::with_capacity(nf);
+            for f in &self.schema.fields {
+                let col = ctx.field(f, true, None)?;
+                ensure(col.len() == rb.length, "FieldNode length mismatch")?;
+                cols.push(col);
+            }
+            *out = owned_batch(cols, rb.length, idx as u64);
+            return Ok(true);
+        }
+        let slots = plan_fields(&self.schema, &rb)?;
         let (mut dec, mut mb) = (vec![None; nf], 0usize);
         let to_phys = |c: usize| proj.map_or((c < nf).then_some(c), |p| p.get(c).copied());
         let mut pcols: Vec<usize> = self
@@ -288,10 +400,12 @@ impl ArrowFileSource {
             let mut ctx = Ctx::new(
                 &rb,
                 self.schema.big_endian,
+                &self.timezones,
                 bv,
                 &self.dicts,
                 &self.opts,
                 d,
+                None,
                 &mut mb,
             );
             for &ci in cols {
@@ -450,9 +564,25 @@ pub fn read_arrow_file(
     cancel: &dyn CancelToken,
 ) -> Result<(ArrowSchema, Vec<OwnedBatch>), ArrowError> {
     let s = ArrowFileSource::new(rd, opts)?;
+    let n = s.num_batches();
+    if n <= 1 || exec.parallelism() <= 1 {
+        let mut st = s.new_worker_state();
+        let mut bs = Vec::with_capacity(n);
+        for idx in 0..n {
+            if cancel.is_cancelled() {
+                return Err(ArrowError::Cancelled);
+            }
+            let mut m = ArrowMorsel(Some(idx));
+            let mut batch = VectorBatch::dense(Vec::new(), 0, 0);
+            if s.read_morsel(&mut m, &mut st, &mut batch)? {
+                bs.push(batch);
+            }
+        }
+        return Ok((s.schema, bs));
+    }
     let bs = <dyn DynMorselSource<'static>>::drain_parallel(
         &s.proj_schema,
-        s.num_batches().max(1),
+        n,
         exec,
         cancel,
         || ArrowError::Cancelled,
@@ -467,6 +597,7 @@ pub fn read_arrow_file(
 pub struct ArrowStreamReader<R: ByteRead> {
     reader: R,
     schema: ArrowSchema,
+    timezones: TimezoneTable,
     dicts: DictStore,
     opts: ArrowReadOptions,
     decomp: BlockDecompressor,
@@ -481,10 +612,12 @@ impl<R: ByteRead> ArrowStreamReader<R> {
             return Err(bad("need Schema"));
         };
         validate_dict_schema(&schema)?;
-        let _ = validate_proj(&schema, opts.projection.as_deref())?;
+        let timezones = schema.timezone_table();
+        let _ = validate_proj(&schema, &timezones, opts.projection.as_deref())?;
         Ok(Self {
             reader,
             schema,
+            timezones,
             dicts: DictStore::default(),
             opts,
             decomp: BlockDecompressor::new(),
@@ -498,6 +631,12 @@ impl<R: ByteRead> ArrowStreamReader<R> {
     pub const fn schema(&self) -> &ArrowSchema {
         &self.schema
     }
+    /// Returns the stream's interned [`TimezoneTable`] (`0` = naive, `1` = `"UTC"`, `>= 2` = named).
+    #[inline]
+    #[must_use]
+    pub const fn timezone_table(&self) -> &TimezoneTable {
+        &self.timezones
+    }
     /// Reads the next [`OwnedBatch`], applying any intervening `DictionaryBatch`es.
     pub fn next_batch(&mut self) -> Result<Option<OwnedBatch>, ArrowError> {
         while !self.done {
@@ -509,6 +648,7 @@ impl<R: ByteRead> ArrowStreamReader<R> {
                 MessagePayload::DictionaryBatch { id, data, is_delta } => {
                     apply_dict(
                         &self.schema,
+                        &self.timezones,
                         &data,
                         id,
                         is_delta,
@@ -523,6 +663,7 @@ impl<R: ByteRead> ArrowStreamReader<R> {
                     self.seq += 1;
                     return Ok(Some(decode_rb(
                         &self.schema,
+                        &self.timezones,
                         &rb,
                         &body,
                         &self.dicts.map,
@@ -646,6 +787,7 @@ impl BufRef<'_> {
 
 fn read_block_meta(
     rd: &dyn ReadAt,
+    sh: Option<&TrackedBuf>,
     blk: IpcBlock,
     opts: &ArrowReadOptions,
     mb: &mut Vec<u8>,
@@ -658,18 +800,26 @@ fn read_block_meta(
         "block OOB",
     )?;
     let n = mlen as usize;
-    if mb.len() < n {
-        reserve_exact(mb, n - mb.len())?;
-        mb.resize(n, 0);
-    }
-    rd.read_exact_at(off, &mut mb[..n])?;
-    let f0 = u32::from_le_bytes(mb[0..4].try_into().unwrap());
-    let (fo, sz) = ipc_meta_len(f0, || Ok(i32::from_le_bytes(mb[4..8].try_into().unwrap())))?;
+    let slice: &[u8] = if let Some(s) = sh {
+        let start = usize::try_from(off).map_err(|_| bad("block OOB"))?;
+        s.as_slice().get(start..start + n).ok_or(bad("block OOB"))?
+    } else {
+        if mb.len() < n {
+            reserve_exact(mb, n - mb.len())?;
+            mb.resize(n, 0);
+        }
+        rd.read_exact_at(off, &mut mb[..n])?;
+        &mb[..n]
+    };
+    let f0 = u32::from_le_bytes(slice[0..4].try_into().unwrap());
+    let (fo, sz) = ipc_meta_len(f0, || {
+        Ok(i32::from_le_bytes(slice[4..8].try_into().unwrap()))
+    })?;
     ensure(
         sz > 0 && fo.checked_add(sz as usize).is_some_and(|e| e <= n),
         "bad meta",
     )?;
-    let (payload, body_length) = decode_message(&mb[fo..fo + sz as usize])?;
+    let (payload, body_length) = decode_message(&slice[fo..fo + sz as usize])?;
     ensure(body_length <= blen_blk, "bodyLength exceeds Block")?;
     let blen = usize::try_from(body_length)
         .ok()
@@ -788,10 +938,12 @@ fn read_stream_msg<R: ByteRead>(
 struct Ctx<'a> {
     rb: &'a RecordBatchMeta,
     be: bool,
+    tzs: &'a TimezoneTable,
     body: BodyView<'a>,
     dicts: &'a BTreeMap<i64, Arc<ColumnVector<'static>>>,
     opts: &'a ArrowReadOptions,
     decomp: &'a mut BlockDecompressor,
+    inline_cache: Option<&'a mut [(u64, u64, StringView); 64]>,
     ni: usize,
     bi: usize,
     vi: usize,
@@ -810,23 +962,30 @@ macro_rules! end_int {
     }};
 }
 
+type BufLoc<'a> = (Option<BufRef<'a>>, Option<(usize, usize)>);
+
 impl<'a> Ctx<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rb: &'a RecordBatchMeta,
         be: bool,
+        tzs: &'a TimezoneTable,
         body: BodyView<'a>,
         dicts: &'a BTreeMap<i64, Arc<ColumnVector<'static>>>,
         opts: &'a ArrowReadOptions,
         decomp: &'a mut BlockDecompressor,
+        inline_cache: Option<&'a mut [(u64, u64, StringView); 64]>,
         mat_bytes: &'a mut usize,
     ) -> Self {
         Self {
             rb,
             be,
+            tzs,
             body,
             dicts,
             opts,
             decomp,
+            inline_cache,
             ni: 0,
             bi: 0,
             vi: 0,
@@ -845,7 +1004,15 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    fn next_buf(&mut self, retain_full: bool) -> Result<Option<BufRef<'a>>, ArrowError> {
+    #[inline]
+    fn retain_backing(&self, off: usize, len: usize) -> Option<BufferBacking<'static>> {
+        match self.body {
+            BodyView::Full(b) => Some(b.backing(off, len)),
+            BodyView::Scat(..) => None,
+        }
+    }
+
+    fn next_buf_loc(&mut self, retain_full: bool) -> Result<BufLoc<'a>, ArrowError> {
         let (doff, dlen) = *self
             .rb
             .buffers
@@ -853,7 +1020,7 @@ impl<'a> Ctx<'a> {
             .ok_or(bad("Buffer underflow"))?;
         self.bi += 1;
         if dlen == 0 {
-            return Ok(None);
+            return Ok((None, None));
         }
         let (off, len) = (to_usize(doff, "off")?, to_usize(dlen, "len")?);
         let raw = self.body.slice(off, len).ok_or(bad("buf OOB"))?;
@@ -862,21 +1029,31 @@ impl<'a> Ctx<'a> {
             _ => BufRef::B(r),
         };
         match self.rb.compression {
-            ArrowCompression::None => Ok(Some(slice_buf(off, len, raw))),
+            ArrowCompression::None => Ok((Some(slice_buf(off, len, raw)), Some((off, len)))),
             c => {
                 let rem = self.opts.max_buffer_bytes.saturating_sub(*self.mat_bytes);
                 match decode_compressed_buffer(c, raw, rem, self.decomp)? {
-                    None => Ok(Some(slice_buf(off + 8, len - 8, &raw[8..]))),
+                    None => Ok((
+                        Some(slice_buf(off + 8, len - 8, &raw[8..])),
+                        Some((off + 8, len - 8)),
+                    )),
                     Some(u) => {
                         self.charge(u.len())?;
-                        Ok(Some(BufRef::O(
-                            BufferBacking::from_vec_with_budget(u, self.opts.budget.as_ref())
-                                .ok_or(ArrowError::OutOfMemory)?,
-                        )))
+                        Ok((
+                            Some(BufRef::O(
+                                BufferBacking::from_vec_with_budget(u, self.opts.budget.as_ref())
+                                    .ok_or(ArrowError::OutOfMemory)?,
+                            )),
+                            None,
+                        ))
                     }
                 }
             }
         }
+    }
+
+    fn next_buf(&mut self, retain_full: bool) -> Result<Option<BufRef<'a>>, ArrowError> {
+        Ok(self.next_buf_loc(retain_full)?.0)
     }
 
     fn next_variadic(
@@ -1086,17 +1263,25 @@ impl<'a> Ctx<'a> {
         match &f.data_type {
             ArrowType::Null | ArrowType::Struct(_) | ArrowType::Variant(_) => unreachable!(),
             ArrowType::Utf8 | ArrowType::LargeUtf8 | ArrowType::Binary | ArrowType::LargeBinary => {
-                let d = self.next_buf(true)?;
                 let lg = matches!(f.data_type, ArrowType::LargeUtf8 | ArrowType::LargeBinary);
                 let u8 = matches!(f.data_type, ArrowType::Utf8 | ArrowType::LargeUtf8);
+                let lazy_backing =
+                    !lg && !self.be && sel.is_none() && matches!(self.body, BodyView::Full(_));
+                let (d, dloc) = self.next_buf_loc(!lazy_backing)?;
                 let ob = bk.as_ref();
                 match (lg, self.be) {
                     (false, false) => {
-                        self.offset_bytes_t::<false, false>(rows, u8, val, ob, d, sel)
+                        self.offset_bytes_t::<false, false>(rows, u8, val, ob, d, dloc, sel)
                     }
-                    (false, true) => self.offset_bytes_t::<false, true>(rows, u8, val, ob, d, sel),
-                    (true, false) => self.offset_bytes_t::<true, false>(rows, u8, val, ob, d, sel),
-                    (true, true) => self.offset_bytes_t::<true, true>(rows, u8, val, ob, d, sel),
+                    (false, true) => {
+                        self.offset_bytes_t::<false, true>(rows, u8, val, ob, d, dloc, sel)
+                    }
+                    (true, false) => {
+                        self.offset_bytes_t::<true, false>(rows, u8, val, ob, d, dloc, sel)
+                    }
+                    (true, true) => {
+                        self.offset_bytes_t::<true, true>(rows, u8, val, ob, d, dloc, sel)
+                    }
                 }
             }
             ArrowType::Utf8View | ArrowType::BinaryView => self.view(
@@ -1142,7 +1327,7 @@ impl<'a> Ctx<'a> {
                 ))
             }
             ty => Ok(ColumnVector::with_validity(
-                ty.logical_type(),
+                ty.logical_type_with_tz_lookup(self.tzs),
                 self.prim(ty, bk.as_ref(), rows, sel)?,
                 val,
             )),
@@ -1317,7 +1502,26 @@ impl<'a> Ctx<'a> {
                 if let Some(s) = sel {
                     out.extend(s.iter().map(|&r| (raw[r as usize >> 3] >> (r & 7)) & 1));
                 } else {
-                    out.extend((0..rows).map(|i| (raw[i >> 3] >> (i & 7)) & 1));
+                    let full = rows >> 3;
+                    for &b in &raw[..full] {
+                        out.extend_from_slice(&[
+                            b & 1,
+                            (b >> 1) & 1,
+                            (b >> 2) & 1,
+                            (b >> 3) & 1,
+                            (b >> 4) & 1,
+                            (b >> 5) & 1,
+                            (b >> 6) & 1,
+                            (b >> 7) & 1,
+                        ]);
+                    }
+                    let rem = rows & 7;
+                    if rem > 0 {
+                        let b = raw[full];
+                        for bit in 0..rem {
+                            out.push((b >> bit) & 1);
+                        }
+                    }
                 }
                 Ok(ColumnData::FlatBool(out))
             }
@@ -1381,6 +1585,7 @@ impl<'a> Ctx<'a> {
         val: Option<ValidityBitmap>,
         obk: Option<&BufRef<'_>>,
         dbk: Option<BufRef<'_>>,
+        dloc: Option<(usize, usize)>,
         sel: Option<&[u32]>,
     ) -> Result<ColumnVector<'static>, ArrowError> {
         let lt = if u8 {
@@ -1403,10 +1608,10 @@ impl<'a> Ctx<'a> {
             };
             let (first, last) = (off_at(0)?, off_at(rows)?);
             let data = dbk.as_ref().map_or(&[][..], BufRef::as_slice);
+            ensure(last <= data.len() && first <= last, "offs")?;
+            let all_ascii = sel.is_none() && u8 && is_all_ascii(&data[first..last]);
             ensure(
-                last <= data.len()
-                    && first <= last
-                    && (sel.is_some() || !u8 || validate_utf8(&data[first..last])),
+                sel.is_some() || !u8 || all_ascii || validate_utf8(&data[first..last]),
                 "offs",
             )?;
             self.charge(
@@ -1415,13 +1620,218 @@ impl<'a> Ctx<'a> {
                     .ok_or(ArrowError::OutOfMemory)?,
             )?;
             reserve_exact(&mut views, out_n)?;
+            let has_zero_copy_backing = matches!(&dbk, Some(BufRef::O(_)))
+                || (dloc.is_some() && matches!(self.body, BodyView::Full(_)));
+            if !LG
+                && !BE
+                && sel.is_none()
+                && has_zero_copy_backing
+                && data.len() <= MAX_BUFFER_CHUNK_BYTES
+                && (!u8 || all_ascii)
+            {
+                const MASK_LO: [u64; 16] = [
+                    0x0000_0000,
+                    0x0000_00FF,
+                    0x0000_FFFF,
+                    0x00FF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                    0xFFFF_FFFF,
+                ];
+                const MASK_HI: [u64; 16] = [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x0000_0000_0000_00FF,
+                    0x0000_0000_0000_FFFF,
+                    0x0000_0000_00FF_FFFF,
+                    0x0000_0000_FFFF_FFFF,
+                    0x0000_00FF_FFFF_FFFF,
+                    0x0000_FFFF_FFFF_FFFF,
+                    0x00FF_FFFF_FFFF_FFFF,
+                    0xFFFF_FFFF_FFFF_FFFF,
+                    0xFFFF_FFFF_FFFF_FFFF,
+                    0xFFFF_FFFF_FFFF_FFFF,
+                    0xFFFF_FFFF_FFFF_FFFF,
+                ];
+                let (ochunks, _) = oraw[4..(rows + 1) * 4].as_chunks::<4>();
+                let last_u32 = last as u32;
+                let mut prev_u32 = first as u32;
+                let mut bad_off = false;
+                let mut min_len = u32::MAX;
+                let mut max_len = 0u32;
+                for &c in ochunks {
+                    let next_u32 = i32::from_le_bytes(c) as u32;
+                    bad_off |= next_u32 < prev_u32 || next_u32 > last_u32;
+                    let len = next_u32.wrapping_sub(prev_u32);
+                    min_len = min_len.min(len);
+                    max_len = max_len.max(len);
+                    prev_u32 = next_u32;
+                }
+                if bad_off {
+                    return Err(bad("offs"));
+                }
+                let mut prev = first;
+                let used_outline = if min_len > 12 {
+                    views.extend(ochunks.iter().map(|&c| {
+                        let next = i32::from_le_bytes(c) as usize;
+                        let len = (next - prev) as u32;
+                        let off = prev as u32;
+                        let pfx = u32::from_le_bytes(data[prev..prev + 4].as_chunks::<4>().0[0]);
+                        prev = next;
+                        let lo = u64::from(len) | (u64::from(pfx) << 32);
+                        let hi = u64::from(off) << 32;
+                        StringView::from_words_u64(lo, hi).unwrap()
+                    }));
+                    true
+                } else if max_len <= 12 {
+                    let safe_n = if let Some(safe_end) = data.len().checked_sub(12) {
+                        let mut n = rows;
+                        while n > 0 {
+                            let st = if n == 1 {
+                                first
+                            } else {
+                                i32::from_le_bytes(ochunks[n - 2]) as usize
+                            };
+                            if st <= safe_end {
+                                break;
+                            }
+                            n -= 1;
+                        }
+                        n
+                    } else {
+                        0
+                    };
+                    if safe_n >= 32 {
+                        let mut local_cache;
+                        let cache: &mut [(u64, u64, StringView); 64] =
+                            if let Some(c) = self.inline_cache.as_deref_mut() {
+                                c
+                            } else {
+                                local_cache = [(u64::MAX, 0u64, StringView::EMPTY); 64];
+                                &mut local_cache
+                            };
+                        let probe_n = 16usize;
+                        let mut hits = 0usize;
+                        for &c in &ochunks[..probe_n] {
+                            let next = i32::from_le_bytes(c) as usize;
+                            let len = (next - prev) & 15;
+                            let w = &data[prev..prev + 12];
+                            let lo4 = u32::from_le_bytes(w[0..4].as_chunks::<4>().0[0]);
+                            let hi8 = u64::from_le_bytes(w[4..12].as_chunks::<8>().0[0]);
+                            let klo = (len as u64) | ((u64::from(lo4) & MASK_LO[len]) << 32);
+                            let khi = hi8 & MASK_HI[len];
+                            let slot =
+                                (((klo ^ khi).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
+                            let ent = cache[slot];
+                            let sv = if ent.0 == klo && ent.1 == khi {
+                                hits += 1;
+                                ent.2
+                            } else {
+                                let sv = StringView::new_inline(&data[prev..next]);
+                                cache[slot] = (klo, khi, sv);
+                                sv
+                            };
+                            views.push(sv);
+                            prev = next;
+                        }
+                        if hits >= 4 {
+                            views.extend(ochunks[probe_n..safe_n].iter().map(|&c| {
+                                let next = i32::from_le_bytes(c) as usize;
+                                let len = (next - prev) & 15;
+                                let w = &data[prev..prev + 12];
+                                let lo4 = u32::from_le_bytes(w[0..4].as_chunks::<4>().0[0]);
+                                let hi8 = u64::from_le_bytes(w[4..12].as_chunks::<8>().0[0]);
+                                let klo = (len as u64) | ((u64::from(lo4) & MASK_LO[len]) << 32);
+                                let khi = hi8 & MASK_HI[len];
+                                let slot = (((klo ^ khi).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58)
+                                    as usize;
+                                let ent = cache[slot];
+                                let sv = if ent.0 == klo && ent.1 == khi {
+                                    ent.2
+                                } else {
+                                    let sv = StringView::new_inline(&data[prev..next]);
+                                    cache[slot] = (klo, khi, sv);
+                                    sv
+                                };
+                                prev = next;
+                                sv
+                            }));
+                        } else {
+                            views.extend(ochunks[probe_n..safe_n].iter().map(|&c| {
+                                let next = i32::from_le_bytes(c) as usize;
+                                let sv = StringView::new_inline(&data[prev..next]);
+                                prev = next;
+                                sv
+                            }));
+                        }
+                        views.extend(ochunks[safe_n..].iter().map(|&c| {
+                            let next = i32::from_le_bytes(c) as usize;
+                            let sv = StringView::new_inline(&data[prev..next]);
+                            prev = next;
+                            sv
+                        }));
+                    } else {
+                        views.extend(ochunks.iter().map(|&c| {
+                            let next = i32::from_le_bytes(c) as usize;
+                            let sv = StringView::new_inline(&data[prev..next]);
+                            prev = next;
+                            sv
+                        }));
+                    }
+                    false
+                } else {
+                    views.extend(ochunks.iter().map(|&c| {
+                        let next = i32::from_le_bytes(c) as usize;
+                        let s = &data[prev..next];
+                        let off = prev as u32;
+                        prev = next;
+                        if s.len() <= 12 {
+                            StringView::new_inline(s)
+                        } else {
+                            StringView::new_outline(s, 0, off)
+                        }
+                    }));
+                    true
+                };
+                if used_outline {
+                    let bk = match &dbk {
+                        Some(BufRef::O(db)) => db.clone(),
+                        _ => {
+                            let (o, l) = dloc.unwrap();
+                            self.retain_backing(o, l).unwrap()
+                        }
+                    };
+                    let _ = buffers.push(bk);
+                }
+                return Ok(ColumnVector::with_validity(
+                    lt,
+                    ColumnData::StringView { views, buffers },
+                    val,
+                ));
+            }
+            let retained_db = match &dbk {
+                Some(BufRef::O(db)) => Some(db.clone()),
+                _ => dloc.and_then(|(o, l)| self.retain_backing(o, l)),
+            };
             let mut outline = Vec::new();
             let mut emit = |st: usize, en: usize| -> Result<StringView, ArrowError> {
                 let s = &data[st..en];
                 if s.len() <= 12 {
                     return Ok(StringView::new_inline(s));
                 }
-                let (bi, off) = if let Some(BufRef::O(db)) = &dbk {
+                let (bi, off) = if let Some(db) = &retained_db {
                     if data.len() <= MAX_BUFFER_CHUNK_BYTES {
                         if buffers.as_slice().is_empty() {
                             let _ = buffers.push(db.clone());
@@ -1525,6 +1935,7 @@ fn assemble_proj(
 #[allow(clippy::too_many_arguments)]
 fn decode_rb(
     schema: &ArrowSchema,
+    tzs: &TimezoneTable,
     rb: &RecordBatchMeta,
     body: &Body,
     dicts: &BTreeMap<i64, Arc<ColumnVector<'static>>>,
@@ -1537,10 +1948,12 @@ fn decode_rb(
     let mut ctx = Ctx::new(
         rb,
         schema.big_endian,
+        tzs,
         BodyView::Full(body),
         dicts,
         opts,
         decomp,
+        None,
         &mut mat_bytes,
     );
     let mut dec = vec![None; schema.fields.len()];
@@ -1559,6 +1972,26 @@ fn validate_blocks_non_overlapping(
     batches: &[IpcBlock],
     file_len: u64,
 ) -> Result<(), ArrowError> {
+    if dicts.is_empty() {
+        let mut prev_end = 0u64;
+        let mut ordered = true;
+        for blk in batches {
+            let s = blk.0 as u64;
+            let e = s
+                .checked_add(blk.1 as u64)
+                .and_then(|o| o.checked_add(blk.2 as u64))
+                .filter(|&e| e <= file_len && e > s)
+                .ok_or(bad("block OOB"))?;
+            if s < prev_end {
+                ordered = false;
+                break;
+            }
+            prev_end = e;
+        }
+        if ordered {
+            return Ok(());
+        }
+    }
     let total = dicts
         .len()
         .checked_add(batches.len())
@@ -1596,7 +2029,9 @@ fn validate_dict_fields<'a>(
             ArrowType::List(c) => {
                 validate_dict_fields(core::slice::from_ref(c.as_ref()), seen, depth + 1)?
             }
-            ArrowType::Struct(cs) => validate_dict_fields(cs, seen, depth + 1)?,
+            ArrowType::Struct(cs) | ArrowType::Variant(cs) => {
+                validate_dict_fields(cs, seen, depth + 1)?
+            }
             _ => {}
         }
     }
@@ -1653,7 +2088,7 @@ fn find_dict_field(fields: &[ArrowField], id: i64) -> Option<&ArrowField> {
         }
         match &f.data_type {
             ArrowType::List(c) => find_dict_field(core::slice::from_ref(c.as_ref()), id),
-            ArrowType::Struct(cs) => find_dict_field(cs, id),
+            ArrowType::Struct(cs) | ArrowType::Variant(cs) => find_dict_field(cs, id),
             _ => None,
         }
     })
@@ -1669,6 +2104,7 @@ struct DictStore {
 #[allow(clippy::too_many_arguments)]
 fn apply_dict(
     schema: &ArrowSchema,
+    tzs: &TimezoneTable,
     rb: &RecordBatchMeta,
     id: i64,
     is_delta: bool,
@@ -1682,10 +2118,12 @@ fn apply_dict(
     let delta = Ctx::new(
         rb,
         schema.big_endian,
+        tzs,
         BodyView::Full(body),
         &ds.map,
         opts,
         decomp,
+        None,
         &mut mat_bytes,
     )
     .field(f, false, None)?;
@@ -1798,4 +2236,166 @@ pub(crate) fn append_cols(
     let mut out = lhs.clone();
     append_cols_in_place(&mut out, rhs)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod m6_hardening_tests {
+    use super::*;
+    use crate::formats::arrow::write::{ArrowWriteOptions, write_arrow_file};
+    use crate::host::{InlineExecutor, NeverCancel, OwnedReadAt};
+    use crate::model::columnar::ScalarValue;
+
+    #[test]
+    fn p0_1_inline_fast_path_ge_32_rows_with_short_data_buffer() {
+        let mut scalars = vec![ScalarValue::Utf8(alloc::string::String::new()); 40];
+        scalars[39] = ScalarValue::Utf8(alloc::string::String::from("hi"));
+        let col = ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap();
+        let batch = VectorBatch::dense(vec![col], 40, 0);
+        let bytes = write_arrow_file(
+            &["s"],
+            &[LogicalType::Utf8],
+            core::slice::from_ref(&batch),
+            ArrowWriteOptions {
+                use_string_view: false,
+                ..ArrowWriteOptions::default()
+            },
+        )
+        .unwrap();
+        let rd = Arc::new(OwnedReadAt::new(Arc::from(bytes)));
+        let (_, batches) = read_arrow_file(
+            rd,
+            ArrowReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].raw_len, 40);
+        for i in 0..39 {
+            assert_eq!(
+                batches[0].columns[0].slice_row_typed_scalar(i),
+                ScalarValue::Utf8(alloc::string::String::new())
+            );
+        }
+        assert_eq!(
+            batches[0].columns[0].slice_row_typed_scalar(39),
+            ScalarValue::Utf8(alloc::string::String::from("hi"))
+        );
+    }
+
+    #[test]
+    fn p0_2_non_monotonic_and_negative_offsets_return_corrupt_without_underflow() {
+        let scalars = vec![
+            ScalarValue::Utf8(alloc::string::String::from("hello")),
+            ScalarValue::Utf8(alloc::string::String::from("world")),
+        ];
+        let col = ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap();
+        let batch = VectorBatch::dense(vec![col], 2, 0);
+        let valid_bytes = write_arrow_file(
+            &["s"],
+            &[LogicalType::Utf8],
+            core::slice::from_ref(&batch),
+            ArrowWriteOptions {
+                use_string_view: false,
+                ..ArrowWriteOptions::default()
+            },
+        )
+        .unwrap();
+        let pat: [u8; 12] = [0, 0, 0, 0, 5, 0, 0, 0, 10, 0, 0, 0];
+        let pos = valid_bytes
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .expect("offset buffer pattern present");
+
+        for bad_mid in [100i32, -1i32] {
+            let mut corrupted = valid_bytes.clone();
+            corrupted[pos + 4..pos + 8].copy_from_slice(&bad_mid.to_le_bytes());
+            let rd = Arc::new(OwnedReadAt::new(Arc::from(corrupted)));
+            let res = read_arrow_file(
+                rd,
+                ArrowReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            );
+            assert!(
+                matches!(res, Err(ArrowError::Corrupt(_))),
+                "expected Corrupt for bad_mid={bad_mid}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_9_arrow_file_source_new_enforces_budget() {
+        struct CappedBudget {
+            limit: usize,
+            used: AtomicUsize,
+        }
+        impl BudgetAccount for CappedBudget {
+            fn try_reserve(&self, bytes: usize) -> bool {
+                let mut cur = self.used.load(Ordering::Relaxed);
+                loop {
+                    let Some(next) = cur.checked_add(bytes) else {
+                        return false;
+                    };
+                    if next > self.limit {
+                        return false;
+                    }
+                    match self.used.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+
+        let col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3]));
+        let batch = VectorBatch::dense(vec![col], 3, 0);
+        let bytes = write_arrow_file(
+            &["n"],
+            &[LogicalType::Int64],
+            core::slice::from_ref(&batch),
+            ArrowWriteOptions::default(),
+        )
+        .unwrap();
+        let file_len = bytes.len();
+        let rd: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(bytes)));
+
+        let tiny = Arc::new(CappedBudget {
+            limit: 16,
+            used: AtomicUsize::new(0),
+        });
+        let err = ArrowFileSource::new(
+            Arc::clone(&rd),
+            ArrowReadOptions {
+                budget: Some(Arc::clone(&tiny) as Arc<dyn BudgetAccount>),
+                ..ArrowReadOptions::default()
+            },
+        );
+        assert!(matches!(err, Err(ArrowError::OutOfMemory)));
+        assert_eq!(tiny.used.load(Ordering::Acquire), 0);
+
+        let ample = Arc::new(CappedBudget {
+            limit: file_len * 2,
+            used: AtomicUsize::new(0),
+        });
+        let src = ArrowFileSource::new(
+            rd,
+            ArrowReadOptions {
+                budget: Some(Arc::clone(&ample) as Arc<dyn BudgetAccount>),
+                ..ArrowReadOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ample.used.load(Ordering::Acquire), file_len);
+        drop(src);
+        assert_eq!(ample.used.load(Ordering::Acquire), 0);
+    }
 }

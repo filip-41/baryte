@@ -1,0 +1,446 @@
+name: stury
+description: Validate, format-check, edit-check, and diff schemas for structured data files with stury and CI-native reporting
+author: filip-41
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  version:
+    description: 'stury release version to install (e.g. "1.0.0", "v1.0.0", or "latest"; defaults to the action ref tag when pinned to vX.Y.Z, otherwise "latest")'
+    required: false
+    default: ""
+  command:
+    description: 'stury subcommand to run (check, fmt, edit, patch, diff, schema; leave empty to only install stury on PATH)'
+    required: false
+    default: ""
+  args:
+    description: 'Arguments passed to the stury subcommand (e.g. "--schema schema.json config/")'
+    required: false
+    default: ""
+  report:
+    description: 'CI report format passed via --report (github, sarif, gitlab, json, junit, lines, or none to omit; default "github" is applied automatically only to commands/flags that accept --report)'
+    required: false
+    default: "github"
+  baseline:
+    description: 'Optional path to a stury check baseline file passed via --baseline'
+    required: false
+    default: ""
+  config:
+    description: 'Optional path to a project config file passed via --config'
+    required: false
+    default: ""
+  sarif-file:
+    description: 'Optional output path for a SARIF v2.1.0 report file (suitable for github/codeql-action/upload-sarif)'
+    required: false
+    default: ""
+  working-directory:
+    description: 'Working directory in which to run stury'
+    required: false
+    default: "."
+  libc:
+    description: 'Linux C library variant to download ("auto", "glibc", or "musl"; "auto" selects static musl on Alpine/musl or glibc < 2.35)'
+    required: false
+    default: "auto"
+  token:
+    description: 'GitHub token used when resolving release metadata (optional)'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  version:
+    description: 'Installed stury version'
+    value: ${{ steps.install.outputs.version }}
+  bin:
+    description: 'Absolute path to the installed stury binary'
+    value: ${{ steps.install.outputs.bin }}
+  sarif-file:
+    description: 'Path to the generated SARIF v2.1.0 report file, if created'
+    value: ${{ steps.run.outputs.sarif-file }}
+  exit-code:
+    description: 'Exit code returned by stury'
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install stury
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_LIBC: ${{ inputs.libc }}
+        ACTION_REF: ${{ github.action_ref }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+
+        libc_mode=$(printf '%s' "${INPUT_LIBC:-auto}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        case "$libc_mode" in
+          auto|glibc|musl) ;;
+          *)
+            echo "::error::Invalid libc input '${INPUT_LIBC}': expected auto, glibc, or musl"
+            exit 1
+            ;;
+        esac
+
+        linux_use_musl() {
+          if [ "$libc_mode" = "musl" ]; then
+            return 0
+          fi
+          if [ "$libc_mode" = "glibc" ]; then
+            return 1
+          fi
+          if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+            return 0
+          fi
+          local ldd_ver=""
+          ldd_ver=$(ldd --version 2>&1 || true)
+          if printf '%s\n' "$ldd_ver" | grep -qi 'musl'; then
+            return 0
+          fi
+          local glibc_ver=""
+          glibc_ver=$(printf '%s\n' "$ldd_ver" | head -n 1 | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+          if [ -n "$glibc_ver" ]; then
+            local maj="${glibc_ver%%.*}"
+            local min="${glibc_ver#*.}"
+            if [ "$maj" -lt 2 ] || { [ "$maj" -eq 2 ] && [ "$min" -lt 35 ]; }; then
+              return 0
+            fi
+          fi
+          return 1
+        }
+
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64)
+            platform="linux-x86_64"
+            if linux_use_musl; then platform="linux-x86_64-musl"; fi
+            ext="tar.gz"; exe=""
+            ;;
+          Linux-ARM64)
+            platform="linux-aarch64"
+            if linux_use_musl; then platform="linux-aarch64-musl"; fi
+            ext="tar.gz"; exe=""
+            ;;
+          macOS-ARM64)  platform="macos-aarch64"; ext="tar.gz"; exe="" ;;
+          macOS-X64)    platform="macos-x86_64";  ext="tar.gz"; exe="" ;;
+          Windows-X64)  platform="windows-x86_64"; ext="zip";   exe=".exe" ;;
+          *)
+            echo "::error::Unsupported platform: ${RUNNER_OS}-${RUNNER_ARCH}"
+            exit 1
+            ;;
+        esac
+
+        auth_hdr=()
+        if [ -n "${GH_TOKEN:-}" ]; then
+          auth_hdr=(-H "Authorization: Bearer ${GH_TOKEN}")
+        fi
+
+        ver=$(printf '%s' "${INPUT_VERSION:-}" | tr -d '[:space:]')
+        ver="${ver#v}"
+        if [ -z "$ver" ]; then
+          case "${ACTION_REF:-}" in
+            v[0-9]*.[0-9]*.[0-9]*) ver="${ACTION_REF#v}" ;;
+            *)                     ver="latest" ;;
+          esac
+        fi
+        if [ "$ver" = "latest" ]; then
+          tag=$(curl -fsSL ${auth_hdr[@]+"${auth_hdr[@]}"} -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/filip-41/stury/releases/latest" \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+          [ -n "$tag" ] || { echo "::error::Failed to resolve latest stury release tag"; exit 1; }
+          ver="${tag#v}"
+        fi
+
+        cache_base="${RUNNER_TOOL_CACHE:-${RUNNER_TEMP:-/tmp}}"
+        install_dir="${cache_base}/stury/${ver}/${platform}/bin"
+        bin="${install_dir}/stury${exe}"
+
+        if [ ! -x "$bin" ]; then
+          archive="stury-${ver}-${platform}.${ext}"
+          base_url="https://github.com/filip-41/stury/releases/download/v${ver}"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          curl -fsSL -o "${tmp_dir}/${archive}" "${base_url}/${archive}"
+          curl -fsSL -o "${tmp_dir}/${archive}.sha256" "${base_url}/${archive}.sha256"
+
+          want_sha=$(awk '{ print tolower($1); exit }' "${tmp_dir}/${archive}.sha256" | tr -d '\r')
+          if command -v sha256sum >/dev/null 2>&1; then
+            got_sha=$(sha256sum "${tmp_dir}/${archive}" | awk '{ print tolower($1) }')
+          elif command -v shasum >/dev/null 2>&1; then
+            got_sha=$(shasum -a 256 "${tmp_dir}/${archive}" | awk '{ print tolower($1) }')
+          else
+            got_sha=$(openssl dgst -sha256 "${tmp_dir}/${archive}" | awk '{ print tolower($NF) }')
+          fi
+
+          if [ -z "$want_sha" ] || [ "$got_sha" != "$want_sha" ]; then
+            echo "::error::SHA-256 mismatch for ${archive}: got '${got_sha}', expected '${want_sha}'"
+            exit 1
+          fi
+
+          mkdir -p "$install_dir" "${tmp_dir}/unpack"
+          if [ "$ext" = "zip" ]; then
+            unzip -q -o "${tmp_dir}/${archive}" -d "${tmp_dir}/unpack"
+          else
+            tar -xzf "${tmp_dir}/${archive}" -C "${tmp_dir}/unpack"
+          fi
+
+          found_bin=$(find "${tmp_dir}/unpack" -maxdepth 3 -type f -name "stury${exe}" | head -n 1)
+          [ -n "$found_bin" ] || { echo "::error::Archive ${archive} did not contain stury${exe}"; exit 1; }
+          cp "$found_bin" "$bin"
+          chmod +x "$bin"
+        fi
+
+        path_dir="$install_dir"
+        bin_out="$bin"
+        if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+          path_dir=$(cygpath -w "$install_dir")
+          bin_out=$(cygpath -w "$bin")
+        fi
+        echo "$path_dir" >> "$GITHUB_PATH"
+        echo "version=${ver}" >> "$GITHUB_OUTPUT"
+        echo "bin=${bin_out}" >> "$GITHUB_OUTPUT"
+        "$bin" --version
+
+    - name: Run stury
+      id: run
+      if: inputs.command != ''
+      shell: bash
+      env:
+        STURY_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_REPORT: ${{ inputs.report }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_WORKDIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+
+        # Pure-bash quote-aware tokenizer: supports '...', "...", and \ escapes with zero eval/expansion.
+        tokenize_args() {
+          local src="$1"
+          local len=${#src}
+          local i=0 ch="" tok="" in_tok=0 quote="" nxt=""
+          TOKENS=()
+          while [ "$i" -lt "$len" ]; do
+            ch="${src:i:1}"
+            if [ -n "$quote" ]; then
+              if [ "$quote" = "'" ]; then
+                if [ "$ch" = "'" ]; then
+                  quote=""
+                else
+                  tok+="$ch"
+                fi
+              else
+                if [ "$ch" = '"' ]; then
+                  quote=""
+                elif [ "$ch" = '\' ] && [ $((i + 1)) -lt "$len" ]; then
+                  nxt="${src:i+1:1}"
+                  case "$nxt" in
+                    '"'|'\') tok+="$nxt"; i=$((i + 1)) ;;
+                    *)       tok+="$ch" ;;
+                  esac
+                else
+                  tok+="$ch"
+                fi
+              fi
+            else
+              case "$ch" in
+                ' '|$'\t'|$'\n'|$'\r')
+                  if [ "$in_tok" -eq 1 ]; then
+                    TOKENS+=("$tok")
+                    tok=""
+                    in_tok=0
+                  fi
+                  ;;
+                "'"|'"')
+                  quote="$ch"
+                  in_tok=1
+                  ;;
+                '\')
+                  in_tok=1
+                  if [ $((i + 1)) -lt "$len" ]; then
+                    i=$((i + 1))
+                    tok+="${src:i:1}"
+                  else
+                    tok+="$ch"
+                  fi
+                  ;;
+                *)
+                  tok+="$ch"
+                  in_tok=1
+                  ;;
+              esac
+            fi
+            i=$((i + 1))
+          done
+          if [ -n "$quote" ]; then
+            echo "::error::Unterminated ${quote} quote in stury action input" >&2
+            exit 2
+          fi
+          if [ "$in_tok" -eq 1 ]; then
+            TOKENS+=("$tok")
+          fi
+        }
+
+        tokenize_args "${INPUT_COMMAND:-}"
+        cmd_tokens=(${TOKENS[@]+"${TOKENS[@]}"})
+        if [ -z "${cmd_tokens[0]:-}" ]; then
+          exit 0
+        fi
+        tokenize_args "${INPUT_ARGS:-}"
+        arg_tokens=(${TOKENS[@]+"${TOKENS[@]}"})
+
+        report=$(printf '%s' "${INPUT_REPORT:-github}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        baseline="${INPUT_BASELINE:-}"
+        config_file="${INPUT_CONFIG:-}"
+        sarif_file="${INPUT_SARIF_FILE:-}"
+        workdir="${INPUT_WORKDIR:-.}"
+
+        has_report=0
+        arg_report=""
+        has_baseline=0
+        has_update_baseline=0
+        has_quarantine=0
+        has_config=0
+        has_check_flag=0
+        has_diff_flag=0
+        expect_report=0
+        for tok in ${arg_tokens[@]+"${arg_tokens[@]}"}; do
+          if [ "$expect_report" -eq 1 ]; then
+            arg_report="$tok"
+            expect_report=0
+            continue
+          fi
+          case "$tok" in
+            --) break ;;
+            --report|--ci-format)
+              has_report=1
+              expect_report=1
+              ;;
+            --report=*|--ci-format=*)
+              has_report=1
+              arg_report="${tok#*=}"
+              ;;
+            --baseline|--baseline=*|--no-baseline)
+              has_baseline=1
+              ;;
+            --update-baseline|--update-baseline=*|--write-baseline|--write-baseline=*)
+              has_baseline=1
+              has_update_baseline=1
+              ;;
+            --quarantine|--quarantine=*)
+              has_quarantine=1
+              ;;
+            --config|--config=*|--no-config)
+              has_config=1
+              ;;
+            --check)
+              has_check_flag=1
+              ;;
+            -d|--diff)
+              has_diff_flag=1
+              ;;
+          esac
+        done
+
+        # Detect whether the target subcommand + flags accept `--report` so default `report: github`
+        # does not break commands like `fmt`, `edit`, `patch`, `diff`, `schema infer|migrate|codegen`,
+        # or `check --update-baseline`.
+        cmd0="${cmd_tokens[0]:-}"
+        supports_report=0
+        case "$cmd0" in
+          check|validate)
+            if [ "$has_update_baseline" -eq 0 ] && [ "$has_quarantine" -eq 0 ]; then
+              supports_report=1
+            fi
+            ;;
+          fmt|edit|patch)
+            if [ "$has_check_flag" -eq 1 ] && [ "$has_diff_flag" -eq 0 ]; then
+              supports_report=1
+            fi
+            ;;
+        esac
+
+        if [ -n "$sarif_file" ]; then
+          if [ "$has_report" -eq 1 ] && [ "$arg_report" != "sarif" ]; then
+            echo "::error::sarif-file cannot be combined with --report ${arg_report} in args"
+            exit 2
+          fi
+          case "$report" in
+            ""|github|sarif|none) ;;
+            *)
+              echo "::error::sarif-file cannot be combined with report: ${report} (use github, sarif, or none)"
+              exit 2
+              ;;
+          esac
+        fi
+
+        full_cmd=("$STURY_BIN" "${cmd_tokens[@]}")
+        if [ -n "$config_file" ] && [ "$has_config" -eq 0 ]; then
+          full_cmd+=(--config "$config_file")
+        fi
+        if [ -n "$baseline" ] && [ "$has_baseline" -eq 0 ]; then
+          full_cmd+=(--baseline "$baseline")
+        fi
+
+        cd "$workdir"
+        sarif_created=""
+        if [ -n "$sarif_file" ]; then
+          if [ "$has_report" -eq 0 ]; then
+            full_cmd+=(--report sarif)
+          fi
+          full_cmd+=(${arg_tokens[@]+"${arg_tokens[@]}"})
+          mkdir -p "$(dirname "$sarif_file")"
+          tmp_sarif=$(mktemp)
+          trap 'rm -f "$tmp_sarif"' EXIT
+          set +e
+          "${full_cmd[@]}" > "$tmp_sarif"
+          rc=$?
+          set -e
+          if [ -s "$tmp_sarif" ]; then
+            mv "$tmp_sarif" "$sarif_file"
+            sarif_created="$sarif_file"
+            if [ "$report" = "github" ]; then
+              "$STURY_BIN" --no-config --jq -r '
+                def uridecode: sub("^file:///(?<d>[A-Za-z]:/)"; .d) | gsub("(?<h>(?:%[0-9A-Fa-f]{2})+)"; (.h | try (gsub("%"; "") | hex_decode | @base64 | @base64d) catch .));
+                def esc_data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+                def esc_prop: esc_data | gsub(":"; "%3A") | gsub(","; "%2C");
+                .runs[]?.results[]? |
+                (if .level == "warning" then "::warning" elif .level == "note" then "::notice" else "::error" end) as $cmd |
+                (.locations[0].physicalLocation // {}) as $phys |
+                (($phys.artifactLocation.uri // "") | uridecode) as $file |
+                ($phys.region // {}) as $reg |
+                [
+                  (if $file != "" then "file=\($file | esc_prop)" else empty end),
+                  (if $file != "" and (($reg.startLine // 0) > 0) then "line=\($reg.startLine)" else empty end),
+                  (if $file != "" and (($reg.startLine // 0) > 0) and (($reg.startColumn // 0) > 0) then "col=\($reg.startColumn)" else empty end),
+                  (if (.ruleId // "") != "" then "title=\(.ruleId | esc_prop)" else empty end)
+                ] as $params |
+                (if ($params | length) > 0 then "\($cmd) \($params | join(","))" else $cmd end) + "::\((.message.text // "") | esc_data)"
+              ' "$sarif_file"
+            fi
+          fi
+        else
+          if [ -n "$report" ] && [ "$report" != "none" ] && [ "$has_report" -eq 0 ]; then
+            if [ "$report" != "github" ] || [ "$supports_report" -eq 1 ]; then
+              full_cmd+=(--report "$report")
+            fi
+          fi
+          full_cmd+=(${arg_tokens[@]+"${arg_tokens[@]}"})
+          set +e
+          "${full_cmd[@]}"
+          rc=$?
+          set -e
+        fi
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "exit-code=${rc}" >> "$GITHUB_OUTPUT"
+          if [ -n "$sarif_created" ]; then
+            echo "sarif-file=${sarif_created}" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+        exit "$rc"

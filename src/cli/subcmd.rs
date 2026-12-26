@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use stury::engine::{EngineError, PipelineGraph, Sink, WriterBatchSink};
 use stury::formats::dispatch::{ReadOptions, for_each_doc_tape, with_doc_tape};
 use stury::formats::{make_batch_writer, make_tree_writer};
-use stury::host::{ByteWrite, IoError, NeverCancel, NoopClock, OwnedReadAt};
+use stury::host::{ByteWrite, IoError, NoopClock, OwnedReadAt};
 use stury::model::columnar::ScalarValue;
 use stury::model::facts::FactMask;
 use stury::model::format::{CapFlags as C, FormatId as F};
@@ -18,18 +18,24 @@ use stury::ops::diff::{ConflictKind, DiffOp, DiffValue};
 
 use super::RunExit;
 use super::args::{CliFactsPolicy as FP, CliOptions, MergeStrategyArg as MS, OutputFormat};
+use super::baseline::CiSession;
+use super::cancel;
+use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_diff};
 use super::highlight::maybe_highlight_output;
 use super::input::{
-    Res, emit_bytes, input_files, map_write_err, read_opts_from_cli, scan_table_to_scalar_rows,
-    source_err_to_cli, ss, su, table_source_from_input,
+    Res, emit_bytes, input_files, jopts, map_write_err, read_opts_from_cli,
+    scan_table_to_scalar_rows, source_err_to_cli, ss, su, table_source_from_input,
 };
 use super::io::{InputSource, LazyExecutor, open_input_bounded, refuse_compressed_in_place};
 use super::out::{
     OutWriter, build_write_options_for, check_binary_stdout_tty, compact_json_scalar,
     is_batch_only, is_table_output, resolve_diff_color, resolve_stdout_color,
 };
+use super::quarantine::{QuarantineGuard, screen_ndjson_bytes};
+use super::report_ci::CiFinding;
 use super::table::write_scalars_as_display_table;
+use super::xinclude::maybe_expand_xinclude;
 
 struct SharedWrite<W>(Arc<Mutex<W>>);
 
@@ -127,13 +133,13 @@ fn try_fast_binary_ndjson_fmt(
             if let Some(d) = o.max_depth {
                 mopts.max_depth = d;
             }
-            msgpack_to_ndjson_parallel(raw, mopts, exec, &NeverCancel, &mut out)?;
+            msgpack_to_ndjson_parallel(raw, mopts, exec, cancel::token(), &mut out)?;
         } else {
             let mut copts = CborOptions::default();
             if let Some(d) = o.max_depth {
                 copts.max_depth = d;
             }
-            cbor_to_ndjson_parallel(raw, copts, exec, &NeverCancel, &mut out)?;
+            cbor_to_ndjson_parallel(raw, copts, exec, cancel::token(), &mut out)?;
         }
         return Ok(Some(out));
     }
@@ -226,6 +232,7 @@ impl<W: ByteWrite + Send> ByteWrite for SharedWrite<W> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_table_to_batch<W: ByteWrite + Send + 'static>(
     src: InputSource,
     in_f: F,
@@ -234,13 +241,20 @@ fn stream_table_to_batch<W: ByteWrite + Send + 'static>(
     wo: stury::model::write::WriteOptions,
     ex: &LazyExecutor,
     dst: SharedWrite<W>,
+    qg: Option<&mut QuarantineGuard>,
 ) -> Result<Option<RunExit>, E> {
     let (nm, len) = (src.name().to_owned(), src.byte_len());
-    let tbl = table_source_from_input(src, in_f, o)?;
+    let tbl = table_source_from_input(src, in_f, o, qg)?;
     let exec = ex.select(len);
     let ms = tbl
-        .open_source(None, &[], None, None, exec, &NeverCancel)
-        .map_err(|e| E::rt_at(&nm, e))?;
+        .open_source(None, &[], None, None, exec, cancel::token())
+        .map_err(|e| {
+            if cancel::is_engine_cancelled(&e) {
+                cancel::cancelled_error()
+            } else {
+                E::rt_at(&nm, e)
+            }
+        })?;
     let cols = tbl.table_schema().columns;
     let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
     let schema = cols.into_iter().map(|c| c.logical_type).collect();
@@ -248,10 +262,11 @@ fn stream_table_to_batch<W: ByteWrite + Send + 'static>(
     let sink = WriterBatchSink::new(writer, dst, names, schema).into_parallel_sink();
     match PipelineGraph::new()
         .with_sink(Sink::Custom(sink))
-        .execute_dag(&[ms.as_ref()], exec, &NeverCancel, &NoopClock)
+        .execute_dag(&[ms.as_ref()], exec, cancel::token(), &NoopClock)
     {
         Ok(_) => Ok(None),
         Err(EngineError::Io(IoError::BrokenPipe)) => Ok(Some(RunExit::BrokenPipe)),
+        Err(e) if cancel::is_engine_cancelled(&e) => Err(cancel::cancelled_error()),
         Err(e) => Err(E::rt_at(&nm, e)),
     }
 }
@@ -284,13 +299,15 @@ fn format_one(
     out_f: F,
     o: &CliOptions,
     ex: &LazyExecutor,
+    qg: Option<&mut QuarantineGuard>,
 ) -> Result<FormatOneResult, E> {
     let (nm, len) = (src.name().to_owned(), src.byte_len());
     let (ff, tf) = (in_f.caps().flags, out_f.caps().flags);
     let wo = build_write_options_for(o, out_f);
     let at = |e: &dyn Display| E::rt_at(&nm, e);
     let custom_tbl = (matches!(in_f, F::Csv | F::Tsv)
-        && (o.no_header
+        && (qg.is_some()
+            || o.no_header
             || o.ragged
             || o.delimiter.is_some()
             || o.header.is_some()
@@ -308,7 +325,7 @@ fn format_one(
     if table_to_batch {
         let (src, orig) = capture_orig(src, &nm, o)?;
         let buf = SharedWrite(Arc::new(Mutex::new(Vec::new())));
-        let _ = stream_table_to_batch(src, in_f, out_f, o, wo, ex, buf.clone())?;
+        let _ = stream_table_to_batch(src, in_f, out_f, o, wo, ex, buf.clone(), qg)?;
         let out = Arc::try_unwrap(buf.0)
             .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
             .unwrap_or_else(|a| a.lock().unwrap_or_else(|e| e.into_inner()).clone());
@@ -316,12 +333,26 @@ fn format_one(
     }
 
     if !custom_tbl {
-        let raw = src.read_all_bounded(o.max_memory)?;
+        let mut raw = maybe_expand_xinclude(
+            src.read_all_bounded(o.max_memory)?,
+            (nm != "<stdin>").then_some(nm.as_str()),
+            in_f,
+            o,
+        )?;
+        let orig_for_cmp = if in_f == F::Ndjson
+            && let Some(guard) = qg
+        {
+            let orig_copy = (o.check || o.in_place || o.diff_preview).then(|| raw.clone());
+            raw = screen_ndjson_bytes(&raw, &nm, jopts(o.max_depth, false), o.max_nodes, guard)?;
+            orig_copy
+        } else {
+            None
+        };
         #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
         if let Some(out) = try_fast_binary_ndjson_fmt(&raw, in_f, out_f, o, &wo, ex.select(len))
             .map_err(|e| at(&e))?
         {
-            return Ok((out, Some(raw), FactMask::NONE));
+            return Ok((out, orig_for_cmp.or(Some(raw)), FactMask::NONE));
         }
         let (fc, tc) = (in_f.caps(), out_f.caps());
         let mut ro = read_opts_from_cli(o);
@@ -337,11 +368,11 @@ fn format_one(
                 at(&e)
             }
         })?;
-        return Ok((out, Some(raw), dropped));
+        return Ok((out, orig_for_cmp.or(Some(raw)), dropped));
     }
 
     let (src, orig) = capture_orig(src, &nm, o)?;
-    let tbl = table_source_from_input(src, in_f, o)?;
+    let tbl = table_source_from_input(src, in_f, o, qg)?;
     let mut rows = Vec::new();
     scan_table_to_scalar_rows(tbl.as_ref(), ex.select(len), &nm, &mut rows)?;
     let mut out = Vec::new();
@@ -358,7 +389,14 @@ fn format_one(
     Ok((out, orig, FactMask::NONE))
 }
 
-pub(crate) fn run_fmt(o: &CliOptions) -> Res {
+pub(crate) fn run_fmt(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
+    let ci_req = o.check && CiSession::is_requested(o);
+    if o.walked && o.files.is_empty() {
+        if let Some(ci) = CiSession::start_if(ci_req, o, cfg)? {
+            return ci.finish(o);
+        }
+        return Ok(RunExit::Code(EXIT_OK));
+    }
     if o.in_place && (o.files.is_empty() || o.files.iter().any(|f| f == "-")) {
         return Err(E::usage("stury: --in-place requires regular file path(s)"));
     }
@@ -368,17 +406,27 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
     if let Some(OutputFormat::Format(out_f)) = o.to {
         check_binary_stdout_tty(o, out_f)?;
     }
+    let mut ci = CiSession::start_if(ci_req, o, cfg)?;
+    let mut qg = QuarantineGuard::open_if_enabled(o)?;
+
     let ex = LazyExecutor::new(o.threads);
     let mut out: Option<OutWriter> = None;
     let mut dirty_any = false;
     let diff_color = resolve_diff_color(o);
 
     for fp in input_files(o) {
-        let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
-        refuse_compressed_in_place(&src, o)?;
+        cancel::check_cancelled()?;
+        let eff = resolve_opt_for_file(o, cfg, fp);
+        let target_label = fp.unwrap_or("<stdin>");
+        if let Some(ref mut sess) = ci {
+            sess.report.add_target(target_label);
+        }
+
+        let mut src = open_input_bounded(fp, eff.max_memory, eff.from)?;
+        refuse_compressed_in_place(&src, &eff)?;
         let nm = src.name().to_owned();
-        let in_f = src.detect_format(o.from, fp);
-        let out_f = match o.to {
+        let in_f = src.detect_format(eff.from, fp);
+        let out_f = match eff.to {
             Some(OutputFormat::Format(f)) => f,
             Some(OutputFormat::Raw | OutputFormat::Table) => {
                 return Err(E::usage(
@@ -388,69 +436,87 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
             None if in_f.caps().flags.intersects(C::WRITE_TREE | C::WRITE_BATCH) => in_f,
             None => F::Json,
         };
-        check_binary_stdout_tty(o, out_f)?;
+        check_binary_stdout_tty(&eff, out_f)?;
         let (ff, tf) = (in_f.caps().flags, out_f.caps().flags);
-        let stream_direct = !o.check
-            && !o.in_place
-            && !o.diff_preview
+        let stream_direct = !eff.check
+            && !eff.in_place
+            && !eff.diff_preview
             && ff.contains(C::READ_TABLE)
             && tf.contains(C::WRITE_BATCH)
             && out_f != F::Json
             && (!(ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE))
                 || (in_f == F::Ndjson && is_batch_only(out_f)));
         if stream_direct {
-            let wo = build_write_options_for(o, out_f);
-            let writer = out.take().map_or_else(|| OutWriter::for_options(o), Ok)?;
+            let wo = build_write_options_for(&eff, out_f);
+            let writer = out
+                .take()
+                .map_or_else(|| OutWriter::for_options(&eff), Ok)?;
             let shared = SharedWrite(Arc::new(Mutex::new(writer)));
-            if let Some(ex) = stream_table_to_batch(src, in_f, out_f, o, wo, &ex, shared.clone())? {
+            if let Some(ex) =
+                stream_table_to_batch(src, in_f, out_f, &eff, wo, &ex, shared.clone(), qg.as_mut())?
+            {
                 return Ok(ex);
             }
             let mut w = Arc::try_unwrap(shared.0)
                 .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-                .unwrap_or_else(|_| OutWriter::new(o.unbuffered));
+                .unwrap_or_else(|_| OutWriter::new(eff.unbuffered));
             if let Err(e) = w.maybe_flush() {
                 return map_write_err(stury::model::write::WriteError::Io(e));
             }
             out = Some(w);
             continue;
         }
-        let (fmt_b, orig, dropped) = format_one(src, in_f, out_f, o, &ex)?;
-        if o.facts_policy == FP::Warn && !dropped.is_empty() {
+        let (fmt_b, orig, dropped) = format_one(src, in_f, out_f, &eff, &ex, qg.as_mut())?;
+        if eff.facts_policy == FP::Warn && !dropped.is_empty() {
             let _ = writeln!(
                 io::stderr().lock(),
                 "stury: warning: {nm}: conversion dropped semantic facts: {dropped}"
             );
         }
         let dirty = orig.as_deref() != Some(fmt_b.as_slice());
-        if o.check {
+        if eff.check {
             if dirty {
-                let _ = writeln!(io::stderr().lock(), "would reformat: {nm}");
+                if let Some(ref mut sess) = ci {
+                    sess.report.push(CiFinding::error(
+                        "fmt.unformatted",
+                        target_label,
+                        format!("would reformat: {nm}"),
+                    ));
+                } else {
+                    let _ = writeln!(io::stderr().lock(), "would reformat: {nm}");
+                }
             }
             dirty_any |= dirty;
-        } else if o.diff_preview {
+        } else if eff.diff_preview {
             dirty_any |= dirty;
             if dirty {
                 let udiff =
                     format_unified_diff(&nm, orig.as_deref().unwrap_or(&[]), &fmt_b, diff_color);
                 let w = match out.as_mut() {
                     Some(w) => w,
-                    None => out.insert(OutWriter::for_options(o)?),
+                    None => out.insert(OutWriter::for_options(&eff)?),
                 };
-                if let Some(e) = emit_bytes(o, fp, udiff.as_bytes(), w)? {
+                if let Some(e) = emit_bytes(&eff, fp, udiff.as_bytes(), w)? {
                     return Ok(e);
                 }
             }
-        } else if !o.in_place || dirty {
+        } else if !eff.in_place || dirty {
             let w = match out.as_mut() {
                 Some(w) => w,
-                None => out.insert(OutWriter::for_options(o)?),
+                None => out.insert(OutWriter::for_options(&eff)?),
             };
-            let highlighted = maybe_highlight_output(o, out_f, &fmt_b);
+            let highlighted = maybe_highlight_output(&eff, out_f, &fmt_b);
             let to_emit = highlighted.as_deref().unwrap_or(&fmt_b);
-            if let Some(e) = emit_bytes(o, fp, to_emit, w)? {
+            if let Some(e) = emit_bytes(&eff, fp, to_emit, w)? {
                 return Ok(e);
             }
         }
+    }
+    if let Some(ref mut g) = qg {
+        g.finish()?;
+    }
+    if let Some(sess) = ci {
+        return sess.finish(o);
     }
     if let Some(mut w) = out
         && let Err(e) = w.flush_final()
@@ -688,8 +754,8 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         && fn_.caps().flags.contains(C::READ_TABLE)
     {
         let (lt, rt) = (
-            table_source_from_input(so, fo, o)?,
-            table_source_from_input(sn, fn_, o)?,
+            table_source_from_input(so, fo, o, None)?,
+            table_source_from_input(sn, fn_, o, None)?,
         );
         let cols = lt.table_schema().columns;
         let keys: Vec<usize> = o
@@ -703,12 +769,20 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
             })
             .collect::<Result<_, _>>()?;
         let ex = pool.select(None);
-        let lbs = lt
-            .scan(None, &[], ex, &NeverCancel)
-            .map_err(|e| E::rt_at(po, e))?;
-        let rbs = rt
-            .scan(None, &[], ex, &NeverCancel)
-            .map_err(|e| E::rt_at(pn, e))?;
+        let lbs = lt.scan(None, &[], ex, cancel::token()).map_err(|e| {
+            if cancel::is_engine_cancelled(&e) {
+                cancel::cancelled_error()
+            } else {
+                E::rt_at(po, e)
+            }
+        })?;
+        let rbs = rt.scan(None, &[], ex, cancel::token()).map_err(|e| {
+            if cancel::is_engine_cancelled(&e) {
+                cancel::cancelled_error()
+            } else {
+                E::rt_at(pn, e)
+            }
+        })?;
         let r = diff_batches(&lbs, &rbs, &keys).map_err(E::rt)?;
         let eq = r.added.is_empty() && r.removed.is_empty() && r.modified.is_empty();
         let cname = |ci: usize| {
@@ -833,7 +907,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
             });
         }
         let mut rows = Vec::new();
-        let tbl = table_source_from_input(src, fmt, o)?;
+        let tbl = table_source_from_input(src, fmt, o, None)?;
         scan_table_to_scalar_rows(tbl.as_ref(), pool.select(None), p, &mut rows)?;
         Ok(DV::from_scalar(&ScalarValue::List(rows)))
     };

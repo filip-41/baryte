@@ -846,9 +846,23 @@ pub(crate) fn read_xlsx_single_sheet(
 }
 
 enum SCol {
+    Bool(Vec<u8>),
     I64(Vec<i64>),
     F64(Vec<f64>),
-    Str(Vec<StringView>, bool),
+    Str {
+        views: Vec<StringView>,
+        slab: Vec<u8>,
+        has_sst: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    Num,
+    Sst,
+    Bool,
+    InlineStr,
+    Str,
 }
 
 fn vec1<T>(x: T) -> Vec<T> {
@@ -898,34 +912,50 @@ fn trim_xml_ws(b: &[u8]) -> &[u8] {
 fn open_tag<'a>(
     s: &'a [u8],
     tag: &[u8],
+    allow_colon: bool,
     mut f: impl FnMut(&'a [u8], &'a [u8]) -> Option<()>,
 ) -> Option<&'a [u8]> {
     let s = s.strip_prefix(tag)?;
-    let gt = matches!(s.first(), Some(b' ' | b'\t' | b'\r' | b'\n' | b'>'))
-        .then(|| s.iter().position(|&c| c == b'>'))??;
+    let first = *s.first()?;
+    if !matches!(first, b' ' | b'\t' | b'\r' | b'\n' | b'>') {
+        return None;
+    }
+    if first == b'>' {
+        return Some(&s[1..]);
+    }
+    let gt = memchr::memchr(b'>', s)?;
     let (mut a, after) = (&s[..gt], &s[gt + 1..]);
+    let mut seen: [&[u8]; 8] = [&[]; 8];
+    let mut seen_len = 0usize;
     while {
         a = trim_xml_ws_start(a);
         !a.is_empty()
     } {
-        let eq = a.iter().position(|&c| c == b'=')?;
+        let eq = memchr::memchr(b'=', a)?;
         let (an, r) = (trim_xml_ws_end(&a[..eq]), trim_xml_ws_start(&a[eq + 1..]));
         let q = *r.first().filter(|&&b| b == b'"' || b == b'\'')?;
-        let ve = r[1..].iter().position(|&c| c == q)?;
+        let ve = memchr::memchr(q, &r[1..])?;
         let val = &r[1..1 + ve];
         if an.is_empty()
             || an.iter().any(|&c| {
                 matches!(
                     c,
-                    b' ' | b'\t' | b'\r' | b'\n' | b'\x0C' | b'/' | b'<' | b'"' | b'\'' | b':'
-                )
+                    b' ' | b'\t' | b'\r' | b'\n' | b'\x0C' | b'/' | b'<' | b'"' | b'\''
+                ) || (!allow_colon && c == b':')
             })
-            || val.contains(&b'&')
+            || memchr::memchr(b'&', val).is_some()
+            || seen_len == seen.len()
+            || seen[..seen_len].contains(&an)
         {
             return None;
         }
+        seen[seen_len] = an;
+        seen_len += 1;
         f(an, val)?;
         a = &r[2 + ve..];
+        if !a.is_empty() && !is_xml_ws(a[0]) {
+            return None;
+        }
     }
     Some(after)
 }
@@ -961,6 +991,11 @@ fn swap_v<T>(v: &mut Vec<T>, cap: usize) -> Vec<T> {
     core::mem::replace(v, Vec::with_capacity(cap))
 }
 
+#[inline]
+fn has_ooxml_escape(b: &[u8]) -> bool {
+    memchr::memchr(b'_', b).is_some() && find_bytes(b, b"_x").is_some()
+}
+
 impl Streamer<'_> {
     fn check_bounds(&self, r: u32, c: u32, cols: usize) -> Result<(), SheetError> {
         let dr = u64::from((r + 1).saturating_sub(u32::from(self.hdr)));
@@ -978,22 +1013,37 @@ impl Streamer<'_> {
             .cols
             .iter_mut()
             .map(|c| match c {
+                SCol::Bool(v) => {
+                    ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(swap_v(v, cap)))
+                }
                 SCol::I64(v) => {
                     ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(swap_v(v, cap)))
                 }
                 SCol::F64(v) => {
                     ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(swap_v(v, cap)))
                 }
-                SCol::Str(v, hs) => ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views: swap_v(v, cap),
-                        buffers: match (core::mem::take(hs), self.bk) {
-                            (true, Some(sb)) => BufferBackingList::One(sb.clone()),
-                            _ => BufferBackingList::Empty,
+                SCol::Str {
+                    views,
+                    slab,
+                    has_sst,
+                } => {
+                    let slab_vec = core::mem::take(slab);
+                    let used_sst = core::mem::take(has_sst);
+                    let buffers = match (used_sst, self.bk, slab_vec.is_empty()) {
+                        (true, Some(sb), true) => BufferBackingList::One(sb.clone()),
+                        (false, _, false) => {
+                            BufferBackingList::One(BufferBacking::from_vec(slab_vec))
+                        }
+                        _ => BufferBackingList::Empty,
+                    };
+                    ColumnVector::new(
+                        LogicalType::Utf8,
+                        ColumnData::StringView {
+                            views: swap_v(views, cap),
+                            buffers,
                         },
-                    },
-                ),
+                    )
+                }
             })
             .collect();
         let (len, seq) = (core::mem::take(&mut self.len), self.batches.len() as u64);
@@ -1004,57 +1054,149 @@ impl Streamer<'_> {
     fn push_cell(
         &mut self,
         ci: usize,
-        is_sst: bool,
+        kind: CellKind,
         style: Option<u32>,
         raw: &[u8],
     ) -> Result<bool, SheetError> {
-        let (t, init) = (raw.trim_ascii(), self.len == 0 && self.batches.is_empty());
-        if is_sst {
-            let Some(&sv) = u32_b(t).and_then(|i| self.sst.get(i as usize)) else {
-                return Ok(false);
-            };
-            charge_xlsx_bytes(&mut self.mat, sv.len(), self.lim.max_uncompressed_bytes)?;
-            if self.hdr && self.row == 0 {
-                let bs = sv.as_bytes(self.bk.map(core::slice::from_ref).unwrap_or(&[]));
-                self.headers
-                    .push(core::str::from_utf8(bs).unwrap_or("").into());
-            } else if let Some(SCol::Str(v, hs)) = self.cols.get_mut(ci) {
-                *hs |= !sv.is_inline();
-                v.push(sv);
-            } else if init {
-                self.cols.push(SCol::Str(vec1(sv), !sv.is_inline()));
-            } else {
-                return Ok(false);
-            }
-            return Ok(true);
-        }
-        if t.is_empty()
-            || (self.hdr && self.row == 0)
-            || self.styles.kind_for(style) != XlsxDateKind::None
-        {
-            return Ok(false);
-        }
-        let num = |b: &[u8]| {
-            parse_f64_fast(b).filter(|x| x.is_finite()).map(|x| {
-                if x.to_bits() == (-0.0f64).to_bits()
-                    && !b.iter().any(|&c| matches!(c, b'.' | b'e' | b'E'))
+        let init = self.len == 0 && self.batches.is_empty();
+        match kind {
+            CellKind::Sst => {
+                let t = raw.trim_ascii();
+                let Some(&sv) = u32_b(t).and_then(|i| self.sst.get(i as usize)) else {
+                    return Ok(false);
+                };
+                charge_xlsx_bytes(&mut self.mat, sv.len(), self.lim.max_uncompressed_bytes)?;
+                if self.hdr && self.row == 0 {
+                    let bs = sv.as_bytes(self.bk.map(core::slice::from_ref).unwrap_or(&[]));
+                    self.headers
+                        .push(core::str::from_utf8(bs).unwrap_or("").into());
+                } else if let Some(SCol::Str {
+                    views,
+                    slab,
+                    has_sst,
+                }) = self.cols.get_mut(ci)
                 {
-                    0.0
+                    if !sv.is_inline() && !slab.is_empty() {
+                        return Ok(false);
+                    }
+                    *has_sst |= !sv.is_inline();
+                    views.push(sv);
+                } else if init {
+                    self.cols.push(SCol::Str {
+                        views: vec1(sv),
+                        slab: Vec::new(),
+                        has_sst: !sv.is_inline(),
+                    });
                 } else {
-                    x
+                    return Ok(false);
                 }
-            })
-        };
-        Ok(match self.cols.get_mut(ci) {
-            None if init => parse_i64_fast(t)
-                .map(|x| SCol::I64(vec1(x)))
-                .or_else(|| num(t).map(|x| SCol::F64(vec1(x))))
-                .map(|c| self.cols.push(c))
-                .is_some(),
-            Some(SCol::I64(v)) => parse_i64_fast(t).map(|x| v.push(x)).is_some(),
-            Some(SCol::F64(v)) => num(t).map(|x| v.push(x)).is_some(),
-            _ => false,
-        })
+                Ok(true)
+            }
+            CellKind::InlineStr | CellKind::Str => {
+                if has_ooxml_escape(raw) {
+                    return Ok(false);
+                }
+                charge_xlsx_bytes(&mut self.mat, raw.len(), self.lim.max_uncompressed_bytes)?;
+                if self.hdr && self.row == 0 {
+                    self.headers
+                        .push(core::str::from_utf8(raw).unwrap_or("").into());
+                    return Ok(true);
+                }
+                match self.cols.get_mut(ci) {
+                    Some(SCol::Str {
+                        views,
+                        slab,
+                        has_sst,
+                    }) => {
+                        if raw.len() > 12
+                            && (*has_sst
+                                || slab.len().saturating_add(raw.len()) > i32::MAX as usize)
+                        {
+                            return Ok(false);
+                        }
+                        views.push(pack_sv(raw, slab));
+                        Ok(true)
+                    }
+                    None if init => {
+                        let mut slab = Vec::new();
+                        if raw.len() > i32::MAX as usize {
+                            return Ok(false);
+                        }
+                        let sv = pack_sv(raw, &mut slab);
+                        self.cols.push(SCol::Str {
+                            views: vec1(sv),
+                            slab,
+                            has_sst: false,
+                        });
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            CellKind::Bool => {
+                let t = raw.trim_ascii();
+                if t.is_empty() || (self.hdr && self.row == 0) {
+                    return Ok(false);
+                }
+                let b = u8::from(t == b"1" || t.eq_ignore_ascii_case(b"true"));
+                Ok(match self.cols.get_mut(ci) {
+                    None if init => {
+                        self.cols.push(SCol::Bool(vec1(b)));
+                        true
+                    }
+                    Some(SCol::Bool(v)) => {
+                        v.push(b);
+                        true
+                    }
+                    _ => false,
+                })
+            }
+            CellKind::Num => {
+                let t = raw.trim_ascii();
+                if t.is_empty()
+                    || (self.hdr && self.row == 0)
+                    || self.styles.kind_for(style) != XlsxDateKind::None
+                {
+                    return Ok(false);
+                }
+                let num = |b: &[u8]| {
+                    parse_f64_fast(b).filter(|x| x.is_finite()).map(|x| {
+                        if x.to_bits() == (-0.0f64).to_bits()
+                            && !b.iter().any(|&c| matches!(c, b'.' | b'e' | b'E'))
+                        {
+                            0.0
+                        } else {
+                            x
+                        }
+                    })
+                };
+                match self.cols.get_mut(ci) {
+                    None if init => Ok(parse_i64_fast(t)
+                        .map(|x| SCol::I64(vec1(x)))
+                        .or_else(|| num(t).map(|x| SCol::F64(vec1(x))))
+                        .map(|c| self.cols.push(c))
+                        .is_some()),
+                    Some(SCol::I64(v)) => {
+                        if let Some(x) = parse_i64_fast(t) {
+                            v.push(x);
+                            return Ok(true);
+                        }
+                        if self.batches.is_empty()
+                            && let Some(x) = num(t)
+                        {
+                            let mut fv = Vec::with_capacity(BATCH_SIZE);
+                            fv.extend(v.iter().map(|&i| i as f64));
+                            fv.push(x);
+                            self.cols[ci] = SCol::F64(fv);
+                            return Ok(true);
+                        }
+                        Ok(false)
+                    }
+                    Some(SCol::F64(v)) => Ok(num(t).map(|x| v.push(x)).is_some()),
+                    _ => Ok(false),
+                }
+            }
+        }
     }
 
     fn parse_rows(&mut self, mut s: &[u8]) -> Result<bool, SheetError> {
@@ -1063,7 +1205,7 @@ impl Streamer<'_> {
             !s.is_empty()
         } {
             let mut r0 = self.row;
-            let Some(after) = open_tag(s, b"<row", |k, v| {
+            let Some(after) = open_tag(s, b"<row", false, |k, v| {
                 if k == b"r" {
                     r0 = u32_b(v)?.checked_sub(1)?;
                 }
@@ -1082,15 +1224,23 @@ impl Streamer<'_> {
                     s = a;
                     break;
                 }
-                let (mut c, mut is_sst, mut style) = (CellCoord::new(r0, col), false, None);
-                let Some(ci) = open_tag(s, b"<c", |k, v| {
+                let (mut c, mut kind, mut style) = (CellCoord::new(r0, col), CellKind::Num, None);
+                let Some(ci) = open_tag(s, b"<c", false, |k, v| {
                     match k {
                         b"r" if col < 26
                             && v.first() == Some(&(b'A' + col as u8))
                             && u32_b(&v[1..]) == Some(r0 + 1) => {}
                         b"r" => c = parse_a1(core::str::from_utf8(v).ok()?)?,
-                        b"t" if v == b"s" => is_sst = true,
-                        b"t" if !v.is_empty() && v != b"n" => return None,
+                        b"t" => {
+                            kind = match v {
+                                b"" | b"n" => CellKind::Num,
+                                b"s" => CellKind::Sst,
+                                b"b" => CellKind::Bool,
+                                b"inlineStr" => CellKind::InlineStr,
+                                b"str" => CellKind::Str,
+                                _ => return None,
+                            };
+                        }
                         b"s" => style = Some(u32_b(v)?),
                         _ => {}
                     }
@@ -1101,13 +1251,24 @@ impl Streamer<'_> {
                 if c != CellCoord::new(r0, col) || col as usize >= self.lim.max_cols {
                     return Ok(false);
                 }
-                let Some((val, a)) = ci.strip_prefix(b"<v>").and_then(|v| {
-                    let e = v.iter().position(|&b| b == b'<' || b == b'&')?;
-                    Some((&v[..e], v[e..].strip_prefix(b"</v></c>")?))
+                let Some((val, a)) = (if kind == CellKind::InlineStr {
+                    if self.lim.max_xml_depth < 6 {
+                        return Ok(false);
+                    }
+                    ci.strip_prefix(b"<is>").and_then(|is_body| {
+                        let t_body = open_tag(is_body, b"<t", true, |_, _| Some(()))?;
+                        let e = memchr::memchr2(b'<', b'&', t_body)?;
+                        Some((&t_body[..e], t_body[e..].strip_prefix(b"</t></is></c>")?))
+                    })
+                } else {
+                    ci.strip_prefix(b"<v>").and_then(|v| {
+                        let e = memchr::memchr2(b'<', b'&', v)?;
+                        Some((&v[..e], v[e..].strip_prefix(b"</v></c>")?))
+                    })
                 }) else {
                     return Ok(false);
                 };
-                if !self.push_cell(col as usize, is_sst, style, val)? {
+                if !self.push_cell(col as usize, kind, style, val)? {
                     return Ok(false);
                 }
                 (col, s) = (col + 1, a);
@@ -1310,4 +1471,16 @@ pub(crate) fn read_xlsx_batches(
         &mut total_mat_bytes,
     )?;
     sheet_to_batches(&sheet, hdr, lim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p1_11_xlsx_open_tag_rejects_missing_ws_and_duplicate_attrs() {
+        assert!(open_tag(br#"<c r="A1"t="s">"#, b"<c", false, |_, _| Some(())).is_none());
+        assert!(open_tag(br#"<c t="s" t="n">"#, b"<c", false, |_, _| Some(())).is_none());
+        assert!(open_tag(br#"<c r="A1" t="s">"#, b"<c", false, |_, _| Some(())).is_some());
+    }
 }

@@ -135,22 +135,45 @@ enum OverlayOp {
     DropTable(String),
     CreateIndex(String, IndexDef),
     DropIndex(String),
-    Put(String, Vec<u8>, Vec<ScalarValue>),
-    Delete(String, Vec<u8>, Vec<ScalarValue>),
-}
-#[derive(Clone)]
-enum OverlayVal {
-    Put(Vec<ScalarValue>),
-    Delete,
+    Put(Arc<str>, Vec<u8>, Vec<ScalarValue>),
+    Delete(Arc<str>, Vec<u8>, Vec<ScalarValue>),
 }
 
 #[derive(Default)]
+struct OverlayRowIndex {
+    rows: BTreeMap<Vec<u8>, Option<usize>>,
+    dirty_from: usize,
+}
+
+impl OverlayRowIndex {
+    fn sync(&mut self, ops: &[OverlayOp]) {
+        if self.dirty_from >= ops.len() {
+            return;
+        }
+        for (i, op) in ops.iter().enumerate().skip(self.dirty_from) {
+            match op {
+                OverlayOp::Put(_, uk, _) => {
+                    self.rows.insert(uk.clone(), Some(i));
+                }
+                OverlayOp::Delete(_, uk, _) => {
+                    self.rows.insert(uk.clone(), None);
+                }
+                _ => {}
+            }
+        }
+        self.dirty_from = ops.len();
+    }
+}
+
 struct TxOverlay {
     ops: Vec<OverlayOp>,
     ddl_tables: BTreeMap<String, Option<TableDef>>,
     ddl_index_ops: Vec<OverlayOp>,
-    rows: BTreeMap<(String, Vec<u8>), OverlayVal>,
-    old_base: BTreeMap<(String, Vec<u8>), Option<Vec<ScalarValue>>>,
+    /// Lazily populated map from `uk` (prefixed with 4-byte `table_id`) to `Some(op_idx)` in
+    /// `self.ops` for `Put`, or `None` for `Delete`, avoiding both row deep-cloning and BTreeMap
+    /// insertion cost on write-only batch inserts while keeping repeated `get()` calls $O(\log N)$.
+    row_index: SyncLock<OverlayRowIndex>,
+    old_base: BTreeMap<Vec<u8>, Option<Vec<ScalarValue>>>,
     sec: BTreeMap<Vec<u8>, Vec<u8>>,
     read_lock_keys: BTreeSet<Vec<u8>>,
     read_lock_tables: BTreeSet<TableId>,
@@ -158,26 +181,78 @@ struct TxOverlay {
     write_touched_tables: BTreeSet<TableId>,
     created_table_names: BTreeSet<String>,
     created_index_names: BTreeSet<String>,
+    last_table_name: Option<Arc<str>>,
     next_temp_tid: TableId,
     next_temp_iid: IndexId,
 }
 
-impl TxOverlay {
-    fn resolve_table(&self, env: TxEnv<'_>, name: &str) -> Option<(TableDef, bool)> {
-        if let Some(ov) = self.ddl_tables.get(name) {
-            return ov.as_ref().map(|d| (d.clone(), true));
+impl Default for TxOverlay {
+    fn default() -> Self {
+        Self {
+            ops: Vec::new(),
+            ddl_tables: BTreeMap::new(),
+            ddl_index_ops: Vec::new(),
+            row_index: SyncLock::new(OverlayRowIndex::default()),
+            old_base: BTreeMap::new(),
+            sec: BTreeMap::new(),
+            read_lock_keys: BTreeSet::new(),
+            read_lock_tables: BTreeSet::new(),
+            write_conflict_keys: BTreeSet::new(),
+            write_touched_tables: BTreeSet::new(),
+            created_table_names: BTreeSet::new(),
+            created_index_names: BTreeSet::new(),
+            last_table_name: None,
+            next_temp_tid: 0,
+            next_temp_iid: 0,
         }
-        env.view
-            .table_by_name(name, env.seq)
-            .map(|d| (d.clone(), false))
+    }
+}
+
+impl TxOverlay {
+    fn intern_table_name(&mut self, name: &str) -> Arc<str> {
+        if let Some(ref cached) = self.last_table_name
+            && cached.as_ref() == name
+        {
+            return Arc::clone(cached);
+        }
+        let arc: Arc<str> = Arc::from(name);
+        self.last_table_name = Some(Arc::clone(&arc));
+        arc
+    }
+    fn resolve_table_ref<'a>(&'a self, env: TxEnv<'a>, name: &str) -> Option<(&'a TableDef, bool)> {
+        if let Some(ov) = self.ddl_tables.get(name) {
+            return ov.as_ref().map(|d| (d, true));
+        }
+        env.view.table_by_name(name, env.seq).map(|d| (d, false))
+    }
+    fn resolve_table_ref_req<'a>(
+        &'a self,
+        env: TxEnv<'a>,
+        name: &str,
+    ) -> Result<(&'a TableDef, bool), DbError> {
+        self.resolve_table_ref(env, name)
+            .ok_or_else(|| DbError::NotFound(String::from(name)))
+    }
+    fn resolve_table(&self, env: TxEnv<'_>, name: &str) -> Option<(TableDef, bool)> {
+        self.resolve_table_ref(env, name)
+            .map(|(d, is_new)| (d.clone(), is_new))
     }
     fn resolve_table_req(&self, env: TxEnv<'_>, name: &str) -> Result<(TableDef, bool), DbError> {
         self.resolve_table(env, name)
             .ok_or_else(|| DbError::NotFound(String::from(name)))
     }
+    fn row_at(&self, op_idx: usize) -> &[ScalarValue] {
+        match &self.ops[op_idx] {
+            OverlayOp::Put(_, _, r) => r,
+            _ => unreachable!("TxOverlay::rows only references Put ops"),
+        }
+    }
     fn push_ddl(&mut self, op: OverlayOp) {
         self.ddl_index_ops.push(op.clone());
         self.ops.push(op);
+    }
+    fn has_any_indexes(&self, env: TxEnv<'_>) -> bool {
+        !env.view.indexes.is_empty() || !self.ddl_index_ops.is_empty()
     }
     fn live_indexes(&self, env: TxEnv<'_>) -> Vec<(String, IndexDef, bool)> {
         let mut out: Vec<_> = vis(&env.view.indexes, env.seq)
@@ -201,7 +276,7 @@ impl TxOverlay {
         out
     }
     fn effective_rows(
-        &self,
+        &mut self,
         env: TxEnv<'_>,
         tdef: &TableDef,
         load_view: bool,
@@ -214,18 +289,22 @@ impl TxOverlay {
         } else {
             BTreeMap::new()
         };
-        for ((t, k), v) in &self.rows {
-            if t == &tdef.name {
-                match v {
-                    OverlayVal::Put(r) => {
-                        cur.insert(k.clone(), r.clone());
-                    }
-                    OverlayVal::Delete => {
-                        cur.remove(k);
+        let pfx = tdef.table_id.to_be_bytes();
+        self.row_index.with(|idx| {
+            idx.sync(&self.ops);
+            for (k, v) in &idx.rows {
+                if k.starts_with(&pfx) {
+                    match v {
+                        Some(op_idx) => {
+                            cur.insert(k.clone(), self.row_at(*op_idx).to_vec());
+                        }
+                        None => {
+                            cur.remove(k);
+                        }
                     }
                 }
             }
-        }
+        });
         Ok(cur)
     }
     fn next_temp_id<T>(m: &BTreeMap<u32, T>, floor: u32, cur: &mut u32) -> u32 {
@@ -278,8 +357,12 @@ impl TxOverlay {
             .collect();
         self.sec
             .retain(|k, _| key_prefix_u32(k).is_none_or(|id| !drop_iids.contains(&id)));
-        self.rows.retain(|(t, _), _| t != name);
-        self.old_base.retain(|(t, _), _| t != name);
+        let pfx = def.table_id.to_be_bytes();
+        self.row_index.with(|idx| {
+            idx.sync(&self.ops);
+            idx.rows.retain(|k, _| !k.starts_with(&pfx));
+        });
+        self.old_base.retain(|k, _| !k.starts_with(&pfx));
         if !is_new {
             self.write_touched_tables.insert(def.table_id);
         }
@@ -373,13 +456,16 @@ impl TxOverlay {
             return Ok(());
         }
         let rctx = env.view.ctx(env.vfs);
-        let row_key = (def.name.clone(), uk.to_vec());
-        let old_row = match self.rows.get(&row_key) {
-            Some(OverlayVal::Put(r)) => Some(r.clone()),
-            Some(OverlayVal::Delete) => None,
+        let staged = self.row_index.with(|idx| {
+            idx.sync(&self.ops);
+            idx.rows.get(uk).copied()
+        });
+        let old_row = match staged {
+            Some(Some(op_idx)) => Some(self.row_at(op_idx).to_vec()),
+            Some(None) => None,
             None if env.eager && !is_new => {
                 let base = rctx.get_row(&env.view.mem_layers, &def.columns, uk, env.seq, None)?;
-                self.old_base.insert(row_key, base.clone());
+                self.old_base.insert(uk.to_vec(), base.clone());
                 base
             }
             None => None,
@@ -410,17 +496,36 @@ impl TxOverlay {
         row: Vec<ScalarValue>,
     ) -> Result<(), TxError> {
         validate_row_against_cols(&row, &def.columns)?;
-        let pk_vals: Vec<_> = def.pk_cols.iter().map(|&i| row[i].clone()).collect();
         let mut uk = Vec::new();
-        encode_pk_key(def.table_id, &pk_vals, &mut uk)?;
+        encode_pk_key_from_row(def.table_id, &def.pk_cols, &row, &mut uk)?;
         self.update_unique_sec_with(env, def, is_new, uniq, &uk, Some(&row))?;
         self.track_write(def.table_id, is_new, &uk);
-        self.rows
-            .insert((def.name.clone(), uk.clone()), OverlayVal::Put(row.clone()));
-        self.ops.push(OverlayOp::Put(def.name.clone(), uk, row));
+        let tname = self.intern_table_name(&def.name);
+        if !uniq.0.is_empty() {
+            let op_idx = self.ops.len();
+            self.row_index.with(|idx| {
+                idx.sync(&self.ops);
+                idx.rows.insert(uk.clone(), Some(op_idx));
+                idx.dirty_from = op_idx + 1;
+            });
+            self.ops.push(OverlayOp::Put(tname, uk, row));
+        } else {
+            self.ops.push(OverlayOp::Put(tname, uk, row));
+        }
         Ok(())
     }
     fn put(&mut self, env: TxEnv<'_>, table: &str, row: Vec<ScalarValue>) -> Result<(), TxError> {
+        if !self.has_any_indexes(env) {
+            let (def, is_new) = self.resolve_table_ref_req(env, table)?;
+            validate_row_against_cols(&row, &def.columns)?;
+            let tid = def.table_id;
+            let mut uk = Vec::new();
+            encode_pk_key_from_row(tid, &def.pk_cols, &row, &mut uk)?;
+            self.track_write(tid, is_new, &uk);
+            let tname = self.intern_table_name(table);
+            self.ops.push(OverlayOp::Put(tname, uk, row));
+            return Ok(());
+        }
         let (def, is_new) = self.resolve_table_req(env, table)?;
         let (idxs, new_iids) = self.uniq_indexes_for(env, &def.name);
         self.put_with(env, &def, is_new, (&idxs, &new_iids), row)
@@ -432,7 +537,11 @@ impl TxOverlay {
         batch: &VectorBatch<'_>,
     ) -> Result<usize, TxError> {
         let (def, is_new) = self.resolve_table_req(env, table)?;
-        let (idxs, new_iids) = self.uniq_indexes_for(env, &def.name);
+        let (idxs, new_iids) = if self.has_any_indexes(env) {
+            self.uniq_indexes_for(env, &def.name)
+        } else {
+            (Vec::new(), BTreeSet::new())
+        };
         let uniq = (idxs.as_slice(), &new_iids);
         let mut put_at = |r| self.put_with(env, &def, is_new, uniq, row_from_batch(batch, r));
         if let Some(sel) = &batch.sel {
@@ -461,13 +570,13 @@ impl TxOverlay {
     }
     fn delete(&mut self, env: TxEnv<'_>, table: &str, pk: &[ScalarValue]) -> Result<(), TxError> {
         let (def, is_new, uk) = self.resolve_pk(env, table, pk)?;
-        let (idxs, new_iids) = self.uniq_indexes_for(env, &def.name);
-        self.update_unique_sec_with(env, &def, is_new, (&idxs, &new_iids), &uk, None)?;
+        if self.has_any_indexes(env) {
+            let (idxs, new_iids) = self.uniq_indexes_for(env, &def.name);
+            self.update_unique_sec_with(env, &def, is_new, (&idxs, &new_iids), &uk, None)?;
+        }
         self.track_write(def.table_id, is_new, &uk);
-        self.rows
-            .insert((String::from(table), uk.clone()), OverlayVal::Delete);
-        self.ops
-            .push(OverlayOp::Delete(String::from(table), uk, pk.to_vec()));
+        let tname = self.intern_table_name(table);
+        self.ops.push(OverlayOp::Delete(tname, uk, pk.to_vec()));
         Ok(())
     }
     fn get(
@@ -476,19 +585,31 @@ impl TxOverlay {
         table: &str,
         pk: &[ScalarValue],
     ) -> Result<Option<Vec<ScalarValue>>, DbError> {
-        let (def, is_new, uk) = self.resolve_pk(env, table, pk)?;
-        if let Some(ov) = self.rows.get(&(String::from(table), uk.clone())) {
-            return Ok(match ov {
-                OverlayVal::Put(r) => Some(r.clone()),
-                OverlayVal::Delete => None,
+        let (def, is_new) = self.resolve_table_ref_req(env, table)?;
+        validate_pk_len(pk, def)?;
+        let mut stack_buf = [0u8; 64];
+        let mut heap_buf = Vec::new();
+        let uk: &[u8] = if let Some(n) = encode_pk_key_inline(def.table_id, pk, &mut stack_buf)? {
+            &stack_buf[..n]
+        } else {
+            encode_pk_key(def.table_id, pk, &mut heap_buf)?;
+            &heap_buf
+        };
+        if !self.ops.is_empty() {
+            let hit = self.row_index.with(|idx| {
+                idx.sync(&self.ops);
+                idx.rows.get(uk).copied()
             });
+            if let Some(ov) = hit {
+                return Ok(ov.map(|op_idx| self.row_at(op_idx).to_vec()));
+            }
         }
         if is_new {
             Ok(None)
         } else {
             env.view
                 .ctx(env.vfs)
-                .get_row(&env.view.mem_layers, &def.columns, &uk, env.seq, None)
+                .get_row(&env.view.mem_layers, &def.columns, uk, env.seq, None)
         }
     }
     fn rollback_to(&mut self, env: TxEnv<'_>, sp: usize) {
@@ -806,8 +927,13 @@ impl DbEngine {
         ) = (mid, mlen, mcrc);
         (next.index_allocated_pages, next.root_pages, next.root_crcs) =
             (new_alloc, new_roots.pages, new_roots.crcs);
+        let next_live_rows = if ckpt.is_some() || ws.rt.mem_layers.is_empty() {
+            ws.live_rows
+        } else {
+            ws.current_slot.live_rows
+        };
         (next.logical_clock_watermark, next.live_rows) =
-            (self.logical_clock.load(Ordering::Acquire), ws.live_rows);
+            (self.logical_clock.load(Ordering::Acquire), next_live_rows);
         Ok(next)
     }
 
@@ -825,32 +951,38 @@ impl DbEngine {
             .manifest
             .as_mut()
             .ok_or(DbError::CorruptManifest("missing ManifestLog"))?;
-        let mlog_ckpt = mlog.checkpoint();
         let wal_slice: &[VersionEdit] = if ckpt.is_some() {
             &ws.rt.pending_wal_edits
         } else {
             &[]
         };
-        let all_edits: Vec<_> = wal_slice
-            .iter()
-            .chain(&ws.rt.pending_maint_edits)
-            .chain(edits)
-            .cloned()
-            .collect();
-        let (mlen, mcrc) = self.guard_write(mlog.append_edits(&all_edits))?;
-        self.guard_sync(mlog.sync_data())?;
-        let mid = mlog.manifest_id();
+        let has_manifest_edits =
+            !wal_slice.is_empty() || !ws.rt.pending_maint_edits.is_empty() || !edits.is_empty();
+        let (mlog_ckpt, mid, mlen, mcrc) = if has_manifest_edits {
+            let ck = mlog.checkpoint();
+            let all_edits: Vec<_> = wal_slice
+                .iter()
+                .chain(&ws.rt.pending_maint_edits)
+                .chain(edits)
+                .cloned()
+                .collect();
+            let (mlen, mcrc) = self.guard_write(mlog.append_edits(&all_edits))?;
+            self.guard_sync(mlog.sync_data())?;
+            (Some(ck), mlog.manifest_id(), mlen, mcrc)
+        } else {
+            (
+                None,
+                ws.current_slot.active_manifest_id,
+                ws.current_slot.active_manifest_valid_len,
+                ws.current_slot.active_manifest_crc32c_masked,
+            )
+        };
         let next =
             self.build_next_superblock(ws, new_roots, new_alloc, ckpt, clean, mid, mlen, mcrc)?;
         if let Err(e) = self.write_and_sync_slot(ws, &next) {
-            if self.state() == EngineState::Ready
-                && ws
-                    .rt
-                    .manifest
-                    .as_mut()
-                    .unwrap()
-                    .rollback(mlog_ckpt)
-                    .is_err()
+            if let Some(ck) = mlog_ckpt
+                && self.state() == EngineState::Ready
+                && ws.rt.manifest.as_mut().unwrap().rollback(ck).is_err()
             {
                 self.poison_io();
                 return Err(DbError::IoPoisoned);
@@ -1074,11 +1206,17 @@ impl DbEngine {
             BTreeMap::<Vec<u8>, Option<Vec<ScalarValue>>>::new(),
             BTreeMap::<Vec<u8>, Vec<u8>>::new(),
         );
-        let (mut wal_ops, mut new_mem) = (Vec::with_capacity(overlay.ops.len()), BTreeMap::new());
+        let mut wal_enc = WalBatchEncoder::new(
+            tx_id,
+            commit_seq,
+            cur_pub as u32,
+            overlay.ops.len().saturating_mul(128).min(4 * 1024 * 1024),
+        )?;
+        let mut new_mem = BTreeMap::new();
         let (mut mem_added, mut written_bytes, mut live_delta, mut wrote_vlog) =
             (0usize, 0usize, 0i64, false);
         let (mut wkeys, mut ddl_t, mut cnames, mut cidx_names, mut edits, mut vdead) = (
-            Vec::new(),
+            Vec::with_capacity(overlay.ops.len()),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -1091,6 +1229,15 @@ impl DbEngine {
         let mut active_sec_cache = BTreeMap::<TableId, Vec<IndexDef>>::new();
         let mut created_search = Vec::new();
         let mut staged_mem_search = None::<BTreeMap<IndexId, Arc<MemSearchDelta>>>;
+        let need_st_rows = !ws.catalog.indexes.is_empty()
+            || !ws.rt.mem_search.is_empty()
+            || overlay
+                .ops
+                .iter()
+                .any(|op| matches!(op, OverlayOp::CreateIndex(..)));
+        let track_vdead = !ws.catalog.vlogs.is_empty();
+        let mut touched_vkeys = BTreeSet::<Vec<u8>>::new();
+        let mut last_tid: Option<(Arc<str>, TableId)> = None;
 
         let stage_res: Result<(), TxError> = (|| {
             for op in overlay.ops {
@@ -1105,22 +1252,26 @@ impl DbEngine {
                         def.validate()?;
                         ddl_t.push(def.table_id);
                         cnames.push(def.name.clone());
-                        let e = VersionEdit::CreateTable(def.clone());
+                        wal_enc.create_table(&def)?;
+                        let e = VersionEdit::CreateTable(def);
                         st_cat.apply_edit(e.clone())?;
                         edits.push(e);
-                        wal_ops.push(WalOp::CreateTable(def));
+                        last_tid = None;
                     }
                     OverlayOp::DropTable(name) => {
                         let Some(&tid) = st_cat.table_names.get(&name) else {
                             return Err(TxError::Db(DbError::NotFound(name)));
                         };
-                        st_rows.retain(|k, _| !k.starts_with(&tid.to_be_bytes()));
+                        if need_st_rows {
+                            st_rows.retain(|k, _| !k.starts_with(&tid.to_be_bytes()));
+                        }
                         active_sec_cache.remove(&tid);
                         ddl_t.push(tid);
                         let e = VersionEdit::DropTable(tid, commit_seq);
                         st_cat.apply_edit(e.clone())?;
                         edits.push(e);
-                        wal_ops.push(WalOp::DropTable(tid));
+                        wal_enc.drop_table(tid)?;
+                        last_tid = None;
                     }
                     OverlayOp::CreateIndex(table_name, mut def) => {
                         let Some(&tid) = st_cat.table_names.get(&table_name) else {
@@ -1169,10 +1320,10 @@ impl DbEngine {
                         active_sec_cache.remove(&tid);
                         ddl_t.push(tid);
                         cidx_names.push(def.name.clone());
-                        let e = VersionEdit::CreateIndex(def.clone());
+                        wal_enc.create_index(&def)?;
+                        let e = VersionEdit::CreateIndex(def);
                         st_cat.apply_edit(e.clone())?;
                         edits.push(e);
-                        wal_ops.push(WalOp::CreateIndex(def));
                     }
                     OverlayOp::DropIndex(name) => {
                         let Some(&iid) = st_cat.index_names.get(&name) else {
@@ -1184,72 +1335,85 @@ impl DbEngine {
                         ddl_t.push(tid);
                         st_cat.apply_edit(VersionEdit::DropIndex(iid))?;
                         edits.push(VersionEdit::DropIndex(iid));
-                        wal_ops.push(WalOp::DropIndex {
-                            table_id: tid,
-                            index_id: iid,
-                        });
+                        wal_enc.drop_index(tid, iid)?;
                     }
                     OverlayOp::Put(table_name, mut user_key, row)
                     | OverlayOp::Delete(table_name, mut user_key, row) => {
-                        let Some(&tid) = st_cat.table_names.get(&table_name) else {
-                            return Err(TxError::Db(DbError::NotFound(table_name)));
+                        let tid = if let Some((ref cn, ctid)) = last_tid
+                            && cn.as_ref() == table_name.as_ref()
+                        {
+                            ctid
+                        } else {
+                            let Some(&t) = st_cat.table_names.get(table_name.as_ref()) else {
+                                return Err(TxError::Db(DbError::NotFound(String::from(
+                                    table_name.as_ref(),
+                                ))));
+                            };
+                            last_tid = Some((Arc::clone(&table_name), t));
+                            t
                         };
                         user_key[0..4].copy_from_slice(&tid.to_be_bytes());
-                        let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
-                        let active_idxs = active_sec_cache
-                            .entry(tid)
-                            .or_insert_with(|| active_indexes(&st_cat.indexes, tid, false));
-                        let first_touch = !st_rows.contains_key(&user_key);
                         let mut known_absent_base = false;
-                        if !active_idxs.is_empty() {
-                            let tdef = st_cat.tables.get(&tid).unwrap();
-                            let old_row = if let Some(o) = st_rows.get(&user_key) {
-                                o.clone()
-                            } else if is_exclusive
-                                && let Some(cached) =
-                                    old_base.remove(&(table_name.clone(), user_key.clone()))
-                            {
-                                known_absent_base = cached.is_none();
-                                cached
-                            } else if ws.catalog.tables.contains_key(&tid) {
-                                let r = rctx.get_row(
-                                    &ws.rt.mem_layers,
-                                    &tdef.columns,
+                        let first_touch = if need_st_rows {
+                            let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
+                            let active_idxs = active_sec_cache
+                                .entry(tid)
+                                .or_insert_with(|| active_indexes(&st_cat.indexes, tid, false));
+                            let ft = !st_rows.contains_key(&user_key);
+                            if !active_idxs.is_empty() {
+                                let tdef = st_cat.tables.get(&tid).unwrap();
+                                let old_row = if let Some(o) = st_rows.get(&user_key) {
+                                    o.clone()
+                                } else if is_exclusive
+                                    && let Some(cached) = old_base.remove(&user_key)
+                                {
+                                    known_absent_base = cached.is_none();
+                                    cached
+                                } else if ws.catalog.tables.contains_key(&tid) {
+                                    let r = rctx.get_row(
+                                        &ws.rt.mem_layers,
+                                        &tdef.columns,
+                                        &user_key,
+                                        cur_pub,
+                                        None,
+                                    )?;
+                                    known_absent_base = r.is_none();
+                                    r
+                                } else {
+                                    known_absent_base = true;
+                                    None
+                                };
+                                apply_sec_row_delta(
+                                    active_idxs,
                                     &user_key,
-                                    cur_pub,
-                                    None,
-                                )?;
-                                known_absent_base = r.is_none();
-                                r
-                            } else {
-                                known_absent_base = true;
-                                None
-                            };
-                            apply_sec_row_delta(
-                                active_idxs,
-                                &user_key,
-                                old_row.as_deref(),
-                                is_put.then_some(row.as_slice()),
-                                &mut st_sec,
-                                |idx, k, cur_sec| {
-                                    if is_exclusive {
-                                        return Ok(());
-                                    }
-                                    check_unique_owner(idx, k, &user_key, cur_sec, || {
-                                        if ws.catalog.indexes.contains_key(&idx.index_id) {
-                                            rctx.resolve_sec_unique(
-                                                &ws.rt.mem_sec_layers,
-                                                k,
-                                                cur_pub,
-                                            )
-                                        } else {
-                                            Ok(None)
+                                    old_row.as_deref(),
+                                    is_put.then_some(row.as_slice()),
+                                    &mut st_sec,
+                                    |idx, k, cur_sec| {
+                                        if is_exclusive {
+                                            return Ok(());
                                         }
-                                    })
-                                },
-                            )?;
-                        }
-                        st_rows.insert(user_key.clone(), is_put.then_some(row.clone()));
+                                        check_unique_owner(idx, k, &user_key, cur_sec, || {
+                                            if ws.catalog.indexes.contains_key(&idx.index_id) {
+                                                rctx.resolve_sec_unique(
+                                                    &ws.rt.mem_sec_layers,
+                                                    k,
+                                                    cur_pub,
+                                                )
+                                            } else {
+                                                Ok(None)
+                                            }
+                                        })
+                                    },
+                                )?;
+                            }
+                            st_rows.insert(user_key.clone(), is_put.then_some(row.clone()));
+                            ft
+                        } else if track_vdead {
+                            touched_vkeys.insert(user_key.clone())
+                        } else {
+                            false
+                        };
 
                         let rbytes = is_put
                             .then(|| {
@@ -1257,7 +1421,8 @@ impl DbEngine {
                                 encode_row_payload(&row, &mut rb).map(|()| rb)
                             })
                             .transpose()?;
-                        if !ws.catalog.vlogs.is_empty() && first_touch && !known_absent_base {
+                        if track_vdead && first_touch && !known_absent_base {
+                            let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
                             let m = lookup_mvcc_layers(&ws.rt.mem_layers, &user_key, cur_pub)?;
                             if let Some(RowSrc::VLog(p)) = rctx.resolve_pk(m, &user_key, cur_pub)? {
                                 vdead.push((p.vlog_file_id, u64::from(p.stored_val_len) + 32));
@@ -1266,8 +1431,7 @@ impl DbEngine {
                         written_bytes = written_bytes
                             .saturating_add(user_key.len() + rbytes.as_ref().map_or(0, Vec::len));
                         let mk = mvcc_key(&user_key, commit_seq)?;
-                        wkeys.push(user_key.clone());
-                        let (entry, wop) = match rbytes {
+                        let entry = match rbytes {
                             Some(rb) if rb.len() >= self.opts.vlog_threshold_bytes => {
                                 self.ensure_active_vlog(ws, &mut edits, &mut created_vlogs)?;
                                 let vw = ws.rt.active_vlog.as_mut().unwrap();
@@ -1275,20 +1439,21 @@ impl DbEngine {
                                     vw.append_frame(commit_seq, &user_key, &rb, true),
                                 )?;
                                 wrote_vlog = true;
-                                (
-                                    MemEntry::PutVLog(ptr),
-                                    WalOp::PutVLogPtr(tid, user_key, ptr),
-                                )
+                                wal_enc.put_vlog_ptr(tid, &user_key, ptr)?;
+                                MemEntry::PutVLog(ptr)
                             }
-                            Some(rb) => (
-                                MemEntry::PutInline(rb.clone()),
-                                WalOp::PutInline(tid, user_key, rb),
-                            ),
-                            None => (MemEntry::Delete, WalOp::DeleteKey(tid, user_key)),
+                            Some(rb) => {
+                                wal_enc.put_inline(tid, &user_key, &rb)?;
+                                MemEntry::PutInline(rb)
+                            }
+                            None => {
+                                wal_enc.delete_key(tid, &user_key)?;
+                                MemEntry::Delete
+                            }
                         };
+                        wkeys.push(user_key);
                         mem_added = mem_added.saturating_add(mk.len() + entry.est_bytes());
                         new_mem.insert(mk, entry);
-                        wal_ops.push(wop);
                         live_delta += if is_put { 1 } else { -1 };
                     }
                 }
@@ -1334,18 +1499,16 @@ impl DbEngine {
         if wrote_vlog {
             self.sync_active_vlog_stats(ws, &vdead, &mut edits)?;
         }
-        let batch = WalCommitBatch {
-            tx_id,
-            commit_seq,
-            prev_commit_seq_low32: cur_pub as u32,
-            ops: wal_ops,
-        };
+        let (wal_buf, has_vlog_ptrs) = wal_enc.finish();
+        let compress_wal = self.opts.durability == Durability::Immediate;
         let wal = ws
             .rt
             .wal
             .as_mut()
             .ok_or(DbError::InvalidArgument("WAL writer closed"))?;
-        if let Err(e) = self.guard_write(wal.append_batch(&batch, true, false)) {
+        if let Err(e) =
+            self.guard_write(wal.append_encoded_batch(&wal_buf, has_vlog_ptrs, compress_wal, false))
+        {
             self.rollback_created_vlogs(ws, &created_vlogs, prev_vlog);
             return Err(TxError::from(e));
         }

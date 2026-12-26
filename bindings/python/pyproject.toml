@@ -1,0 +1,62 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "stury"
+version = "0.0.1.dev0"
+description = "High-performance multi-format data engine, lossless CST editor, and zero-copy Arrow query library"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["json", "parquet", "arrow", "sql", "jq", "csv", "yaml", "toml", "xml", "cst"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Libraries",
+]
+# Zero runtime dependencies: Apache Arrow interop uses the Arrow PyCapsule Interface directly.
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "maturin>=1.7,<2.0",
+    "pytest>=8.0",
+]
+test = [
+    "pytest>=8.0",
+    "pyarrow>=15.0",
+    "polars>=1.0",
+    "duckdb>=1.0",
+    "pandas>=2.0",
+]
+
+# Note: For `stury-pre-commit` / CLI wheel distribution, console entry points can invoke a
+# bundled `stury` binary or Python wrapper (e.g. `stury = "stury._cli:main"`).
+[project.urls]
+Repository = "https://github.com/filip-41/stury-rs"
+
+[tool.maturin]
+python-source = "python"
+module-name = "stury._stury"
+bindings = "pyo3"
+features = ["pyo3/extension-module"]
+# Free-threaded CPython (3.13t / 3.14t): maturin automatically builds non-abi3 cp313t/cp314t
+# wheels when targeting a free-threaded interpreter, while standard CPython targets emit abi3-py39
+# wheels.
+#
+# Pyodide / Emscripten (`wasm32-unknown-emscripten`):
+# Build with `pyodide build` or `maturin build --target wasm32-unknown-emscripten` using a
+# no-threads/pure-Rust feature profile (disabling `io-zstd-c` which links C libzstd).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

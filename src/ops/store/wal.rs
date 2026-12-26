@@ -11,8 +11,8 @@ use crate::io::compress::BlockDecompressor;
 use super::vlog::{VLOG_PTR_LEN, VLogPtr};
 use super::wire::{
     LeCursor, copy_vec, decode_index_def, decode_table_def, decompress_lz4_checked,
-    encode_index_def, encode_table_def, push_le, try_compress_lz4, try_reserve_exact_checked,
-    vec_zeroed, verify_masked_crc, wire_usize,
+    encode_index_def, encode_table_def, push_le, try_compress_lz4, try_reserve_checked,
+    try_reserve_exact_checked, vec_zeroed, verify_masked_crc, wire_usize,
 };
 use super::{CommitSeq, DbError, IndexDef, IndexId, SegmentId, TableDef, TableId, TxId, ensure};
 
@@ -223,7 +223,28 @@ impl BlockLogWriter {
         Ok(())
     }
 
+    /// Appends a pre-encoded `WBTX` commit batch payload and optionally syncs.
+    pub(crate) fn append_encoded_batch(
+        &mut self,
+        buf: &[u8],
+        has_vlog_ptrs: bool,
+        compress_lz4: bool,
+        sync: bool,
+    ) -> Result<u64, DbError> {
+        let flags = if has_vlog_ptrs {
+            WAL_FLAG_HAS_VLOG_PTRS
+        } else {
+            0
+        };
+        let end = self.append_record_with_crc(buf, flags, compress_lz4, None)?;
+        if sync {
+            self.sync_data()?;
+        }
+        Ok(end)
+    }
+
     /// Appends one WAL commit batch and optionally syncs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn append_batch(
         &mut self,
         batch: &WalCommitBatch,
@@ -232,16 +253,7 @@ impl BlockLogWriter {
     ) -> Result<u64, DbError> {
         let mut buf = Vec::new();
         batch.encode(&mut buf)?;
-        let flags = if batch.has_vlog_ptrs() {
-            WAL_FLAG_HAS_VLOG_PTRS
-        } else {
-            0
-        };
-        let end = self.append_record_with_crc(&buf, flags, compress_lz4, None)?;
-        if sync {
-            self.sync_data()?;
-        }
-        Ok(end)
+        self.append_encoded_batch(&buf, batch.has_vlog_ptrs(), compress_lz4, sync)
     }
 
     #[inline]
@@ -573,7 +585,127 @@ pub(crate) struct WalCommitBatch {
     pub ops: Vec<WalOp>,
 }
 
+/// Streaming zero-copy builder writing a `WBTX` commit batch directly into a byte buffer
+/// without materializing an intermediate `Vec<WalOp>` or cloning row payloads.
+pub(crate) struct WalBatchEncoder {
+    buf: Vec<u8>,
+    ddl: Vec<u8>,
+    op_count: u32,
+    has_vlog_ptrs: bool,
+}
+
+impl WalBatchEncoder {
+    pub(crate) fn new(
+        tx_id: TxId,
+        commit_seq: CommitSeq,
+        prev_commit_seq_low32: u32,
+        est_bytes: usize,
+    ) -> Result<Self, DbError> {
+        let mut buf = Vec::new();
+        try_reserve_checked(&mut buf, 32usize.saturating_add(est_bytes))?;
+        buf.extend_from_slice(&WAL_BATCH_MAGIC);
+        push_le!(
+            buf,
+            0u16,
+            0u16,
+            tx_id,
+            commit_seq,
+            0u32,
+            prev_commit_seq_low32
+        );
+        Ok(Self {
+            buf,
+            ddl: Vec::new(),
+            op_count: 0,
+            has_vlog_ptrs: false,
+        })
+    }
+
+    #[inline]
+    fn bump_op(&mut self) -> Result<(), DbError> {
+        self.op_count = self
+            .op_count
+            .checked_add(1)
+            .ok_or(DbError::InvalidArgument("WAL op_count"))?;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn put_inline(&mut self, tid: TableId, uk: &[u8], rb: &[u8]) -> Result<(), DbError> {
+        self.bump_op()?;
+        write_wal_op_envelope(&mut self.buf, WAL_OP_PUT_INLINE, tid, uk, rb)
+    }
+
+    #[inline]
+    pub(crate) fn put_vlog_ptr(
+        &mut self,
+        tid: TableId,
+        uk: &[u8],
+        p: VLogPtr,
+    ) -> Result<(), DbError> {
+        self.bump_op()?;
+        self.has_vlog_ptrs = true;
+        write_wal_op_envelope(&mut self.buf, WAL_OP_PUT_VLOG_PTR, tid, uk, &p.encode())
+    }
+
+    #[inline]
+    pub(crate) fn delete_key(&mut self, tid: TableId, uk: &[u8]) -> Result<(), DbError> {
+        self.bump_op()?;
+        write_wal_op_envelope(&mut self.buf, WAL_OP_DELETE_KEY, tid, uk, &[])
+    }
+
+    fn emit_ddl(
+        &mut self,
+        sub: u8,
+        tid: TableId,
+        f: impl FnOnce(&mut Vec<u8>) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        self.bump_op()?;
+        self.ddl.clear();
+        self.ddl.push(sub);
+        f(&mut self.ddl)?;
+        write_wal_op_envelope(&mut self.buf, WAL_OP_DDL, tid, &[], &self.ddl)
+    }
+
+    pub(crate) fn create_table(&mut self, def: &TableDef) -> Result<(), DbError> {
+        self.emit_ddl(WAL_DDL_CREATE_TABLE, def.table_id, |b| {
+            encode_table_def(def, b)
+        })
+    }
+
+    pub(crate) fn drop_table(&mut self, tid: TableId) -> Result<(), DbError> {
+        self.emit_ddl(WAL_DDL_DROP_TABLE, tid, |b| {
+            push_le!(b, tid);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn create_index(&mut self, def: &IndexDef) -> Result<(), DbError> {
+        self.emit_ddl(WAL_DDL_CREATE_INDEX, def.table_id, |b| {
+            encode_index_def(def, b)
+        })
+    }
+
+    pub(crate) fn drop_index(
+        &mut self,
+        table_id: TableId,
+        index_id: IndexId,
+    ) -> Result<(), DbError> {
+        self.emit_ddl(WAL_DDL_DROP_INDEX, table_id, |b| {
+            push_le!(b, index_id);
+            Ok(())
+        })
+    }
+
+    #[inline]
+    pub(crate) fn finish(mut self) -> (Vec<u8>, bool) {
+        self.buf[24..28].copy_from_slice(&self.op_count.to_le_bytes());
+        (self.buf, self.has_vlog_ptrs)
+    }
+}
+
 impl WalCommitBatch {
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     #[must_use]
     fn has_vlog_ptrs(&self) -> bool {
@@ -583,10 +715,21 @@ impl WalCommitBatch {
     }
 
     /// Serializes this batch using the 32-byte `WBTX` header + uniform per-op envelope.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), DbError> {
         let op_count =
             u32::try_from(self.ops.len()).map_err(|_| DbError::InvalidArgument("WAL op_count"))?;
-        try_reserve_exact_checked(out, 32)?;
+        let mut est = 32usize;
+        for op in &self.ops {
+            let add = match op {
+                WalOp::PutInline(_, uk, rb) => 11 + uk.len() + rb.len(),
+                WalOp::PutVLogPtr(_, uk, _) => 11 + uk.len() + VLOG_PTR_LEN,
+                WalOp::DeleteKey(_, uk) => 11 + uk.len(),
+                _ => 64,
+            };
+            est = est.saturating_add(add);
+        }
+        try_reserve_checked(out, est)?;
         out.extend_from_slice(&WAL_BATCH_MAGIC);
         push_le!(
             out,
@@ -748,7 +891,7 @@ fn write_wal_op_envelope(
         .checked_add(pk.len())
         .and_then(|n| n.checked_add(val.len()))
         .ok_or(DbError::OutOfMemory)?;
-    try_reserve_exact_checked(out, total)?;
+    try_reserve_checked(out, total)?;
     out.push(tag);
     push_le!(out, tid, pk_len, val_len);
     out.extend_from_slice(pk);
