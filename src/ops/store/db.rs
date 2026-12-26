@@ -3,6 +3,7 @@
 //! `OptimisticTx`), `.sty` flush/compaction, VLog GC, and deterministic `MaintenanceStepper`.
 
 use alloc::boxed::Box;
+use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -35,7 +36,10 @@ use super::manifest::{
 use super::vlog::{
     VLogPtr, VLogWriter, compact_live_values, read_vlog_frame, scan_vlog_live_frames,
 };
-use super::wal::{BlockLogWriter, WalCommitBatch, WalOp, WalSegmentWriter, scan_block_log};
+use super::wal::{
+    BlockLogWriter, WalCommitBatch, WalOp, WalSegmentWriter, scan_block_log,
+    scan_block_log_with_mode,
+};
 use super::wire::{
     AdvisoryLockFrame, DEFAULT_WAL_BLOCK_EXP, LOCK_MODE_EXCLUSIVE_WRITER, LeafValue, ROW_OP_DELETE,
     ROW_OP_PUT, RowLocator, STORAGE_TIER_STY_SEG, STORAGE_TIER_TOMBSTONE, STORAGE_TIER_VLOG_INLINE,
@@ -672,6 +676,7 @@ struct WriterState {
     conflict_ring: ConflictRing,
     stepper: MaintenanceStepper,
     live_wal_ids: BTreeSet<SegmentId>,
+    pending_manifest_edits: Vec<VersionEdit>,
 }
 
 impl WriterState {
@@ -704,6 +709,7 @@ impl WriterState {
             conflict_ring: ConflictRing::new(),
             stepper: MaintenanceStepper::new(),
             live_wal_ids: BTreeSet::new(),
+            pending_manifest_edits: Vec::new(),
         }
     }
     #[inline]
@@ -921,15 +927,17 @@ impl DbEngine {
             roots,
         )?;
 
-        // P3: Replay MANIFEST snapshot + deltas (CP-05/CP-06) and verify live .sty / .vlg files.
-        let replay = ManifestLog::open_and_replay(
+        // P3: Replay MANIFEST snapshot + deltas strictly at CURRENT checkpoint (CP-05/CP-06)
+        // and verify live .sty / .vlg files.
+        let replay = ManifestLog::open_at_checkpoint(
             vfs.as_ref(),
             slot.active_manifest_id,
             slot.active_manifest_valid_len,
             slot.active_manifest_crc32c_masked,
             opts.read_only,
         )?;
-        let (mut catalog, mut manifest_log) = (replay.state, replay.log);
+        let (mut catalog, manifest_log) = (replay.state, replay.log);
+        let mut pending_manifest_edits = Vec::new();
         let mut sty_readers = BTreeMap::new();
         for &sid in catalog.segments.keys() {
             sty_readers.insert(sid, open_sty(vfs.as_ref(), sid)?);
@@ -974,13 +982,19 @@ impl DbEngine {
         if !wal_ids.contains(&min_wal) {
             return Err(DbError::MissingLiveSegment(seg_name_wal(min_wal)));
         }
+        let strict_durability = (slot.state_flags & SUPERBLOCK_FLAG_STRICT_DURABILITY) != 0;
         let (mut pub_seq, mut next_tx_id, mut live_rows) =
             (slot.checkpoint_commit_seq, slot.next_tx_id, slot.live_rows);
         let (mut redo_map, mut redo_bytes, mut newest_wal_len) = (BTreeMap::new(), 0usize, 0u64);
         for (idx, &wid) in wal_ids.iter().enumerate() {
             let is_newest = idx + 1 == wal_ids.len();
             let wname = seg_name_wal(wid);
-            let scan = scan_block_log(vfs.open_read_only(&wname)?.as_ref(), wid, is_newest)?;
+            let scan = scan_block_log_with_mode(
+                vfs.open_read_only(&wname)?.as_ref(),
+                wid,
+                is_newest,
+                !is_newest || strict_durability,
+            )?;
             if is_newest {
                 newest_wal_len = scan.valid_len;
                 if scan.had_torn_tail && !opts.read_only {
@@ -1022,18 +1036,24 @@ impl DbEngine {
                                 },
                             );
                         }
-                        WalOp::CreateTable(def) => apply_catalog_edit(
-                            &mut catalog,
-                            &mut tables_mvcc,
-                            batch.commit_seq,
-                            VersionEdit::CreateTable(def),
-                        )?,
-                        WalOp::DropTable(tid) => apply_catalog_edit(
-                            &mut catalog,
-                            &mut tables_mvcc,
-                            batch.commit_seq,
-                            VersionEdit::DropTable(tid),
-                        )?,
+                        WalOp::CreateTable(def) => {
+                            pending_manifest_edits.push(VersionEdit::CreateTable(def.clone()));
+                            apply_catalog_edit(
+                                &mut catalog,
+                                &mut tables_mvcc,
+                                batch.commit_seq,
+                                VersionEdit::CreateTable(def),
+                            )?;
+                        }
+                        WalOp::DropTable(tid) => {
+                            pending_manifest_edits.push(VersionEdit::DropTable(tid));
+                            apply_catalog_edit(
+                                &mut catalog,
+                                &mut tables_mvcc,
+                                batch.commit_seq,
+                                VersionEdit::DropTable(tid),
+                            )?;
+                        }
                         WalOp::PutInline {
                             user_key,
                             row_bytes,
@@ -1044,13 +1064,22 @@ impl DbEngine {
                             let vf = match vlog_readers.get(&vid) {
                                 Some(r) => Arc::clone(r),
                                 None => {
-                                    let ra = open_ro_required(vfs.as_ref(), &seg_name_vlog(vid))?;
-                                    vlog_readers.insert(vid, Arc::clone(&ra));
-                                    catalog.vlogs.entry(vid).or_insert(VLogFileMeta {
+                                    let name = seg_name_vlog(vid);
+                                    if !opts.read_only {
+                                        let rw = open_rw_required(vfs.as_ref(), &name)?;
+                                        truncate_torn_vlog_tail(rw.as_ref())?;
+                                    }
+                                    let ra = open_ro_required(vfs.as_ref(), &name)?;
+                                    let meta = VLogFileMeta {
                                         vlog_id: vid,
                                         total_bytes: ra.len(),
                                         dead_bytes: 0,
-                                    });
+                                    };
+                                    vlog_readers.insert(vid, Arc::clone(&ra));
+                                    if let Entry::Vacant(e) = catalog.vlogs.entry(vid) {
+                                        e.insert(meta);
+                                        pending_manifest_edits.push(VersionEdit::AddVLog(meta));
+                                    }
                                     ra
                                 }
                             };
@@ -1093,10 +1122,7 @@ impl DbEngine {
             }
             if !catalog.retired_files.is_empty() {
                 catalog.retired_files.clear();
-                if let Some(ref mut mlog) = manifest_log {
-                    mlog.append_edits(&[VersionEdit::ClearRetiredBefore(u64::MAX)])?;
-                    mlog.sync_data()?;
-                }
+                pending_manifest_edits.push(VersionEdit::ClearRetiredBefore(u64::MAX));
             }
             if removed {
                 vfs.sync_dir()?;
@@ -1108,6 +1134,7 @@ impl DbEngine {
         (ws.wal, ws.active_vlog, ws.live_wal_ids) = (wal_writer, active_vlog, live_wal_ids);
         (ws.tables_mvcc, ws.sty_readers, ws.vlog_readers) =
             (tables_mvcc, sty_readers, vlog_readers);
+        ws.pending_manifest_edits = pending_manifest_edits;
         ws.push_mem_layer(redo_map, redo_bytes);
         let state = if opts.read_only {
             STATE_READ_ONLY
@@ -1424,14 +1451,14 @@ impl DbEngine {
     pub fn verify(&self) -> Result<VerifyReport, DbError> {
         let vfs = self.vfs.as_ref();
         let slot = read_superblock_quorum(vfs.open_read_only(CURRENT_FILE_NAME)?.as_ref())?;
-        let replay = ManifestLog::open_and_replay(
+        let replay = ManifestLog::open_at_checkpoint(
             vfs,
             slot.active_manifest_id,
             slot.active_manifest_valid_len,
             slot.active_manifest_crc32c_masked,
             true,
         )?;
-        let cat = &replay.state;
+        let mut cat = replay.state;
         let idx_ro = open_ro_required(vfs, &seg_name_index(slot.index_file_id))?;
         let roots = CowRoots {
             pages: slot.root_pages,
@@ -1443,6 +1470,52 @@ impl DbEngine {
             roots,
             slot.index_allocated_pages,
         )?;
+        let min_wal = slot.min_live_wal_id.max(cat.min_live_wal_id);
+        let mut dir_names = vfs.read_dir_names()?;
+        dir_names.sort();
+        let mut wal_ids: Vec<SegmentId> = dir_names
+            .iter()
+            .filter_map(|n| match parse_segment_name(n) {
+                Some((SegmentKind::Wal, id)) if id >= min_wal => Some(id),
+                _ => None,
+            })
+            .collect();
+        wal_ids.sort_unstable();
+        wal_ids.dedup();
+        let mut live_wals = BTreeSet::new();
+        for &id in &wal_ids {
+            let name = seg_name_wal(id);
+            let scan = scan_block_log(vfs.open_read_only(&name)?.as_ref(), id, false)?;
+            for (payload, _) in scan.records {
+                let batch = WalCommitBatch::decode(&payload)?;
+                if batch.commit_seq <= slot.checkpoint_commit_seq {
+                    continue;
+                }
+                for op in batch.ops {
+                    match op {
+                        WalOp::CreateTable(def) if !cat.tables.contains_key(&def.table_id) => {
+                            cat.apply_edit(VersionEdit::CreateTable(def))?;
+                        }
+                        WalOp::DropTable(tid) => {
+                            cat.apply_edit(VersionEdit::DropTable(tid))?;
+                        }
+                        WalOp::PutVLogPtr { ptr, .. } => {
+                            let vid = ptr.vlog_file_id;
+                            if let Entry::Vacant(e) = cat.vlogs.entry(vid) {
+                                let ra = open_ro_required(vfs, &seg_name_vlog(vid))?;
+                                e.insert(VLogFileMeta {
+                                    vlog_id: vid,
+                                    total_bytes: ra.len(),
+                                    dead_bytes: 0,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            live_wals.insert(id);
+        }
         for &sid in cat.segments.keys() {
             open_sty(vfs, sid)?.validate(&InlineExecutor, &NeverCancel)?;
         }
@@ -1450,18 +1523,7 @@ impl DbEngine {
             let _ =
                 scan_vlog_live_frames(open_ro_required(vfs, &seg_name_vlog(vid))?.as_ref(), vid)?;
         }
-        let min_wal = slot.min_live_wal_id.max(cat.min_live_wal_id);
-        let dir_names = vfs.read_dir_names()?;
-        let mut live_wals = BTreeSet::new();
-        for name in &dir_names {
-            if let Some((SegmentKind::Wal, id)) = parse_segment_name(name)
-                && id >= min_wal
-            {
-                let _ = scan_block_log(vfs.open_read_only(name)?.as_ref(), id, false)?;
-                live_wals.insert(id);
-            }
-        }
-        let known = build_live_file_set(&slot, cat, &live_wals, true);
+        let known = build_live_file_set(&slot, &cat, &live_wals, true);
         if dir_names
             .iter()
             .any(|n| parse_segment_name(n).is_some() && !known.contains(n))
@@ -1579,7 +1641,10 @@ impl DbEngine {
             .manifest
             .as_mut()
             .ok_or(DbError::CorruptManifest("missing ManifestLog"))?;
-        let (mlen, mcrc) = self.guard_write(mlog.append_edits(edits))?;
+        let mut all_edits = Vec::with_capacity(ws.pending_manifest_edits.len() + edits.len());
+        all_edits.extend_from_slice(&ws.pending_manifest_edits);
+        all_edits.extend_from_slice(edits);
+        let (mlen, mcrc) = self.guard_write(mlog.append_edits(&all_edits))?;
         self.guard_sync(mlog.sync_data())?;
         let mid = mlog.manifest_id();
         let mut next = ws.current_slot;
@@ -1613,6 +1678,7 @@ impl DbEngine {
         self.guard_write(write_superblock_slot(cur.as_ref(), &next))?;
         self.guard_sync(cur.sync_data().map_err(DbError::from))?;
         ws.btree.on_superblock_synced();
+        ws.pending_manifest_edits.clear();
         for e in edits {
             ws.catalog.apply_edit(e.clone())?;
         }
@@ -1746,6 +1812,7 @@ impl DbEngine {
         let (mut written_keys, mut ddl_tables, mut edits, mut vlog_dead) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
+        let mut created_vlog_id: Option<SegmentId> = None;
         for op in overlay.ops {
             let is_put = matches!(op, OverlayOp::Put { .. });
             match op {
@@ -1807,10 +1874,32 @@ impl DbEngine {
                     written_keys.push(uk.clone());
                     let (entry, wop) = match rbytes {
                         Some(rb) if rb.len() >= self.opts.vlog_threshold_bytes => {
+                            let prev_vid = ws.active_vlog.as_ref().map(VLogWriter::file_id);
                             self.ensure_active_vlog(ws, &mut edits)?;
+                            let new_vid = ws.active_vlog.as_ref().map(VLogWriter::file_id);
+                            if new_vid != prev_vid {
+                                created_vlog_id = new_vid;
+                            }
                             let vw = ws.active_vlog.as_mut().unwrap();
-                            let ptr =
-                                self.guard_write(vw.append_frame(commit_seq, &uk, &rb, true))?;
+                            let ptr = match self
+                                .guard_write(vw.append_frame(commit_seq, &uk, &rb, true))
+                            {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    if let Some(vid) = created_vlog_id
+                                        && self.state() == EngineState::Ready
+                                    {
+                                        ws.active_vlog = None;
+                                        ws.vlog_readers.remove(&vid);
+                                        let _ = remove_ignore_not_found(
+                                            self.vfs.as_ref(),
+                                            &seg_name_vlog(vid),
+                                        );
+                                        let _ = self.vfs.sync_dir();
+                                    }
+                                    return Err(TxError::from(e));
+                                }
+                            };
                             wrote_vlog = true;
                             (
                                 MemEntry::PutVLog(ptr),
@@ -1846,11 +1935,10 @@ impl DbEngine {
         }
 
         let sync_wal = self.opts.durability == Durability::Immediate;
-        // Law 1: Sync VLog BEFORE WAL write/sync!
+        // Law 1: Sync VLog BEFORE WAL write/sync unconditionally (even under Buffered) so no
+        // surviving WAL record can ever reference an un-fsynced/torn VLog frame.
         if wrote_vlog && let Some(ref vw) = ws.active_vlog {
-            if sync_wal {
-                self.guard_sync(vw.sync_data())?;
-            }
+            self.guard_sync(vw.sync_data())?;
             let (vid, new_len) = (vw.file_id(), vw.len());
             let bump: u64 = vlog_dead
                 .iter()
@@ -1881,19 +1969,22 @@ impl DbEngine {
             .wal
             .as_mut()
             .ok_or(DbError::InvalidArgument("WAL writer closed"))?;
-        self.guard_write(wal.append_batch(&batch, true, false))?;
+        if let Err(e) = self.guard_write(wal.append_batch(&batch, true, false)) {
+            if let Some(vid) = created_vlog_id
+                && self.state() == EngineState::Ready
+            {
+                ws.active_vlog = None;
+                ws.vlog_readers.remove(&vid);
+                let _ = remove_ignore_not_found(self.vfs.as_ref(), &seg_name_vlog(vid));
+                let _ = self.vfs.sync_dir();
+            }
+            return Err(TxError::from(e));
+        }
         if sync_wal {
             self.guard_sync(wal.sync_data())?;
         }
-        if !edits.is_empty()
-            && let Some(ref mut mlog) = ws.manifest
-        {
-            self.guard_write(mlog.append_edits(&edits))?;
-            if sync_wal {
-                self.guard_sync(mlog.sync_data())?;
-            }
-        }
         for e in edits {
+            ws.pending_manifest_edits.push(e.clone());
             apply_catalog_edit(&mut ws.catalog, &mut ws.tables_mvcc, commit_seq, e)?;
         }
         for (vid, d) in vlog_dead {
@@ -1977,10 +2068,6 @@ impl DbEngine {
             self.guard_write(wal.rollover(self.vfs.as_ref(), new_wal_id))?;
         }
         edits.push(VersionEdit::SetMinLiveWal(new_wal_id));
-        ws.mem_layers.clear();
-        ws.mem_bytes = 0;
-        ws.live_wal_ids.clear();
-        ws.live_wal_ids.insert(new_wal_id);
         stats.reclaimed_pages = self.apply_cow_and_flip(
             ws,
             &pk_ops,
@@ -1989,8 +2076,21 @@ impl DbEngine {
             gc_h,
             Some((pub_seq, new_wal_id)),
         )?;
+        ws.mem_layers.clear();
+        ws.mem_bytes = 0;
+        ws.live_wal_ids.clear();
+        ws.live_wal_ids.insert(new_wal_id);
+        let nv = ws.build_published_view();
+        self.published.with(|s| *s = nv);
+
+        // Old WAL files are never read by active ReadTx snapshots; unlink them immediately once
+        // CURRENT has atomically advanced to `new_wal_id`.
+        let mut unlinked_now = 0usize;
         for ow in old_wals {
-            ws.catalog.retired_files.push((pub_seq, seg_name_wal(ow)));
+            unlinked_now += usize::from(remove_ignore_not_found(
+                self.vfs.as_ref(),
+                &seg_name_wal(ow),
+            )?);
         }
         if self.opts.manifest_rollover_bytes > 0
             && ws.current_slot.active_manifest_valid_len >= self.opts.manifest_rollover_bytes
@@ -2005,11 +2105,15 @@ impl DbEngine {
                     &cur_slot,
                 ))?;
             ws.current_slot = rslot;
-            ws.catalog
-                .retired_files
-                .push((pub_seq, seg_name_manifest(omid)));
+            unlinked_now += usize::from(remove_ignore_not_found(
+                self.vfs.as_ref(),
+                &seg_name_manifest(omid),
+            )?);
         }
-        stats.unlinked_files = self.unlink_retired_inner(ws, gc_h)?;
+        if unlinked_now > 0 {
+            self.guard_sync(self.vfs.sync_dir().map_err(DbError::from))?;
+        }
+        stats.unlinked_files = unlinked_now.saturating_add(self.unlink_retired_inner(ws, gc_h)?);
         Ok(stats)
     }
 
@@ -2206,10 +2310,14 @@ impl DbEngine {
                 live_ptrs.insert((p.vlog_file_id, p.frame_offset));
             }
         }
+        // Any VLog still referenced by uncheckpointed MemTable/WAL entries cannot be retired
+        // until `flush_locked_inner` flushes MemTable and rolls the WAL.
+        let mut pinned_by_mem_wal = BTreeSet::new();
         for l in &ws.mem_layers {
             for e in l.values() {
                 if let MemEntry::PutVLog(p) = e {
                     live_ptrs.insert((p.vlog_file_id, p.frame_offset));
+                    pinned_by_mem_wal.insert(p.vlog_file_id);
                 }
             }
         }
@@ -2219,6 +2327,7 @@ impl DbEngine {
             .values()
             .filter(|v| {
                 v.total_bytes > 0
+                    && !pinned_by_mem_wal.contains(&v.vlog_id)
                     && if force {
                         v.dead_bytes > 0 || !live_ptrs.iter().any(|&(id, _)| id == v.vlog_id)
                     } else {
@@ -2269,6 +2378,7 @@ impl DbEngine {
             } else {
                 drop(dest);
                 let _ = self.vfs.remove_file(&seg_name_vlog(dest_id));
+                self.guard_sync(self.vfs.sync_dir().map_err(DbError::from))?;
                 if ws
                     .active_vlog
                     .as_ref()
@@ -2312,13 +2422,8 @@ impl DbEngine {
         ws.catalog.retired_files = keep;
         if unlinked > 0 {
             self.guard_sync(self.vfs.sync_dir().map_err(DbError::from))?;
-            if let Some(ref mut mlog) = ws.manifest {
-                let (mlen, mcrc) =
-                    self.guard_write(mlog.append_edits(&[VersionEdit::ClearRetiredBefore(gc_h)]))?;
-                self.guard_sync(mlog.sync_data())?;
-                ws.current_slot.active_manifest_valid_len = mlen;
-                ws.current_slot.active_manifest_crc32c_masked = mcrc;
-            }
+            ws.pending_manifest_edits
+                .push(VersionEdit::ClearRetiredBefore(gc_h));
         }
         Ok(unlinked)
     }

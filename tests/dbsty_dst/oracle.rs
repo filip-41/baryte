@@ -1,0 +1,701 @@
+//! Multi-version linearizability and ACID `ShadowOracle` for `.dbsty/` VOPR DST.
+//!
+//! Tracks the exact commit history `H = [(S_1, delta_1), ..., (S_m, delta_m)]`, distinguishing
+//! `DurableAcked` (`Durability::Immediate` or checkpointed) commits from `InFlight` commits, and
+//! enforces all five storage invariants across live execution and simulated power-loss recovery:
+//!
+//! 1. **Zero lost durable commits:** `S_rec >= S_max_durable_acked`.
+//! 2. **Atomic prefix closure:** recovered state matches exact prefix `H[0..=S_rec]` across all
+//!    tables (zero half-applied batches, zero sequence gaps).
+//! 3. **Strict Snapshot Isolation & First-Committer-Wins:** pinned `ReadTx` snapshots remain
+//!    bit-exact across concurrent writes, flushes, compactions, and VLog GC; conflicting
+//!    `OptimisticTx` commits fail with `TxError::WriteConflict`.
+//! 4. **Cross-access-path bit-equivalence:** `ReadTx::get` (PK B+Tree + `.sty` `fetch_rows` +
+//!    VLog) == `ReadTx::scan_rows` == `ReadTx::scan_table` (full and projected).
+//! 5. **Zero space and file leaks:** `verify()` confirms `reachable + pending + free == allocated`
+//!    and `SimVfs::durable_file_names()` contains zero orphan files after clean checkpoint + close.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use stury::host::NeverCancel;
+use stury::model::columnar::{OwnedBatch, ScalarValue};
+use stury::ops::store::{ColumnSpec, CommitSeq, DbEngine, Durability, ReadTx, TableDef};
+
+use crate::sim_vfs::SimVfs;
+
+// ============================================================================
+// Canonical Deterministic Scalar Key & Bit-Exact Comparison
+// ============================================================================
+
+/// Total-order canonical key wrapper for [`ScalarValue`] (deterministic across `f64` bit patterns).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CanonicalScalar {
+    Null,
+    Absent,
+    Bool(bool),
+    Int32(i32),
+    Int64(i64),
+    Int128(i128),
+    UInt64(u64),
+    Float64Bits(u64),
+    Date32(i32),
+    Timestamp64 {
+        ticks: i64,
+        tz_id: u16,
+        unit_disc: u8,
+    },
+    Decimal128 {
+        value: i128,
+        precision: u8,
+        scale: i8,
+    },
+    Utf8(String),
+    Binary(Vec<u8>),
+    Variant(Vec<u8>),
+    List(Vec<Self>),
+    Struct(Vec<(String, Self)>),
+}
+
+impl CanonicalScalar {
+    /// Converts a [`ScalarValue`] into its canonical totally-ordered representation.
+    #[must_use]
+    pub fn from_scalar(v: &ScalarValue) -> Self {
+        match v {
+            ScalarValue::Null => Self::Null,
+            ScalarValue::Absent => Self::Absent,
+            ScalarValue::Bool(b) => Self::Bool(*b),
+            ScalarValue::Int32(x) => Self::Int32(*x),
+            ScalarValue::Int64(x) => Self::Int64(*x),
+            ScalarValue::Int128(x) => Self::Int128(*x),
+            ScalarValue::UInt64(x) => Self::UInt64(*x),
+            ScalarValue::Float64(x) => Self::Float64Bits(x.to_bits()),
+            ScalarValue::Date32(x) => Self::Date32(*x),
+            ScalarValue::Timestamp64 { ticks, tz_id, unit } => Self::Timestamp64 {
+                ticks: *ticks,
+                tz_id: *tz_id,
+                unit_disc: *unit as u8,
+            },
+            ScalarValue::Decimal128 {
+                value,
+                precision,
+                scale,
+            } => Self::Decimal128 {
+                value: *value,
+                precision: *precision,
+                scale: *scale,
+            },
+            ScalarValue::Utf8(s) => Self::Utf8(s.clone()),
+            ScalarValue::Binary(b) => Self::Binary(b.clone()),
+            ScalarValue::Variant(b) => Self::Variant(b.clone()),
+            ScalarValue::List(items) => Self::List(items.iter().map(Self::from_scalar).collect()),
+            ScalarValue::Struct(fields) => Self::Struct(
+                fields
+                    .iter()
+                    .map(|(k, val)| (String::from(k.as_ref()), Self::from_scalar(val)))
+                    .collect(),
+            ),
+            other => Self::Utf8(format!("{other:?}")),
+        }
+    }
+}
+
+/// Bit-exact equality for [`ScalarValue`] (distinguishing `-0.0` vs `+0.0` and comparing `NaN` bits).
+#[must_use]
+pub fn scalar_bit_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
+    CanonicalScalar::from_scalar(a) == CanonicalScalar::from_scalar(b)
+}
+
+/// Bit-exact equality for two rows.
+#[must_use]
+pub fn row_bit_eq(a: &[ScalarValue], b: &[ScalarValue]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| scalar_bit_eq(x, y))
+}
+
+/// Canonical primary-key tuple used as `BTreeMap` key inside the shadow state.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PkKey(pub Vec<CanonicalScalar>);
+
+impl PkKey {
+    /// Builds a [`PkKey`] from a slice of primary-key [`ScalarValue`]s.
+    #[must_use]
+    pub fn from_scalars(pk: &[ScalarValue]) -> Self {
+        Self(pk.iter().map(CanonicalScalar::from_scalar).collect())
+    }
+}
+
+/// Flattens columnar [`OwnedBatch`]es returned by `ReadTx::scan_table` into row vectors.
+#[must_use]
+pub fn flatten_owned_batches(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
+    let mut rows = Vec::new();
+    for b in batches {
+        if let Some(ref sel) = b.sel {
+            for &r in sel {
+                rows.push(
+                    b.columns
+                        .iter()
+                        .map(|c| c.slice_row_typed_scalar(r as usize))
+                        .collect(),
+                );
+            }
+        } else {
+            for r in 0..b.raw_len {
+                rows.push(
+                    b.columns
+                        .iter()
+                        .map(|c| c.slice_row_typed_scalar(r))
+                        .collect(),
+                );
+            }
+        }
+    }
+    rows
+}
+
+// ============================================================================
+// Model Operations & Snapshot State
+// ============================================================================
+
+/// Atomic logical mutation tracked by [`ShadowOracle`].
+#[derive(Debug, Clone)]
+pub enum ModelOp {
+    CreateTable {
+        name: String,
+        columns: Vec<ColumnSpec>,
+        pk_cols: Vec<usize>,
+    },
+    DropTable {
+        name: String,
+    },
+    Put {
+        table: String,
+        row: Vec<ScalarValue>,
+    },
+    Delete {
+        table: String,
+        pk: Vec<ScalarValue>,
+    },
+}
+
+/// Durability state of a recorded commit in `H`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitDurability {
+    /// Committed and acknowledged under `Durability::Immediate` (or persisted by checkpoint/reopen).
+    DurableAcked,
+    /// Committed under `Durability::Buffered` or interrupted mid-commit by a simulated crash.
+    InFlight,
+}
+
+/// Reference table state at a single MVCC commit sequence.
+#[derive(Debug, Clone)]
+pub struct TableModel {
+    pub columns: Vec<ColumnSpec>,
+    pub pk_cols: Vec<usize>,
+    /// Live rows keyed by canonical PK, storing `(raw_pk_scalars, full_row_scalars)`.
+    pub rows: BTreeMap<PkKey, (Vec<ScalarValue>, Vec<ScalarValue>)>,
+    /// Historical PKs ever touched in this table (used as negative/tombstone lookup probes).
+    pub touched_pks: BTreeMap<PkKey, Vec<ScalarValue>>,
+}
+
+impl TableModel {
+    fn new(columns: Vec<ColumnSpec>, pk_cols: Vec<usize>) -> Self {
+        Self {
+            columns,
+            pk_cols,
+            rows: BTreeMap::new(),
+            touched_pks: BTreeMap::new(),
+        }
+    }
+
+    fn extract_pk(&self, row: &[ScalarValue]) -> Vec<ScalarValue> {
+        self.pk_cols.iter().map(|&idx| row[idx].clone()).collect()
+    }
+}
+
+/// Full materialized database state at a single commit sequence `S`.
+#[derive(Debug, Clone, Default)]
+pub struct DbSnapshot {
+    pub seq: CommitSeq,
+    pub tables: BTreeMap<String, TableModel>,
+}
+
+impl DbSnapshot {
+    fn apply_ops(&mut self, ops: &[ModelOp]) {
+        for op in ops {
+            match op {
+                ModelOp::CreateTable {
+                    name,
+                    columns,
+                    pk_cols,
+                } => {
+                    self.tables.insert(
+                        name.clone(),
+                        TableModel::new(columns.clone(), pk_cols.clone()),
+                    );
+                }
+                ModelOp::DropTable { name } => {
+                    self.tables.remove(name);
+                }
+                ModelOp::Put { table, row } => {
+                    let tbl = self
+                        .tables
+                        .get_mut(table)
+                        .expect("oracle Put references missing table");
+                    let pk = tbl.extract_pk(row);
+                    let key = PkKey::from_scalars(&pk);
+                    tbl.touched_pks.insert(key.clone(), pk.clone());
+                    tbl.rows.insert(key, (pk, row.clone()));
+                }
+                ModelOp::Delete { table, pk } => {
+                    let tbl = self
+                        .tables
+                        .get_mut(table)
+                        .expect("oracle Delete references missing table");
+                    let key = PkKey::from_scalars(pk);
+                    tbl.touched_pks.insert(key.clone(), pk.clone());
+                    tbl.rows.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Single entry in the multi-version commit history `H`.
+#[derive(Debug, Clone)]
+pub struct CommitRecord {
+    pub seq: CommitSeq,
+    #[allow(dead_code)]
+    pub delta: Vec<ModelOp>,
+    pub durability: CommitDurability,
+    pub snapshot: DbSnapshot,
+}
+
+// ============================================================================
+// ShadowOracle
+// ============================================================================
+
+/// Multi-version ACID & Snapshot Isolation oracle tracking commit history `H[0..=m]`.
+#[derive(Debug, Clone)]
+pub struct ShadowOracle {
+    /// `history[s]` holds the materialized state after commit `s` (`history[0]` is empty DB).
+    history: Vec<CommitRecord>,
+    /// Highest commit sequence acknowledged as durable (`S_max_durable_acked`).
+    max_durable_acked: CommitSeq,
+    /// Optional staged in-flight batch currently executing `commit()` (may or may not persist on crash).
+    staged_in_flight: Option<(CommitSeq, Vec<ModelOp>, DbSnapshot)>,
+}
+
+impl Default for ShadowOracle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShadowOracle {
+    /// Creates a fresh [`ShadowOracle`] initialized at `seq = 0` (empty database).
+    #[must_use]
+    pub fn new() -> Self {
+        let initial = CommitRecord {
+            seq: 0,
+            delta: Vec::new(),
+            durability: CommitDurability::DurableAcked,
+            snapshot: DbSnapshot::default(),
+        };
+        Self {
+            history: vec![initial],
+            max_durable_acked: 0,
+            staged_in_flight: None,
+        }
+    }
+
+    /// Returns the highest committed sequence currently recorded in `H`.
+    #[must_use]
+    pub fn head_seq(&self) -> CommitSeq {
+        self.history.last().map_or(0, |r| r.seq)
+    }
+
+    /// Returns the highest sequence guaranteed durable (`S_max_durable_acked`).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn max_durable_acked(&self) -> CommitSeq {
+        self.max_durable_acked
+    }
+
+    /// Returns the maximum sequence that could legally appear after recovery (includes any staged
+    /// mid-flight commit that may have reached disk before power loss).
+    #[must_use]
+    pub fn max_possible_recovered_seq(&self) -> CommitSeq {
+        self.staged_in_flight
+            .as_ref()
+            .map_or_else(|| self.head_seq(), |(s, _, _)| *s)
+    }
+
+    /// Returns the materialized [`DbSnapshot`] at commit sequence `seq`.
+    #[must_use]
+    pub fn snapshot_at(&self, seq: CommitSeq) -> &DbSnapshot {
+        if let Some((s, _, ref snap)) = self.staged_in_flight
+            && s == seq
+        {
+            return snap;
+        }
+        let idx = usize::try_from(seq).expect("commit_seq fits usize");
+        &self.history[idx].snapshot
+    }
+
+    /// Returns the latest committed [`DbSnapshot`] at `head_seq()`.
+    #[must_use]
+    pub fn latest_snapshot(&self) -> &DbSnapshot {
+        self.snapshot_at(self.head_seq())
+    }
+
+    /// Stages a batch of operations right before calling `tx.commit()`.
+    ///
+    /// If `tx.commit()` is interrupted by a power loss (`IoError::Detached` / `IoPoisoned`),
+    /// leaving it staged allows crash recovery to legally recover either `head_seq()` (commit
+    /// dropped/torn) or `head_seq() + 1` (commit fully persisted before crash).
+    pub fn stage_commit(&mut self, ops: Vec<ModelOp>) {
+        assert!(
+            self.staged_in_flight.is_none(),
+            "nested stage_commit without finishing previous staged commit"
+        );
+        if ops.is_empty() {
+            return;
+        }
+        let next_seq = self.head_seq() + 1;
+        let mut next_snap = self.latest_snapshot().clone();
+        next_snap.seq = next_seq;
+        next_snap.apply_ops(&ops);
+        self.staged_in_flight = Some((next_seq, ops, next_snap));
+    }
+
+    /// Confirms a previously staged commit that returned `Ok(seq)`.
+    pub fn confirm_staged(&mut self, seq: CommitSeq, durability: Durability) {
+        let Some((expected_seq, delta, snapshot)) = self.staged_in_flight.take() else {
+            assert_eq!(
+                seq,
+                self.head_seq(),
+                "empty commit should return unchanged commit_seq"
+            );
+            return;
+        };
+        assert_eq!(
+            seq, expected_seq,
+            "commit sequence gap: expected {expected_seq}, got {seq}"
+        );
+        let dur_state = match durability {
+            Durability::Immediate => {
+                self.max_durable_acked = self.max_durable_acked.max(seq);
+                CommitDurability::DurableAcked
+            }
+            Durability::Buffered => CommitDurability::InFlight,
+        };
+        self.history.push(CommitRecord {
+            seq,
+            delta,
+            durability: dur_state,
+            snapshot,
+        });
+    }
+
+    /// Discards a previously staged commit that cleanly aborted (e.g. `WriteConflict` or `ENOSPC`
+    /// where the engine remained `Ready` and never wrote a valid WAL commit).
+    pub fn discard_staged(&mut self) {
+        self.staged_in_flight = None;
+    }
+
+    /// Marks all commits up to `seq` as durably acknowledged (e.g. after `flush_and_checkpoint`,
+    /// `compact_all`, or clean `close`).
+    pub fn mark_durable_up_to(&mut self, seq: CommitSeq) {
+        let capped = seq.min(self.head_seq());
+        self.max_durable_acked = self.max_durable_acked.max(capped);
+        for rec in &mut self.history {
+            if rec.seq <= capped {
+                rec.durability = CommitDurability::DurableAcked;
+            }
+        }
+    }
+
+    // ---- Invariant Assertions ----
+
+    /// **Invariants 1, 2, 4 on Crash Recovery:**
+    /// Verifies that the reopened `db`:
+    /// - Lost zero durable commits (`S_rec >= S_max_durable_acked`),
+    /// - Recovered an exact atomic prefix `H[0..=S_rec]` across every table and row,
+    /// - Satisfies cross-access-path bit-equivalence (`get` == `scan_rows` == `scan_table`).
+    ///
+    /// Collapses `ShadowOracle` history to `H[0..=S_rec]` so subsequent mutations continue cleanly.
+    pub fn verify_and_adopt_recovery(
+        &mut self,
+        db: &std::sync::Arc<DbEngine>,
+        ctx: &str,
+    ) -> CommitSeq {
+        let rec_seq = db.status().published_commit_seq;
+        let min_ok = self.max_durable_acked;
+        let max_ok = self.max_possible_recovered_seq();
+        assert!(
+            rec_seq >= min_ok,
+            "[{ctx}] INVARIANT 1 VIOLATION (lost durable commit): recovered seq {rec_seq} < max_durable_acked {min_ok}"
+        );
+        assert!(
+            rec_seq <= max_ok,
+            "[{ctx}] INVARIANT 2 VIOLATION (phantom future commit): recovered seq {rec_seq} > max_possible {max_ok}"
+        );
+
+        // If the staged in-flight commit survived the crash atomically, promote it into history.
+        if let Some((staged_seq, delta, snapshot)) = self.staged_in_flight.take()
+            && rec_seq == staged_seq
+        {
+            self.history.push(CommitRecord {
+                seq: staged_seq,
+                delta,
+                durability: CommitDurability::DurableAcked,
+                snapshot,
+            });
+        }
+
+        // Truncate any un-persisted buffered tail beyond `rec_seq`.
+        let keep_len = usize::try_from(rec_seq + 1).expect("rec_seq fits usize");
+        self.history.truncate(keep_len);
+        self.mark_durable_up_to(rec_seq);
+
+        // Verify exact bit-level prefix closure across all access paths.
+        let rtx = db
+            .begin_read()
+            .unwrap_or_else(|e| panic!("[{ctx}] begin_read failed after recovery: {e}"));
+        assert_eq!(
+            rtx.read_seq(),
+            rec_seq,
+            "[{ctx}] ReadTx::read_seq diverged from status().published_commit_seq"
+        );
+        self.assert_snapshot_matches(&rtx, rec_seq, ctx);
+        rec_seq
+    }
+
+    /// **Invariants 2, 3, 4 on any `ReadTx`:**
+    /// Verifies that `rtx` sees the exact table catalog and bit-exact rows of `H[0..=expected_seq]`,
+    /// AND that `ReadTx::get`, `ReadTx::scan_rows`, full `ReadTx::scan_table`, and projected
+    /// `ReadTx::scan_table` are all bit-identical.
+    pub fn assert_snapshot_matches(&self, rtx: &ReadTx, expected_seq: CommitSeq, ctx: &str) {
+        assert_eq!(
+            rtx.read_seq(),
+            expected_seq,
+            "[{ctx}] ReadTx snapshot seq mismatch"
+        );
+        let expected = self.snapshot_at(expected_seq);
+
+        // 1. Catalog table set exact match.
+        let actual_tables: Vec<TableDef> = rtx.tables();
+        let actual_names: BTreeSet<String> = actual_tables.iter().map(|t| t.name.clone()).collect();
+        let expected_names: BTreeSet<String> = expected.tables.keys().cloned().collect();
+        assert_eq!(
+            actual_names, expected_names,
+            "[{ctx}] table catalog mismatch at seq={expected_seq}"
+        );
+
+        // 2. Per-table cross-access-path equivalence & bit-exact content check.
+        for (tname, tmodel) in &expected.tables {
+            let def = rtx.table_def(tname).unwrap_or_else(|| {
+                panic!("[{ctx}] missing table_def({tname}) at seq={expected_seq}")
+            });
+            assert_eq!(
+                def.columns, tmodel.columns,
+                "[{ctx}] column spec mismatch for `{tname}` at seq={expected_seq}"
+            );
+            assert_eq!(
+                def.pk_cols, tmodel.pk_cols,
+                "[{ctx}] pk_cols mismatch for `{tname}` at seq={expected_seq}"
+            );
+
+            // Access path A: ReadTx::scan_rows
+            let scanned_rows: Vec<Vec<ScalarValue>> = rtx
+                .scan_rows(tname)
+                .unwrap_or_else(|e| {
+                    panic!("[{ctx}] scan_rows({tname}) failed at seq={expected_seq}: {e}")
+                })
+                .collect();
+
+            // Access path B: ReadTx::scan_table (full projection)
+            let scanned_batches = rtx
+                .scan_table(tname, None, &NeverCancel)
+                .unwrap_or_else(|e| {
+                    panic!("[{ctx}] scan_table({tname}) failed at seq={expected_seq}: {e}")
+                });
+            let batch_rows = flatten_owned_batches(&scanned_batches);
+
+            assert_eq!(
+                scanned_rows.len(),
+                batch_rows.len(),
+                "[{ctx}] INVARIANT 4 VIOLATION: scan_rows len != scan_table len for `{tname}` at seq={expected_seq}"
+            );
+            for (idx, (a, b)) in scanned_rows.iter().zip(batch_rows.iter()).enumerate() {
+                assert!(
+                    row_bit_eq(a, b),
+                    "[{ctx}] INVARIANT 4 VIOLATION: scan_rows[{idx}] != scan_table[{idx}] for `{tname}` at seq={expected_seq}: {a:?} vs {b:?}"
+                );
+            }
+
+            // Access path C: projected ReadTx::scan_table (first PK + last column if >1 col)
+            let proj: Vec<usize> = if def.columns.len() >= 2 {
+                let last = def.columns.len() - 1;
+                if def.pk_cols[0] == last {
+                    vec![0]
+                } else {
+                    vec![def.pk_cols[0], last]
+                }
+            } else {
+                vec![0]
+            };
+            let proj_batches = rtx
+                .scan_table(tname, Some(&proj), &NeverCancel)
+                .unwrap_or_else(|e| panic!("[{ctx}] projected scan_table({tname}) failed: {e}"));
+            let proj_rows = flatten_owned_batches(&proj_batches);
+            assert_eq!(
+                proj_rows.len(),
+                scanned_rows.len(),
+                "[{ctx}] INVARIANT 4 VIOLATION: projected scan_table len mismatch for `{tname}`"
+            );
+            for (idx, (full, p_row)) in scanned_rows.iter().zip(proj_rows.iter()).enumerate() {
+                let expected_proj: Vec<ScalarValue> =
+                    proj.iter().map(|&c| full[c].clone()).collect();
+                assert!(
+                    row_bit_eq(p_row, &expected_proj),
+                    "[{ctx}] INVARIANT 4 VIOLATION: projected scan_table[{idx}] mismatch for `{tname}`: {p_row:?} vs {expected_proj:?}"
+                );
+            }
+
+            // Verify scanned row set matches exact oracle map (checking no duplicates, no missing, no extras).
+            assert_eq!(
+                scanned_rows.len(),
+                tmodel.rows.len(),
+                "[{ctx}] INVARIANT 2/3 VIOLATION: row count mismatch for `{tname}` at seq={expected_seq}: actual={} expected={}",
+                scanned_rows.len(),
+                tmodel.rows.len()
+            );
+            let mut seen_pks = BTreeSet::new();
+            for row in &scanned_rows {
+                let pk = tmodel.extract_pk(row);
+                let key = PkKey::from_scalars(&pk);
+                assert!(
+                    seen_pks.insert(key.clone()),
+                    "[{ctx}] duplicate PK {pk:?} returned by scan_rows({tname}) at seq={expected_seq}"
+                );
+                let (_, exp_row) = tmodel.rows.get(&key).unwrap_or_else(|| {
+                    panic!("[{ctx}] unexpected row PK={pk:?} in `{tname}` at seq={expected_seq}")
+                });
+                assert!(
+                    row_bit_eq(row, exp_row),
+                    "[{ctx}] row value mismatch for `{tname}` PK={pk:?} at seq={expected_seq}: actual={row:?} expected={exp_row:?}"
+                );
+            }
+
+            // Access path D: ReadTx::get for every live AND historically touched (including deleted) PK!
+            for (key, pk) in &tmodel.touched_pks {
+                let got = rtx.get(tname, pk).unwrap_or_else(|e| {
+                    panic!("[{ctx}] ReadTx::get({tname}, {pk:?}) failed at seq={expected_seq}: {e}")
+                });
+                match (got, tmodel.rows.get(key)) {
+                    (Some(actual_row), Some((_, exp_row))) => {
+                        assert!(
+                            row_bit_eq(&actual_row, exp_row),
+                            "[{ctx}] INVARIANT 4 VIOLATION: get({tname}, {pk:?}) mismatch at seq={expected_seq}: actual={actual_row:?} expected={exp_row:?}"
+                        );
+                    }
+                    (None, None) => {}
+                    (actual, expected_opt) => {
+                        panic!(
+                            "[{ctx}] INVARIANT 4 VIOLATION: get({tname}, {pk:?}) presence mismatch at seq={expected_seq}: actual={actual:?}, expected={expected_opt:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// **Invariant 5 (Zero space and file leaks):**
+    /// Runs `db.verify()` and verifies page conservation (`verified_index_pages + free_index_pages
+    /// == index_allocated_pages`). When `require_clean_directory` is `true` (after clean
+    /// checkpoint/compact/close with zero active snapshots), also asserts zero orphan files in
+    /// `SimVfs::durable_file_names()`.
+    pub fn assert_zero_leaks(
+        db: &DbEngine,
+        vfs: &SimVfs,
+        require_clean_directory: bool,
+        ctx: &str,
+    ) {
+        let rep = db
+            .verify()
+            .unwrap_or_else(|e| panic!("[{ctx}] INVARIANT 5 VIOLATION: verify() failed: {e}"));
+        let st = db.status();
+        assert_eq!(
+            rep.verified_index_pages + rep.free_index_pages,
+            st.index_allocated_pages,
+            "[{ctx}] INVARIANT 5 VIOLATION: page leak in INDEX: verified={} + free={} != allocated={}",
+            rep.verified_index_pages,
+            rep.free_index_pages,
+            st.index_allocated_pages
+        );
+        assert_eq!(
+            rep.live_tables,
+            st.tables.len(),
+            "[{ctx}] INVARIANT 5 VIOLATION: live_tables mismatch"
+        );
+        assert_eq!(
+            rep.verified_sty_segments, st.live_sty_segments,
+            "[{ctx}] INVARIANT 5 VIOLATION: verified_sty_segments mismatch"
+        );
+        assert_eq!(
+            rep.verified_vlog_segments, st.live_vlog_segments,
+            "[{ctx}] INVARIANT 5 VIOLATION: verified_vlog_segments mismatch"
+        );
+
+        if require_clean_directory {
+            let durable = vfs.durable_file_names();
+            let mut manifests = 0usize;
+            let mut indexes = 0usize;
+            let mut wals = 0usize;
+            let mut stys = 0usize;
+            let mut vlogs = 0usize;
+            for name in &durable {
+                if name == "LOCK" || name == "CURRENT" {
+                    continue;
+                } else if name.starts_with("MANIFEST-") && name.ends_with(".mnf") {
+                    manifests += 1;
+                } else if name.starts_with("INDEX-") && name.ends_with(".idx") {
+                    indexes += 1;
+                } else if name.starts_with("WAL-") && name.ends_with(".wal") {
+                    wals += 1;
+                } else if name.starts_with("SEG-") && name.ends_with(".sty") {
+                    stys += 1;
+                } else if name.starts_with("VLOG-") && name.ends_with(".vlg") {
+                    vlogs += 1;
+                } else {
+                    panic!(
+                        "[{ctx}] INVARIANT 5 VIOLATION: unexpected orphan file `{name}` in durable dir: {durable:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                manifests, 1,
+                "[{ctx}] INVARIANT 5 VIOLATION: expected 1 MANIFEST file, got {manifests}: {durable:?}"
+            );
+            assert_eq!(
+                indexes, 1,
+                "[{ctx}] INVARIANT 5 VIOLATION: expected 1 INDEX file, got {indexes}: {durable:?}"
+            );
+            assert_eq!(
+                wals, st.live_wal_segments,
+                "[{ctx}] INVARIANT 5 VIOLATION: durable WAL file count {wals} != live_wal_segments {} ({durable:?})",
+                st.live_wal_segments
+            );
+            assert_eq!(
+                stys, rep.verified_sty_segments,
+                "[{ctx}] INVARIANT 5 VIOLATION: durable SEG file count {stys} != verified {} ({durable:?})",
+                rep.verified_sty_segments
+            );
+            assert_eq!(
+                vlogs, rep.verified_vlog_segments,
+                "[{ctx}] INVARIANT 5 VIOLATION: durable VLOG file count {vlogs} != verified {} ({durable:?})",
+                rep.verified_vlog_segments
+            );
+        }
+    }
+}

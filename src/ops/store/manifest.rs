@@ -658,6 +658,29 @@ fn hash_file_range(
     Ok(())
 }
 
+/// Bounded read-only view capping a [`ReadAt`] handle at `limit` bytes.
+struct PrefixReadAt<'a> {
+    inner: &'a dyn ReadAt,
+    limit: u64,
+}
+
+impl ReadAt for PrefixReadAt<'_> {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.inner.len().min(self.limit)
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), crate::host::IoError> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(crate::host::IoError::UnexpectedEof)?;
+        if end > self.limit {
+            return Err(crate::host::IoError::UnexpectedEof);
+        }
+        self.inner.read_exact_at(offset, buf)
+    }
+}
+
 /// Result of opening and replaying a `MANIFEST-{id:016x}.mnf` file during P3 recovery.
 pub(crate) struct ManifestReplay {
     /// Writable handle positioned at `valid_len` (`None` when opened strictly read-only).
@@ -712,6 +735,44 @@ impl ManifestLog {
         expected_prefix_crc: u32,
         read_only: bool,
     ) -> Result<ManifestReplay, DbError> {
+        Self::open_replay_impl(
+            vfs,
+            manifest_id,
+            expected_valid_len,
+            expected_prefix_crc,
+            read_only,
+            false,
+        )
+    }
+
+    /// Opens `MANIFEST-{manifest_id:016x}.mnf` strictly at the `CURRENT`-committed prefix
+    /// `[0..expected_valid_len]`, discarding (and truncating when RW) any uncommitted bytes written
+    /// after the last atomic `CURRENT` superblock flip.
+    pub(crate) fn open_at_checkpoint(
+        vfs: &dyn StoreVfs,
+        manifest_id: SegmentId,
+        expected_valid_len: u64,
+        expected_prefix_crc: u32,
+        read_only: bool,
+    ) -> Result<ManifestReplay, DbError> {
+        Self::open_replay_impl(
+            vfs,
+            manifest_id,
+            expected_valid_len,
+            expected_prefix_crc,
+            read_only,
+            true,
+        )
+    }
+
+    fn open_replay_impl(
+        vfs: &dyn StoreVfs,
+        manifest_id: SegmentId,
+        expected_valid_len: u64,
+        expected_prefix_crc: u32,
+        read_only: bool,
+        stop_at_checkpoint: bool,
+    ) -> Result<ManifestReplay, DbError> {
         let name = seg_name_manifest(manifest_id);
         let ro_handle = if read_only {
             Some(vfs.open_read_only(&name)?)
@@ -729,7 +790,8 @@ impl ManifestLog {
             _ => unreachable!(),
         };
 
-        if reader.len() < expected_valid_len {
+        let file_len = reader.len();
+        if file_len < expected_valid_len {
             return Err(DbError::CorruptManifest(
                 "MANIFEST shorter than superblock active_manifest_valid_len",
             ));
@@ -744,20 +806,37 @@ impl ManifestLog {
             ));
         }
 
-        let scan = scan_block_log(reader, manifest_id, true).map_err(|e| match e {
-            DbError::CorruptWalInterior(m) => DbError::CorruptManifest(m),
-            other => other,
-        })?;
-        if scan.valid_len < expected_valid_len {
-            return Err(DbError::CorruptManifest(
-                "MANIFEST block scan ended before active_manifest_valid_len",
-            ));
-        }
-
-        // Extend running prefix CRC across any valid post-checkpoint batches.
-        if scan.valid_len > expected_valid_len {
-            hash_file_range(reader, expected_valid_len, scan.valid_len, &mut prefix_crc)?;
-        }
+        let scan = if stop_at_checkpoint {
+            let bounded = PrefixReadAt {
+                inner: reader,
+                limit: expected_valid_len,
+            };
+            let s = scan_block_log(&bounded, manifest_id, false).map_err(|e| match e {
+                DbError::CorruptWalInterior(m) => DbError::CorruptManifest(m),
+                other => other,
+            })?;
+            if s.valid_len != expected_valid_len {
+                return Err(DbError::CorruptManifest(
+                    "MANIFEST checkpointed prefix does not end on record boundary",
+                ));
+            }
+            s
+        } else {
+            let s = scan_block_log(reader, manifest_id, true).map_err(|e| match e {
+                DbError::CorruptWalInterior(m) => DbError::CorruptManifest(m),
+                other => other,
+            })?;
+            if s.valid_len < expected_valid_len {
+                return Err(DbError::CorruptManifest(
+                    "MANIFEST block scan ended before active_manifest_valid_len",
+                ));
+            }
+            // Extend running prefix CRC across any valid post-checkpoint batches.
+            if s.valid_len > expected_valid_len {
+                hash_file_range(reader, expected_valid_len, s.valid_len, &mut prefix_crc)?;
+            }
+            s
+        };
 
         let mut state = CatalogState::default();
         let mut saw_snapshot = false;
@@ -782,10 +861,11 @@ impl ManifestLog {
         }
 
         let valid_len = scan.valid_len;
+        let had_torn_tail = scan.had_torn_tail || (stop_at_checkpoint && file_len > valid_len);
         let crc_masked = mask_crc32c(prefix_crc.finalize());
         let log = if let Some(file) = rw_handle {
             let mut writer = BlockLogWriter::open_append(file, manifest_id, valid_len)?;
-            if scan.had_torn_tail {
+            if had_torn_tail {
                 writer.truncate_to(valid_len)?;
             }
             Some(Self {
@@ -803,7 +883,7 @@ impl ManifestLog {
             state,
             valid_len,
             prefix_crc_masked: crc_masked,
-            had_torn_tail: scan.had_torn_tail,
+            had_torn_tail,
         })
     }
 

@@ -383,7 +383,11 @@ fn decode_logical_payload(
     Ok((out, flags))
 }
 
-/// Checks if a single fragment at `blk[off..]` is syntactically and CRC-valid for `expected_seg_id`.
+/// Checks if a single fragment at `blk[off..]` begins a later valid logical record (`Full`,
+/// `First`, or `CheckpointBarrier`) belonging to `expected_seg_id`.
+///
+/// `Middle` and `Last` fragments are intentionally excluded because a torn multi-block write at
+/// the tail can leave an orphaned continuation fragment after a dropped/torn `First` block.
 fn is_valid_fragment_at(blk: &[u8], off: usize, expected_seg_id: SegmentId) -> Option<usize> {
     let hdr_slice = blk.get(off..off.checked_add(WAL_HEADER_LEN)?)?;
     let (chunks, _) = hdr_slice.as_chunks::<WAL_HEADER_LEN>();
@@ -392,7 +396,10 @@ fn is_valid_fragment_at(blk: &[u8], off: usize, expected_seg_id: SegmentId) -> O
         return None;
     }
     let rec_type = RecType::from_u8(hdr.rec_type)?;
-    if rec_type == RecType::ZeroPad {
+    if !matches!(
+        rec_type,
+        RecType::Full | RecType::First | RecType::CheckpointBarrier
+    ) {
         return None;
     }
     let end = off
@@ -457,6 +464,18 @@ pub(crate) fn scan_block_log(
     expected_seg_id: SegmentId,
     allow_torn_tail: bool,
 ) -> Result<BlockScanResult, DbError> {
+    scan_block_log_with_mode(file, expected_seg_id, allow_torn_tail, true)
+}
+
+/// Variant of [`scan_block_log`] allowing `check_interior_after_bad = false` when recovering the
+/// active tail WAL of a [`crate::ops::store::Durability::Buffered`] database whose un-fsynced
+/// commits may have been reordered across sectors by a power loss.
+pub(crate) fn scan_block_log_with_mode(
+    file: &dyn ReadAt,
+    expected_seg_id: SegmentId,
+    allow_torn_tail: bool,
+    check_interior_after_bad: bool,
+) -> Result<BlockScanResult, DbError> {
     let file_len = file.len();
     if file_len == 0 {
         return Ok(BlockScanResult {
@@ -487,14 +506,15 @@ pub(crate) fn scan_block_log(
                     break;
                 }
                 if allow_torn_tail
-                    && !has_later_valid_record(
-                        file,
-                        file_len,
-                        blk,
-                        block_start,
-                        off,
-                        expected_seg_id,
-                    )?
+                    && (!check_interior_after_bad
+                        || !has_later_valid_record(
+                            file,
+                            file_len,
+                            blk,
+                            block_start,
+                            off,
+                            expected_seg_id,
+                        )?)
                 {
                     return Ok(BlockScanResult {
                         records,
@@ -513,8 +533,15 @@ pub(crate) fn scan_block_log(
 
             // Handle ZeroPad / all-zero trailing region.
             if hdr.rec_type == RecType::ZeroPad as u8 && blk[off..].iter().all(|&b| b == 0) {
-                let later =
-                    has_later_valid_record(file, file_len, blk, block_start, off, expected_seg_id)?;
+                let later = check_interior_after_bad
+                    && has_later_valid_record(
+                        file,
+                        file_len,
+                        blk,
+                        block_start,
+                        off,
+                        expected_seg_id,
+                    )?;
                 if later {
                     return Err(DbError::CorruptWalInterior(
                         "zeroed interior WAL block before later valid records",
@@ -551,14 +578,15 @@ pub(crate) fn scan_block_log(
 
             if !valid_crc || !valid_state {
                 if allow_torn_tail
-                    && !has_later_valid_record(
-                        file,
-                        file_len,
-                        blk,
-                        block_start,
-                        off,
-                        expected_seg_id,
-                    )?
+                    && (!check_interior_after_bad
+                        || !has_later_valid_record(
+                            file,
+                            file_len,
+                            blk,
+                            block_start,
+                            off,
+                            expected_seg_id,
+                        )?)
                 {
                     return Ok(BlockScanResult {
                         records,

@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "dbsty")]
+mod campaigns;
+#[cfg(feature = "dbsty")]
+mod oracle;
 mod sim_vfs;
 
 use sim_vfs::{
@@ -963,4 +967,41 @@ fn sim_vfs_crash_schedule_and_global_op_fault_rule() {
     vfs.set_byte_quota(Some(1024));
     vfs.set_tracing(false);
     assert_eq!(vfs.op_trace().len(), 4);
+}
+
+#[cfg(feature = "dbsty")]
+#[test]
+fn vopr_exhaustive_crash_prefix_sweep() {
+    let (writes, syncs, crash_points) = campaigns::run_exhaustive_crash_prefix_sweep();
+    assert!(writes >= 20 && syncs >= 10 && crash_points == (writes + syncs) as usize * 3);
+}
+
+#[cfg(feature = "dbsty")]
+#[test]
+fn vopr_randomized_multi_seed_48() {
+    let (commits, crashes) = campaigns::run_randomized_vopr_sweep(48);
+    assert!(
+        commits >= 400,
+        "expected >= 400 commits across 48 seeds, got {commits}"
+    );
+    assert!(
+        crashes >= 48,
+        "expected >= 48 crashes survived across 48 seeds, got {crashes}"
+    );
+}
+
+#[cfg(feature = "dbsty")]
+#[test]
+fn vopr_bit_rot_corruption_sweep() {
+    let checked = campaigns::run_bit_rot_corruption_sweep();
+    assert!(
+        checked >= 20,
+        "expected >= 20 bit-rot cases checked, got {checked}"
+    );
+}
+
+#[cfg(feature = "dbsty")]
+#[test]
+fn vopr_mvcc_si_fcw_and_space_leak_stress() {
+    campaigns::run_mvcc_si_fcw_and_space_leak_campaign();
 }
