@@ -124,6 +124,7 @@ fn walk_cursor(cur: &mut JsonCursor<'_>) -> Result<(), ParseError> {
             }
             cur.end_object()
         }
+        _ => cur.skip_value(),
     }
 }
 
