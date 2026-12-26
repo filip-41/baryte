@@ -344,35 +344,8 @@ const fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
         .wrapping_add(XXH64_P4)
 }
 
-/// Computes the 64-bit xxHash64 digest of `data` with `seed` (pure safe `no_std` Rust).
-#[must_use]
-pub fn xxh64(data: &[u8], seed: u64) -> u64 {
-    let (stripes, rem) = data.as_chunks::<32>();
-    let mut h = if !stripes.is_empty() {
-        let mut v1 = seed.wrapping_add(XXH64_P1).wrapping_add(XXH64_P2);
-        let mut v2 = seed.wrapping_add(XXH64_P2);
-        let mut v3 = seed;
-        let mut v4 = seed.wrapping_sub(XXH64_P1);
-        for stripe in stripes {
-            let (lanes, _) = stripe.as_chunks::<8>();
-            v1 = xxh64_round(v1, u64::from_le_bytes(lanes[0]));
-            v2 = xxh64_round(v2, u64::from_le_bytes(lanes[1]));
-            v3 = xxh64_round(v3, u64::from_le_bytes(lanes[2]));
-            v4 = xxh64_round(v4, u64::from_le_bytes(lanes[3]));
-        }
-        let acc = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-        xxh64_merge_round(
-            xxh64_merge_round(xxh64_merge_round(xxh64_merge_round(acc, v1), v2), v3),
-            v4,
-        )
-    } else {
-        seed.wrapping_add(XXH64_P5)
-    };
-    h = h.wrapping_add(data.len() as u64);
+#[inline(always)]
+fn xxh64_finish(mut h: u64, rem: &[u8]) -> u64 {
     let (u64s, rem) = rem.as_chunks::<8>();
     for &c in u64s {
         h ^= xxh64_round(0, u64::from_le_bytes(c));
@@ -400,8 +373,48 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
     h ^ (h >> 32)
 }
 
+#[cold]
+fn xxh64_long(data: &[u8], seed: u64) -> u64 {
+    let (stripes, rem) = data.as_chunks::<32>();
+    let mut v1 = seed.wrapping_add(XXH64_P1).wrapping_add(XXH64_P2);
+    let mut v2 = seed.wrapping_add(XXH64_P2);
+    let mut v3 = seed;
+    let mut v4 = seed.wrapping_sub(XXH64_P1);
+    for stripe in stripes {
+        let (lanes, _) = stripe.as_chunks::<8>();
+        v1 = xxh64_round(v1, u64::from_le_bytes(lanes[0]));
+        v2 = xxh64_round(v2, u64::from_le_bytes(lanes[1]));
+        v3 = xxh64_round(v3, u64::from_le_bytes(lanes[2]));
+        v4 = xxh64_round(v4, u64::from_le_bytes(lanes[3]));
+    }
+    let acc = v1
+        .rotate_left(1)
+        .wrapping_add(v2.rotate_left(7))
+        .wrapping_add(v3.rotate_left(12))
+        .wrapping_add(v4.rotate_left(18));
+    let h = xxh64_merge_round(
+        xxh64_merge_round(xxh64_merge_round(xxh64_merge_round(acc, v1), v2), v3),
+        v4,
+    )
+    .wrapping_add(data.len() as u64);
+    xxh64_finish(h, rem)
+}
+
+/// Computes the 64-bit xxHash64 digest of `data` with `seed` (pure safe `no_std` Rust).
+#[inline(always)]
+#[must_use]
+pub fn xxh64(data: &[u8], seed: u64) -> u64 {
+    if data.len() >= 32 {
+        return xxh64_long(data, seed);
+    }
+    xxh64_finish(
+        seed.wrapping_add(XXH64_P5).wrapping_add(data.len() as u64),
+        data,
+    )
+}
+
 /// Computes the 64-bit xxHash64 digest of `data` with `seed = 0` (Parquet / `.sty` standard).
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn xxh64_seed0(data: &[u8]) -> u64 {
     xxh64(data, 0)
@@ -491,5 +504,9 @@ mod tests {
         assert_eq!(xxh64_seed0(b"hello world"), 0x45AB_6734_B21E_6968);
         let long = b"0123456789abcdef0123456789abcdef0123456789";
         assert_eq!(xxh64_seed0(long), 0xA761_90C3_ACF0_8A1C);
+        let buf: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(13));
+        for len in 0..=buf.len() {
+            assert_eq!(xxh64_seed0(&buf[..len]), xxh64(&buf[..len], 0));
+        }
     }
 }

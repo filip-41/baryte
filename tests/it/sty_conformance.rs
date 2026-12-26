@@ -2256,3 +2256,417 @@ fn multi_col_predicate_and_page_zone_map_pruning_soundness() {
         "multi-col page-zone-map pruned scan MUST match exact ground truth"
     );
 }
+
+#[test]
+fn p1_1_stripe_accum_logical_type_compat_and_dict_key_widening() {
+    // Batch 0: Decimal(9, 2) + Utf8 + Dict<U16, Utf8>
+    // Batch 1: Decimal(9, 4) + Binary(non-UTF8) + Dict<U32, Utf8> (shared dict values)
+    let shared_dict_vals = Arc::new(make_string_col(
+        LogicalType::Utf8,
+        &[Some(b"alpha-shared-dict"), Some(b"beta-shared-dict")],
+    ));
+    let b0 = dense_batch(
+        vec![
+            ColumnVector::new(
+                LogicalType::Decimal {
+                    precision: 9,
+                    scale: 2,
+                },
+                ColumnData::FlatI32(vec![100, 250]),
+            ),
+            make_string_col(
+                LogicalType::Utf8,
+                &[Some(b"hello-utf8-value"), Some(b"world-utf8-value")],
+            ),
+            ColumnVector::new(
+                LogicalType::Dict {
+                    key_bits: 16,
+                    value_type: Box::new(LogicalType::Utf8),
+                },
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(vec![0, 1]),
+                    values: Arc::clone(&shared_dict_vals),
+                },
+            ),
+        ],
+        2,
+        0,
+    );
+    let b1 = dense_batch(
+        vec![
+            ColumnVector::new(
+                LogicalType::Decimal {
+                    precision: 9,
+                    scale: 4,
+                },
+                ColumnData::FlatI32(vec![12_345, 50_000]),
+            ),
+            make_string_col(
+                LogicalType::Binary,
+                &[
+                    Some(b"\xFF\xFE\x80\x81-raw-binary-0"),
+                    Some(b"\x00\x01\xFF\xFE-raw-binary-1"),
+                ],
+            ),
+            ColumnVector::new(
+                LogicalType::Dict {
+                    key_bits: 32,
+                    value_type: Box::new(LogicalType::Utf8),
+                },
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![1, 0]),
+                    values: Arc::clone(&shared_dict_vals),
+                },
+            ),
+        ],
+        2,
+        1,
+    );
+
+    let schema = [
+        LogicalType::Variant,
+        LogicalType::Variant,
+        LogicalType::Dict {
+            key_bits: 32,
+            value_type: Box::new(LogicalType::Utf8),
+        },
+    ];
+    let mut wopts = StyWriteOptions::default();
+    wopts.stripe_row_limit = 64; // force both batches into one stripe
+    let bytes = write_sty_batches(
+        &["dec_var", "str_bin_var", "dict_wide"],
+        &schema,
+        &[b0, b1],
+        wopts,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write mixed-type batches");
+
+    let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.into()));
+    validate_sty(Arc::clone(&ra), &InlineExecutor, &NeverCancel).expect("validate_sty");
+    let (_, decoded) =
+        read_sty_batches(ra, StyReadOptions::default(), &InlineExecutor, &NeverCancel)
+            .expect("read_sty_batches");
+
+    let dec_rows = flatten_owned_rows(&decoded, 0);
+    assert_eq!(
+        dec_rows,
+        vec![
+            ScalarValue::Decimal128 {
+                value: 100,
+                precision: 9,
+                scale: 2,
+            },
+            ScalarValue::Decimal128 {
+                value: 250,
+                precision: 9,
+                scale: 2,
+            },
+            ScalarValue::Decimal128 {
+                value: 12_345,
+                precision: 9,
+                scale: 4,
+            },
+            ScalarValue::Decimal128 {
+                value: 50_000,
+                precision: 9,
+                scale: 4,
+            },
+        ]
+    );
+
+    let sb_rows = flatten_owned_rows(&decoded, 1);
+    assert_eq!(
+        sb_rows,
+        vec![
+            ScalarValue::Utf8("hello-utf8-value".into()),
+            ScalarValue::Utf8("world-utf8-value".into()),
+            ScalarValue::Binary(b"\xFF\xFE\x80\x81-raw-binary-0".to_vec()),
+            ScalarValue::Binary(b"\x00\x01\xFF\xFE-raw-binary-1".to_vec()),
+        ]
+    );
+
+    let dict_rows = flatten_owned_rows(&decoded, 2);
+    assert_eq!(
+        dict_rows,
+        vec![
+            ScalarValue::Utf8("alpha-shared-dict".into()),
+            ScalarValue::Utf8("beta-shared-dict".into()),
+            ScalarValue::Utf8("beta-shared-dict".into()),
+            ScalarValue::Utf8("alpha-shared-dict".into()),
+        ]
+    );
+}
+
+#[test]
+fn p1_2_dictionary_zonemap_nan_count_and_null_dict_slot() {
+    // 1. Dictionary<Float64> with 5 repeated NaN rows + 1 outer null + 2 finite rows.
+    let f64_vals = Arc::new(ColumnVector::new(
+        LogicalType::Float64,
+        ColumnData::FlatF64(vec![1.5, f64::NAN, 4.25]),
+    ));
+    let mut outer_val = ValidityBitmap::all_valid(8);
+    outer_val.set_null(3);
+    let col_f64_dict = ColumnVector::with_validity(
+        LogicalType::Dict {
+            key_bits: 16,
+            value_type: Box::new(LogicalType::Float64),
+        },
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(vec![0, 1, 1, 1, 1, 2, 1, 1]),
+            values: f64_vals,
+        },
+        Some(outer_val),
+    );
+
+    // 2. Small Dictionary<StringView> (vlen <= 4096) with a NULL slot inside `values`.
+    let small_str_vals = Arc::new(make_string_col(
+        LogicalType::Utf8,
+        &[None, Some(b"mango"), Some(b"zebra")],
+    ));
+    let col_small_str_dict = ColumnVector::new(
+        LogicalType::Dict {
+            key_bits: 16,
+            value_type: Box::new(LogicalType::Utf8),
+        },
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(vec![1, 0, 2, 1, 0, 2, 1, 2]),
+            values: small_str_vals,
+        },
+    );
+
+    // 3. Large Dictionary<StringView> (vlen > 4096) with a NULL slot inside `values`.
+    let mut big_items: Vec<Option<String>> = vec![None];
+    big_items.extend((0..4105).map(|i| Some(format!("zval-{i:04}"))));
+    let big_refs: Vec<Option<&[u8]>> = big_items
+        .iter()
+        .map(|o| o.as_deref().map(str::as_bytes))
+        .collect();
+    let big_str_vals = Arc::new(make_string_col(LogicalType::Utf8, &big_refs));
+    let col_big_str_dict = ColumnVector::new(
+        LogicalType::Dict {
+            key_bits: 16,
+            value_type: Box::new(LogicalType::Utf8),
+        },
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(vec![10, 0, 200, 0, 50, 0, 4100, 10]),
+            values: big_str_vals,
+        },
+    );
+
+    let batch = dense_batch(
+        vec![col_f64_dict, col_small_str_dict, col_big_str_dict],
+        8,
+        0,
+    );
+    let schema: Vec<LogicalType> = batch
+        .columns
+        .iter()
+        .map(|c| c.logical_type.clone())
+        .collect();
+    let bytes = write_sty_batches(
+        &["f64_d", "small_s", "big_s"],
+        &schema,
+        &[batch],
+        StyWriteOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write dict stats");
+
+    let reader = StyReader::open(
+        Arc::new(OwnedReadAt::new(bytes.into())),
+        &StyReadOptions::default(),
+    )
+    .expect("open");
+    let meta = reader.meta();
+
+    for stats in [
+        meta.column_pruning_stats(0).unwrap(),
+        meta.chunk_pruning_stats(0, 0).unwrap(),
+    ] {
+        assert_eq!(
+            stats.nan_count,
+            Some(5),
+            "Dictionary<Float64> MUST count every NaN row, not deduplicate to 1"
+        );
+        assert_eq!(stats.column.null_count, Some(1));
+        assert_eq!(stats.column.min, Some(ScalarValue::Float64(1.5)));
+        assert_eq!(stats.column.max, Some(ScalarValue::Float64(4.25)));
+    }
+
+    for stats in [
+        meta.column_pruning_stats(1).unwrap(),
+        meta.chunk_pruning_stats(0, 1).unwrap(),
+    ] {
+        assert_eq!(
+            stats.column.min,
+            Some(ScalarValue::Utf8("mango".into())),
+            "null slot in small Dictionary<StringView> MUST NOT inject empty string into min"
+        );
+        assert_eq!(stats.column.max, Some(ScalarValue::Utf8("zebra".into())));
+    }
+
+    for stats in [
+        meta.column_pruning_stats(2).unwrap(),
+        meta.chunk_pruning_stats(0, 2).unwrap(),
+    ] {
+        assert_eq!(
+            stats.column.min,
+            Some(ScalarValue::Utf8("zval-0009".into())),
+            "null slot in large Dictionary<StringView> MUST NOT inject empty string into min"
+        );
+        assert_eq!(
+            stats.column.max,
+            Some(ScalarValue::Utf8("zval-4099".into()))
+        );
+    }
+}
+
+#[test]
+fn p1_3_sparse_filtered_stringview_bounded_memory_and_roundtrip() {
+    // 1. Mix one initial dense Owned batch (pins buf 0) with 120 sparsely-filtered batches where
+    //    each batch's Owned backing buffer is 256 KiB (~30 MiB raw) but only 2 ~24-byte strings
+    //    survive selection (must compact into `str_bufs` instead of pinning 30 MiB into `db`).
+    let mut batches: Vec<VectorBatch<'static>> = Vec::with_capacity(121);
+    let mut expected: Vec<String> = Vec::new();
+
+    // Dense batch 0 (uses Owned fast path -> db.len() == 1).
+    let mut d_backing = Vec::new();
+    let mut d_views = Vec::with_capacity(64);
+    for i in 0..64usize {
+        let s = format!("dense-initial-row-{i:04}-payload");
+        let off = d_backing.len() as u32;
+        d_backing.extend_from_slice(s.as_bytes());
+        d_views.push(StringView::new_outline(s.as_bytes(), 0, off));
+        expected.push(s);
+    }
+    batches.push(dense_batch(
+        vec![ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: d_views,
+                buffers: BufferBackingList::One(BufferBacking::from_vec(d_backing)),
+            },
+        )],
+        64,
+        0,
+    ));
+
+    // 120 sparse filtered batches: 256 KiB Owned buffer each, only 2 surviving rows per batch.
+    for bi in 0..120usize {
+        let mut backing = vec![b'X'; 256 * 1024];
+        let s0 = format!("sparse-b{bi:03}-row-a-outline-str");
+        let s1 = format!("sparse-b{bi:03}-row-b-outline-str");
+        let off0 = 128usize;
+        let off1 = 200_000usize;
+        backing[off0..off0 + s0.len()].copy_from_slice(s0.as_bytes());
+        backing[off1..off1 + s1.len()].copy_from_slice(s1.as_bytes());
+        let mut views = vec![StringView::new_outline(&backing[0..20], 0, 0); 1024];
+        views[7] = StringView::new_outline(s0.as_bytes(), 0, off0 as u32);
+        views[999] = StringView::new_outline(s1.as_bytes(), 0, off1 as u32);
+        expected.push(s0);
+        expected.push(s1);
+        batches.push(VectorBatch {
+            columns: vec![ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::StringView {
+                    views,
+                    buffers: BufferBackingList::One(BufferBacking::from_vec(backing)),
+                },
+            )],
+            sel: Some(vec![7, 999]),
+            raw_len: 1024,
+            batch_seq: (bi + 1) as u64,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        });
+    }
+
+    let mut wopts = StyWriteOptions::default();
+    wopts.stripe_byte_limit = 256 * 1024; // 256 KiB cap vs 30 MiB of raw sparse backing buffers
+    wopts.stripe_row_limit = 10_000;
+    let bytes = write_sty_batches(
+        &["s"],
+        &[LogicalType::Utf8],
+        &batches,
+        wopts,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write sparse filtered stringviews");
+
+    let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.into()));
+    let meta = validate_sty(Arc::clone(&ra), &InlineExecutor, &NeverCancel).expect("validate_sty");
+    assert_eq!(
+        meta.stripe_count(),
+        1,
+        "sparse filtered StringViews must compact dead buffer bytes into str_bufs instead of pinning 30 MiB"
+    );
+    let (_, decoded) =
+        read_sty_batches(ra, StyReadOptions::default(), &InlineExecutor, &NeverCancel)
+            .expect("read back");
+    let got: Vec<String> = flatten_owned_rows(&decoded, 0)
+        .into_iter()
+        .map(|v| match v {
+            ScalarValue::Utf8(s) => s,
+            other => panic!("expected Utf8, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(got, expected);
+
+    // 2. Also verify > 64 distinct dense Owned buffers trigger the `db.len() >= 64` compaction
+    //    cutoff without O(B^2) growth and round-trip every row bit-exact.
+    let mut many_batches = Vec::with_capacity(96);
+    let mut many_expected = Vec::new();
+    for bi in 0..96usize {
+        let mut backing = Vec::new();
+        let mut views = Vec::with_capacity(4);
+        for r in 0..4usize {
+            let s = format!("many-owned-buf-{bi:03}-row-{r}");
+            let off = backing.len() as u32;
+            backing.extend_from_slice(s.as_bytes());
+            views.push(StringView::new_outline(s.as_bytes(), 0, off));
+            many_expected.push(s);
+        }
+        many_batches.push(dense_batch(
+            vec![ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::StringView {
+                    views,
+                    buffers: BufferBackingList::One(BufferBacking::from_vec(backing)),
+                },
+            )],
+            4,
+            bi as u64,
+        ));
+    }
+    let bytes2 = write_sty_batches(
+        &["s"],
+        &[LogicalType::Utf8],
+        &many_batches,
+        StyWriteOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write >64 distinct owned buffers");
+    let ra2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes2.into()));
+    validate_sty(Arc::clone(&ra2), &InlineExecutor, &NeverCancel).expect("validate_sty 2");
+    let (_, decoded2) = read_sty_batches(
+        ra2,
+        StyReadOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("read back 2");
+    let got2: Vec<String> = flatten_owned_rows(&decoded2, 0)
+        .into_iter()
+        .map(|v| match v {
+            ScalarValue::Utf8(s) => s,
+            other => panic!("expected Utf8, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(got2, many_expected);
+}
