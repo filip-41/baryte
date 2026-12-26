@@ -154,6 +154,7 @@ pub(super) enum TableRef {
     Embed {
         lang: String,
         body: String,
+        target: Option<Box<Stmt>>,
         alias: Option<String>,
     },
     Pivot {

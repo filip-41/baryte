@@ -584,12 +584,28 @@ impl<'a> Parser<'a> {
                 offset,
             });
         }
-        if let Tok::Embed { lang, body } = &self.cur().kind {
-            let (lang, body) = (lang.clone(), body.clone());
+        if let Tok::Embed { lang, body, target } = &self.cur().kind {
+            let (lang, body, target_raw) = (lang.clone(), body.clone(), target.clone());
             self.pos += 1;
+            let target = match target_raw {
+                Some((sql_src, toff)) => {
+                    let toks = super::super::lex::tokenize(&sql_src).map_err(|mut e| {
+                        e.offset = e.offset.saturating_add(toff);
+                        e
+                    })?;
+                    let rem = self.max_depth.saturating_sub(self.depth);
+                    let stmt = super::parse_statement(&toks, rem).map_err(|mut e| {
+                        e.offset = e.offset.saturating_add(toff);
+                        e
+                    })?;
+                    Some(Box::new(stmt))
+                }
+                None => None,
+            };
             return Ok(TableRef::Embed {
                 lang,
                 body,
+                target,
                 alias: self.parse_optional_alias()?,
             });
         }

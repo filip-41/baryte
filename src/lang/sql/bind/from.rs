@@ -258,14 +258,23 @@ impl<'a> Binder<'a> {
                     scope,
                 ))
             }
-            TableRef::Embed { lang, body, alias } => {
+            TableRef::Embed {
+                lang,
+                body,
+                target,
+                alias,
+            } => {
+                let input = match target {
+                    Some(stmt) => Some(self.bind_stmt(stmt)?.0),
+                    None => None,
+                };
                 let scope = Scope {
                     cols: vec![BoundCol::new(alias.clone(), "value", LogicalType::Variant)],
                 };
                 Ok((
                     self.add(
                         PlanOp::Embed {
-                            input: None,
+                            input,
                             lang: lang.clone(),
                             body: body.clone(),
                         },

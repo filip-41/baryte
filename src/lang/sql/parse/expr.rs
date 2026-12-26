@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use crate::ir::{
     BinaryOp, FrameBound, FrameExclude, FrameInterval, FrameKind, NullTreatment, UnaryOp,
 };
+use crate::lang::CompileErrorKind;
 use crate::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 
 use super::super::SqlError;
@@ -362,10 +363,28 @@ impl<'a> Parser<'a> {
             Tok::Float(v) => Some(ExprKind::Lit(ScalarValue::Float64(*v))),
             Tok::Str(s) => Some(ExprKind::Lit(ScalarValue::Utf8(s.clone()))),
             Tok::Param(n) => Some(ExprKind::Param(n.clone())),
-            Tok::Embed { lang, body } => Some(ExprKind::Embed {
+            Tok::Embed {
+                lang,
+                body,
+                target: None,
+            } => Some(ExprKind::Embed {
                 lang: lang.clone(),
                 body: body.clone(),
             }),
+            Tok::Embed {
+                lang,
+                target: Some((_, toff)),
+                ..
+            } => {
+                let base = lang.split(':').next().unwrap_or(lang);
+                return Err(SqlError::new(
+                    *toff,
+                    CompileErrorKind::Syntax,
+                    alloc::format!(
+                        "~{base}(target){{...}} target expressions are not supported in SQL scalar expressions; use FROM ~{base}(SELECT ...){{...}}"
+                    ),
+                ));
+            }
             Tok::Ident(s) if s.eq_ignore_ascii_case("true") => {
                 Some(ExprKind::Lit(ScalarValue::Bool(true)))
             }
