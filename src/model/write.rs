@@ -624,6 +624,13 @@ pub(crate) fn write_f64_display_bytes(f: f64, out: &mut Vec<u8>) {
     super::dtoa::write_f64_display(f, out);
 }
 
+/// Appends an IEEE-754 `f32` in canonical JSON/jq notation, shortest for `f32` (zero heap alloc).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn write_f32_json_bytes<S: AsciiSink>(f: f32, out: &mut S) {
+    super::dtoa::write_f32_json(f, out);
+}
+
 /// Formats an IEEE-754 `f64` in canonical JSON/jq notation (`null` for non-finite values).
 #[cfg(test)]
 fn format_f64_json(f: f64, out: &mut String) {
@@ -3313,6 +3320,56 @@ mod tests {
                     alloc::format!("{f}"),
                     "write_f64_display_bytes mismatch for {f:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn f32_json_matches_std_shortest_and_jq_exponent_spelling() {
+        let cases = [
+            0.0f32,
+            -0.0,
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0,
+            -2.5,
+            0.1,
+            1e-4,
+            9.9999e-5,
+            1e-7,
+            16_777_217.0,
+            1e20,
+            1e21,
+            -3.4e38,
+            core::f32::consts::PI,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits((1u32 << 23) - 1),
+            f32::MAX,
+            f32::MIN,
+        ];
+        let mut got = String::new();
+        for f in cases {
+            let abs = f.abs();
+            let want = if !f.is_finite() {
+                String::from("null")
+            } else if f == 0.0 {
+                String::from("0")
+            } else if !(1e-4..1e21).contains(&abs) {
+                let s = alloc::format!("{f:e}");
+                let (m, e) = s.split_once('e').unwrap();
+                let sign = if e.starts_with('-') { "" } else { "+" };
+                alloc::format!("{m}e{sign}{e}")
+            } else {
+                alloc::format!("{f}")
+            };
+            got.clear();
+            write_f32_json_bytes(f, &mut got);
+            assert_eq!(got, want, "write_f32_json_bytes mismatch for {f:?}");
+            if f.is_finite() {
+                assert_eq!(got.parse::<f32>().unwrap(), f, "round trip of {f:?}");
             }
         }
     }

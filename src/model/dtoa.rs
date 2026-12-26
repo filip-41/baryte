@@ -467,7 +467,6 @@ pub(crate) fn write_f64_display(f: f64, out: &mut Vec<u8>) {
 }
 
 /// Converts a positive finite `f32` into left-aligned `(d_hi, d_lo, num_digits, e10)`.
-#[allow(dead_code)]
 #[inline]
 fn to_decimal_f32_bcd(raw_exp: u32, sig_bits: u32) -> (u64, u64, usize, i32) {
     let (bin_sig, bin_exp, regular) = if raw_exp != 0 {
@@ -510,7 +509,6 @@ fn to_decimal_f32_bcd(raw_exp: u32, sig_bits: u32) -> (u64, u64, usize, i32) {
 }
 
 /// Appends an IEEE-754 `f32` in canonical JSON/jq notation (zero heap alloc).
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn write_f32_json<S: AsciiSink>(f: f32, out: &mut S) {
     let (bits, raw_exp) = (f.to_bits(), (f.to_bits() >> 23) & 0xFF);
@@ -524,30 +522,6 @@ pub(crate) fn write_f32_json<S: AsciiSink>(f: f32, out: &mut S) {
     }
     let (d_hi, d_lo, n, e10) = to_decimal_f32_bcd(raw_exp, bits & ((1u32 << 23) - 1));
     emit_json_bcd((bits >> 31) != 0, d_hi, d_lo, b'0', n, e10, out);
-}
-
-/// Appends an IEEE-754 `f32` matching Rust's `Display` (`{f}`) directly into `out`.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn write_f32_display(f: f32, out: &mut Vec<u8>) {
-    let (bits, neg) = (f.to_bits(), f.to_bits() >> 31 != 0);
-    let (raw_exp, sig_bits) = ((bits >> 23) & 0xFF, bits & ((1u32 << 23) - 1));
-    if raw_exp == 0xFF {
-        out.extend_from_slice(if sig_bits != 0 {
-            b"NaN"
-        } else if neg {
-            b"-inf"
-        } else {
-            b"inf"
-        });
-        return;
-    }
-    if raw_exp == 0 && sig_bits == 0 {
-        out.extend_from_slice(if neg { b"-0" } else { b"0" });
-        return;
-    }
-    let (d_hi, d_lo, n, e10) = to_decimal_f32_bcd(raw_exp, sig_bits);
-    emit_display_bcd(neg, d_hi, d_lo, b'0', n, e10, out);
 }
 
 #[cfg(test)]
@@ -642,16 +616,6 @@ mod tests {
     }
 
     fn verify_f32(f: f32) {
-        let mut disp = Vec::new();
-        write_f32_display(f, &mut disp);
-        let disp_s = core::str::from_utf8(&disp).unwrap();
-        let std_disp = format!("{f}");
-        assert!(
-            disp_s == std_disp || is_exact_halfway_tie_diff(disp_s, &std_disp),
-            "f32 Display mismatch for {f:?} (bits={:#010x}): ours={disp_s:?} std={std_disp:?}",
-            f.to_bits()
-        );
-
         let mut json = Vec::new();
         write_f32_json(f, &mut json);
         let json_s = core::str::from_utf8(&json).unwrap();
@@ -661,11 +625,20 @@ mod tests {
         }
         if f == 0.0 {
             assert_eq!(json_s, "0");
-            assert_eq!(disp_s.parse::<f32>().unwrap().to_bits(), f.to_bits());
             return;
         }
-        assert_eq!(disp_s.parse::<f32>().unwrap().to_bits(), f.to_bits());
         assert_eq!(json_s.parse::<f32>().unwrap().to_bits(), f.to_bits());
+        // Shortest: as many significant digits as std's shortest `{:e}`.
+        let sig = |s: &str| {
+            let m = s.split(['e', 'E']).next().unwrap();
+            let d: String = m.chars().filter(char::is_ascii_digit).collect();
+            d.trim_start_matches('0').trim_end_matches('0').len()
+        };
+        assert_eq!(
+            sig(json_s),
+            sig(&format!("{f:e}")),
+            "f32 {f:?}: ours={json_s:?}"
+        );
     }
 
     #[test]
