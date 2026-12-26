@@ -122,7 +122,7 @@ impl CatalogState {
                 self.table_names.insert(def.name.clone(), tid);
                 self.tables.insert(tid, def);
             }
-            VersionEdit::DropTable(tid) => {
+            VersionEdit::DropTable(tid, rseq) => {
                 if let Some(d) = self.tables.remove(&tid) {
                     self.table_names.remove(&d.name);
                 }
@@ -135,7 +135,7 @@ impl CatalogState {
                 self.sidx_segments.retain(|&id, s| {
                     s.table_id != tid || {
                         self.retired_files
-                            .push((s.max_seq, SegmentKind::Search.file_name(id)));
+                            .push((rseq.max(s.max_seq), SegmentKind::Search.file_name(id)));
                         false
                     }
                 });
@@ -211,7 +211,7 @@ impl CatalogState {
 pub(crate) enum VersionEdit {
     Snapshot(CatalogState),
     CreateTable(TableDef),
-    DropTable(TableId),
+    DropTable(TableId, CommitSeq),
     AddSegment(StySegmentMeta),
     RetireSegment(SegmentId, CommitSeq),
     UpdateSegmentDeletes(SegmentId, Vec<u8>),
@@ -241,7 +241,13 @@ impl VersionEdit {
             let tag = match edit {
                 Self::Snapshot(s) => (encode_catalog_state(s, &mut b)?, EDIT_TAG_SNAPSHOT).1,
                 Self::CreateTable(d) => (encode_table_def(d, &mut b)?, EDIT_TAG_CREATE_TABLE).1,
-                Self::DropTable(t) => (push_le!(b, *t), EDIT_TAG_DROP_TABLE).1,
+                Self::DropTable(t, rseq) => {
+                    push_le!(b, *t);
+                    if *rseq > 0 {
+                        push_le!(b, *rseq);
+                    }
+                    EDIT_TAG_DROP_TABLE
+                }
                 Self::AddSegment(m) => (encode_segment_meta(m, &mut b)?, EDIT_TAG_ADD_SEGMENT).1,
                 Self::RetireSegment(id, s) => (push_le!(b, *id, *s), EDIT_TAG_RETIRE_SEGMENT).1,
                 Self::UpdateSegmentDeletes(id, bm) => {
@@ -297,7 +303,11 @@ impl VersionEdit {
             let edit = match tag {
                 EDIT_TAG_SNAPSHOT => Self::Snapshot(decode_catalog_state(&mut bc)?),
                 EDIT_TAG_CREATE_TABLE => Self::CreateTable(decode_table_def(&mut bc)?),
-                EDIT_TAG_DROP_TABLE => Self::DropTable(bc.u32("tid")?),
+                EDIT_TAG_DROP_TABLE => {
+                    let tid = bc.u32("tid")?;
+                    let rseq = if bc.is_empty() { 0 } else { bc.u64("rseq")? };
+                    Self::DropTable(tid, rseq)
+                }
                 EDIT_TAG_ADD_SEGMENT => Self::AddSegment(decode_segment_meta(&mut bc)?),
                 EDIT_TAG_RETIRE_SEGMENT => Self::RetireSegment(bc.u64("sid")?, bc.u64("rseq")?),
                 EDIT_TAG_UPDATE_SEGMENT_DELETES => {
@@ -501,6 +511,9 @@ fn encode_catalog_state(s: &CatalogState, out: &mut Vec<u8>) -> Result<(), DbErr
     s.sidx_segments
         .values()
         .for_each(|m| encode_sidx_meta(m, out));
+    if s.next_index_id > 1 || !s.indexes.is_empty() || !s.sidx_segments.is_empty() {
+        push_le!(out, s.next_index_id);
+    }
     Ok(())
 }
 
@@ -547,6 +560,10 @@ fn decode_catalog_state(c: &mut LeCursor<'_>) -> Result<CatalogState, DbError> {
         let m = decode_sidx_meta(c)?;
         Ok((m.sidx_id, m))
     })?;
+    if !c.is_empty() {
+        let saved_next_iid = c.u32("next_index_id")?;
+        state.next_index_id = state.next_index_id.max(saved_next_iid);
+    }
     Ok(state)
 }
 
@@ -1150,11 +1167,18 @@ mod tests {
                 .contains(&(9, SegmentKind::Search.file_name(20)))
         );
 
-        st.apply_edit(VersionEdit::DropTable(1)).unwrap();
+        st.apply_edit(VersionEdit::DropTable(1, 12)).unwrap();
         assert!(st.indexes.is_empty() && st.index_names.is_empty() && st.sidx_segments.is_empty());
         assert!(
             st.retired_files
-                .contains(&(5, SegmentKind::Search.file_name(20)))
+                .contains(&(12, SegmentKind::Search.file_name(20)))
         );
+        // P0-1: Snapshot preserves next_index_id even after all indexes are dropped!
+        let mut snap2 = Vec::new();
+        encode_catalog_state(&st, &mut snap2).unwrap();
+        let mut sc2 = LeCursor::new(&snap2, DbError::CorruptManifest);
+        let decoded2 = decode_catalog_state(&mut sc2).unwrap();
+        assert_eq!(decoded2.next_index_id, 3);
+        assert_eq!(decoded2, st);
     }
 }

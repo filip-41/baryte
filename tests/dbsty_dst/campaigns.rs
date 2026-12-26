@@ -2198,3 +2198,472 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
     drop(final_rtx);
     db2.close().unwrap();
 }
+
+/// Regression suite for all M4.2b audit `#834` P0/P1/P2 fixes:
+/// - P0-1: `next_index_id` persisted across `DropIndex` + manifest rollover + reopen (no ID reuse).
+/// - P0-2: `persist_superblock_flip(..., ckpt = None)` (compaction / `dur_changed`) with pending DDL.
+/// - P0-4: Multi-threaded concurrent `begin_read` + flush/compaction/VLog-GC stress (zero UAF).
+/// - P1-1: Unflushed MemTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
+/// - P1-2: `ENOSPC` atomicity on `tables_mvcc`/`indexes_mvcc` + cross-table `indexes_mvcc` preservation.
+/// - P1-4: `ReadTx::get_by_index` scalar type/scale/unit validation (`SchemaMismatch`).
+/// - P1-5: Unique overlay index scaling, delete+reinsert, and multi-unique-index atomicity.
+/// - P2-1: Concurrent `OptimisticTx::create_index` same-name conflict -> `TxError::WriteConflict`.
+/// - P2-2: `put_batch` statement atomicity via savepoint/rollback on mid-batch `UniqueViolation`.
+pub fn run_m42b_audit_p0_p1_p2_regressions() {
+    let emp_cols = || {
+        vec![
+            ColumnSpec {
+                name: String::from("id"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            },
+            ColumnSpec {
+                name: String::from("email"),
+                logical_type: LogicalType::Utf8,
+                nullable: true,
+            },
+            ColumnSpec {
+                name: String::from("tag"),
+                logical_type: LogicalType::Utf8,
+                nullable: true,
+            },
+        ]
+    };
+
+    // P0-1: DropIndex + manifest rollover + reopen must NOT reuse index_id = 1!
+    {
+        let vfs = Arc::new(SimVfs::new(0x8340_0001));
+        let mut opts = compact_opts(0x8340_0001, Durability::Immediate);
+        opts.manifest_rollover_bytes = 1; // force rollover on every flush!
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table("t1", emp_cols(), vec![0]).unwrap();
+        let iid1 = w
+            .create_index("t1", "i1", vec![1], IndexKind::Unique)
+            .unwrap();
+        assert_eq!(iid1, 1);
+        w.put(
+            "t1",
+            vec![
+                ScalarValue::Int64(10),
+                ScalarValue::Utf8(String::from("collide@x.com")),
+                ScalarValue::Utf8(String::from("a")),
+            ],
+        )
+        .unwrap();
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        // Drop i1 and flush (triggers manifest rollover while stale id=1 keys remain in SecIdx B+Tree).
+        db.drop_index("i1").unwrap();
+        db.flush_and_checkpoint().unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let mut ropts = opts;
+        ropts.create_if_missing = false;
+        let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts).unwrap();
+        let mut w2 = db2.begin_write().unwrap();
+        w2.create_table("t2", emp_cols(), vec![0]).unwrap();
+        w2.create_index("t2", "i2", vec![1], IndexKind::Unique)
+            .unwrap();
+        w2.put(
+            "t2",
+            vec![
+                ScalarValue::Int64(99),
+                ScalarValue::Utf8(String::from("collide@x.com")),
+                ScalarValue::Utf8(String::from("b")),
+            ],
+        )
+        .unwrap();
+        w2.commit().unwrap();
+        let i2_def = db2
+            .list_indexes()
+            .into_iter()
+            .find(|i| i.name == "i2")
+            .unwrap();
+        assert!(
+            i2_def.index_id >= 2,
+            "P0-1: index_id reused after DropIndex + rollover + reopen: {}",
+            i2_def.index_id
+        );
+        let rtx = db2.begin_read().unwrap();
+        let hits = rtx
+            .get_by_index(
+                "t2",
+                "i2",
+                &[ScalarValue::Utf8(String::from("collide@x.com"))],
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0][0], ScalarValue::Int64(99));
+        drop(rtx);
+        db2.verify().unwrap();
+        db2.compact_all().unwrap();
+        db2.verify().unwrap();
+        db2.close().unwrap();
+    }
+
+    // P0-2: persist_superblock_flip(..., ckpt = None) via compact_table AND dur_changed with pending DDL.
+    {
+        let vfs = Arc::new(SimVfs::new(0x8340_0002));
+        let mut opts = compact_opts(0x8340_0002, Durability::Immediate);
+        opts.memtable_flush_bytes = 64 * 1024 * 1024; // prevent step_maintenance from flushing
+        opts.wal_checkpoint_bytes = 64 * 1024 * 1024;
+        opts.l0_compaction_trigger = 2;
+        opts.auto_maintenance_mult = 0;
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+
+        // Create t0 with 2 flushed L0 segments so step_maintenance picks t0 for compaction.
+        let mut w = db.begin_write().unwrap();
+        w.create_table("t0", users_cols(), vec![0]).unwrap();
+        w.put("t0", user_row(1, Some("a"), Some(1.0))).unwrap();
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.put("t0", user_row(2, Some("b"), Some(2.0))).unwrap();
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        // Commit uncheckpointed DDL (CreateTable + CreateIndex) WITHOUT flushing!
+        let mut w = db.begin_write().unwrap();
+        w.create_table("t_ddl", emp_cols(), vec![0]).unwrap();
+        w.create_index("t_ddl", "idx_ddl", vec![1], IndexKind::Unique)
+            .unwrap();
+        w.put(
+            "t_ddl",
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8(String::from("ddl@x.com")),
+                ScalarValue::Null,
+            ],
+        )
+        .unwrap();
+        w.commit().unwrap();
+
+        // Trigger compact_table_inner on t0 (ckpt = None) while DDL is pending in WAL!
+        let cstats = db.step_maintenance(65_536).unwrap();
+        assert!(
+            cstats.merged_segments >= 2,
+            "expected t0 compaction during step_maintenance"
+        );
+        // Immediate verify MUST pass (zero dup table_id / dup index_id).
+        db.verify().unwrap();
+
+        // Crash reopen with Durability::Buffered (triggers dur_changed flip with ckpt = None!).
+        vfs.simulate_power_loss_with_policy(0x8340_C001, CrashPolicy::DropAllUnsynced);
+        drop(db);
+        let mut ropts = opts;
+        ropts.create_if_missing = false;
+        ropts.durability = Durability::Buffered;
+        let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts.clone()).unwrap();
+        db2.verify().unwrap();
+        let rtx = db2.begin_read().unwrap();
+        let hits = rtx
+            .get_by_index(
+                "t_ddl",
+                "idx_ddl",
+                &[ScalarValue::Utf8(String::from("ddl@x.com"))],
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        drop(rtx);
+
+        // Crash again and reopen after dur_changed flip -> MUST STILL PASS!
+        vfs.simulate_power_loss_with_policy(0x8340_C002, CrashPolicy::DropAllUnsynced);
+        drop(db2);
+        let db3 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts).unwrap();
+        db3.verify().unwrap();
+        db3.close().unwrap();
+    }
+
+    // P0-4: Multi-threaded concurrent begin_read + flush/compaction/VLog-GC stress (zero UAF!).
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let vfs = Arc::new(SimVfs::new(0x8340_0004));
+        let mut opts = compact_opts(0x8340_0004, Durability::Buffered);
+        opts.vlog_threshold_bytes = 64;
+        opts.l0_compaction_trigger = 2;
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+        {
+            let mut w = db.begin_write().unwrap();
+            w.create_table("mt", blobs_cols(), vec![0]).unwrap();
+            w.create_index("mt", "idx_tag", vec![1], IndexKind::Secondary)
+                .unwrap();
+            for i in 0..20i64 {
+                w.put("mt", blob_row(i, "init", &large_payload("v0", 120)))
+                    .unwrap();
+            }
+            w.commit().unwrap();
+            db.flush_and_checkpoint().unwrap();
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db_r = Arc::clone(&db);
+            let d = Arc::clone(&done);
+            handles.push(std::thread::spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    let rtx = db_r.begin_read().unwrap();
+                    let rows = rtx.scan_rows("mt").unwrap();
+                    assert_eq!(rows.len(), 20);
+                    let _ = rtx.get("mt", &[ScalarValue::Int64(5)]).unwrap();
+                    let _ = rtx
+                        .get_by_index("mt", "idx_tag", &[ScalarValue::Utf8(String::from("tag"))])
+                        .unwrap();
+                }
+            }));
+        }
+        for round in 0..40u64 {
+            let mut w = db.begin_write().unwrap();
+            for i in 0..5u64 {
+                let k = ((round * 5 + i) % 20) as i64;
+                w.put(
+                    "mt",
+                    blob_row(k, "tag", &large_payload(&format!("r{round}_{k}"), 120)),
+                )
+                .unwrap();
+            }
+            w.commit().unwrap();
+            if round.is_multiple_of(3) {
+                db.flush_and_checkpoint().unwrap();
+            }
+            if round.is_multiple_of(6) {
+                db.compact_all().unwrap();
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+        db.compact_all().unwrap();
+        db.verify().unwrap();
+        db.close().unwrap();
+    }
+
+    // P1-1: Unflushed DropTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
+    {
+        let vfs = Arc::new(SimVfs::new(0x8340_0011));
+        let mut opts = compact_opts(0x8340_0011, Durability::Immediate);
+        opts.vlog_threshold_bytes = 64;
+        opts.memtable_flush_bytes = 64 * 1024 * 1024;
+        opts.wal_checkpoint_bytes = 64 * 1024 * 1024;
+        opts.auto_maintenance_mult = 0;
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table("vonly", blobs_cols(), vec![0]).unwrap();
+        w.create_index("vonly", "v_idx", vec![1], IndexKind::Secondary)
+            .unwrap();
+        w.put("vonly", blob_row(1, "k1", &large_payload("big1", 200)))
+            .unwrap();
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        // Write another VLog row and drop the table in MemTable (not flushed yet).
+        let mut w = db.begin_write().unwrap();
+        w.put("vonly", blob_row(2, "k2", &large_payload("big2", 200)))
+            .unwrap();
+        w.drop_table("vonly").unwrap();
+        w.commit().unwrap();
+        // Step maintenance BEFORE flush: must NOT purge tables_mvcc early!
+        db.step_maintenance(65_536).unwrap();
+        // Flush, close, and reopen with a VLog-only dropped table (0 .sty segments!).
+        db.flush_and_checkpoint().unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let mut ropts = opts;
+        ropts.create_if_missing = false;
+        let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts).unwrap();
+        db2.compact_all().unwrap();
+        assert_eq!(
+            db2.status().live_vlog_segments,
+            0,
+            "P1-1: reopened VLog-only dropped table leaked VLog segment"
+        );
+        ShadowOracle::assert_zero_leaks(&db2, &vfs, true, "p1_1_vlog_only_dropped_reopen");
+        db2.close().unwrap();
+    }
+
+    // P1-2, P1-4, P1-5, P2-1, P2-2 regressions.
+    {
+        let vfs = Arc::new(SimVfs::new(0x8340_0012));
+        let opts = compact_opts(0x8340_0012, Durability::Immediate);
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+        let typed_cols = vec![
+            ColumnSpec {
+                name: String::from("id"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            },
+            ColumnSpec {
+                name: String::from("price"),
+                logical_type: LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                nullable: true,
+            },
+            ColumnSpec {
+                name: String::from("code"),
+                logical_type: LogicalType::Utf8,
+                nullable: true,
+            },
+        ];
+        let mut w = db.begin_write().unwrap();
+        w.create_table("items", typed_cols.clone(), vec![0])
+            .unwrap();
+        w.create_table("other", typed_cols, vec![0]).unwrap();
+        w.create_index("items", "uq_price", vec![1], IndexKind::Unique)
+            .unwrap();
+        w.create_index("items", "uq_code", vec![2], IndexKind::Unique)
+            .unwrap();
+        let dec = |value: i128, scale: i8| ScalarValue::Decimal128 {
+            value,
+            precision: 10,
+            scale,
+        };
+        w.put(
+            "items",
+            vec![
+                ScalarValue::Int64(1),
+                dec(1234, 2),
+                ScalarValue::Utf8(String::from("c1")),
+            ],
+        )
+        .unwrap();
+        // P1-5: multi-unique-index atomicity: price is new (5678), code collides ("c1") ->
+        // uq_price MUST NOT record 5678 in overlay sec map after failing on uq_code!
+        assert_eq!(
+            w.put(
+                "items",
+                vec![
+                    ScalarValue::Int64(2),
+                    dec(5678, 2),
+                    ScalarValue::Utf8(String::from("c1")),
+                ],
+            ),
+            Err(TxError::UniqueViolation {
+                index: String::from("uq_code")
+            })
+        );
+        // Inserting price=5678 with fresh code "c2" MUST succeed!
+        w.put(
+            "items",
+            vec![
+                ScalarValue::Int64(2),
+                dec(5678, 2),
+                ScalarValue::Utf8(String::from("c2")),
+            ],
+        )
+        .unwrap();
+        w.commit().unwrap();
+
+        // P1-4: ReadTx::get_by_index must reject mismatched types and wrong Decimal scales!
+        let rtx = db.begin_read().unwrap();
+        assert!(matches!(
+            rtx.get_by_index("items", "uq_price", &[dec(1234, 3)]),
+            Err(DbError::SchemaMismatch(_))
+        ));
+        assert!(matches!(
+            rtx.get_by_index("items", "uq_code", &[ScalarValue::Int64(1)]),
+            Err(DbError::SchemaMismatch(_))
+        ));
+        assert_eq!(
+            rtx.get_by_index("items", "uq_price", &[dec(1234, 2)])
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(rtx);
+
+        // P1-5: delete + reinsert same unique key in same WriteTx + newly created unique index.
+        let mut w = db.begin_write().unwrap();
+        w.delete("items", &[ScalarValue::Int64(1)]).unwrap();
+        w.put(
+            "items",
+            vec![
+                ScalarValue::Int64(10),
+                dec(1234, 2),
+                ScalarValue::Utf8(String::from("c1")),
+            ],
+        )
+        .unwrap();
+        w.commit().unwrap();
+
+        // P2-1: Concurrent OptimisticTx::create_index with same name on disjoint tables -> WriteConflict!
+        let mut o1 = db.begin_optimistic_tx().unwrap();
+        let mut o2 = db.begin_optimistic_tx().unwrap();
+        o1.create_index("items", "shared_idx_name", vec![2], IndexKind::Secondary)
+            .unwrap();
+        o2.create_index("other", "shared_idx_name", vec![2], IndexKind::Secondary)
+            .unwrap();
+        o1.commit().unwrap();
+        assert_eq!(o2.commit(), Err(TxError::WriteConflict));
+
+        // P2-2: put_batch statement atomicity on mid-batch UniqueViolation.
+        {
+            use stury::model::columnar::{ColumnData, ColumnVector, VectorBatch};
+            let mut w = db.begin_write().unwrap();
+            // Pre-existing row in same tx BEFORE put_batch must survive batch rollback!
+            w.put(
+                "items",
+                vec![
+                    ScalarValue::Int64(50),
+                    dec(9999, 2),
+                    ScalarValue::Utf8(String::from("keep_me")),
+                ],
+            )
+            .unwrap();
+            let bad_batch = VectorBatch {
+                columns: vec![
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![60, 61])),
+                    ColumnVector::try_from_scalars(
+                        LogicalType::Decimal {
+                            precision: 10,
+                            scale: 2,
+                        },
+                        &[dec(6000, 2), dec(6000, 2)],
+                    )
+                    .unwrap(),
+                    ColumnVector::try_from_scalars(
+                        LogicalType::Utf8,
+                        &[
+                            ScalarValue::Utf8(String::from("b60")),
+                            ScalarValue::Utf8(String::from("b61")),
+                        ],
+                    )
+                    .unwrap(),
+                ],
+                sel: None,
+                raw_len: 2,
+                batch_seq: 0,
+                batch_sub_seq: 0,
+                outlier_mask: None,
+                outlier_rows: None,
+            };
+            assert_eq!(
+                w.put_batch("items", &bad_batch),
+                Err(TxError::UniqueViolation {
+                    index: String::from("uq_price")
+                })
+            );
+            // Row 60 from the failed batch MUST be rolled back; row 50 MUST remain!
+            assert_eq!(w.get("items", &[ScalarValue::Int64(60)]).unwrap(), None);
+            assert!(w.get("items", &[ScalarValue::Int64(50)]).unwrap().is_some());
+            w.commit().unwrap();
+        }
+
+        // P1-2: ENOSPC during compact_all with dropped index must keep engine Ready & atomic.
+        db.drop_index("shared_idx_name").unwrap();
+        db.flush_and_checkpoint().unwrap();
+        let cur = vfs.total_volatile_bytes();
+        vfs.set_byte_quota(Some(cur + 32));
+        let _ = db.compact_all();
+        vfs.clear_faults();
+        assert_eq!(db.state(), EngineState::Ready);
+        db.compact_all().unwrap();
+        ShadowOracle::assert_zero_leaks(&db, &vfs, true, "p1_2_enospc_index_atomic");
+        db.close().unwrap();
+    }
+}

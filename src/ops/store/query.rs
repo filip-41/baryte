@@ -17,7 +17,7 @@ use crate::host::{CancelToken, Executor, IoError, ReadAt};
 use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
     BudgetAccount, CmpOp, ColumnStats, DynamicFilterSlot, IndexStats, LogicalType, OwnedBatch,
-    PredicateOp, ScalarValue, ScanPredicate, TableStats, VectorBatch, eval_column_predicate,
+    PredicateOp, ScalarValue, ScanPredicate, TableStats, eval_column_predicate,
 };
 use crate::model::sketches::UltraLogLog;
 use crate::model::{SourceError, SourceErrorKind};
@@ -25,7 +25,7 @@ use crate::ops::query::{
     BatchTableSource, QueryEngine, RowCountMorselSource, RowLookup, ScanHint, TableSource,
 };
 
-use super::db::{DbEngine, ReadTx, rows_to_owned_batch};
+use super::db::{DbEngine, ReadTx};
 use super::manifest::StySegmentMeta;
 use super::{CommitSeq, DbError, IndexDef, IndexKind, TableDef};
 
@@ -168,25 +168,12 @@ fn rows_to_batches(
     rows: &[Vec<ScalarValue>],
     out_schema: &TableSchema,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    if out_schema.columns.is_empty() {
-        return Ok(vec![VectorBatch::dense(Vec::new(), rows.len(), 0)]);
-    }
     let tys: Vec<_> = out_schema
         .columns
         .iter()
         .map(|c| c.logical_type.clone())
         .collect();
-    rows.chunks(crate::model::columnar::BATCH_SIZE)
-        .enumerate()
-        .map(|(seq, c)| {
-            let mut b = rows_to_owned_batch(c, &tys).map_err(db_err_to_engine)?;
-            b.batch_seq = seq as u64;
-            Ok(b)
-        })
-        .collect()
+    super::db::rows_to_batches(rows, &tys).map_err(db_err_to_engine)
 }
 
 #[derive(Clone)]
@@ -399,7 +386,11 @@ impl DbTableSource {
             return Err(EngineError::Cancelled);
         }
         let (proj_cols, out_schema) = resolve_projection(&self.def, projection)?;
-        if proj_cols.is_empty() && predicates.is_empty() && dynamic_filter.is_none() {
+        if proj_cols.is_empty()
+            && predicates.is_empty()
+            && dynamic_filter.is_none()
+            && hint.is_none_or(|h| h.point_lookup.is_none())
+        {
             let total = match self.exact_row_count() {
                 Some(rc) => rc,
                 None => self
@@ -717,6 +708,7 @@ mod tests {
     use super::*;
     use crate::host::NeverCancel;
     use crate::model::columnar::TimeUnit;
+    use crate::model::columnar::VectorBatch;
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::{ColumnSpec, DbOptions};
 
@@ -780,7 +772,7 @@ mod tests {
                 vec![
                     ScalarValue::Int64(i),
                     ScalarValue::Utf8(format!("u{i}")),
-                    ScalarValue::Utf8(String::from(if i % 2 == 0 { "eng" } else { "ops" })),
+                    ScalarValue::Utf8(String::from(if (i & 1) == 0 { "eng" } else { "ops" })),
                 ],
             )
             .unwrap();
@@ -1273,6 +1265,37 @@ mod tests {
                     .unwrap()
                     .rows(),
                 vec![vec![ScalarValue::Int64(3)]]
+            );
+
+            // P2-3: empty projection with empty predicates MUST NOT bypass hint.point_lookup!
+            let hint = ScanHint {
+                point_lookup: Some((0, ScalarValue::Int64(999_999))),
+                ..ScanHint::default()
+            };
+            let empty_src = src
+                .open_source_with_hint(
+                    Some(&[]),
+                    &[],
+                    None,
+                    None,
+                    &hint,
+                    &crate::host::InlineExecutor,
+                    &NeverCancel,
+                )
+                .unwrap();
+            let batches = crate::engine::PipelineGraph::new()
+                .execute_dag(
+                    &[empty_src.as_ref()],
+                    &crate::host::InlineExecutor,
+                    &NeverCancel,
+                    &crate::host::NoopClock,
+                )
+                .unwrap()
+                .0;
+            let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
+            assert_eq!(
+                total_rows, 0,
+                "point_lookup hint must filter absent PK even with empty projection"
             );
         }
     }

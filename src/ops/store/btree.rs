@@ -956,8 +956,12 @@ fn emit_branch_nodes(
     ctx: WriteCtx,
     level: u8,
     children: Vec<BuiltNode>,
+    allow_collapse: bool,
 ) -> Result<Vec<BuiltNode>, DbError> {
-    if children.len() <= 1 {
+    if children.is_empty() {
+        return Ok(Vec::new());
+    }
+    if children.len() == 1 && allow_collapse {
         return Ok(children);
     }
     let (mut out, mut start) = (Vec::new(), 0usize);
@@ -997,7 +1001,7 @@ fn finish_root(
     }
     while nodes.len() > 1 {
         ensure_idx(lvl <= MAX_TREE_LEVEL, "B+Tree height overflow")?;
-        nodes = emit_branch_nodes(alloc, ctx, lvl, nodes)?;
+        nodes = emit_branch_nodes(alloc, ctx, lvl, nodes, true)?;
         lvl += 1;
     }
     Ok((nodes[0].0, nodes[0].1))
@@ -1104,7 +1108,7 @@ fn apply_ops_rec(
             if level == 1 && new_ch.len() >= 2 && ops.iter().any(|(_, v)| v.is_none()) {
                 new_ch = coalesce_leaves(alloc, ctx, new_ch)?;
             }
-            emit_branch_nodes(alloc, ctx, level, new_ch)
+            emit_branch_nodes(alloc, ctx, level, new_ch, depth == 0)
         }
         _ => Err(DbError::CorruptIndex("unexpected page kind during update")),
     }
@@ -1333,14 +1337,10 @@ impl CowBTreeStore {
             new_roots.set_root(domain.root_index(), target);
         }
 
-        let mut free_after = [old_fb, old_pf_pages].concat();
+        let free_after = [old_fb, old_pf_pages].concat();
         let newly_retired = core::mem::take(&mut alloc.retired);
-        if commit_seq < gc_horizon {
-            reclaimed = reclaimed.saturating_add(newly_retired.len() as u64);
-            free_after.extend(newly_retired);
-        } else {
-            kept_pf.extend(newly_retired.into_iter().map(|pid| (commit_seq, pid)));
-        }
+        // Never bypass PendingFree before the caller publishes the new view & re-samples snapshots.
+        kept_pf.extend(newly_retired.into_iter().map(|pid| (commit_seq, pid)));
         kept_pf.sort_unstable();
         kept_pf.dedup();
         let pf_kv = kept_pf
@@ -1356,21 +1356,6 @@ impl CowBTreeStore {
         let new_alloc = alloc.allocated_pages;
         self.protected_pages.extend(free_after);
         Ok((new_roots, new_alloc, reclaimed))
-    }
-
-    /// Atomically applies single-domain `(key, Option<val>)` mutations.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_batch(
-        &mut self,
-        roots: CowRoots,
-        alloc_pages: u64,
-        domain: PageDomain,
-        commit_seq: CommitSeq,
-        ops: &[KvOp],
-        gc_horizon: CommitSeq,
-    ) -> Result<(CowRoots, u64, u64), DbError> {
-        self.apply_batches(roots, alloc_pages, commit_seq, &[(domain, ops)], gc_horizon)
     }
 }
 
@@ -1527,6 +1512,20 @@ mod tests {
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::wire::{encode_pk_key, encode_pk_scalar};
     use crate::ops::store::{SegmentKind, TableId};
+
+    impl CowBTreeStore {
+        fn apply_batch(
+            &mut self,
+            roots: CowRoots,
+            alloc_pages: u64,
+            domain: PageDomain,
+            commit_seq: CommitSeq,
+            ops: &[KvOp],
+            gc_horizon: CommitSeq,
+        ) -> Result<(CowRoots, u64, u64), DbError> {
+            self.apply_batches(roots, alloc_pages, commit_seq, &[(domain, ops)], gc_horizon)
+        }
+    }
 
     fn seek_mvcc_from(
         reader: &dyn ReadAt,
@@ -1820,5 +1819,98 @@ mod tests {
             ),
             Err(DbError::CorruptIndex(_))
         ));
+    }
+
+    #[test]
+    fn btree_height_ge3_non_root_branch_shrink_to_single_child_stays_valid() {
+        // P0-3 regression: build a height >= 3 tree (root.level >= 2) on 4 KiB pages,
+        // then delete keys from one non-root level-1 branch until it shrinks to 1 leaf
+        // (and then 0 leaves), verifying zero "B+Tree child level mismatch" corruption.
+        let (_vfs, mut store, mut roots, mut alloc) = make_store(12);
+        let n = 1_400usize;
+        let mk_key = |i: usize| {
+            // Distinct 160-byte keys + 64-byte values force ~16 leaves per level-1 branch,
+            // guaranteeing root.level >= 2 at ~1,400 entries on 4 KiB pages.
+            let mut k = alloc::format!("k{i:06}_").into_bytes();
+            k.resize(160, b'x');
+            mvcc_key(&k, 1).unwrap()
+        };
+        let batch: Vec<KvOp> = (0..n)
+            .map(|i| (mk_key(i), Some(alloc::vec![(i & 0xFF) as u8; 64])))
+            .collect();
+        let (r1, a1, _) = store
+            .apply_batch(roots, alloc, PageDomain::Pk, 1, &batch, 2)
+            .unwrap();
+        store.sync_data().unwrap();
+        store.on_superblock_synced();
+        (roots, alloc) = (r1, a1);
+
+        let mut buf = Vec::new();
+        let root_hdr = read_verified_page(
+            store.reader.as_ref(),
+            4096,
+            roots.pages[1],
+            Some(roots.crcs[1]),
+            &mut buf,
+        )
+        .unwrap();
+        assert!(
+            root_hdr.level >= 2,
+            "expected height >= 3 (root.level >= 2), got level {}",
+            root_hdr.level
+        );
+        verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
+
+        // Delete all but 1 key in the first ~120 keys so the leftmost level-1 branch shrinks to 1 leaf
+        // while sibling level-1 branches remain multi-leaf under the level-2 root!
+        let del1: Vec<KvOp> = (1..120).map(|i| (mk_key(i), None)).collect();
+        let (r2, a2, _) = store
+            .apply_batch(roots, alloc, PageDomain::Pk, 2, &del1, 3)
+            .unwrap();
+        store.sync_data().unwrap();
+        store.on_superblock_synced();
+        (roots, alloc) = (r2, a2);
+        let (reach, pend, free) =
+            verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
+        assert_eq!(reach + pend + free, alloc);
+        let scan2 =
+            scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None).unwrap();
+        assert_eq!(scan2.len(), n - 119);
+        assert_eq!(scan2[0].0, mk_key(0));
+        assert_eq!(scan2[1].0, mk_key(120));
+        assert!(
+            get_exact_from(store.reader.as_ref(), 12, roots.root(1), &mk_key(0))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            get_exact_from(store.reader.as_ref(), 12, roots.root(1), &mk_key(50))
+                .unwrap()
+                .is_none()
+        );
+
+        // Delete key 0 too (emptying that non-root branch to 0 children) and shrink most of the tree!
+        let mut del2: Vec<KvOp> = alloc::vec![(mk_key(0), None)];
+        del2.extend((121..n).map(|i| (mk_key(i), None)));
+        let (r3, a3, _) = store
+            .apply_batch(roots, alloc, PageDomain::Pk, 3, &del2, 4)
+            .unwrap();
+        store.sync_data().unwrap();
+        store.on_superblock_synced();
+        (roots, alloc) = (r3, a3);
+        verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
+        let scan3 =
+            scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None).unwrap();
+        assert_eq!(scan3.len(), 1);
+        assert_eq!(scan3[0].0, mk_key(120));
+
+        // Delete the final key -> empty tree cleanly!
+        let (r4, a4, _) = store
+            .apply_batch(roots, alloc, PageDomain::Pk, 4, &[(mk_key(120), None)], 5)
+            .unwrap();
+        store.sync_data().unwrap();
+        store.on_superblock_synced();
+        assert_eq!(r4.pages[1], 0);
+        verify_index_file(store.reader.as_ref(), 12, r4, a4).unwrap();
     }
 }

@@ -663,7 +663,7 @@ fn run_seeded_dst_workload(seed: u64) -> SimVfs {
                     let mut buf = vec![0u8; len];
                     workload_rng.fill_bytes(&mut buf);
                     let _ = f.write_all_at(0, &buf);
-                    if step % 2 == 0 {
+                    if step.is_multiple_of(2) {
                         let _ = f.sync_data();
                     }
                 }
@@ -794,7 +794,7 @@ fn sim_vfs_sty_writer_and_reader_roundtrip_across_crash_and_bitrot() {
     let mut views = Vec::with_capacity(n);
     let mut bm = ValidityBitmap::all_valid(n);
     for i in 0..n {
-        if i % 7 == 0 {
+        if i.is_multiple_of(7) {
             bm.set_null(i);
             views.push(StringView::EMPTY);
         } else {
@@ -884,7 +884,7 @@ fn sim_vfs_sty_writer_and_reader_roundtrip_across_crash_and_bitrot() {
             stripe.columns[2].slice_row_typed_scalar(r),
             ScalarValue::Float64(scores[r])
         );
-        if r % 7 == 0 {
+        if r.is_multiple_of(7) {
             assert!(stripe.columns[1].is_null(r));
         } else {
             assert_eq!(
@@ -1016,4 +1016,10 @@ fn vopr_p0_p1_acid_fault_and_rollover_regressions() {
 #[test]
 fn vopr_secidx_unique_concurrency_and_mvcc_gc() {
     campaigns::run_secidx_concurrency_and_unique_campaign();
+}
+
+#[cfg(feature = "dbsty")]
+#[test]
+fn vopr_m42b_audit_p0_p1_p2_regressions() {
+    campaigns::run_m42b_audit_p0_p1_p2_regressions();
 }

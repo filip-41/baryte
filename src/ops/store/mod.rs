@@ -7,10 +7,10 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod btree;
-pub mod db;
+pub(crate) mod db;
 pub(crate) mod manifest;
 #[cfg(feature = "query-core")]
-pub mod query;
+pub(crate) mod query;
 pub(crate) mod sidx;
 pub(crate) mod vlog;
 pub(crate) mod wal;
@@ -231,6 +231,52 @@ impl TableDef {
     }
 }
 
+/// Validates a single [`ScalarValue`] against `col`.
+pub(crate) fn validate_scalar_against_col(
+    val: &ScalarValue,
+    col: &ColumnSpec,
+    enforce_not_null: bool,
+) -> Result<(), DbError> {
+    use LogicalType as LT;
+    use ScalarValue as SV;
+    if matches!(val, SV::Null | SV::Absent) {
+        ensure!(
+            !enforce_not_null || col.nullable,
+            DbError::SchemaMismatch(format!("non-nullable `{}` is null", col.name))
+        );
+        return Ok(());
+    }
+    let ok = match (col.logical_type.unwrap_dict(), val) {
+        (LT::Null, SV::Null)
+        | (LT::Bool, SV::Bool(_))
+        | (LT::Int32, SV::Int32(_))
+        | (LT::Int64, SV::Int64(_))
+        | (LT::UInt64, SV::UInt64(_))
+        | (LT::Float64, SV::Float64(_))
+        | (LT::Date32, SV::Date32(_))
+        | (LT::Utf8, SV::Utf8(_))
+        | (LT::Binary, SV::Binary(_))
+        | (LT::Variant, SV::Variant(_))
+        | (LT::List(_), SV::List(_))
+        | (LT::Struct(_), SV::Struct(_)) => true,
+        (
+            LT::Timestamp64 { unit, tz_id },
+            SV::Timestamp64 {
+                unit: su,
+                tz_id: stz,
+                ..
+            },
+        ) => su == unit && stz == tz_id,
+        (LT::Decimal { scale, .. }, SV::Decimal128 { scale: vs, .. }) => vs == scale,
+        _ => false,
+    };
+    ensure!(
+        ok,
+        DbError::SchemaMismatch(format!("column `{}` type mismatch", col.name))
+    );
+    Ok(())
+}
+
 /// Validates a row of [`ScalarValue`]s against `cols`.
 pub(crate) fn validate_row_against_cols(
     row: &[ScalarValue],
@@ -240,44 +286,8 @@ pub(crate) fn validate_row_against_cols(
         row.len() == cols.len(),
         DbError::SchemaMismatch(format!("row cols {} != {}", row.len(), cols.len()))
     );
-    use LogicalType as LT;
-    use ScalarValue as SV;
     for (col, val) in cols.iter().zip(row) {
-        if matches!(val, SV::Null | SV::Absent) {
-            ensure!(
-                col.nullable,
-                DbError::SchemaMismatch(format!("non-nullable `{}` is null", col.name))
-            );
-            continue;
-        }
-        let ok = match (col.logical_type.unwrap_dict(), val) {
-            (LT::Null, SV::Null)
-            | (LT::Bool, SV::Bool(_))
-            | (LT::Int32, SV::Int32(_))
-            | (LT::Int64, SV::Int64(_))
-            | (LT::UInt64, SV::UInt64(_))
-            | (LT::Float64, SV::Float64(_))
-            | (LT::Date32, SV::Date32(_))
-            | (LT::Utf8, SV::Utf8(_))
-            | (LT::Binary, SV::Binary(_))
-            | (LT::Variant, SV::Variant(_))
-            | (LT::List(_), SV::List(_))
-            | (LT::Struct(_), SV::Struct(_)) => true,
-            (
-                LT::Timestamp64 { unit, tz_id },
-                SV::Timestamp64 {
-                    unit: su,
-                    tz_id: stz,
-                    ..
-                },
-            ) => su == unit && stz == tz_id,
-            (LT::Decimal { scale, .. }, SV::Decimal128 { scale: vs, .. }) => vs == scale,
-            _ => false,
-        };
-        ensure!(
-            ok,
-            DbError::SchemaMismatch(format!("column `{}` type mismatch", col.name))
-        );
+        validate_scalar_against_col(val, col, true)?;
     }
     Ok(())
 }
