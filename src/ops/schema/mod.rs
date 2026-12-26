@@ -13,6 +13,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+/// Multi-target type and schema code generator (Rust, TypeScript, Python, SQL DDL, JSON Schema 2020-12).
+#[cfg(feature = "schema-tools")]
+pub mod codegen;
+/// Streaming MDL schema inferrer over JSON bytes, `TreeTape`, and columnar `VectorBatch`.
+#[cfg(feature = "schema-tools")]
+pub mod infer;
 /// Frozen arena-indexed schema IR, Tarjan SCC tier classifier, peephole fusion, and regex normalizer.
 pub mod ir;
 /// SQL DDL (`CREATE TABLE` / `ALTER TABLE`) and `.sty` columnar schema loaders.
