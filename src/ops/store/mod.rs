@@ -137,7 +137,14 @@ impl IndexDef {
                 c < table.columns.len() && !self.cols[..i].contains(&c),
                 DbError::InvalidArgument("bad index col")
             );
-            let ty = table.columns[c].logical_type.unwrap_dict();
+            let col = &table.columns[c];
+            if is_s {
+                ensure!(
+                    !col.name.contains('\0') && col.name.len() < sidx::MAX_SEARCH_FIELD_NAME_BYTES,
+                    DbError::InvalidArgument("invalid search column name")
+                );
+            }
+            let ty = col.logical_type.unwrap_dict();
             ensure!(
                 if is_s {
                     matches!(ty, LogicalType::Utf8 | LogicalType::Variant)

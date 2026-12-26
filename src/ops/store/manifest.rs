@@ -222,7 +222,6 @@ pub(crate) enum VersionEdit {
     ClearRetiredBefore(CommitSeq),
     CreateIndex(IndexDef),
     DropIndex(IndexId),
-    #[allow(dead_code)] // Emitted by M4.2b Wave 2 `.sidx` writer.
     AddSidx(SidxSegmentMeta),
     RetireSidx(SegmentId, CommitSeq),
 }

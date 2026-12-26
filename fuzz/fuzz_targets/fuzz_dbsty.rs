@@ -397,7 +397,56 @@ fn baseline_dbsty_files() -> &'static BTreeMap<String, Vec<u8>> {
     })
 }
 
-fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool) {
+fn fuzz_search_params(seed: &[u8]) -> (String, String, String, SearchOptions) {
+    let b = |i: usize| seed.get(i).copied().unwrap_or(0);
+    let q_len = (b(0) as usize % 32).min(seed.len().saturating_sub(6));
+    let q_raw = String::from_utf8_lossy(&seed[seed.len().saturating_sub(q_len)..]).into_owned();
+    let q_str = if q_raw.is_empty() {
+        String::from("row payload")
+    } else {
+        q_raw
+    };
+    let sql_safe: String = q_str
+        .chars()
+        .filter(|&c| c != '\'' && c != '\0' && !c.is_control())
+        .take(24)
+        .collect();
+    let like_pat = if sql_safe.is_empty() {
+        String::from("%payload%")
+    } else {
+        format!("%{sql_safe}%")
+    };
+    let re_pat = if sql_safe.is_empty() {
+        String::from("row|payload")
+    } else {
+        sql_safe
+    };
+    let opts = SearchOptions {
+        limit: (b(1) & 1 != 0).then_some((b(2) as usize) % 16),
+        k1: match b(3) & 3 {
+            0 => 1.2,
+            1 => 0.0,
+            2 => f64::from(b(4)) / 10.0,
+            _ => f64::NAN,
+        },
+        b: match (b(3) >> 2) & 3 {
+            0 => 0.75,
+            1 => 0.0,
+            2 => 1.0,
+            _ => f64::from(b(5)) / 255.0,
+        },
+        field_weights: if b(3) & 16 != 0 {
+            vec![f64::from(b(4)), f64::from(b(5))]
+        } else {
+            Vec::new()
+        },
+        require_all_terms: (b(3) & 32) != 0,
+    };
+    (q_str, like_pat, re_pat, opts)
+}
+
+fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool, seed: &[u8]) {
+    let (q_str, like_pat, re_pat, sopts) = fuzz_search_params(seed);
     // 1. Read-only open + verify + scan_table + scan_rows + point get + DbTableSource SQL.
     let ro_vfs = Arc::new(FuzzStoreVfs::from_files(files.clone()));
     if let Ok(db) = DbEngine::open_read_only(
@@ -427,32 +476,39 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool)
                             );
                         }
                         IndexKind::Search => {
-                            let _ = rtx.search(
-                                &t.name,
-                                &idx.name,
-                                "row payload",
-                                &SearchOptions::default(),
-                            );
-                            let _ = rtx.search_source(
-                                &t.name,
-                                &idx.name,
-                                "padding",
-                                &SearchOptions::default(),
-                            );
+                            let _ = rtx.search(&t.name, &idx.name, &q_str, &sopts);
+                            let _ = rtx.search_source(&t.name, &idx.name, &q_str, &sopts);
                         }
                     }
                 }
                 if let Ok(src) = DbTableSource::from_read_tx(Arc::clone(&rtx), &t.name) {
-                    let qe = QueryEngine::new()
-                        .with_table(&t.name, Arc::new(src) as Arc<dyn TableSource>);
+                    let src = Arc::new(src);
+                    let mut re_hint = stury::ops::query::ScanHint::default();
+                    re_hint
+                        .text_hints
+                        .push((1, stury::ops::query::TextSearchHint::Regex(re_pat.clone())));
+                    let _ = src.open_source_with_hint(
+                        None,
+                        &[],
+                        None,
+                        None,
+                        &re_hint,
+                        &stury::host::InlineExecutor,
+                        &NeverCancel,
+                    );
+                    let qe = QueryEngine::new().with_table(&t.name, src as Arc<dyn TableSource>);
                     let _ = qe.query_sql_serial(&format!("SELECT COUNT(*) FROM {}", t.name));
                     let _ = qe.query_sql_serial(&format!(
-                        "SELECT * FROM {} WHERE search(val, 'payload')",
-                        t.name
+                        "SELECT * FROM {} WHERE search(val, '{}')",
+                        t.name, re_pat
                     ));
                     let _ = qe.query_sql_serial(&format!(
-                        "SELECT * FROM {} WHERE val LIKE '%payload%'",
-                        t.name
+                        "SELECT * FROM {} WHERE val LIKE '{}'",
+                        t.name, like_pat
+                    ));
+                    let _ = qe.query_sql_serial(&format!(
+                        "SELECT * FROM {} WHERE val ILIKE '{}'",
+                        t.name, like_pat
                     ));
                 }
             }
@@ -472,7 +528,7 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool)
                 let _ = db.create_index(&t.name, "idx_fuzz_srch", vec![1], IndexKind::Search);
                 if let Ok(rtx) = db.begin_read() {
                     let _ = rtx.scan_table(&t.name, None, &NeverCancel);
-                    let _ = rtx.search(&t.name, "idx_fuzz_srch", "row", &SearchOptions::default());
+                    let _ = rtx.search(&t.name, "idx_fuzz_srch", &q_str, &sopts);
                 }
                 let _ = db.drop_index("idx_fuzz_srch");
             }
@@ -510,7 +566,7 @@ fn fuzz_arbitrary_directory(data: &[u8]) {
         pos += take;
         count += 1;
     }
-    exercise_open_verify_and_scan(files, true);
+    exercise_open_verify_and_scan(files, true, data);
 }
 
 /// Mode 1: Structure-aware mutation of a real valid `.dbsty/` directory, with optional
@@ -705,7 +761,7 @@ fn fuzz_mutated_baseline(data: &[u8], reforge_crc: bool) {
     }
 
     // Exercise BOTH RO and RW recovery on CRC-forged inputs too!
-    exercise_open_verify_and_scan(files, true);
+    exercise_open_verify_and_scan(files, true, data);
 }
 
 fuzz_target!(|data: &[u8]| {

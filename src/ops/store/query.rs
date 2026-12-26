@@ -16,8 +16,10 @@ use crate::formats::sty::{StyFileMeta, StyFileSource, StyReadOptions};
 use crate::host::{CancelToken, Executor, IoError, ReadAt};
 use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
-    BudgetAccount, CmpOp, ColumnStats, DynamicFilterSlot, IndexStats, LogicalType, OwnedBatch,
-    PredicateOp, ScalarValue, ScanPredicate, TableStats, eval_column_predicate,
+    BATCH_SIZE, BudgetAccount, CmpOp, ColumnPredicate, ColumnStats, DynMorselCursor, DynamicFilter,
+    DynamicFilterSlot, IndexStats, LogicalType, MorselSource, OwnedBatch, PredicateOp, ScalarValue,
+    ScanPredicate, SelectivityGate, TableStats, VectorBatch, apply_dynamic_filters_to_batch,
+    eval_column_predicate,
 };
 use crate::model::sketches::UltraLogLog;
 use crate::model::{SourceError, SourceErrorKind};
@@ -26,10 +28,10 @@ use crate::ops::query::{
     TextSearchHint,
 };
 
-use super::db::{DbEngine, ReadTx, SearchFilterOp};
+use super::db::{DbEngine, ReadTx, SearchFilterOp, bitmap_get, set_bitmap_bit};
 use super::manifest::StySegmentMeta;
 use super::sidx::{CandidateDocs, SearchOptions, TrigramQuery};
-use super::{CommitSeq, DbError, IndexDef, IndexId, IndexKind, TableDef};
+use super::{CommitSeq, DbError, IndexDef, IndexId, IndexKind, TableDef, ensure};
 
 fn db_err_to_engine(err: DbError) -> EngineError {
     match err {
@@ -188,8 +190,233 @@ struct CachedSegment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CleanMode {
     MvccMerged,
+    StyWithDelta,
     ExactEmpty,
     SingleCleanSty(u64),
+}
+
+#[derive(Default)]
+struct BitmapWorkerState {
+    inner: <StyFileSource as MorselSource<'static>>::WorkerState,
+    sel: Vec<u32>,
+    dyn_gen: u64,
+    dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
+    dyn_pred: Option<Arc<ColumnPredicate>>,
+    dyn_gates: Vec<SelectivityGate>,
+}
+
+struct BitmapFilterMorselSource {
+    inner: StyFileSource,
+    meta: Arc<StyFileMeta>,
+    excluded: Vec<u8>,
+    predicates: Vec<ScanPredicate>,
+    dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+}
+
+impl BitmapFilterMorselSource {
+    fn has_any_excluded(&self, base_ord: usize, len: usize) -> bool {
+        if len == 0 || self.excluded.is_empty() {
+            return false;
+        }
+        let first_byte = base_ord / 8;
+        if first_byte >= self.excluded.len() {
+            return false;
+        }
+        let last_byte = (base_ord + len - 1) / 8;
+        let end = (last_byte + 1).min(self.excluded.len());
+        self.excluded[first_byte..end].iter().any(|&b| b != 0)
+    }
+}
+
+impl MorselSource<'static> for BitmapFilterMorselSource {
+    type Morsel = <StyFileSource as MorselSource<'static>>::Morsel;
+    type WorkerState = BitmapWorkerState;
+
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        MorselSource::schema(&self.inner)
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        MorselSource::suggested_parallelism(&self.inner)
+    }
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        if self
+            .dynamic_filter
+            .as_ref()
+            .is_some_and(|s| s.is_always_false())
+        {
+            return None;
+        }
+        self.inner.claim_morsel()
+    }
+    #[inline]
+    fn new_worker_state(&self) -> Self::WorkerState {
+        BitmapWorkerState {
+            inner: self.inner.new_worker_state(),
+            ..BitmapWorkerState::default()
+        }
+    }
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        st: &mut Self::WorkerState,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        while self.inner.next_batch(morsel, &mut st.inner, out, cancel)? {
+            let si = (out.batch_seq >> 24) as usize;
+            let sub = (out.batch_seq & 0xFF_FFFF) as usize;
+            let base = self.meta.stripe_first_row(si).unwrap_or(0) as usize + sub * BATCH_SIZE;
+            if self.has_any_excluded(base, out.raw_len) {
+                st.sel.clear();
+                for r in 0..out.raw_len {
+                    if !bitmap_get(&self.excluded, base + r) {
+                        st.sel.push(r as u32);
+                    }
+                }
+                if st.sel.is_empty() {
+                    continue;
+                }
+                if st.sel.len() < out.raw_len {
+                    out.apply_selection(st.sel.clone());
+                }
+            }
+            for sp in &self.predicates {
+                if let Some(col) = out.columns.get(sp.col) {
+                    eval_column_predicate(
+                        col,
+                        &sp.op,
+                        out.sel.as_deref(),
+                        out.raw_len,
+                        &mut st.sel,
+                    );
+                    out.apply_selection(st.sel.clone());
+                    if out.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if out.is_empty() {
+                continue;
+            }
+            if let Some(slot) = self.dynamic_filter.as_deref() {
+                if slot.is_always_false() {
+                    continue;
+                }
+                let g = slot.generation();
+                if g != 0 {
+                    if g != st.dyn_gen {
+                        (st.dyn_filters, st.dyn_pred, st.dyn_gen) =
+                            (slot.filters_snapshot(), slot.snapshot(), g);
+                        st.dyn_gates.clear();
+                    }
+                    if let Some(ref filters) = st.dyn_filters {
+                        apply_dynamic_filters_to_batch(
+                            filters,
+                            out,
+                            &mut st.sel,
+                            &mut st.dyn_gates,
+                        );
+                    } else if let Some(ref pred) = st.dyn_pred {
+                        for sp in pred.predicates() {
+                            if let Some(col) = out.columns.get(sp.col) {
+                                eval_column_predicate(
+                                    col,
+                                    &sp.op,
+                                    out.sel.as_deref(),
+                                    out.raw_len,
+                                    &mut st.sel,
+                                );
+                                out.apply_selection(st.sel.clone());
+                                if out.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    continue;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+struct ConcatMorselSource {
+    schema: Vec<LogicalType>,
+    sources: Vec<Box<dyn DynMorselSource<'static>>>,
+}
+
+impl ConcatMorselSource {
+    fn new(schema: &TableSchema, sources: Vec<Box<dyn DynMorselSource<'static>>>) -> Self {
+        Self {
+            schema: schema
+                .columns
+                .iter()
+                .map(|c| c.logical_type.clone())
+                .collect(),
+            sources,
+        }
+    }
+}
+
+struct ConcatCursor<'a> {
+    sources: &'a [Box<dyn DynMorselSource<'static>>],
+    idx: usize,
+    cur: Option<Box<dyn DynMorselCursor<'static> + 'a>>,
+}
+
+impl DynMorselCursor<'static> for ConcatCursor<'_> {
+    fn next_batch(
+        &mut self,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        loop {
+            if self.cur.is_none() {
+                if self.idx >= self.sources.len() {
+                    return Ok(false);
+                }
+                self.cur = Some(self.sources[self.idx].new_cursor());
+            }
+            if let Some(c) = self.cur.as_mut()
+                && c.next_batch(out, cancel)?
+            {
+                out.batch_seq = ((self.idx as u64) << 40) | (out.batch_seq & 0xFF_FFFF_FFFF);
+                return Ok(true);
+            }
+            self.cur = None;
+            self.idx += 1;
+        }
+    }
+}
+
+impl DynMorselSource<'static> for ConcatMorselSource {
+    fn schema(&self) -> &[LogicalType] {
+        &self.schema
+    }
+    fn suggested_parallelism(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|s| s.suggested_parallelism())
+            .sum::<usize>()
+            .max(1)
+    }
+    fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'static> + 'a>
+    where
+        'static: 'a,
+    {
+        Box::new(ConcatCursor {
+            sources: &self.sources,
+            idx: 0,
+            cur: None,
+        })
+    }
 }
 
 /// [`TableSource`] and [`RowLookup`] adapter over a `.dbsty/` table pinned to a Snapshot
@@ -248,6 +475,8 @@ impl DbTableSource {
                 .all(|&b| b == 0)
         {
             CleanMode::SingleCleanSty(segments[0].sty_meta.row_count())
+        } else if tx.can_stream_sty_delta(def.table_id) {
+            CleanMode::StyWithDelta
         } else {
             CleanMode::MvccMerged
         };
@@ -259,12 +488,14 @@ impl DbTableSource {
         let row_hint = match clean_mode {
             CleanMode::ExactEmpty => Some(0),
             CleanMode::SingleCleanSty(rc) => usize::try_from(rc).ok(),
-            CleanMode::MvccMerged => usize::try_from(if seg_row_sum > 0 {
-                seg_row_sum
-            } else {
-                live_rows_est
-            })
-            .ok(),
+            CleanMode::StyWithDelta | CleanMode::MvccMerged => {
+                usize::try_from(if seg_row_sum > 0 {
+                    seg_row_sum
+                } else {
+                    live_rows_est
+                })
+                .ok()
+            }
         };
         let indexes = tx.table_indexes(def.table_id);
         let stats = aggregate_table_stats(
@@ -462,7 +693,7 @@ impl DbTableSource {
                     .eval_seg_text_filters(seg.meta_entry.seg_id, &text_filters)
                     .map_err(db_err_to_engine)?
                 {
-                    Some(CandidateDocs::All(0)) => {
+                    Some(c) if c.is_empty() => {
                         return BatchTableSource::new(out_schema, Vec::new()).open_source(
                             None,
                             &[],
@@ -475,7 +706,13 @@ impl DbTableSource {
                     Some(CandidateDocs::Docs(ords)) => {
                         let batches = self
                             .tx
-                            .fetch_sty_ordinals(seg.meta_entry.seg_id, &ords, &proj_cols, cancel)
+                            .fetch_sty_ordinals(
+                                seg.meta_entry.seg_id,
+                                &ords,
+                                &proj_cols,
+                                budget.clone(),
+                                cancel,
+                            )
                             .map_err(db_err_to_engine)?;
                         return BatchTableSource::new(out_schema, batches).open_source(
                             None,
@@ -500,6 +737,92 @@ impl DbTableSource {
                 StyFileSource::with_meta(Arc::clone(&seg.reader), Arc::clone(&seg.sty_meta), opts)
                     .map_err(|e| EngineError::Source(SourceError::from(e)))?,
             ));
+        }
+        if self.clean_mode == CleanMode::StyWithDelta && lookup.is_none() && text_filters.is_empty()
+        {
+            let mut plan = self
+                .tx
+                .collect_sty_delta(self.def.table_id, cancel)
+                .map_err(db_err_to_engine)?;
+            let mut sources: Vec<Box<dyn DynMorselSource<'static>>> =
+                Vec::with_capacity(self.segments.len() + 1);
+            for seg in &self.segments {
+                let extra = plan
+                    .shadowed_by_seg
+                    .remove(&seg.meta_entry.seg_id)
+                    .unwrap_or_default();
+                let has_del = seg.meta_entry.deleted_bitmap.iter().any(|&b| b != 0);
+                if !has_del && extra.is_empty() {
+                    let opts = StyReadOptions {
+                        projection: Some(proj_cols.clone()),
+                        predicates: predicates.to_vec(),
+                        budget: budget.clone(),
+                        dynamic_filter: dynamic_filter.clone(),
+                        ..Default::default()
+                    };
+                    sources.push(Box::new(
+                        StyFileSource::with_meta(
+                            Arc::clone(&seg.reader),
+                            Arc::clone(&seg.sty_meta),
+                            opts,
+                        )
+                        .map_err(|e| EngineError::Source(SourceError::from(e)))?,
+                    ));
+                } else {
+                    let mut excluded = seg.meta_entry.deleted_bitmap.clone();
+                    for ord in extra {
+                        set_bitmap_bit(&mut excluded, ord as usize);
+                    }
+                    let opts = StyReadOptions {
+                        projection: Some(proj_cols.clone()),
+                        budget: budget.clone(),
+                        ..Default::default()
+                    };
+                    let inner = StyFileSource::with_meta(
+                        Arc::clone(&seg.reader),
+                        Arc::clone(&seg.sty_meta),
+                        opts,
+                    )
+                    .map_err(|e| EngineError::Source(SourceError::from(e)))?;
+                    sources.push(Box::new(BitmapFilterMorselSource {
+                        inner,
+                        meta: Arc::clone(&seg.sty_meta),
+                        excluded,
+                        predicates: predicates.to_vec(),
+                        dynamic_filter: dynamic_filter.clone(),
+                    }));
+                }
+            }
+            if !plan.mem_live.is_empty() {
+                let mem_batches = self
+                    .tx
+                    .materialize_mem_delta_batches(&self.def, plan.mem_live, &proj_cols, cancel)
+                    .map_err(db_err_to_engine)?;
+                if !mem_batches.is_empty() {
+                    sources.push(
+                        BatchTableSource::new(out_schema.clone(), mem_batches).open_source(
+                            None,
+                            predicates,
+                            dynamic_filter,
+                            budget,
+                            exec,
+                            cancel,
+                        )?,
+                    );
+                }
+            }
+            return match sources.len() {
+                0 => BatchTableSource::new(out_schema, Vec::new()).open_source(
+                    None,
+                    &[],
+                    None,
+                    None,
+                    exec,
+                    cancel,
+                ),
+                1 => Ok(sources.pop().unwrap()),
+                _ => Ok(Box::new(ConcatMorselSource::new(&out_schema, sources))),
+            };
         }
         let (batches, preds, dyn_f) = if self.clean_mode == CleanMode::ExactEmpty {
             (Vec::new(), &[][..], None)
@@ -613,7 +936,7 @@ impl TableSource for DbTableSource {
         match self.clean_mode {
             CleanMode::ExactEmpty => Some(0),
             CleanMode::SingleCleanSty(rc) => Some(rc),
-            CleanMode::MvccMerged => None,
+            CleanMode::StyWithDelta | CleanMode::MvccMerged => None,
         }
     }
     fn table_stats(&self) -> Option<TableStats> {
@@ -688,6 +1011,10 @@ impl ReadTx {
         let def = self
             .table_def(table)
             .ok_or_else(|| DbError::NotFound(String::from(table)))?;
+        ensure!(
+            !def.columns.iter().any(|c| c.name == "_score"),
+            DbError::InvalidArgument("table already has a `_score` column")
+        );
         let hits = self.search(table, index_name, query, opts)?;
         let mut cols: Vec<(String, LogicalType)> = def
             .columns
@@ -1413,5 +1740,168 @@ mod tests {
                 "point_lookup hint must filter absent PK even with empty projection"
             );
         }
+    }
+
+    #[test]
+    fn sty_with_delta_parity_and_search_source_score_collision() {
+        let vfs: Arc<dyn crate::host::StoreVfs> =
+            Arc::new(crate::ops::store::test_vfs::MemStoreVfs::new());
+        let mut opts = DbOptions::read_write();
+        opts.auto_maintenance_mult = 0;
+        let db = DbEngine::open(vfs, opts).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "t",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("cat"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("val"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        for i in 1..=20i64 {
+            w.put(
+                "t",
+                vec![
+                    ScalarValue::Int64(i),
+                    ScalarValue::Utf8(format!("c{}", i % 3)),
+                    ScalarValue::Int64(i * 10),
+                ],
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        // Second flushed segment + uncommitted insert + update + delete -> exercises multi-seg + bitmap + mem delta!
+        let mut w = db.begin_write().unwrap();
+        w.put(
+            "t",
+            vec![
+                ScalarValue::Int64(21),
+                ScalarValue::Utf8(String::from("c0")),
+                ScalarValue::Int64(210),
+            ],
+        )
+        .unwrap();
+        w.delete("t", &[ScalarValue::Int64(2)]).unwrap();
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let mut w = db.begin_write().unwrap();
+        w.put(
+            "t",
+            vec![
+                ScalarValue::Int64(22),
+                ScalarValue::Utf8(String::from("c1")),
+                ScalarValue::Int64(220),
+            ],
+        )
+        .unwrap();
+        w.put(
+            "t",
+            vec![
+                ScalarValue::Int64(3),
+                ScalarValue::Utf8(String::from("c2")),
+                ScalarValue::Int64(999),
+            ],
+        )
+        .unwrap();
+        w.delete("t", &[ScalarValue::Int64(5)]).unwrap();
+        w.commit().unwrap();
+
+        let rtx = Arc::new(db.begin_read().unwrap());
+        let src = DbTableSource::from_read_tx(Arc::clone(&rtx), "t").unwrap();
+        assert_eq!(src.clean_mode, CleanMode::StyWithDelta);
+        let qe = QueryEngine::new().with_table("t", Arc::new(src) as Arc<dyn TableSource>);
+        // 20 original + 21 + 22 - deleted(2) - deleted(5) = 20 rows.
+        assert_eq!(
+            qe.query_sql_serial("SELECT COUNT(*) FROM t")
+                .unwrap()
+                .rows(),
+            vec![vec![ScalarValue::Int64(20)]]
+        );
+        // Expected sum: sum(1..=20)*10 - 20 - 30 - 50 + 210 + 220 + 999 = 2100 - 100 + 1429 = 3429.
+        assert_eq!(
+            qe.query_sql_serial("SELECT SUM(val) FROM t")
+                .unwrap()
+                .rows(),
+            vec![vec![ScalarValue::Decimal128 {
+                value: 3429,
+                precision: 38,
+                scale: 0,
+            }]]
+        );
+        assert_eq!(
+            qe.query_sql_serial("SELECT id FROM t WHERE val >= 210 ORDER BY id")
+                .unwrap()
+                .rows(),
+            vec![
+                vec![ScalarValue::Int64(3)],
+                vec![ScalarValue::Int64(21)],
+                vec![ScalarValue::Int64(22)],
+            ]
+        );
+        drop(qe);
+        drop(rtx);
+
+        // P2-3: search_source rejects table with existing `_score` column; P0-5: IndexDef rejects NUL/overlong search col.
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "sc",
+            vec![
+                ColumnSpec {
+                    name: String::from("id"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("_score"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                },
+                ColumnSpec {
+                    name: String::from("bad\0col"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                },
+                ColumnSpec {
+                    name: "x".repeat(112),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.commit().unwrap();
+        assert!(
+            db.create_index("sc", "bad_nul", vec![2], IndexKind::Search)
+                .is_err()
+        );
+        assert!(
+            db.create_index("sc", "bad_len", vec![3], IndexKind::Search)
+                .is_err()
+        );
+        db.create_index("sc", "ok_sc", vec![1], IndexKind::Search)
+            .unwrap();
+        let rtx2 = db.begin_read().unwrap();
+        assert!(matches!(
+            rtx2.search_source("sc", "ok_sc", "hello", &SearchOptions::default()),
+            Err(DbError::InvalidArgument(_))
+        ));
     }
 }
