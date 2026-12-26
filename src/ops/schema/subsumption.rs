@@ -26,18 +26,20 @@ use regex_automata::{Anchored, MatchKind};
 
 use super::ir::{
     ArraySpec, Constraint, Decimal128, NodeKind, NormalizedPattern, NumSpec, ObjectSpec,
-    RegexCapability, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec,
-    StringFormat, WhiteSpaceMode,
+    POW10_U128, RegexCapability, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType, StrSpec,
+    StringFormat, WhiteSpaceMode, escape_json_pointer_seg,
 };
 use super::validate::{
     ValidateOptions, ValidateScratch, decode_string_format, escape_json_str,
-    normalize_whitespace_cow, regex_matches_str, validate_format, validate_json_bytes,
+    normalize_whitespace_cow, regex_matches_str, validate_format, validate_json_node,
 };
 
 #[cfg(feature = "fmt-xml")]
-use super::ir::{CountingAutomaton, GlushkovMatch, XsdAttrUseKind, XsdContentModel};
+use super::ir::{
+    CountingAutomaton, GlushkovMatch, XsdAttrUseKind, XsdContentModel, XsdSimpleVariety,
+};
 #[cfg(feature = "fmt-xml")]
-use super::validate::{validate_xml_bytes, xsd_auto_accepts, xsd_auto_step};
+use super::validate::{validate_xml_node, xsd_auto_accepts, xsd_auto_step};
 
 /// Default DNF branch cap before degrading to [`UnknownReason::BranchLimitExceeded`].
 pub const DEFAULT_MAX_DNF_BRANCHES: usize = 32;
@@ -167,12 +169,6 @@ fn unsup() -> V {
 fn opt_ce(w: Option<String>, p: impl Into<String>, r: impl Into<String>) -> V {
     w.map_or_else(unsup, |w| ce(w, p, r))
 }
-fn nlist(doc: &Doc, n: SchemaNode) -> &[Id] {
-    let s = n.payload_a as usize;
-    doc.node_lists
-        .get(s..s.saturating_add(n.payload_b as usize))
-        .unwrap_or(&[])
-}
 
 /// Decides whether `s1` is a subschema of `s2` (`L(s1) ⊆ L(s2)`).
 ///
@@ -201,21 +197,26 @@ pub(crate) fn is_subschema_nodes(s1: &Doc, n1: Id, s2: &Doc, n2: Id, opts: &Opts
 }
 fn verify_vm_gate(s1: &Doc, n1: Id, s2: &Doc, n2: Id, v: V) -> V {
     let V::No(c) = v else { return v };
-    let (mut sc, vo) = (ValidateScratch::new(), ValidateOptions::fail_fast());
+    let (mut sc, vo) = (ValidateScratch::new(), ValidateOptions::default());
     let run = |doc: &Doc, nid: Id, sc: &mut ValidateScratch| {
-        let owned = (nid != doc.root).then(|| {
-            let mut d = doc.clone();
-            d.root = nid;
-            d
-        });
-        let d = owned.as_ref().unwrap_or(doc);
         #[cfg(feature = "fmt-xml")]
-        if d.dialect == super::SchemaDialect::Xsd10 {
-            return validate_xml_bytes(d, c.witness_json.as_bytes(), &vo, sc).valid;
+        if doc.dialect == super::SchemaDialect::Xsd10 {
+            return validate_xml_node(doc, nid, c.witness_json.as_bytes(), &vo, sc);
         }
-        validate_json_bytes(d, c.witness_json.as_bytes(), &vo, sc).valid
+        validate_json_node(doc, nid, c.witness_json.as_bytes(), &vo, sc)
     };
-    if run(s1, n1, &mut sc) && !run(s2, n2, &mut sc) {
+    let r1 = run(s1, n1, &mut sc);
+    if !r1.valid || r1.truncated {
+        return V::Unknown(U::WitnessVerificationInconclusive);
+    }
+    let r2 = run(s2, n2, &mut sc);
+    let r2_resource_trunc = r2.stats.steps > vo.max_steps
+        || r2
+            .details
+            .iter()
+            .any(|d| matches!(d.rule_id, "max-steps" | "max-depth" | "spool"))
+        || (r2.truncated && r2.result.error_count < vo.max_errors);
+    if !r2.valid && !r2_resource_trunc {
         V::No(c)
     } else {
         V::Unknown(U::WitnessVerificationInconclusive)
@@ -335,7 +336,7 @@ impl DnfCtx<'_> {
             NodeKind::StaticRef => {
                 let tgt = SchemaNodeId(pa);
                 if !self.seen.insert(tgt) {
-                    return single(SchemaType::ANY_JSON, |_| {});
+                    return Err(U::UnsupportedConstraint);
                 }
                 let r = self.pos(tgt, d + 1);
                 self.seen.remove(&tgt);
@@ -351,10 +352,10 @@ impl DnfCtx<'_> {
             | NodeKind::XsdElement
             | NodeKind::XsdComplex
             | NodeKind::XsdSimple => single(ty, |t| t.unsup = Some(U::UnsupportedConstraint)),
-            NodeKind::AllOf => self.fold_and(ty, nlist(doc, node), d + 1, false),
-            NodeKind::AnyOf => self.fold_or(nlist(doc, node), d + 1, false),
+            NodeKind::AllOf => self.fold_and(ty, doc.node_list(node), d + 1, false),
+            NodeKind::AnyOf => self.fold_or(doc.node_list(node), d + 1, false),
             NodeKind::OneOf => {
-                let (ls, mut out) = (nlist(doc, node), Vec::new());
+                let (ls, mut out) = (doc.node_list(node), Vec::new());
                 for (i, &c) in ls.iter().enumerate() {
                     let mut br = self.pos(c, d + 1)?;
                     for (j, &o) in ls.iter().enumerate() {
@@ -405,8 +406,10 @@ impl DnfCtx<'_> {
                 self.seen.remove(&tgt);
                 r
             }
-            NodeKind::AnyOf => self.fold_and(SchemaType::ANY_JSON, nlist(doc, node), d + 1, true),
-            NodeKind::AllOf => self.fold_or(nlist(doc, node), d + 1, true),
+            NodeKind::AnyOf => {
+                self.fold_and(SchemaType::ANY_JSON, doc.node_list(node), d + 1, true)
+            }
+            NodeKind::AllOf => self.fold_or(doc.node_list(node), d + 1, true),
             NodeKind::Numeric => {
                 let sp = &doc.num_specs[pa as usize];
                 if sp.multiple_of.is_some()
@@ -526,15 +529,6 @@ impl<'a> Engine<'a> {
             fuel: opts.max_fuel,
         }
     }
-    fn deref(doc: &Doc, mut id: Id) -> Id {
-        for _ in 0..32 {
-            match doc.node(id) {
-                Some(n) if n.kind == NodeKind::StaticRef => id = Id(n.payload_a),
-                _ => break,
-            }
-        }
-        id
-    }
     fn expand(&self, doc: &Doc, id: Id) -> Result<Vec<DnfTerm>, U> {
         DnfCtx {
             doc,
@@ -552,7 +546,7 @@ impl<'a> Engine<'a> {
         if depth > self.opts.max_depth {
             return V::Unknown(U::DepthExceeded);
         }
-        let (n1, n2) = (Self::deref(self.s1, n1), Self::deref(self.s2, n2));
+        let (n1, n2) = (self.s1.deref_static(n1), self.s2.deref_static(n2));
         if self.s2.node(n2).is_some_and(|n| n.kind == NodeKind::True)
             || self.s1.node(n1).is_some_and(|n| n.kind == NodeKind::False)
             || (core::ptr::eq(self.s1, self.s2) && n1 == n2)
@@ -575,7 +569,7 @@ impl<'a> Engine<'a> {
             self.assumptions.insert((n1, n2));
             let res = self.check_xsd_nodes(n1, n2, depth);
             self.assumptions.remove(&(n1, n2));
-            if self.memo.len() < self.opts.max_memo {
+            if self.assumptions.is_empty() && self.memo.len() < self.opts.max_memo {
                 self.memo.insert((n1, n2), res.clone());
             }
             return res;
@@ -605,7 +599,7 @@ impl<'a> Engine<'a> {
             }
         }
         self.assumptions.remove(&(n1, n2));
-        if self.memo.len() < self.opts.max_memo {
+        if self.assumptions.is_empty() && self.memo.len() < self.opts.max_memo {
             self.memo.insert((n1, n2), res.clone());
         }
         res
@@ -637,26 +631,49 @@ impl<'a> Engine<'a> {
             if !lhs.opaque.is_empty() {
                 return V::Unknown(U::OpaqueSqlCheck);
             }
+            let mut worst = V::Yes;
             for lit in lits {
-                if !self.term_accepts_lit(self.s1, lhs, &lit).unwrap_or(false) {
-                    continue;
-                }
-                let (mut cov, mut unk) = (false, None);
-                for rt in rhs {
-                    match self.term_accepts_lit(self.s2, rt, &lit) {
-                        Some(true) => {
-                            cov = true;
-                            break;
+                let bits: Vec<(SchemaType, String)> = match &lit {
+                    SchemaLiteral::Number(d) if d.is_integer() => {
+                        let mut bs = Vec::new();
+                        if lhs.types.contains(SchemaType::LEX_INT) {
+                            bs.push((SchemaType::LEX_INT, fmt_num(*d, SchemaType::LEX_INT)));
                         }
-                        Some(false) => {}
-                        None => unk = Some(U::UnsupportedConstraint),
+                        if lhs.types.contains(SchemaType::MATH_INT) {
+                            bs.push((SchemaType::MATH_INT, fmt_num(*d, SchemaType::MATH_INT)));
+                        }
+                        bs
+                    }
+                    _ => vec![(lit_bit(&lit), fmt_lit(&lit))],
+                };
+                for (bit, wit) in bits {
+                    match self.term_accepts_lit_bit(self.s1, lhs, &lit, bit) {
+                        Some(false) => continue,
+                        None => {
+                            if worst.is_yes() {
+                                worst = unsup();
+                            }
+                            continue;
+                        }
+                        Some(true) => {}
+                    }
+                    let (mut cov, mut unk) = (false, None);
+                    for rt in rhs {
+                        match self.term_accepts_lit_bit(self.s2, rt, &lit, bit) {
+                            Some(true) => {
+                                cov = true;
+                                break;
+                            }
+                            Some(false) => {}
+                            None => unk = Some(U::UnsupportedConstraint),
+                        }
+                    }
+                    if !cov {
+                        return unk.map_or_else(|| ce(wit, "", "enum"), V::Unknown);
                     }
                 }
-                if !cov {
-                    return unk.map_or_else(|| ce(fmt_lit(&lit), "", "enum"), V::Unknown);
-                }
             }
-            return V::Yes;
+            return worst;
         }
         let mut worst = V::Yes;
         for bit in [
@@ -726,8 +743,10 @@ impl<'a> Engine<'a> {
         let Some(ld) = NumDomain::from_specs(&lhs.nums, int_only) else {
             return V::Unknown(U::MultipleOfPeriodLimitExceeded);
         };
-        if ld.is_empty() {
-            return V::Yes;
+        match ld.is_empty() {
+            Some(true) => return V::Yes,
+            Some(false) => {}
+            None => return V::Unknown(U::MultipleOfPeriodLimitExceeded),
         }
         let mut rds = Vec::new();
         for rt in rhs {
@@ -767,6 +786,7 @@ impl<'a> Engine<'a> {
                     return V::Yes;
                 }
             }
+            let mut unresolved = false;
             for (lo, lo_excl, hi, hi_excl) in uncov {
                 let sub = NumDomain {
                     lo,
@@ -775,11 +795,15 @@ impl<'a> Engine<'a> {
                     hi_excl,
                     ..ld
                 };
+                if sub.is_empty() == Some(true) {
+                    continue;
+                }
                 if let Some(w) = sub.pick_witness(bit) {
                     return ce(fmt_num(w, bit), "", "minimum/maximum");
                 }
+                unresolved = true;
             }
-            return V::Yes;
+            return if unresolved { unsup() } else { V::Yes };
         }
         match find_uncovered_num(&ld, &rds, bit) {
             Ok(None) => V::Yes,
@@ -936,7 +960,11 @@ impl<'a> Engine<'a> {
         }
         let closed1 = o1.additional_is_false(self.s1);
         let max1 = if closed1 {
-            let k = o1.props.len() as u32;
+            let k = o1
+                .props
+                .values()
+                .filter(|ids| !any_false(self.s1, ids))
+                .count() as u32;
             Some(o1.max_props.map_or(k, |m| m.min(k)))
         } else {
             o1.max_props
@@ -964,7 +992,7 @@ impl<'a> Engine<'a> {
                 V::No(c) => {
                     return opt_ce(
                         self.synth_obj(o1, &[(key, &c.witness_json)], None, o1.min_props, depth),
-                        format!("/{}{}", escape_ptr(key), c.failing_path),
+                        format!("/{}{}", escape_json_pointer_seg(key), c.failing_path),
                         c.violated_rule,
                     );
                 }
@@ -1053,20 +1081,25 @@ impl<'a> Engine<'a> {
                 _ => {}
             }
         }
-        if a2.unique_items && !a1.unique_items && a1.max_items.is_none_or(|m| m >= 2) {
-            let e0 = a1.elem(0);
-            if e0 == a1.elem(1)
-                && let Some(wi) = self.synth_conj(self.s1, &e0, depth + 1)
-            {
+        if a2.unique_items
+            && !a1.unique_items
+            && a1.max_items.is_none_or(|m| m >= 2)
+            && !any_false(self.s1, &a1.elem(0))
+            && !any_false(self.s1, &a1.elem(1))
+        {
+            let mut both = a1.elem(0);
+            let e1 = a1.elem(1);
+            if both != e1 {
+                both.extend(e1);
+            }
+            let synth_dup = self.synth_conj(self.s1, &both, depth + 1).and_then(|wi| {
                 let mut items = vec![wi.clone(), wi];
                 while items.len() < a1.min_items as usize {
-                    let Some(x) = self.synth_conj(self.s1, &a1.elem(items.len()), depth + 1) else {
-                        return unsup();
-                    };
-                    items.push(x);
+                    items.push(self.synth_conj(self.s1, &a1.elem(items.len()), depth + 1)?);
                 }
-                return ce(format!("[{}]", items.join(",")), "", "uniqueItems");
-            }
+                Some(format!("[{}]", items.join(",")))
+            });
+            return opt_ce(synth_dup, "", "uniqueItems");
         }
         worst
     }
@@ -1117,6 +1150,12 @@ impl<'a> Engine<'a> {
                     &self.s1.xsd_elems[a.payload_a as usize],
                     &self.s2.xsd_elems[b.payload_a as usize],
                 );
+                if e1.abstract_elem {
+                    return V::Yes;
+                }
+                if e2.abstract_elem {
+                    return unsup();
+                }
                 let (q1, q2) = (
                     self.s1.qname(e1.qname).unwrap_or(("", "")),
                     self.s2.qname(e2.qname).unwrap_or(("", "")),
@@ -1143,6 +1182,12 @@ impl<'a> Engine<'a> {
                         "xsd-nillable",
                     );
                 }
+                if e2.fixed_val.is_some()
+                    && e1.fixed_val.and_then(|f| self.s1.sym(f))
+                        != e2.fixed_val.and_then(|f| self.s2.sym(f))
+                {
+                    return unsup();
+                }
                 self.check_nodes(e1.default_type, e2.default_type, depth + 1)
             }
             (NodeKind::XsdComplex, NodeKind::XsdComplex) => {
@@ -1150,41 +1195,154 @@ impl<'a> Engine<'a> {
                     &self.s1.xsd_complex[a.payload_a as usize],
                     &self.s2.xsd_complex[b.payload_a as usize],
                 );
-                if c2.attrs.iter().any(|a2| {
-                    a2.use_kind == XsdAttrUseKind::Required
-                        && !c1.attrs.iter().any(|a1| {
-                            a1.use_kind == XsdAttrUseKind::Required
-                                && self.s1.qname(a1.qname) == self.s2.qname(a2.qname)
-                        })
-                }) {
+                if c1.attr_wildcard.is_some() || c2.attr_wildcard.is_some() {
                     return unsup();
                 }
-                match (c1.content_kind, c2.content_kind) {
+                for a2 in &c2.attrs {
+                    let q2 = self.s2.qname(a2.qname);
+                    match a2.use_kind {
+                        XsdAttrUseKind::Required => {
+                            if !c1.attrs.iter().any(|a1| {
+                                a1.use_kind == XsdAttrUseKind::Required
+                                    && self.s1.qname(a1.qname) == q2
+                            }) {
+                                return unsup();
+                            }
+                        }
+                        XsdAttrUseKind::Prohibited => {
+                            if c1.attrs.iter().any(|a1| {
+                                a1.use_kind != XsdAttrUseKind::Prohibited
+                                    && self.s1.qname(a1.qname) == q2
+                            }) {
+                                return unsup();
+                            }
+                        }
+                        XsdAttrUseKind::Optional => {}
+                    }
+                }
+                let attr_pairs: Vec<(Id, Id)> = {
+                    let mut pairs = Vec::new();
+                    for a1 in &c1.attrs {
+                        if a1.use_kind == XsdAttrUseKind::Prohibited {
+                            continue;
+                        }
+                        let q1 = self.s1.qname(a1.qname);
+                        let Some(a2) = c2.attrs.iter().find(|a2| {
+                            a2.use_kind != XsdAttrUseKind::Prohibited
+                                && self.s2.qname(a2.qname) == q1
+                        }) else {
+                            return unsup();
+                        };
+                        if a2.fixed_val.is_some()
+                            && a1.fixed_val.and_then(|f| self.s1.sym(f))
+                                != a2.fixed_val.and_then(|f| self.s2.sym(f))
+                        {
+                            return unsup();
+                        }
+                        pairs.push((a1.ty, a2.ty));
+                    }
+                    pairs
+                };
+                for (t1, t2) in attr_pairs {
+                    if !self.check_nodes(t1, t2, depth + 1).is_yes() {
+                        return unsup();
+                    }
+                }
+                let (ck1, ct1, ck2, ct2) = (
+                    c1.content_kind,
+                    c1.content_target,
+                    c2.content_kind,
+                    c2.content_target,
+                );
+                match (ck1, ck2) {
                     (XsdContentModel::ElementOnly, XsdContentModel::ElementOnly)
-                    | (XsdContentModel::Mixed, XsdContentModel::Mixed) => check_xsd_auto_subset(
-                        self.s1,
-                        &self.s1.automata[c1.content_target as usize],
-                        self.s2,
-                        &self.s2.automata[c2.content_target as usize],
-                        self.opts,
-                    ),
+                    | (XsdContentModel::Mixed, XsdContentModel::Mixed) => {
+                        let pairs = match check_xsd_auto_subset(
+                            self.s1,
+                            &self.s1.automata[ct1 as usize],
+                            self.s2,
+                            &self.s2.automata[ct2 as usize],
+                            self.opts,
+                        ) {
+                            Ok(p) => p,
+                            Err(v) => return v,
+                        };
+                        for (en1, en2) in pairs {
+                            if !self.check_nodes(en1, en2, depth + 1).is_yes() {
+                                return unsup();
+                            }
+                        }
+                        V::Yes
+                    }
                     (XsdContentModel::Empty, XsdContentModel::Empty) => V::Yes,
-                    (XsdContentModel::Simple, XsdContentModel::Simple) => self.check_nodes(
-                        SchemaNodeId(c1.content_target),
-                        SchemaNodeId(c2.content_target),
-                        depth + 1,
-                    ),
+                    (XsdContentModel::Simple, XsdContentModel::Simple) => {
+                        if self
+                            .check_nodes(SchemaNodeId(ct1), SchemaNodeId(ct2), depth + 1)
+                            .is_yes()
+                        {
+                            V::Yes
+                        } else {
+                            unsup()
+                        }
+                    }
                     _ => unsup(),
                 }
             }
             (NodeKind::XsdSimple, NodeKind::XsdSimple) => {
-                match (
-                    self.s1.xsd_simple[a.payload_a as usize].facets,
-                    self.s2.xsd_simple[b.payload_a as usize].facets,
-                ) {
-                    (Some(f1), Some(f2)) => self.check_nodes(f1, f2, depth + 1),
-                    (_, None) if b.types.contains(a.types) => V::Yes,
-                    _ => unsup(),
+                let (sp1, sp2) = (
+                    &self.s1.xsd_simple[a.payload_a as usize],
+                    &self.s2.xsd_simple[b.payload_a as usize],
+                );
+                if sp1.variety != sp2.variety
+                    || sp1.variety != XsdSimpleVariety::Atomic
+                    || sp1.whitespace != sp2.whitespace
+                {
+                    return unsup();
+                }
+                let (b1, b2, f1, f2) = (sp1.base, sp2.base, sp1.facets, sp2.facets);
+                if let Some(base1) = b1 {
+                    if b2.is_none() {
+                        return if self.check_nodes(base1, n2, depth + 1).is_yes() {
+                            V::Yes
+                        } else {
+                            unsup()
+                        };
+                    }
+                    let Some(base2) = b2 else {
+                        return unsup();
+                    };
+                    if !self.check_nodes(base1, base2, depth + 1).is_yes() {
+                        return unsup();
+                    }
+                } else if b2.is_some() {
+                    return unsup();
+                } else {
+                    let bn1 = sp1.builtin.and_then(|s| self.s1.sym(s));
+                    let bn2 = sp2.builtin.and_then(|s| self.s2.sym(s));
+                    let ok_bi = match (bn1, bn2) {
+                        (Some(x), Some(y)) if x == y => true,
+                        (Some(x), Some(y))
+                            if is_xsd_int_builtin(x)
+                                && (is_xsd_int_builtin(y) || y == "decimal") =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !ok_bi {
+                        return unsup();
+                    }
+                }
+                match (f1, f2) {
+                    (Some(x1), Some(x2)) => {
+                        if self.check_nodes(x1, x2, depth + 1).is_yes() {
+                            V::Yes
+                        } else {
+                            unsup()
+                        }
+                    }
+                    (_, None) => V::Yes,
+                    (None, Some(_)) => unsup(),
                 }
             }
             _ => unsup(),
@@ -1199,11 +1357,11 @@ impl<'a> Engine<'a> {
         if let Some(lits) = extract_finite_literals(t) {
             return !lits
                 .iter()
-                .any(|l| self.term_accepts_lit(self.s1, t, l).unwrap_or(false));
+                .any(|l| self.term_accepts_lit(self.s1, t, l).unwrap_or(true));
         }
         if t.types.without(SchemaType::JSON_NUM).is_empty()
             && NumDomain::from_specs(&t.nums, !t.types.contains(SchemaType::NUMBER))
-                .is_some_and(|d| d.is_empty())
+                .is_some_and(|d| d.is_empty() == Some(true))
         {
             return true;
         }
@@ -1211,10 +1369,23 @@ impl<'a> Engine<'a> {
             && MergedStr::from_specs(self.s1, &t.strs).is_ok_and(|m| m.is_trivially_empty())
     }
     fn term_accepts_lit(&self, doc: &SchemaDoc, t: &DnfTerm, lit: &SchemaLiteral) -> Option<bool> {
+        let bits = match lit {
+            SchemaLiteral::Number(d) if d.is_integer() => SchemaType::SEMANTIC_INT,
+            _ => lit_bit(lit),
+        };
+        self.term_accepts_lit_bit(doc, t, lit, bits)
+    }
+    fn term_accepts_lit_bit(
+        &self,
+        doc: &SchemaDoc,
+        t: &DnfTerm,
+        lit: &SchemaLiteral,
+        bit: SchemaType,
+    ) -> Option<bool> {
         if t.rhs_block().is_some() {
             return None;
         }
-        if !t.types.intersects(lit_bit(lit))
+        if !t.types.intersects(bit)
             || !t.consts.iter().all(|c| c == lit)
             || !t.enums.iter().all(|e| e.contains(lit))
         {
@@ -1222,9 +1393,10 @@ impl<'a> Engine<'a> {
         }
         match lit {
             SchemaLiteral::Null | SchemaLiteral::Bool(_) => Some(true),
-            SchemaLiteral::Number(d) => Some(
-                NumDomain::from_specs(&t.nums, !t.types.contains(SchemaType::NUMBER))?.contains(*d),
-            ),
+            SchemaLiteral::Number(d) => {
+                let dom = NumDomain::from_specs(&t.nums, !t.types.contains(SchemaType::NUMBER))?;
+                dom.contains_checked(*d)
+            }
             SchemaLiteral::String(s) => {
                 let mut sc = ValidateScratch::new();
                 for sp in &t.strs {
@@ -1425,19 +1597,17 @@ fn extract_finite_literals(t: &DnfTerm) -> Option<Vec<SchemaLiteral>> {
 
 // Exact Decimal128 Interval + Periodic multipleOf Lattice
 
-const POW10: [u128; 39] = {
-    let (mut t, mut i) = ([1u128; 39], 1);
-    while i < 39 {
-        t[i] = t[i - 1] * 10;
-        i += 1;
-    }
-    t
-};
+enum GridPoint {
+    Some(Decimal128),
+    Empty,
+    Overflow,
+}
+
 fn scale_pair(a: Decimal128, b: Decimal128) -> Option<(i128, i128, u8)> {
     let (a, b) = (a.normalize(), b.normalize());
     let s = a.scale.max(b.scale);
-    let pa = i128::try_from(*POW10.get(usize::from(s - a.scale))?).ok()?;
-    let pb = i128::try_from(*POW10.get(usize::from(s - b.scale))?).ok()?;
+    let pa = i128::try_from(*POW10_U128.get(usize::from(s - a.scale))?).ok()?;
+    let pb = i128::try_from(*POW10_U128.get(usize::from(s - b.scale))?).ok()?;
     Some((a.mantissa.checked_mul(pa)?, b.mantissa.checked_mul(pb)?, s))
 }
 fn decimal_lcm(a: Decimal128, b: Decimal128) -> Option<Decimal128> {
@@ -1513,35 +1683,60 @@ impl NumDomain {
         }
         Some(d)
     }
-    fn is_empty(&self) -> bool {
+    fn in_bounds(&self, v: Decimal128) -> bool {
+        self.lo.is_none_or(|lo| {
+            let o = v.cmp_exact(lo);
+            o == Ordering::Greater || (!self.lo_excl && o == Ordering::Equal)
+        }) && self.hi.is_none_or(|hi| {
+            let o = v.cmp_exact(hi);
+            o == Ordering::Less || (!self.hi_excl && o == Ordering::Equal)
+        })
+    }
+    fn contains_checked(&self, v: Decimal128) -> Option<bool> {
+        if (self.int_only && !v.is_integer())
+            || !self.in_bounds(v)
+            || self
+                .max_total_digits
+                .is_some_and(|td| v.total_digits() > td)
+            || self
+                .max_fraction_digits
+                .is_some_and(|fd| v.fraction_digits() > fd)
+        {
+            return Some(false);
+        }
+        match self.multiple_of {
+            None => Some(true),
+            Some(m) => v.is_multiple_of(m),
+        }
+    }
+    fn is_empty(&self) -> Option<bool> {
         let (Some(lo), Some(hi)) = (self.lo, self.hi) else {
-            return false;
+            return Some(false);
         };
         match lo.cmp_exact(hi) {
-            Ordering::Greater => true,
-            Ordering::Equal => self.lo_excl || self.hi_excl || !self.contains(lo),
-            Ordering::Less => self.multiple_of.is_some() && self.first_grid_point().is_none(),
+            Ordering::Greater => Some(true),
+            Ordering::Equal => {
+                if self.lo_excl || self.hi_excl {
+                    Some(true)
+                } else {
+                    self.contains_checked(lo).map(|ok| !ok)
+                }
+            }
+            Ordering::Less => {
+                if self.multiple_of.is_some() {
+                    match self.first_grid_point() {
+                        GridPoint::Some(_) => Some(false),
+                        GridPoint::Empty => Some(true),
+                        GridPoint::Overflow => None,
+                    }
+                } else {
+                    Some(false)
+                }
+            }
         }
     }
     fn contains(&self, v: Decimal128) -> bool {
-        (!self.int_only || v.is_integer())
-            && self.lo.is_none_or(|lo| {
-                let o = v.cmp_exact(lo);
-                o == Ordering::Greater || (!self.lo_excl && o == Ordering::Equal)
-            })
-            && self.hi.is_none_or(|hi| {
-                let o = v.cmp_exact(hi);
-                o == Ordering::Less || (!self.hi_excl && o == Ordering::Equal)
-            })
-            && self
-                .multiple_of
-                .is_none_or(|m| v.is_multiple_of(m) == Some(true))
-            && self
-                .max_total_digits
-                .is_none_or(|td| v.total_digits() <= td)
-            && self
-                .max_fraction_digits
-                .is_none_or(|fd| v.fraction_digits() <= fd)
+        self.contains_checked(v) == Some(true)
     }
     fn is_subset_of(&self, o: &Self) -> bool {
         o.lo.is_none_or(|rl| {
@@ -1565,7 +1760,7 @@ impl NumDomain {
             && o.max_fraction_digits
                 .is_none_or(|f2| self.max_fraction_digits.is_some_and(|f1| f1 <= f2))
     }
-    fn first_grid_point(&self) -> Option<Decimal128> {
+    fn first_grid_point(&self) -> GridPoint {
         let step = self
             .multiple_of
             .unwrap_or(Decimal128::from_i64(1))
@@ -1575,28 +1770,45 @@ impl NumDomain {
             .map(|x| (x, true, self.lo_excl))
             .or_else(|| self.hi.map(|x| (x, false, self.hi_excl)))
         {
-            let (bm, sm, s) = scale_pair(bd, step)?;
+            let Some((bm, sm, s)) = scale_pair(bd, step) else {
+                return GridPoint::Overflow;
+            };
             if sm <= 0 {
-                return None;
+                return GridPoint::Overflow;
             }
             let r = bm.rem_euclid(sm);
             let q = if is_lo {
-                bm.div_euclid(sm).checked_add(i128::from(excl || r != 0))?
+                bm.div_euclid(sm).checked_add(i128::from(excl || r != 0))
             } else {
-                bm.div_euclid(sm).checked_sub(i128::from(excl && r == 0))?
+                bm.div_euclid(sm).checked_sub(i128::from(excl && r == 0))
             };
-            let c = Decimal128::new(q.checked_mul(sm)?, s)?;
-            self.contains(c).then_some(c)
+            let Some(c) = q
+                .and_then(|q| q.checked_mul(sm))
+                .and_then(|m| Decimal128::new(m, s))
+            else {
+                return GridPoint::Overflow;
+            };
+            if !self.in_bounds(c) {
+                GridPoint::Empty
+            } else if self.contains(c) {
+                GridPoint::Some(c)
+            } else {
+                GridPoint::Overflow
+            }
+        } else if self.contains(Decimal128::ZERO) {
+            GridPoint::Some(Decimal128::ZERO)
+        } else if self.contains(step) {
+            GridPoint::Some(step)
         } else {
-            self.contains(Decimal128::ZERO)
-                .then_some(Decimal128::ZERO)
-                .or_else(|| self.contains(step).then_some(step))
+            GridPoint::Overflow
         }
     }
     fn pick_witness(&self, bit: SchemaType) -> Option<Decimal128> {
         let frac = bit == SchemaType::NUMBER;
         if let Some(m) = self.multiple_of {
-            let f = self.first_grid_point()?;
+            let GridPoint::Some(f) = self.first_grid_point() else {
+                return None;
+            };
             if frac
                 && f.is_integer()
                 && let Some(nx) = decimal_add(f, m)
@@ -1691,23 +1903,54 @@ fn find_uncovered_num(
             _ => Err(U::MultipleOfPeriodLimitExceeded),
         };
     };
-    let Some(mut cur) = lhs.first_grid_point() else {
-        return Ok(None);
+    let mut cur = match lhs.first_grid_point() {
+        GridPoint::Some(c) => c,
+        GridPoint::Empty => return Ok(None),
+        GridPoint::Overflow => return Err(U::MultipleOfPeriodLimitExceeded),
     };
+    let step_norm = step.normalize();
+    let dir_step = if lhs.lo.is_none() && lhs.hi.is_some() {
+        Decimal128::new(
+            step_norm
+                .mantissa
+                .checked_neg()
+                .ok_or(U::MultipleOfPeriodLimitExceeded)?,
+            step_norm.scale,
+        )
+        .ok_or(U::MultipleOfPeriodLimitExceeded)?
+    } else {
+        step_norm
+    };
+    let lhs_finite_unfaceted = lhs.lo.is_some()
+        && lhs.hi.is_some()
+        && lhs.max_total_digits.is_none()
+        && lhs
+            .max_fraction_digits
+            .is_none_or(|fd| fd >= step_norm.scale);
     let mut period = None;
     if lhs.lo.is_none()
         && lhs.hi.is_none()
-        && rhs
-            .iter()
-            .all(|(rd, f)| rd.lo.is_none() && rd.hi.is_none() && f.is_none())
+        && lhs.max_total_digits.is_none()
+        && lhs
+            .max_fraction_digits
+            .is_none_or(|fd| fd >= step_norm.scale)
+        && rhs.iter().all(|(rd, f)| {
+            rd.lo.is_none()
+                && rd.hi.is_none()
+                && f.is_none()
+                && rd.max_total_digits.is_none()
+                && rd
+                    .max_fraction_digits
+                    .is_none_or(|fd| fd >= step_norm.scale)
+        })
     {
-        let mut lcm = step;
+        let mut lcm = step_norm;
         for (rd, _) in rhs {
             if let Some(m) = rd.multiple_of {
                 lcm = decimal_lcm(lcm, m).ok_or(U::MultipleOfPeriodLimitExceeded)?;
             }
         }
-        if let Some((ml, ms, _)) = scale_pair(lcm, step)
+        if let Some((ml, ms, _)) = scale_pair(lcm, step_norm)
             && ms > 0
         {
             let ratio = ml.unsigned_abs() / ms.unsigned_abs();
@@ -1719,14 +1962,18 @@ fn find_uncovered_num(
     }
     for _ in 0..period.unwrap_or(MULTIPLE_OF_SCAN_CAP) {
         if !lhs.contains(cur) {
-            return Ok(None);
+            return if lhs_finite_unfaceted {
+                Ok(None)
+            } else {
+                Err(U::MultipleOfPeriodLimitExceeded)
+            };
         }
         if !cov(cur) {
             return Ok(Some(cur));
         }
-        match decimal_add(cur, step) {
+        match decimal_add(cur, dir_step) {
             Some(nx) => cur = nx,
-            None => break,
+            None => return Err(U::MultipleOfPeriodLimitExceeded),
         }
     }
     if period.is_some() {
@@ -1963,6 +2210,7 @@ fn product_bfs_witness(
         vec![(usize::MAX, 0u8)],
         VecDeque::from([(init, 0usize)]),
     );
+    let mut saw_non_utf8 = false;
     while let Some((cur, ci)) = q.pop_front() {
         'byte: for &b in &reps {
             let mut nxt = Vec::with_capacity(all.len());
@@ -1980,8 +2228,9 @@ fn product_bfs_witness(
                     p = par[p].0;
                 }
                 bs.reverse();
-                if let Ok(s) = String::from_utf8(bs) {
-                    return Ok(Some(s));
+                match String::from_utf8(bs) {
+                    Ok(s) => return Ok(Some(s)),
+                    Err(_) => saw_non_utf8 = true,
                 }
             }
             if vis.insert(nxt.clone()) {
@@ -1993,7 +2242,31 @@ fn product_bfs_witness(
             }
         }
     }
-    Ok(None)
+    if saw_non_utf8 {
+        Err(U::UnsupportedConstraint)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "fmt-xml")]
+fn is_xsd_int_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "integer"
+            | "nonPositiveInteger"
+            | "negativeInteger"
+            | "nonNegativeInteger"
+            | "positiveInteger"
+            | "long"
+            | "int"
+            | "short"
+            | "byte"
+            | "unsignedLong"
+            | "unsignedInt"
+            | "unsignedShort"
+            | "unsignedByte"
+    )
 }
 
 #[cfg(feature = "fmt-xml")]
@@ -2003,26 +2276,36 @@ fn check_xsd_auto_subset(
     s2: &Doc,
     a2: &CountingAutomaton,
     opts: &Opts,
-) -> V {
+) -> Result<BTreeSet<(Id, Id)>, V> {
     if a1.is_all_group || a2.is_all_group {
-        let ok = a1.is_all_group
-            && a2.is_all_group
-            && a2.all_items.iter().all(|&(q2, _, m2, _)| {
-                m2 == 0
-                    || a1
-                        .all_items
-                        .iter()
-                        .any(|&(q1, _, m1, _)| s1.qname(q1) == s2.qname(q2) && m1 >= m2)
-            })
-            && a1.all_items.iter().all(|&(q1, _, _, mx1)| {
-                a2.all_items
+        if !(a1.is_all_group && a2.is_all_group && (!a1.nullable || a2.nullable)) {
+            return Err(unsup());
+        }
+        let mut pairs = BTreeSet::new();
+        for &(q2, _, m2, _) in &a2.all_items {
+            if m2 > 0
+                && !a1
+                    .all_items
                     .iter()
-                    .find(|&&(q2, _, _, _)| s2.qname(q2) == s1.qname(q1))
-                    .is_some_and(|&(_, _, _, mx2)| {
-                        mx2.is_none_or(|m2| mx1.is_some_and(|m1| m1 <= m2))
-                    })
-            });
-        return if ok { V::Yes } else { unsup() };
+                    .any(|&(q1, _, m1, _)| s1.qname(q1) == s2.qname(q2) && m1 >= m2)
+            {
+                return Err(unsup());
+            }
+        }
+        for &(q1, en1, _, mx1) in &a1.all_items {
+            let Some(&(_, en2, _, mx2)) = a2
+                .all_items
+                .iter()
+                .find(|&&(q2, _, _, _)| s2.qname(q2) == s1.qname(q1))
+            else {
+                return Err(unsup());
+            };
+            if mx2.is_some_and(|m2| mx1.is_none_or(|m1| m1 > m2)) {
+                return Err(unsup());
+            }
+            pairs.insert((en1, en2));
+        }
+        return Ok(pairs);
     }
     if a1
         .counters
@@ -2030,9 +2313,9 @@ fn check_xsd_auto_subset(
         .chain(&a2.counters)
         .any(|c| c.min > 64 || c.max.is_some_and(|m| m > 64))
     {
-        return V::Unknown(U::DfaProductLimitExceeded);
+        return Err(V::Unknown(U::DfaProductLimitExceeded));
     }
-    let (mut alpha, mut wild) = (Vec::<(String, String)>::new(), false);
+    let mut alpha = Vec::<(String, String)>::new();
     for (doc, auto) in [(s1, a1), (s2, a2)] {
         for tr in &auto.transitions {
             match &tr.matcher {
@@ -2043,16 +2326,19 @@ fn check_xsd_auto_subset(
                         alpha.push((String::from(ns), String::from(l)));
                     }
                 }
-                GlushkovMatch::Wildcard(_) => wild = true,
+                GlushkovMatch::Wildcard(_) => return Err(unsup()),
             }
         }
     }
-    if wild {
-        alpha.push((String::from("urn:stury:fresh"), String::from("__wild")));
-    }
     let step = |doc, a, p, c: &[u32], act, (ns, l): &(String, String)| {
         let (mut nc, mut na) = (c.to_vec(), act);
-        xsd_auto_step(doc, a, p, &mut nc, &mut na, ns, l, true).map(|(np, _)| (np, nc, na))
+        xsd_auto_step(doc, a, p, &mut nc, &mut na, ns, l, true).map(|(np, m)| {
+            let en = match m {
+                GlushkovMatch::Element { elem_node, .. } => Some(*elem_node),
+                GlushkovMatch::Wildcard(_) => None,
+            };
+            (np, nc, na, en)
+        })
     };
     let init = (
         0u16,
@@ -2060,35 +2346,39 @@ fn check_xsd_auto_subset(
         0u16,
         Some((0u16, vec![0u32; usize::from(a2.num_counters)], 0u16)),
     );
-    let (mut vis, mut q) = (BTreeSet::from([init.clone()]), VecDeque::from([init]));
+    let (mut vis, mut q, mut pairs) = (
+        BTreeSet::from([init.clone()]),
+        VecDeque::from([init]),
+        BTreeSet::new(),
+    );
     while let Some((p1, c1, act1, s2o)) = q.pop_front() {
         if xsd_auto_accepts(a1, p1, &c1, act1)
             && !s2o
                 .as_ref()
                 .is_some_and(|(p2, c2, act2)| xsd_auto_accepts(a2, *p2, c2, *act2))
         {
-            return unsup();
+            return Err(unsup());
         }
         for sym in &alpha {
-            let Some((np1, nc1, nact1)) = step(s1, a1, p1, &c1, act1, sym) else {
+            let Some((np1, nc1, nact1, en1)) = step(s1, a1, p1, &c1, act1, sym) else {
                 continue;
             };
-            let nxt = (
-                np1,
-                nc1,
-                nact1,
-                s2o.as_ref()
-                    .and_then(|(p2, c2, act2)| step(s2, a2, *p2, c2, *act2, sym)),
-            );
+            let s2_nxt = s2o
+                .as_ref()
+                .and_then(|(p2, c2, act2)| step(s2, a2, *p2, c2, *act2, sym));
+            if let (Some(e1), Some((_, _, _, Some(e2)))) = (en1, &s2_nxt) {
+                pairs.insert((e1, *e2));
+            }
+            let nxt = (np1, nc1, nact1, s2_nxt.map(|(p2, c2, a2, _)| (p2, c2, a2)));
             if vis.insert(nxt.clone()) {
                 if vis.len() > opts.max_dfa_product_states {
-                    return V::Unknown(U::DfaProductLimitExceeded);
+                    return Err(V::Unknown(U::DfaProductLimitExceeded));
                 }
                 q.push_back(nxt);
             }
         }
     }
-    V::Yes
+    Ok(pairs)
 }
 
 // Merged Object / Array Helpers & Formatting
@@ -2124,13 +2414,11 @@ impl MergedObj {
 }
 fn merge_objects(doc: &SchemaDoc, indices: &[u32]) -> Option<MergedObj> {
     let mut o = MergedObj::default();
+    let mut all_keys = BTreeSet::new();
     for &idx in indices {
         let sp: &ObjectSpec = doc.obj_specs.get(idx as usize)?;
         for p in &sp.props {
-            o.props
-                .entry(String::from(doc.sym(p.name)?))
-                .or_default()
-                .push(p.schema);
+            all_keys.insert(String::from(doc.sym(p.name)?));
         }
         for &r in &sp.required {
             o.required.insert(String::from(doc.sym(r)?));
@@ -2152,6 +2440,21 @@ fn merge_objects(doc: &SchemaDoc, indices: &[u32]) -> Option<MergedObj> {
         o.max_props = sp.max_props.map_or(o.max_props, |mx| {
             Some(o.max_props.map_or(mx, |c| c.min(mx)))
         });
+    }
+    for key in all_keys {
+        let sym = doc.symbols.lookup(&key);
+        let mut schemas = Vec::new();
+        for &idx in indices {
+            let sp = &doc.obj_specs[idx as usize];
+            if let Some(s) = sym
+                .and_then(|s| sp.find_prop(s))
+                .map(|p| p.schema)
+                .or(sp.additional_props)
+            {
+                schemas.push(s);
+            }
+        }
+        o.props.insert(key, schemas);
     }
     Some(o)
 }
@@ -2235,9 +2538,6 @@ fn fmt_lit(lit: &SchemaLiteral) -> String {
 fn fmt_str(s: &str) -> String {
     format!("\"{}\"", escape_json_str(s))
 }
-fn escape_ptr(seg: &str) -> String {
-    seg.replace('~', "~0").replace('/', "~1")
-}
 fn escape_regex_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -2269,7 +2569,9 @@ fn sample_for_format(fmt: StringFormat) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::schema::{EmptyResolver, SchemaLoadOptions, load_ddl_schema, load_json_schema};
+    use crate::ops::schema::{
+        EmptyResolver, SchemaLoadOptions, load_ddl_schema, load_json_schema, validate_json_bytes,
+    };
 
     fn load(s: &str) -> SchemaDoc {
         load_json_schema(s.as_bytes(), &SchemaLoadOptions::default(), &EmptyResolver).unwrap()
@@ -2449,5 +2751,155 @@ mod tests {
                 SubsumptionVerdict::Yes
             );
         }
+    }
+
+    #[test]
+    fn p0_7_and_p0_8_composite_lits_unsup_ref_cycles_and_memo_poisoning() {
+        let opts = SubsumptionOptions::default();
+        // P0-7: composite const/enum & unsup LHS must never return false Yes
+        assert!(!is_subschema(&load(r#"{"const":[1,2]}"#), &load("false"), &opts).is_yes());
+        assert!(
+            !is_subschema(
+                &load(r#"{"enum":[{"a":1}]}"#),
+                &load(r#"{"type":"integer"}"#),
+                &opts
+            )
+            .is_yes()
+        );
+        assert_eq!(
+            is_subschema(
+                &load(r#"{"const":"abc","pattern":"(?=a)abc"}"#),
+                &load("false"),
+                &opts
+            ),
+            SubsumptionVerdict::Unknown(UnknownReason::NonRegularRegex)
+        );
+
+        // P0-8a: unguarded RHS $ref cycle must not over-approximate to ANY_JSON
+        let cyc = load(
+            r##"{"$defs":{"a":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##,
+        );
+        assert_eq!(
+            is_subschema(&load(r#"{"type":"integer"}"#), &cyc, &opts),
+            SubsumptionVerdict::Unknown(UnknownReason::UnsupportedConstraint)
+        );
+
+        // P0-8b: co-inductive assumption must not poison memo for subsequent RHS branches
+        let lhs = load(
+            r##"{"$defs":{"a":{"type":"object","properties":{"c":{"$ref":"#/$defs/c"},"x":{"type":"integer"}},"additionalProperties":false},"c":{"type":"object","properties":{"a":{"$ref":"#/$defs/a"}},"additionalProperties":false}},"$ref":"#/$defs/a"}"##,
+        );
+        let rhs = load(
+            r##"{"$defs":{"a2":{"type":"object","properties":{"c":{"$ref":"#/$defs/c2"},"x":{"type":"string"}},"additionalProperties":false},"c2":{"type":"object","properties":{"a":{"$ref":"#/$defs/a2"}},"additionalProperties":false},"wrap":{"type":"object","properties":{"c":{"$ref":"#/$defs/c2"},"x":{"type":"integer"}},"additionalProperties":false}},"anyOf":[{"$ref":"#/$defs/a2"},{"$ref":"#/$defs/wrap"}]}"##,
+        );
+        assert!(!is_subschema(&lhs, &rhs, &opts).is_yes());
+    }
+
+    #[test]
+    fn p0_9_numeric_lattice_soundness_and_p0_10_p0_11_p0_13_p0_14() {
+        let opts = SubsumptionOptions::default();
+        // P0-9a: upper-bounded domain steps downward (finds witness 9)
+        let ub = load(r#"{"type":"integer","maximum":10}"#);
+        let lb_even = load(r#"{"type":"integer","minimum":10,"multipleOf":2}"#);
+        assert!(is_subschema(&ub, &lb_even, &opts).is_no());
+
+        // P0-9b: scale_pair overflow must return Unknown (or valid No), never false Yes
+        let ovf = load(
+            r#"{"type":"number","exclusiveMinimum":10000000000000000000000000,"exclusiveMaximum":10000000000000000000000001,"multipleOf":1e-20}"#,
+        );
+        assert!(is_subschema(&ovf, &load("false"), &opts).is_unknown());
+        let ovf_int = load(r#"{"type":"number","minimum":1e30,"maximum":2e30,"multipleOf":1e-20}"#);
+        assert!(!is_subschema(&ovf_int, &load("false"), &opts).is_yes());
+
+        // P0-9c: uncovered open interval where witness synthesis fails returns Unknown, not Yes
+        let tiny = load(r#"{"type":"number","exclusiveMinimum":1e-38,"exclusiveMaximum":2e-38}"#);
+        assert!(
+            is_subschema(&tiny, &load(r#"{"type":"number","maximum":1e-38}"#), &opts).is_unknown()
+        );
+
+        // P0-9d: periodic scan must not ignore max_total_digits
+        let mut s2_td = SchemaDoc::new(crate::ops::schema::SchemaDialect::JsonDraft202012);
+        s2_td.root = s2_td
+            .push_num(
+                SchemaType::SEMANTIC_INT,
+                NumSpec {
+                    max_total_digits: Some(2),
+                    ..NumSpec::default()
+                },
+            )
+            .unwrap();
+        s2_td.compile().unwrap();
+        assert!(is_subschema(&load(r#"{"type":"integer"}"#), &s2_td, &opts).is_no());
+
+        // P0-10: uniqueItems on distinct prefixItems nodes never falls through to Yes
+        let pfx = load(r#"{"type":"array","prefixItems":[{"type":"integer"},{"type":"integer"}]}"#);
+        let uniq = load(r#"{"type":"array","uniqueItems":true}"#);
+        assert!(is_subschema(&pfx, &uniq, &opts).is_no());
+
+        // P0-11: allOf + additionalProperties: false merges additionalProperties onto every declared key
+        let o1 = load(r#"{"properties":{"a":{"type":"integer"}},"additionalProperties":false}"#);
+        let o2 = load(
+            r#"{"allOf":[{"properties":{"a":{"type":"integer"}}},{"additionalProperties":false}]}"#,
+        );
+        assert!(is_subschema(&o1, &o2, &opts).is_no());
+
+        // P0-13: Draft-07 const:1 accepts 1.0 (MATH_INT) which Draft-04 type:integer rejects
+        let c1 = load(r#"{"$schema":"http://json-schema.org/draft-07/schema#","const":1}"#);
+        let d04 = load(r#"{"$schema":"http://json-schema.org/draft-04/schema#","type":"integer"}"#);
+        let SubsumptionVerdict::No(ce) = is_subschema(&c1, &d04, &opts) else {
+            panic!("expected No for Draft-07 const:1 vs Draft-04 integer");
+        };
+        assert_eq!(ce.witness_json, "1.0");
+
+        // P0-14: product_bfs_witness fails closed when only non-UTF-8 byte witness exists
+        let non_utf8_dfa = dense::Builder::new()
+            .configure(
+                dense::Config::new()
+                    .start_kind(StartKind::Anchored)
+                    .match_kind(MatchKind::All),
+            )
+            .syntax(syntax::Config::new().utf8(false).unicode(false))
+            .thompson(thompson::Config::new().utf8(false))
+            .build(r"\A\xff\z")
+            .unwrap();
+        assert_eq!(
+            product_bfs_witness(&[non_utf8_dfa], &[], 256),
+            Err(UnknownReason::UnsupportedConstraint)
+        );
+    }
+
+    #[cfg(feature = "fmt-xml")]
+    #[test]
+    fn p0_12_xsd_subsumption_checks_child_types_attrs_fixed_abstract_and_simple() {
+        use crate::ops::schema::load_xsd_schema;
+        let opts = SubsumptionOptions::default();
+        let lx =
+            |s: &[u8]| load_xsd_schema(s, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
+
+        // Child element type mismatch: string ⊄ integer
+        let xs_str = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#);
+        let xs_int = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:integer"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#);
+        assert!(!is_subschema(&xs_str, &xs_int, &opts).is_yes());
+
+        // Builtin mismatch: xs:double ⊄ xs:decimal
+        let xs_dbl = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:double"/></xs:schema>"#);
+        let xs_dec = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:decimal"/></xs:schema>"#);
+        assert!(!is_subschema(&xs_dbl, &xs_dec, &opts).is_yes());
+
+        // Variety mismatch: xs:string ⊄ xs:NMTOKENS (list)
+        let xs_s = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string"/></xs:schema>"#);
+        let xs_list = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:NMTOKENS"/></xs:schema>"#);
+        assert!(!is_subschema(&xs_s, &xs_list, &opts).is_yes());
+
+        // Fixed value & abstract element on RHS
+        let xs_free = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string"/></xs:schema>"#);
+        let xs_fix = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string" fixed="ok"/></xs:schema>"#);
+        let xs_abs = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string" abstract="true"/></xs:schema>"#);
+        assert!(!is_subschema(&xs_free, &xs_fix, &opts).is_yes());
+        assert!(!is_subschema(&xs_free, &xs_abs, &opts).is_yes());
+
+        // Undeclared optional attribute on RHS
+        let xs_a1 = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:attribute name="k" type="xs:string"/></xs:complexType></xs:element></xs:schema>"#);
+        let xs_a2 = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType/></xs:element></xs:schema>"#);
+        assert!(!is_subschema(&xs_a1, &xs_a2, &opts).is_yes());
     }
 }
