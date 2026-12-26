@@ -13,6 +13,7 @@ pub(crate) mod jq;
 pub(crate) mod nav_peg;
 pub(crate) mod out;
 pub(crate) mod render;
+pub(crate) mod schema;
 pub(crate) mod sq;
 pub(crate) mod sql;
 pub(crate) mod subcmd;
@@ -105,7 +106,11 @@ pub(crate) fn run() -> RunExit {
     let res = match opts.subcommand {
         Subcommand::Help(topic) => return write_stdout_str(args::subcommand_help(topic)),
         Subcommand::Validate => {
-            if (opts.filter_file.is_some() || opts.explicit_lang) && opts.lang == QueryLang::Sq {
+            if opts.schema_path.is_some() {
+                schema::run_check_schema(&opts)
+            } else if (opts.filter_file.is_some() || opts.explicit_lang)
+                && opts.lang == QueryLang::Sq
+            {
                 sq::run_check_sq(&opts)
             } else {
                 input::run_validate(&opts)
@@ -119,6 +124,8 @@ pub(crate) fn run() -> RunExit {
         Subcommand::Inspect => inspect::run_inspect(&opts),
         Subcommand::Db(Some(db_sub)) => db::run_db(&opts, db_sub),
         Subcommand::Db(None) => unreachable!("validated in args::validate_option_matrix"),
+        Subcommand::Schema(Some(schema_sub)) => schema::run_schema(&opts, schema_sub),
+        Subcommand::Schema(None) => unreachable!("validated in args::validate_option_matrix"),
         Subcommand::Query => run_query(&opts),
     };
 

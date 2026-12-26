@@ -108,7 +108,8 @@ fuzz-smoke:
 		fuzz_sty::8192 \
 		fuzz_dbsty::8192 \
 		fuzz_compress::16384 \
-		fuzz_cursor_serde:json:8192; do \
+		fuzz_cursor_serde:json:8192 \
+		fuzz_schema:json:8192; do \
 		target=$${spec%%:*}; rest=$${spec#*:}; dict=$${rest%%:*}; maxlen=$${rest#*:}; \
 		dflag=""; if [ -n "$$dict" ] && [ -f "fuzz/dicts/$$dict.dict" ]; then dflag="-dict=fuzz/dicts/$$dict.dict"; fi; \
 		cargo +nightly fuzz run $$target -- $$dflag -max_total_time=15 -max_len=$$maxlen || exit 1; \
