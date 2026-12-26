@@ -23,6 +23,46 @@ macro_rules! w { ($o:expr, $($t:tt)*) => {{ let _ = writeln!($o, $($t)*); }}; }
 fn q(s: &str) -> String {
     format!("{s:?}")
 }
+fn jesc(s: &str) -> String {
+    let mut out = String::from("\\\"");
+    for &b in s.as_bytes() {
+        match b {
+            b'"' => out.push_str("\\\\\\\""),
+            b'\\' => out.push_str("\\\\\\\\"),
+            0x08 | 0x0C | b'\n' | b'\r' | b'\t' => {
+                let c = match b {
+                    0x08 => 'b',
+                    0x0C => 'f',
+                    b'\n' => 'n',
+                    b'\r' => 'r',
+                    _ => 't',
+                };
+                let _ = write!(out, "\\\\{c}");
+            }
+            0x00..=0x1F => {
+                let _ = write!(out, "\\\\u{b:04x}");
+            }
+            0x20..=0x7E => out.push(b as char),
+            _ => {
+                let _ = write!(out, "\\x{b:02x}");
+            }
+        }
+    }
+    out.push_str("\\\"");
+    out
+}
+fn key_lit(pre: &str, k: &str, suf: &str) -> String {
+    format!("b\"{pre}{}{suf}\"", jesc(k))
+}
+fn tag_lit(tag: &str, val: &str, content: Option<&str>, close: bool) -> String {
+    let c = content.map_or_else(String::new, |k| format!(",{}:", jesc(k)));
+    format!(
+        "b\"{{{}:{}{c}{}\"",
+        jesc(tag),
+        jesc(val),
+        if close { "}" } else { "" }
+    )
+}
 fn err(pos: &str) -> String {
     format!("__Er(__E::new({pos},__K::UnexpectedByte))")
 }
@@ -132,24 +172,26 @@ pub(crate) fn emit_encode(item: &DeriveItem) -> Result<TokenStream, Error> {
             }
         }
         ItemBody::Struct(Fields::Named(fs)) => {
-            w!(
-                o,
-                "fn encode_json{es}{{__e.begin_object();let mut __f=true;<Self as {CUR}::SturyEncode>::encode_json_fields(self,__e,&mut __f);__e.end_object();}}"
-            );
-            w!(
-                o,
-                "#[allow(unused_variables)] fn encode_json_fields{fsig}{{{ENC_USE}"
-            );
-            emit_named_enc(o, fs, "__f", |_, f| {
+            w!(o, "{AW} fn encode_json{es}{{{ENC_USE}");
+            if has_flat(fs) {
+                w!(
+                    o,
+                    "__e.begin_object();let mut __f=true;<Self as {CUR}::SturyEncode>::encode_json_fields(self,__e,&mut __f);__e.end_object();}}"
+                );
+            } else {
+                emit_named_enc(o, fs, "&mut __f", true, false, |_, f| {
+                    format!("&self.{}", f.ident.as_deref().unwrap())
+                });
+                o.push_str("}\n");
+            }
+            w!(o, "{AW} fn encode_json_fields{fsig}{{{ENC_USE}");
+            emit_named_enc(o, fs, "__f", false, false, |_, f| {
                 format!("&self.{}", f.ident.as_deref().unwrap())
             });
             o.push_str("}\n");
         }
         ItemBody::Enum(vs) => {
-            w!(
-                o,
-                "#[allow(unused_variables)] fn encode_json{es}{{{ENC_USE}match *self{{"
-            );
+            w!(o, "{AW} fn encode_json{es}{{{ENC_USE}match *self{{");
             for v in vs {
                 emit_var_enc(o, v, &item.tagging);
             }
@@ -163,16 +205,40 @@ fn emit_named_enc(
     o: &mut String,
     fs: &[Field],
     first: &str,
+    wrap: bool,
+    mut non_first: bool,
     acc: impl Fn(usize, &Field) -> String,
 ) {
-    for (i, f) in fs.iter().enumerate().filter(|(_, f)| !f.skip) {
+    let act: Vec<_> = fs.iter().enumerate().filter(|(_, f)| !f.skip).collect();
+    if wrap && act.is_empty() {
+        o.push_str("__e.write_raw(b\"{}\");");
+        return;
+    }
+    let fused_open = wrap && !has_flat(fs) && act[0].1.skip_if.is_none();
+    if wrap && !fused_open {
+        o.push_str("__e.begin_object();let mut __f=true;\n");
+    }
+    for (pos, &(i, f)) in act.iter().enumerate() {
         let v = acc(i, f);
         let b = if f.flatten {
             format!("__S::encode_json_fields({v},__e,{first});")
-        } else {
+        } else if fused_open && pos == 0 {
+            non_first = true;
             format!(
-                "__e.object_key({},{first});__S::encode_json({v},__e);",
-                q(&f.wire_name)
+                "__e.write_raw({});__S::encode_json({v},__e);",
+                key_lit("{", &f.wire_name, ":")
+            )
+        } else if non_first {
+            format!(
+                "__e.write_raw({});__S::encode_json({v},__e);",
+                key_lit(",", &f.wire_name, ":")
+            )
+        } else {
+            non_first |= f.skip_if.is_none();
+            format!(
+                "if *{first}{{*{first}=false;__e.write_raw({});}}else{{__e.write_raw({});}}__S::encode_json({v},__e);",
+                key_lit("", &f.wire_name, ":"),
+                key_lit(",", &f.wire_name, ":")
             )
         };
         if let Some(p) = &f.skip_if {
@@ -180,6 +246,9 @@ fn emit_named_enc(
         } else {
             w!(o, "{b}");
         }
+    }
+    if wrap {
+        o.push_str("__e.end_object();\n");
     }
 }
 
@@ -189,10 +258,24 @@ fn emit_tuple_enc(o: &mut String, fs: &[Field], acc: impl Fn(usize) -> String) {
         w!(o, "__S::encode_json({},__e);", acc(act[0]));
         return;
     }
-    o.push_str("__e.begin_array();let mut __a=true;\n");
-    for i in act {
-        let v = acc(i);
-        let s = format!("__e.array_sep(&mut __a);__S::encode_json({v},__e);");
+    let uncond = act.iter().all(|&i| fs[i].skip_if.is_none());
+    o.push_str(if uncond {
+        "__e.begin_array();\n"
+    } else {
+        "__e.begin_array();let mut __a=true;\n"
+    });
+    for (pos, &i) in act.iter().enumerate() {
+        let (v, sep) = (
+            acc(i),
+            if !uncond {
+                "__e.array_sep(&mut __a);"
+            } else if pos > 0 {
+                "__e.write_raw(b\",\");"
+            } else {
+                ""
+            },
+        );
+        let s = format!("{sep}__S::encode_json({v},__e);");
         if let Some(p) = &fs[i].skip_if {
             w!(o, "if !({p})({v}){{{s}}}");
         } else {
@@ -237,74 +320,67 @@ fn emit_var_enc(o: &mut String, v: &Variant, tagging: &EnumTagging) {
         o.push_str("__e.write_null();}\n");
         return;
     }
-    let wn = q(&v.wire_name);
     let obj_fs = |o: &mut String, f: &[Field], wrap: bool| {
-        if wrap {
-            o.push_str("__e.begin_object();let mut __f=true;\n");
-        }
-        emit_named_enc(o, f, "&mut __f", |i, _| format!("__f{i}"));
-        if wrap {
-            o.push_str("__e.end_object();\n");
-        }
+        emit_named_enc(o, f, "&mut __f", wrap, !wrap, |i, _| format!("__f{i}"));
     };
-    let open = |o: &mut String, k: &str, fl: &str| {
-        w!(
-            o,
-            "__e.begin_object();let mut {fl}=true;__e.object_key({k},&mut {fl});"
-        )
+    let is_unit = matches!(v.fields, Fields::Unit);
+    let emit_body = |o: &mut String| match &v.fields {
+        Fields::Unit => {}
+        Fields::Tuple(f) => emit_tuple_enc(o, f, |i| format!("__f{i}")),
+        Fields::Named(f) => obj_fs(o, f, true),
     };
     match tagging {
-        EnumTagging::External => match &v.fields {
-            Fields::Unit => w!(o, "__e.write_str({wn});}}"),
-            Fields::Tuple(f) => {
-                open(o, &wn, "__f");
-                emit_tuple_enc(o, f, |i| format!("__f{i}"));
-                o.push_str("__e.end_object();}\n");
-            }
-            Fields::Named(f) => {
-                open(o, &wn, "__o");
-                obj_fs(o, f, true);
-                o.push_str("__e.end_object();}\n");
-            }
-        },
+        EnumTagging::External if is_unit => {
+            w!(o, "__e.write_raw({});}}", key_lit("", &v.wire_name, ""))
+        }
+        EnumTagging::External => {
+            w!(o, "__e.write_raw({});", key_lit("{", &v.wire_name, ":"));
+            emit_body(o);
+            o.push_str("__e.end_object();}\n");
+        }
         EnumTagging::Internal { tag } => {
-            open(o, &q(tag), "__f");
-            w!(o, "__e.write_str({wn});");
+            w!(
+                o,
+                "__e.write_raw({});",
+                tag_lit(tag, &v.wire_name, None, is_unit)
+            );
             match &v.fields {
-                Fields::Unit => {}
+                Fields::Unit => o.push_str("}\n"),
                 Fields::Tuple(f) => w!(
                     o,
-                    "__S::encode_json_fields(__f{},__e,&mut __f);",
+                    "let mut __f=false;__S::encode_json_fields(__f{},__e,&mut __f);__e.end_object();}}",
                     active(f)[0]
                 ),
-                Fields::Named(f) => obj_fs(o, f, false),
+                Fields::Named(f) => {
+                    o.push_str("let mut __f=false;");
+                    obj_fs(o, f, false);
+                    o.push_str("__e.end_object();}\n");
+                }
             }
-            o.push_str("__e.end_object();}\n");
         }
         EnumTagging::Adjacent { tag, content } => {
-            open(o, &q(tag), "__o");
-            w!(o, "__e.write_str({wn});");
-            if !matches!(v.fields, Fields::Unit) {
-                w!(o, "__e.object_key({},&mut __o);", q(content));
-            }
-            match &v.fields {
-                Fields::Unit => {}
-                Fields::Tuple(f) => emit_tuple_enc(o, f, |i| format!("__f{i}")),
-                Fields::Named(f) => obj_fs(o, f, true),
-            }
-            o.push_str("__e.end_object();}\n");
+            w!(
+                o,
+                "__e.write_raw({});",
+                tag_lit(
+                    tag,
+                    &v.wire_name,
+                    (!is_unit).then_some(content.as_str()),
+                    is_unit
+                )
+            );
+            emit_body(o);
+            o.push_str(if is_unit {
+                "}\n"
+            } else {
+                "__e.end_object();}\n"
+            });
         }
-        EnumTagging::Untagged => match &v.fields {
-            Fields::Unit => o.push_str("__e.write_null();}\n"),
-            Fields::Tuple(f) => {
-                emit_tuple_enc(o, f, |i| format!("__f{i}"));
-                o.push_str("}\n");
-            }
-            Fields::Named(f) => {
-                obj_fs(o, f, true);
-                o.push_str("}\n");
-            }
-        },
+        EnumTagging::Untagged if is_unit => o.push_str("__e.write_null();}\n"),
+        EnumTagging::Untagged => {
+            emit_body(o);
+            o.push_str("}\n");
+        }
     }
 }
 
@@ -367,7 +443,10 @@ pub(crate) fn emit_decode(item: &DeriveItem) -> Result<TokenStream, Error> {
                     "{AW} fn decode_json{sig}{{{DEC_USE}let mut __fl=__Fl::collect(__cur)?;let __v=<Self as {CUR}::SturyDecode<'__de>>::decode_json_flat(&mut __fl)?;{chk}__Ok(__v)}}"
                 );
             } else {
-                w!(o, "{AW} fn decode_json_open_object{osig}{{{DEC_USE}");
+                w!(
+                    o,
+                    "#[inline] {AW} fn decode_json_open_object{osig}{{{DEC_USE}"
+                );
                 emit_named_open(
                     o,
                     "Self",
@@ -441,14 +520,30 @@ fn emit_named_open(
     cdef: bool,
     ign: Option<&str>,
 ) {
-    for (i, _) in fs.iter().enumerate().filter(|(_, f)| !f.skip && !f.flatten) {
+    let act: Vec<_> = fs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.skip && !f.flatten)
+        .collect();
+    for &(i, _) in &act {
         w!(o, "let mut __f{i}=__N;");
     }
+    for &(i, f) in &act {
+        let (k, ck) = (
+            key_lit("", &f.wire_name, ":"),
+            key_lit(",", &f.wire_name, ":"),
+        );
+        w!(
+            o,
+            "if {cur}.eat_key_lit({first},{k},{ck}){{__f{i}=__S(__D::decode_json({cur})?);}}"
+        );
+    }
+    w!(o, "if !{cur}.eat_close_object(){{");
     w!(
         o,
         "while let __S(__k)={cur}.next_key({first})?{{match &*__k{{"
     );
-    for (i, f) in fs.iter().enumerate().filter(|(_, f)| !f.skip && !f.flatten) {
+    for &(i, f) in &act {
         w!(
             o,
             "{}=>{{__f{i}=__S(__D::decode_json({cur})?);}}",
@@ -466,7 +561,7 @@ fn emit_named_open(
     } else {
         w!(o, "_=>{{{cur}.skip_value()?;}}");
     }
-    w!(o, "}}}}{cur}.end_object()?;let __cl={cur}.pos();");
+    w!(o, "}}}}{cur}.end_object()?;}}let __cl={cur}.pos();");
     emit_named_ctor(o, ctor, fs, cdef, dyn_deny);
 }
 

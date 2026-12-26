@@ -913,6 +913,210 @@ mod derive_tests {
             ::core::assert_eq!(enc.as_slice(), b"{}");
         }
     }
+
+    #[test]
+    fn inline_f64_bit_exact_parity_and_rejections() {
+        let cases = [
+            "0",
+            "-0",
+            "0.0",
+            "-0.0",
+            "0.00000000000000000000",
+            "-0.0e99999",
+            "0.0e-99999",
+            "1",
+            "-1",
+            "0.5",
+            "0.25",
+            "0.125",
+            "-65.625",
+            "-65.613616999999977",
+            "43.420273000000009",
+            "-65.619720000000029",
+            "43.418052999999986",
+            "-65.636123999999882",
+            "0.0000001234567890123456789",
+            "1234567890123456789",
+            "9007199254740992",
+            "9007199254740993",
+            "9007199254740992.5",
+            "9007199254740993.5",
+            "1.0000000000000001",
+            "1.00000000000000011102230246251565404236316680908203125",
+            "1.7976931348623157e308",
+            "-1.7976931348623157e308",
+            "2.2250738585072014e-308",
+            "2.225073858507201e-308",
+            "5e-324",
+            "-5e-324",
+            "1e-400",
+            "-1e-400",
+            "1.2345678901234567890123456789e10",
+            "99999999999999999999999999999.0",
+        ];
+        for s in cases {
+            let expected: f64 = s.parse().unwrap();
+            let got: f64 = from_json_slice(s.as_bytes()).expect(s);
+            assert_eq!(got.to_bits(), expected.to_bits(), "mismatch on {s}");
+        }
+        // Exhaustive Eisel-Lemire exponent sweep (-326..=308) with 17-digit mantissas.
+        for q in -326i32..=308 {
+            for prefix in [
+                "1.2345678901234567",
+                "-9.8765432109876543",
+                "3.1415926535897932",
+            ] {
+                let s = format!("{prefix}e{q}");
+                let expected: f64 = s.parse().unwrap();
+                if expected.is_finite() {
+                    let got: f64 = from_json_slice(s.as_bytes()).expect(&s);
+                    assert_eq!(got.to_bits(), expected.to_bits(), "exp sweep mismatch {s}");
+                } else {
+                    assert!(
+                        from_json_slice::<f64>(s.as_bytes()).is_err(),
+                        "expected inf reject {s}"
+                    );
+                }
+            }
+        }
+        // Rejections: overflow to infinity and invalid RFC 8259 syntax.
+        for bad in [
+            "1.7976931348623159e308",
+            "-1.7976931348623159e308",
+            "1e309",
+            "-1e500",
+            "01",
+            "-01",
+            "1.",
+            ".5",
+            "1e",
+            "1e+",
+            "1e-",
+            "-",
+            "+1",
+            "1.2.3",
+            "1.5a",
+            "NaN",
+            "Infinity",
+        ] {
+            assert!(
+                from_json_slice::<f64>(bad.as_bytes()).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn speculative_keys_preencoded_escapes_and_tight_arrays() {
+        fn is_zero(v: &u32) -> bool {
+            *v == 0
+        }
+        #[derive(Debug, PartialEq, SturyDecode, SturyEncode)]
+        struct EscapedKeys {
+            #[stury(rename = "a\"b\\c\n\t\x01", skip_serializing_if = "is_zero", default)]
+            first_cond: u32,
+            #[stury(rename = "café🦀")]
+            second: Option<i64>,
+            third: [f64; 2],
+        }
+        #[derive(Debug, PartialEq, SturyDecode, SturyEncode)]
+        #[stury(deny_unknown_fields)]
+        struct StrictOrder {
+            a: i32,
+            b: Option<i32>,
+            c: bool,
+        }
+        #[derive(Debug, PartialEq, SturyDecode, SturyEncode)]
+        #[stury(tag = "t\"k", content = "c\\v")]
+        enum EscEnum {
+            #[stury(rename = "u\n1")]
+            U,
+            #[stury(rename = "v\"2")]
+            V {
+                #[stury(rename = "x\ty")]
+                x: i32,
+            },
+        }
+
+        // Pre-encoded escaped keys: conditional first field omitted vs present.
+        let v0 = EscapedKeys {
+            first_cond: 0,
+            second: Some(-42),
+            third: [-65.613_616_999_999_98, 43.420_273_000_000_01],
+        };
+        let b0 = to_json_vec(&v0);
+        assert_eq!(from_json_slice::<EscapedKeys>(&b0).unwrap(), v0);
+
+        let v1 = EscapedKeys {
+            first_cond: 9,
+            ..v0
+        };
+        let b1 = to_json_vec(&v1);
+        assert_eq!(from_json_slice::<EscapedKeys>(&b1).unwrap(), v1);
+
+        // Pre-encoded escaped enum tags.
+        for ev in [EscEnum::U, EscEnum::V { x: 77 }] {
+            let eb = to_json_vec(&ev);
+            assert_eq!(from_json_slice::<EscEnum>(&eb).unwrap(), ev);
+        }
+
+        // Speculative in-order key matching across compact, pretty, omitted middle, reversed,
+        // duplicate last-wins, escaped keys, and space before colon.
+        let want = StrictOrder {
+            a: 1,
+            b: Some(2),
+            c: true,
+        };
+        for ok in [
+            r#"{"a":1,"b":2,"c":true}"#,
+            "{\n  \"a\": 1,\r\n\t\"b\": 2,\n  \"c\": true\n}",
+            r#"{"a" : 1 , "b" : 2 , "c" : true}"#,
+            r#"{"c":true,"b":2,"a":1}"#,
+            r#"{"a":99,"b":2,"c":true,"a":1}"#,
+            r#"{"\u0061":1,"b":2,"c":true}"#,
+        ] {
+            assert_eq!(
+                from_json_slice::<StrictOrder>(ok.as_bytes()).unwrap(),
+                want,
+                "{ok}"
+            );
+        }
+        assert_eq!(
+            from_json_slice::<StrictOrder>(br#"{"a":1,"c":false}"#).unwrap(),
+            StrictOrder {
+                a: 1,
+                b: None,
+                c: false
+            }
+        );
+        // Rejections: trailing comma, unknown field under deny_unknown_fields, bad array lengths.
+        for bad in [
+            r#"{"a":1,"c":true,}"#,
+            r#"{"a":1,"extra":0,"c":true}"#,
+            r#"{"a":1,"c":true"#,
+        ] {
+            assert!(
+                from_json_slice::<StrictOrder>(bad.as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+        // Tight Vec / [f64; 2] loops: empty, compact, pretty, trailing comma & bad lengths.
+        assert_eq!(
+            from_json_slice::<Vec<[f64; 2]>>(b"[]").unwrap(),
+            Vec::<[f64; 2]>::new()
+        );
+        assert_eq!(
+            from_json_slice::<Vec<[f64; 2]>>(b"[[-1.5,2.5], [ 3.0 , 4.25 ]]").unwrap(),
+            vec![[-1.5, 2.5], [3.0, 4.25]]
+        );
+        for bad_arr in ["[1.0,]", "[1.0]", "[1.0,2.0,3.0]", "[]"] {
+            assert!(
+                from_json_slice::<[f64; 2]>(bad_arr.as_bytes()).is_err(),
+                "{bad_arr}"
+            );
+        }
+        assert!(from_json_slice::<Vec<f64>>(b"[1.0,]").is_err());
+    }
 } // mod derive_tests
 
 // ---------------------------------------------------------------------------
