@@ -127,6 +127,7 @@ OPTIONS:
   --format text|json  Output format for schema validation diagnostics (default: text)
   --from FORMAT       Force input format (including toml:1.0, csv, ndjson, json-seq, ...)
   --to json           Emit structured JSON findings (with check --sq / --schema)
+  -o/--output/--out   Write schema check report to FILE instead of stdout (with --schema)
   --sheet NAME|IDX    Select worksheet (XLSX/ODS)
   --eval-formulas     Re-evaluate spreadsheet formulas
   --header/--no-header, --delimiter, --quote, --all-strings, --comment, --ragged
@@ -134,6 +135,12 @@ OPTIONS:
   --max-steps N       Step budget for 'check --sq' / 'check --schema'
   -f/--from-file FILE Load sq check script from FILE
   -C/--color-output, -M/--monochrome-output, --color auto|always|never
+
+EXIT CODES:
+  0  Valid
+  1  Validation or input syntax failure ('check --schema' / 'check --sq')
+  2  CLI usage, invalid option, schema parse, or I/O open error
+  5  Runtime, parse ('validate'), or resource-limit error
 "
         }
         Some(HelpTopic::Edit) => {
@@ -304,12 +311,29 @@ OPTIONS:
 stury schema - schema inference, impact analysis, migration planning, and codegen
 
 USAGE:
-  stury schema infer [INPUT...] [--dialect json-schema|sql-ddl] [--two-pass] [--out PATH]
-  stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--format text|json]
-  stury schema migrate <OLD> <NEW> [--table NAME] [--format text|json]
-  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema [--name NAME] [--serde] [--python-style dataclass|typeddict]
+  stury schema infer [INPUT...] [--dialect json-schema|sql-ddl] [--two-pass] [--table NAME] [--name NAME] [--out PATH]
+  stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--format text|json] [--out PATH]
+  stury schema migrate <OLD> <NEW> [--table NAME] [--format text|json] [--out PATH]
+  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema [--name NAME] [--table NAME] [--serde|--no-serde] [--python-style dataclass|typeddict] [--out PATH]
 
-EXIT CODES: 0 compatible/ok, 1 breaking/review-required, 2 usage/schema error
+OPTIONS:
+  --dialect NAME      Output schema dialect for 'infer': json-schema (default), sql-ddl
+  --two-pass          Re-validate inputs and widen constraints in 'infer'
+  --mode MODE         Compatibility direction for 'impact': backward (default), forward, full
+  --format text|json  Output format for 'impact' and 'migrate' (default: text; overrides --to json)
+  --target TARGET     Codegen target: rust, ts|typescript, python, sql, json-schema
+  --name NAME         Root type/schema name ('infer', 'codegen')
+  --table NAME        SQL table name ('infer', 'migrate', 'codegen')
+  --serde/--no-serde  Enable/disable Rust serde derives in 'codegen' (default: off)
+  --python-style MODE dataclass (default) or typeddict ('codegen --target python')
+  -o/--output/--out   Write output to PATH instead of stdout
+  --max-depth N, --max-nodes N, --max-steps N, --max-memory BYTES, --threads N
+
+EXIT CODES:
+  0  Success / compatible ('migrate' always exits 0 on valid schemas)
+  1  Breaking or review-required evolution ('impact')
+  2  CLI usage, invalid option, schema parse, or I/O open error
+  5  Runtime, input parse, or resource-limit error
 "
         }
     }
@@ -1379,6 +1403,11 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
             if sq_check && o.schema_path.is_some() {
                 return Err(uerr("--schema cannot be combined with 'check --sq'"));
             }
+            if o.null_input && o.schema_path.is_some() {
+                return Err(uerr(
+                    "-n/--null-input is not supported with 'check --schema'",
+                ));
+            }
             if o.max_steps.is_some() && !sq_check && o.schema_path.is_none() {
                 return Err(uerr("--max-steps is only supported with 'check --sq'"));
             }
@@ -1450,10 +1479,62 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
         Subcommand::Schema(None) => {
             return Err(uerr("schema requires: infer, impact, migrate, or codegen"));
         }
-        Subcommand::Schema(Some(_)) if o.in_place || o.check || o.diff_preview => {
-            return Err(uerr(
-                "--in-place/--check/--diff not supported with 'schema'",
-            ));
+        Subcommand::Schema(Some(sub)) => {
+            if o.in_place || o.check || o.diff_preview {
+                return Err(uerr(
+                    "--in-place/--check/--diff not supported with 'schema'",
+                ));
+            }
+            let (name, disallowed): (&str, &[(bool, &str)]) = match sub {
+                SchemaSubcmd::Infer => (
+                    "infer",
+                    &[
+                        (o.schema_mode.is_some(), "--mode"),
+                        (o.schema_target.is_some(), "--target"),
+                        (o.schema_serde.is_some(), "--serde/--no-serde"),
+                        (o.schema_python_style.is_some(), "--python-style"),
+                        (o.schema_json.is_some(), "--format"),
+                    ],
+                ),
+                SchemaSubcmd::Impact => (
+                    "impact",
+                    &[
+                        (o.schema_dialect.is_some(), "--dialect"),
+                        (o.schema_two_pass, "--two-pass"),
+                        (o.schema_table.is_some(), "--table"),
+                        (o.schema_target.is_some(), "--target"),
+                        (o.schema_name.is_some(), "--name"),
+                        (o.schema_serde.is_some(), "--serde/--no-serde"),
+                        (o.schema_python_style.is_some(), "--python-style"),
+                    ],
+                ),
+                SchemaSubcmd::Migrate => (
+                    "migrate",
+                    &[
+                        (o.schema_dialect.is_some(), "--dialect"),
+                        (o.schema_two_pass, "--two-pass"),
+                        (o.schema_mode.is_some(), "--mode"),
+                        (o.schema_target.is_some(), "--target"),
+                        (o.schema_name.is_some(), "--name"),
+                        (o.schema_serde.is_some(), "--serde/--no-serde"),
+                        (o.schema_python_style.is_some(), "--python-style"),
+                    ],
+                ),
+                SchemaSubcmd::Codegen => (
+                    "codegen",
+                    &[
+                        (o.schema_dialect.is_some(), "--dialect"),
+                        (o.schema_two_pass, "--two-pass"),
+                        (o.schema_mode.is_some(), "--mode"),
+                        (o.schema_json.is_some(), "--format"),
+                    ],
+                ),
+            };
+            if let Some(&(_, flag)) = disallowed.iter().find(|&&(set, _)| set) {
+                return Err(uerr(format!(
+                    "{flag} is not supported with 'schema {name}'"
+                )));
+            }
         }
         _ => {}
     }
@@ -1579,5 +1660,130 @@ mod tests {
         parse(&["validate", "--sheet", "1", "a.xlsx"]).unwrap();
         parse(&["fmt", "--diff", "a.json"]).unwrap();
         parse(&["inspect", "--max-memory", "1024", "a.csv"]).unwrap();
+        parse(&[
+            "schema",
+            "infer",
+            "--dialect",
+            "sql-ddl",
+            "--two-pass",
+            "--table",
+            "events",
+            "--name",
+            "Event",
+            "--out",
+            "out.sql",
+            "a.ndjson",
+        ])
+        .unwrap();
+        parse(&[
+            "schema", "impact", "old.json", "new.json", "--mode", "full", "--format", "json",
+            "--out", "out.json",
+        ])
+        .unwrap();
+        parse(&[
+            "schema", "migrate", "old.json", "new.json", "--table", "users", "--format", "json",
+            "--out", "m.json",
+        ])
+        .unwrap();
+        parse(&[
+            "schema",
+            "codegen",
+            "s.json",
+            "--target",
+            "rust",
+            "--name",
+            "User",
+            "--table",
+            "users",
+            "--no-serde",
+            "--python-style",
+            "typeddict",
+            "--out",
+            "u.rs",
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_schema_flag_combinations() {
+        assert!(
+            usage_err(&["check", "--schema", "s.json", "-n"])
+                .contains("-n/--null-input is not supported with 'check --schema'")
+        );
+        for (args, expected) in [
+            (
+                &["schema", "migrate", "a.json", "b.json", "--mode", "forward"][..],
+                "--mode is not supported with 'schema migrate'",
+            ),
+            (
+                &["schema", "infer", "a.json", "--mode", "backward"][..],
+                "--mode is not supported with 'schema infer'",
+            ),
+            (
+                &["schema", "infer", "a.json", "--target", "rust"][..],
+                "--target is not supported with 'schema infer'",
+            ),
+            (
+                &["schema", "infer", "a.json", "--serde"][..],
+                "--serde/--no-serde is not supported with 'schema infer'",
+            ),
+            (
+                &["schema", "infer", "a.json", "--format", "json"][..],
+                "--format is not supported with 'schema infer'",
+            ),
+            (
+                &["schema", "impact", "a.json", "b.json", "--two-pass"][..],
+                "--two-pass is not supported with 'schema impact'",
+            ),
+            (
+                &[
+                    "schema",
+                    "impact",
+                    "a.json",
+                    "b.json",
+                    "--dialect",
+                    "sql-ddl",
+                ][..],
+                "--dialect is not supported with 'schema impact'",
+            ),
+            (
+                &["schema", "impact", "a.json", "b.json", "--table", "t"][..],
+                "--table is not supported with 'schema impact'",
+            ),
+            (
+                &["schema", "impact", "a.json", "b.json", "--name", "N"][..],
+                "--name is not supported with 'schema impact'",
+            ),
+            (
+                &["schema", "impact", "a.json", "b.json", "--serde"][..],
+                "--serde/--no-serde is not supported with 'schema impact'",
+            ),
+            (
+                &[
+                    "schema", "codegen", "a.json", "--target", "rust", "--format", "json",
+                ][..],
+                "--format is not supported with 'schema codegen'",
+            ),
+            (
+                &[
+                    "schema", "codegen", "a.json", "--target", "rust", "--mode", "backward",
+                ][..],
+                "--mode is not supported with 'schema codegen'",
+            ),
+            (
+                &[
+                    "schema",
+                    "codegen",
+                    "a.json",
+                    "--target",
+                    "rust",
+                    "--two-pass",
+                ][..],
+                "--two-pass is not supported with 'schema codegen'",
+            ),
+        ] {
+            let m = usage_err(args);
+            assert!(m.contains(expected), "args={args:?} got={m}");
+        }
     }
 }
