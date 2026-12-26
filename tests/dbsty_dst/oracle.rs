@@ -22,7 +22,8 @@ use stury::host::NeverCancel;
 use stury::model::columnar::{OwnedBatch, ScalarValue};
 use stury::ops::query::{QueryEngine, RowLookup, TableSource};
 use stury::ops::store::{
-    ColumnSpec, CommitSeq, DbEngine, DbTableSource, Durability, ReadTx, TableDef,
+    ColumnSpec, CommitSeq, DbEngine, DbTableSource, Durability, IndexDef, IndexKind, ReadTx,
+    TableDef,
 };
 
 use crate::sim_vfs::SimVfs;
@@ -170,6 +171,15 @@ pub enum ModelOp {
     DropTable {
         name: String,
     },
+    CreateIndex {
+        table: String,
+        name: String,
+        cols: Vec<usize>,
+        kind: IndexKind,
+    },
+    DropIndex {
+        name: String,
+    },
     Put {
         table: String,
         row: Vec<ScalarValue>,
@@ -178,6 +188,45 @@ pub enum ModelOp {
         table: String,
         pk: Vec<ScalarValue>,
     },
+}
+
+/// Reference secondary/search index descriptor tracked per snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexModel {
+    pub table: String,
+    pub name: String,
+    pub cols: Vec<usize>,
+    pub kind: IndexKind,
+}
+
+fn sec_key_canonical(v: &ScalarValue) -> CanonicalScalar {
+    match v {
+        ScalarValue::Float64(f) if f.is_nan() => {
+            CanonicalScalar::Float64Bits(0x7FF8_0000_0000_0000)
+        }
+        ScalarValue::Float64(f) if *f == 0.0 => CanonicalScalar::Float64Bits(0),
+        ScalarValue::Absent => CanonicalScalar::Null,
+        other => CanonicalScalar::from_scalar(other),
+    }
+}
+
+fn sec_tuple_eq(row: &[ScalarValue], cols: &[usize], key_vals: &[ScalarValue]) -> bool {
+    cols.len() == key_vals.len()
+        && cols
+            .iter()
+            .zip(key_vals)
+            .all(|(&c, kv)| sec_key_canonical(&row[c]) == sec_key_canonical(kv))
+}
+
+fn sql_literal(v: &ScalarValue) -> Option<String> {
+    match v {
+        ScalarValue::Int32(n) => Some(format!("{n}")),
+        ScalarValue::Int64(n) => Some(format!("{n}")),
+        ScalarValue::UInt64(n) => Some(format!("{n}")),
+        ScalarValue::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.into()),
+        ScalarValue::Utf8(s) => Some(format!("'{}'", s.replace('\'', "''"))),
+        _ => None,
+    }
 }
 
 /// Durability state of a recorded commit in `H`.
@@ -220,9 +269,57 @@ impl TableModel {
 pub struct DbSnapshot {
     pub seq: CommitSeq,
     pub tables: BTreeMap<String, TableModel>,
+    pub indexes: BTreeMap<String, IndexModel>,
 }
 
 impl DbSnapshot {
+    /// Checks whether inserting/updating `row` into `table` violates any `Unique` index
+    /// (enforcing SQL NULL-distinct semantics and allowing self-upsert on the same PK).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn check_unique_put(&self, table: &str, row: &[ScalarValue]) -> Option<String> {
+        let tbl = self.tables.get(table)?;
+        let pk = PkKey::from_scalars(&tbl.extract_pk(row));
+        for idx in self.indexes.values() {
+            if idx.table != table || idx.kind != IndexKind::Unique {
+                continue;
+            }
+            if idx.cols.iter().any(|&c| row[c].is_null_or_absent()) {
+                continue;
+            }
+            let key_vals: Vec<ScalarValue> = idx.cols.iter().map(|&c| row[c].clone()).collect();
+            for (other_pk, (_, other_row)) in &tbl.rows {
+                if *other_pk != pk && sec_tuple_eq(other_row, &idx.cols, &key_vals) {
+                    return Some(idx.name.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Computes expected matching rows for `index_name` + `key_vals` in this snapshot.
+    #[must_use]
+    pub fn expected_rows_by_index(
+        &self,
+        index_name: &str,
+        key_vals: &[ScalarValue],
+    ) -> Vec<Vec<ScalarValue>> {
+        let Some(idx) = self.indexes.get(index_name) else {
+            return Vec::new();
+        };
+        let Some(tbl) = self.tables.get(&idx.table) else {
+            return Vec::new();
+        };
+        if idx.kind == IndexKind::Unique && key_vals.iter().any(ScalarValue::is_null_or_absent) {
+            return Vec::new();
+        }
+        tbl.rows
+            .values()
+            .filter(|(_, row)| sec_tuple_eq(row, &idx.cols, key_vals))
+            .map(|(_, row)| row.clone())
+            .collect()
+    }
+
     fn apply_ops(&mut self, ops: &[ModelOp]) {
         for op in ops {
             match op {
@@ -238,6 +335,30 @@ impl DbSnapshot {
                 }
                 ModelOp::DropTable { name } => {
                     self.tables.remove(name);
+                    self.indexes.retain(|_, idx| idx.table != *name);
+                }
+                ModelOp::CreateIndex {
+                    table,
+                    name,
+                    cols,
+                    kind,
+                } => {
+                    assert!(
+                        self.tables.contains_key(table),
+                        "oracle CreateIndex references missing table `{table}`"
+                    );
+                    self.indexes.insert(
+                        name.clone(),
+                        IndexModel {
+                            table: table.clone(),
+                            name: name.clone(),
+                            cols: cols.clone(),
+                            kind: *kind,
+                        },
+                    );
+                }
+                ModelOp::DropIndex { name } => {
+                    self.indexes.remove(name);
                 }
                 ModelOp::Put { table, row } => {
                     let tbl = self
@@ -488,13 +609,21 @@ impl ShadowOracle {
         );
         let expected = self.snapshot_at(expected_seq);
 
-        // 1. Catalog table set exact match.
+        // 1. Catalog table & index set exact match.
         let actual_tables: Vec<TableDef> = rtx.tables();
         let actual_names: BTreeSet<String> = actual_tables.iter().map(|t| t.name.clone()).collect();
         let expected_names: BTreeSet<String> = expected.tables.keys().cloned().collect();
         assert_eq!(
             actual_names, expected_names,
             "[{ctx}] table catalog mismatch at seq={expected_seq}"
+        );
+        let actual_indexes: Vec<IndexDef> = rtx.indexes();
+        let actual_idx_names: BTreeSet<String> =
+            actual_indexes.iter().map(|i| i.name.clone()).collect();
+        let expected_idx_names: BTreeSet<String> = expected.indexes.keys().cloned().collect();
+        assert_eq!(
+            actual_idx_names, expected_idx_names,
+            "[{ctx}] index catalog mismatch at seq={expected_seq}"
         );
 
         // 2. Per-table cross-access-path equivalence & bit-exact content check.
@@ -693,6 +822,126 @@ impl ShadowOracle {
                             lrows.is_empty(),
                             "[{ctx}] RowLookup expected 0 rows for deleted PK={pk:?}"
                         ),
+                    }
+                }
+            }
+
+            // Access path F: Secondary index parity (`ReadTx::get_by_index`, `RowLookup`, and SQL `WHERE`).
+            for idx in expected.indexes.values() {
+                if idx.table != *tname
+                    || !matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary)
+                {
+                    continue;
+                }
+                let mut probe_keys: Vec<Vec<ScalarValue>> = Vec::new();
+                let mut seen_probes = BTreeSet::new();
+                for (_, row) in tmodel.rows.values() {
+                    let kv: Vec<ScalarValue> = idx.cols.iter().map(|&c| row[c].clone()).collect();
+                    let ck: Vec<CanonicalScalar> = kv.iter().map(sec_key_canonical).collect();
+                    if seen_probes.insert(ck) {
+                        probe_keys.push(kv);
+                        if probe_keys.len() >= 12 {
+                            break;
+                        }
+                    }
+                }
+                // Also probe a synthetic absent key to verify zero phantom index hits.
+                let absent_key: Vec<ScalarValue> = idx
+                    .cols
+                    .iter()
+                    .map(|&c| match def.columns[c].logical_type.unwrap_dict() {
+                        stury::model::columnar::LogicalType::Int64 => {
+                            ScalarValue::Int64(-999_999_999)
+                        }
+                        stury::model::columnar::LogicalType::Utf8 => {
+                            ScalarValue::Utf8(String::from("__dbsty_absent_probe__"))
+                        }
+                        stury::model::columnar::LogicalType::Float64 => {
+                            ScalarValue::Float64(-999_999.25)
+                        }
+                        _ => ScalarValue::Null,
+                    })
+                    .collect();
+                probe_keys.push(absent_key);
+
+                for key_vals in &probe_keys {
+                    let exp_rows = expected.expected_rows_by_index(&idx.name, key_vals);
+                    let got_rows = rtx
+                        .get_by_index(tname, &idx.name, key_vals)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "[{ctx}] get_by_index({tname}, {}, {key_vals:?}) failed at seq={expected_seq}: {e}",
+                                idx.name
+                            )
+                        });
+                    assert_eq!(
+                        got_rows.len(),
+                        exp_rows.len(),
+                        "[{ctx}] INVARIANT 4 VIOLATION: get_by_index({}, {key_vals:?}) len {} != expected {} at seq={expected_seq}",
+                        idx.name,
+                        got_rows.len(),
+                        exp_rows.len()
+                    );
+                    let exp_map: BTreeMap<PkKey, &Vec<ScalarValue>> = exp_rows
+                        .iter()
+                        .map(|r| (PkKey::from_scalars(&tmodel.extract_pk(r)), r))
+                        .collect();
+                    for row in &got_rows {
+                        let pk_k = PkKey::from_scalars(&tmodel.extract_pk(row));
+                        let exp_r = exp_map.get(&pk_k).unwrap_or_else(|| {
+                            panic!(
+                                "[{ctx}] INVARIANT 4 VIOLATION: unexpected row from get_by_index({}, {key_vals:?}): {row:?}",
+                                idx.name
+                            )
+                        });
+                        assert!(
+                            row_bit_eq(row, exp_r),
+                            "[{ctx}] INVARIANT 4 VIOLATION: get_by_index({}, {key_vals:?}) value mismatch",
+                            idx.name
+                        );
+                    }
+
+                    // Single-col index RowLookup parity (for non-null, non-NaN keys).
+                    if idx.cols.len() == 1
+                        && !key_vals[0].is_null_or_absent()
+                        && !matches!(key_vals[0], ScalarValue::Float64(f) if f.is_nan())
+                    {
+                        let looked = src
+                            .lookup_rows(idx.cols[0], &key_vals[0], None, &NeverCancel)
+                            .unwrap_or_else(|e| {
+                                panic!("[{ctx}] sec RowLookup({tname}, {}) failed: {e}", idx.name)
+                            });
+                        let lrows = flatten_owned_batches(&looked);
+                        assert_eq!(
+                            lrows.len(),
+                            exp_rows.len(),
+                            "[{ctx}] INVARIANT 4 VIOLATION: sec RowLookup({}, {key_vals:?}) len mismatch",
+                            idx.name
+                        );
+                    }
+
+                    // SQL index-accelerated WHERE predicate parity (when all key_vals have SQL literals).
+                    let lits: Option<Vec<String>> = idx
+                        .cols
+                        .iter()
+                        .zip(key_vals)
+                        .map(|(&c, v)| {
+                            Some(format!("{} = {}", def.columns[c].name, sql_literal(v)?))
+                        })
+                        .collect();
+                    if let Some(conds) = lits {
+                        let sql = format!("SELECT * FROM {tname} WHERE {}", conds.join(" AND "));
+                        let qrows = qe
+                            .query_sql_serial(&sql)
+                            .unwrap_or_else(|e| panic!("[{ctx}] SQL `{sql}` failed: {e}"))
+                            .rows();
+                        assert_eq!(
+                            qrows.len(),
+                            exp_rows.len(),
+                            "[{ctx}] INVARIANT 4 VIOLATION: SQL `{sql}` len {} != expected {} at seq={expected_seq}",
+                            qrows.len(),
+                            exp_rows.len()
+                        );
                     }
                 }
             }

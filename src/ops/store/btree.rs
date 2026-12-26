@@ -22,6 +22,7 @@ type PagePtr = (PageId, u32);
 type BranchSep = (PageId, u32, Vec<u8>);
 type BranchContents = (Vec<BranchSep>, PagePtr);
 type PendingFreeScan = (Vec<PageId>, Vec<(CommitSeq, PageId)>);
+pub(crate) type KvOp = (Vec<u8>, Option<Vec<u8>>);
 pub(crate) const PAGE_HEADER_LEN: usize = 64;
 pub(crate) const PAGE_MAGIC: [u8; 4] = *b"DBPG";
 const SLOT_LEN: usize = 8;
@@ -45,7 +46,7 @@ pub(crate) enum PageDomain {
 }
 
 impl PageDomain {
-    const fn root_index(self) -> usize {
+    pub(crate) const fn root_index(self) -> usize {
         [0, 1, 2, 4][(self as usize) - 1]
     }
     const fn from_root_index(idx: usize) -> Option<Self> {
@@ -577,10 +578,11 @@ fn seek_first_ge(
     Err(DbError::CorruptIndex("B+Tree depth exceeded"))
 }
 
-/// Seeks the newest MVCC version of `user_key` with `commit_seq <= read_seq`.
-pub(crate) fn seek_mvcc_from(
+/// Seeks the newest MVCC version of `user_key` with `commit_seq <= read_seq` in `domain`.
+pub(crate) fn seek_mvcc_in(
     reader: &dyn ReadAt,
     exp: u8,
+    domain: PageDomain,
     root: (PageId, u32),
     user_key: &[u8],
     read_seq: CommitSeq,
@@ -589,7 +591,7 @@ pub(crate) fn seek_mvcc_from(
         return Ok(None);
     }
     let probe = mvcc_key(user_key, read_seq)?;
-    let Some((fk, val)) = seek_first_ge(reader, exp, PageDomain::Pk, root, &probe)? else {
+    let Some((fk, val)) = seek_first_ge(reader, exp, domain, root, &probe)? else {
         return Ok(None);
     };
     let (fuk, fseq) = split_mvcc_key(&fk)?;
@@ -687,10 +689,11 @@ fn visit_range(
     Ok(())
 }
 
-/// Scans all raw `(key, value)` entries in `PageDomain::Pk` whose keys begin with `prefix`.
-pub(crate) fn scan_prefix_from(
+/// Scans all raw `(key, value)` entries in `domain` whose keys begin with `prefix`.
+pub(crate) fn scan_prefix_in(
     reader: &dyn ReadAt,
     exp: u8,
+    domain: PageDomain,
     root: PagePtr,
     prefix: &[u8],
 ) -> Result<Vec<KvEntry>, DbError> {
@@ -698,7 +701,7 @@ pub(crate) fn scan_prefix_from(
     visit_range(
         reader,
         page_size_from_exp(exp)?,
-        PageDomain::Pk,
+        domain,
         root,
         prefix,
         prefix_upper_bound(prefix).as_deref(),
@@ -1265,16 +1268,15 @@ impl CowBTreeStore {
             .map_err(DbError::from)
     }
 
-    /// Atomically applies `(key, Option<val>)` mutations, reclaims `PendingFree` `< gc_horizon`,
-    /// and writes a fresh CoW `FreeBitmap`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_batch(
+    /// Atomically applies multi-domain `(key, Option<val>)` batches through one shared
+    /// `PageAllocator`, reclaiming `PendingFree` `< gc_horizon` and writing one fresh
+    /// `PendingFree` + `FreeBitmap` so all domains flip atomically in a single `CURRENT` flip.
+    pub(crate) fn apply_batches(
         &mut self,
         roots: CowRoots,
         alloc_pages: u64,
-        domain: PageDomain,
         commit_seq: CommitSeq,
-        ops: &[(Vec<u8>, Option<Vec<u8>>)],
+        batches: &[(PageDomain, &[KvOp])],
         gc_horizon: CommitSeq,
     ) -> Result<(CowRoots, u64, u64), DbError> {
         let writer = self.writer.as_ref().ok_or(DbError::ReadOnly)?;
@@ -1300,16 +1302,19 @@ impl CowBTreeStore {
                 kept_pf.push((ret_seq, pid));
             }
         }
-        let mut dedup: BTreeMap<&[u8], Option<&[u8]>> = BTreeMap::new();
-        for (k, v) in ops {
-            dedup.insert(k.as_slice(), v.as_deref());
-        }
-        let sorted_ops: Vec<_> = dedup.into_iter().collect();
 
         let mut new_roots = roots;
-        let ctx = (domain, commit_seq);
-        if !sorted_ops.is_empty() {
-            let cur = roots.root(domain.root_index());
+        for &(domain, ops) in batches {
+            let mut dedup: BTreeMap<&[u8], Option<&[u8]>> = BTreeMap::new();
+            for (k, v) in ops {
+                dedup.insert(k.as_slice(), v.as_deref());
+            }
+            let sorted_ops: Vec<_> = dedup.into_iter().collect();
+            if sorted_ops.is_empty() {
+                continue;
+            }
+            let ctx = (domain, commit_seq);
+            let cur = new_roots.root(domain.root_index());
             let target = if cur.0 == 0 {
                 let ins = sorted_ops
                     .into_iter()
@@ -1351,6 +1356,21 @@ impl CowBTreeStore {
         let new_alloc = alloc.allocated_pages;
         self.protected_pages.extend(free_after);
         Ok((new_roots, new_alloc, reclaimed))
+    }
+
+    /// Atomically applies single-domain `(key, Option<val>)` mutations.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_batch(
+        &mut self,
+        roots: CowRoots,
+        alloc_pages: u64,
+        domain: PageDomain,
+        commit_seq: CommitSeq,
+        ops: &[KvOp],
+        gc_horizon: CommitSeq,
+    ) -> Result<(CowRoots, u64, u64), DbError> {
+        self.apply_batches(roots, alloc_pages, commit_seq, &[(domain, ops)], gc_horizon)
     }
 }
 
@@ -1507,6 +1527,16 @@ mod tests {
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::wire::{encode_pk_key, encode_pk_scalar};
     use crate::ops::store::{SegmentKind, TableId};
+
+    fn seek_mvcc_from(
+        reader: &dyn ReadAt,
+        exp: u8,
+        root: (PageId, u32),
+        user_key: &[u8],
+        read_seq: CommitSeq,
+    ) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
+        seek_mvcc_in(reader, exp, PageDomain::Pk, root, user_key, read_seq)
+    }
 
     fn scan_range_raw_from(
         reader: &dyn ReadAt,
@@ -1706,6 +1736,88 @@ mod tests {
         // Scanning the DAG MUST fail immediately with CorruptIndex instead of looping exponentially!
         assert!(matches!(
             scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None),
+            Err(DbError::CorruptIndex(_))
+        ));
+    }
+
+    #[test]
+    fn btree_apply_batches_multi_domain_and_domain_mismatch_guard() {
+        let (_vfs, mut store, roots, alloc) = make_store(12);
+        let pk_ops = alloc::vec![
+            (mvcc_key(b"\0\0\0\x01k1", 1).unwrap(), Some(b"pk1".to_vec())),
+            (mvcc_key(b"\0\0\0\x01k2", 1).unwrap(), Some(b"pk2".to_vec())),
+        ];
+        let sec_ops = alloc::vec![
+            (
+                mvcc_key(b"\0\0\0\x07s1", 1).unwrap(),
+                Some(b"\x01pk1".to_vec())
+            ),
+            (
+                mvcc_key(b"\0\0\0\x07s2", 1).unwrap(),
+                Some(b"\x01pk2".to_vec())
+            ),
+        ];
+        let (r1, a1, _) = store
+            .apply_batches(
+                roots,
+                alloc,
+                1,
+                &[(PageDomain::Pk, &pk_ops), (PageDomain::SecIdx, &sec_ops)],
+                1,
+            )
+            .unwrap();
+        store.sync_data().unwrap();
+        store.on_superblock_synced();
+
+        assert_ne!(r1.pages[1], 0);
+        assert_ne!(r1.pages[2], 0);
+        let (reach, pend, free) = verify_index_file(store.reader.as_ref(), 12, r1, a1).unwrap();
+        assert_eq!(reach + pend + free, a1);
+
+        // Correct domain reads succeed; cross-domain probes MUST fail with CorruptIndex.
+        assert_eq!(
+            seek_mvcc_in(
+                store.reader.as_ref(),
+                12,
+                PageDomain::Pk,
+                r1.root(1),
+                b"\0\0\0\x01k1",
+                1
+            )
+            .unwrap(),
+            Some((1, b"pk1".to_vec()))
+        );
+        assert_eq!(
+            seek_mvcc_in(
+                store.reader.as_ref(),
+                12,
+                PageDomain::SecIdx,
+                r1.root(2),
+                b"\0\0\0\x07s2",
+                1,
+            )
+            .unwrap(),
+            Some((1, b"\x01pk2".to_vec()))
+        );
+        assert!(matches!(
+            seek_mvcc_in(
+                store.reader.as_ref(),
+                12,
+                PageDomain::SecIdx,
+                r1.root(1),
+                b"\0\0\0\x01k1",
+                1
+            ),
+            Err(DbError::CorruptIndex(_))
+        ));
+        assert!(matches!(
+            scan_prefix_in(
+                store.reader.as_ref(),
+                12,
+                PageDomain::Pk,
+                r1.root(2),
+                b"\0\0\0\x07"
+            ),
             Err(DbError::CorruptIndex(_))
         ));
     }
