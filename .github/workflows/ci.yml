@@ -151,8 +151,10 @@ jobs:
             filter: "ops:: --skip ops::store:: --skip ops::schema:: --skip engine::"
           - name: ops-store
             filter: "ops::store::"
-          - name: ops-schema
-            filter: "ops::schema::"
+          - name: ops-schema-core
+            filter: "ops::schema::ir:: ops::schema::parse_ ops::schema::validate::"
+          - name: ops-schema-tools
+            filter: "ops::schema:: --skip ops::schema::ir:: --skip ops::schema::parse_ --skip ops::schema::validate::"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
