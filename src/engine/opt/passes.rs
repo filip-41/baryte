@@ -7,9 +7,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::ir::{
-    AggOp, AggregateSpec, BinaryOp, ColId, DynamicFilterPushdown, EvalDialect, ExprArena, ExprId,
-    ExprNode, JoinKind, JoinSpec, PlanArena, PlanId, PlanOp, ScanSourceId, SetOpKind, UnaryOp,
-    WindowOp, try_lower_arena_conjunct_with,
+    AggOp, AggregateSpec, BinaryOp, BuiltinId, ColId, DynamicFilterPushdown, EvalDialect,
+    ExprArena, ExprId, ExprNode, JoinKind, JoinSpec, PlanArena, PlanId, PlanOp, ScanSourceId,
+    SetOpKind, UnaryOp, WindowOp, try_lower_arena_conjunct_with,
 };
 use crate::model::columnar::{CmpOp, LogicalType, PredicateOp, ScalarValue, eval_stats_may_match};
 
@@ -81,17 +81,18 @@ fn lower_static_pivots(
         } => {
             let ni = lower_static_pivots(plan, input, limit)?;
             if dynamic || in_values.is_empty() || in_values.len() > limit {
-                if let Some(n) = plan.node_mut(id) {
-                    n.op = PlanOp::Pivot {
-                        input: ni,
-                        on_col,
-                        in_values,
-                        group_by,
-                        aggs,
-                        dynamic: true,
-                    };
-                }
-                return Ok(id);
+                return push_pivot_preagg(
+                    plan,
+                    id,
+                    ni,
+                    dialect,
+                    on_col,
+                    in_values,
+                    group_by,
+                    aggs,
+                    node.output_schema,
+                    node.output_names,
+                );
             }
             let in_n = plan
                 .node(ni)
@@ -182,6 +183,175 @@ fn lower_static_pivots(
         }
         other => map_node_children(plan, id, other, |p, c| lower_static_pivots(p, c, limit)),
     }
+}
+
+/// Pushes a streaming `HashAggregate(GROUP BY [group_by..., on_col], aggs)` below a dynamic or
+/// wide `PlanOp::Pivot` so parallel `PipelineGraph` execution collapses millions of raw input rows
+/// into at most one row per distinct `(group_by..., on_col)` cell before pivoting.
+#[allow(clippy::too_many_arguments)]
+fn push_pivot_preagg(
+    plan: &mut PlanArena,
+    id: PlanId,
+    ni: PlanId,
+    dialect: EvalDialect,
+    on_col: usize,
+    in_values: Vec<ScalarValue>,
+    group_by: Vec<usize>,
+    aggs: Vec<(AggOp, String)>,
+    out_schema: Vec<LogicalType>,
+    out_names: Vec<String>,
+) -> Result<PlanId, EngineError> {
+    let keep_as_is = |plan: &mut PlanArena,
+                      on_col: usize,
+                      in_values: Vec<ScalarValue>,
+                      group_by: Vec<usize>,
+                      aggs: Vec<(AggOp, String)>| {
+        if let Some(n) = plan.node_mut(id) {
+            n.op = PlanOp::Pivot {
+                input: ni,
+                on_col,
+                in_values,
+                group_by,
+                aggs,
+                dynamic: true,
+            };
+        }
+        Ok(id)
+    };
+    let Some(in_n) = plan.node(ni).cloned() else {
+        return keep_as_is(plan, on_col, in_values, group_by, aggs);
+    };
+    if aggs.is_empty() || matches!(in_n.op, PlanOp::HashAggregate { .. }) {
+        return keep_as_is(plan, on_col, in_values, group_by, aggs);
+    }
+
+    let mut stage1_gb = Vec::with_capacity(group_by.len() + 1);
+    let mut new_gb = Vec::with_capacity(group_by.len());
+    for &g in &group_by {
+        let pos = match stage1_gb.iter().position(|&c| c == g) {
+            Some(p) => p,
+            None => {
+                let p = stage1_gb.len();
+                stage1_gb.push(g);
+                p
+            }
+        };
+        new_gb.push(pos);
+    }
+    let new_on_col = match stage1_gb.iter().position(|&c| c == on_col) {
+        Some(p) => p,
+        None => {
+            let p = stage1_gb.len();
+            stage1_gb.push(on_col);
+            p
+        }
+    };
+
+    let stage1_ops: Vec<AggOp> = aggs.iter().map(|(op, _)| *op).collect();
+    let stage1_spec = AggregateSpec::new(stage1_gb.clone(), stage1_ops);
+    let Ok(stage1_schema) =
+        crate::engine::aggregate_output_schema(&in_n.output_schema, &stage1_spec)
+    else {
+        return keep_as_is(plan, on_col, in_values, group_by, aggs);
+    };
+
+    let static_vals = !in_values.is_empty();
+    let mut outer_aggs = Vec::with_capacity(aggs.len());
+    let mut needs_zero_coalesce = Vec::with_capacity(aggs.len());
+    let mut any_zero_coalesce = false;
+    for (i, (op, alias)) in aggs.iter().enumerate() {
+        let c_out = stage1_gb.len() + i;
+        let mapped = match *op {
+            AggOp::Sum(_) => Some((AggOp::Sum(c_out), false)),
+            AggOp::Avg(_) => Some((AggOp::Avg(c_out), false)),
+            AggOp::Min(_) => Some((AggOp::Min(c_out), false)),
+            AggOp::Max(_) => Some((AggOp::Max(c_out), false)),
+            AggOp::ApproxQuantile { .. } | AggOp::ApproxQuantileRel { .. }
+                if stage1_schema
+                    .get(c_out)
+                    .is_some_and(is_minmax_supported_type) =>
+            {
+                Some((AggOp::Min(c_out), false))
+            }
+            AggOp::CountStar | AggOp::Count(_) | AggOp::ApproxCountDistinct(_) if static_vals => {
+                Some((AggOp::Min(c_out), true))
+            }
+            _ => None,
+        };
+        let Some((outer_op, zc)) = mapped else {
+            return keep_as_is(plan, on_col, in_values, group_by, aggs);
+        };
+        any_zero_coalesce |= zc;
+        needs_zero_coalesce.push(zc);
+        outer_aggs.push((outer_op, alias.clone()));
+    }
+    let expected_out_cols = group_by.len() + in_values.len() * aggs.len();
+    if any_zero_coalesce && out_schema.len() != expected_out_cols {
+        return keep_as_is(plan, on_col, in_values, group_by, aggs);
+    }
+
+    let mut stage1_names: Vec<String> = stage1_gb
+        .iter()
+        .map(|&c| {
+            in_n.output_names
+                .get(c)
+                .cloned()
+                .unwrap_or_else(|| alloc::format!("col_{c}"))
+        })
+        .collect();
+    for (i, (_, alias)) in aggs.iter().enumerate() {
+        stage1_names.push(alloc::format!("_piv_agg_{i}_{alias}"));
+    }
+    let stage1_id = plan.add_named_node(
+        dialect,
+        PlanOp::HashAggregate {
+            input: ni,
+            spec: stage1_spec,
+        },
+        stage1_schema,
+        stage1_names,
+    );
+    let num_vals = in_values.len();
+    let num_gb = group_by.len();
+    let num_aggs = aggs.len();
+    if let Some(n) = plan.node_mut(id) {
+        n.op = PlanOp::Pivot {
+            input: stage1_id,
+            on_col: new_on_col,
+            in_values,
+            group_by: new_gb,
+            aggs: outer_aggs,
+            dynamic: true,
+        };
+    }
+    if !any_zero_coalesce {
+        return Ok(id);
+    }
+    let mut proj_exprs = Vec::with_capacity(expected_out_cols);
+    for g in 0..num_gb {
+        proj_exprs.push(plan.exprs_mut().col(ColId(g as u32)));
+    }
+    for vi in 0..num_vals {
+        for (ai, &zc) in needs_zero_coalesce.iter().enumerate() {
+            let col_idx = num_gb + vi * num_aggs + ai;
+            let col_e = plan.exprs_mut().col(ColId(col_idx as u32));
+            if zc {
+                let zero = plan.exprs_mut().lit_expr(ScalarValue::Int64(0));
+                proj_exprs.push(plan.exprs_mut().call(BuiltinId::Coalesce, &[col_e, zero]));
+            } else {
+                proj_exprs.push(col_e);
+            }
+        }
+    }
+    Ok(plan.add_named_node(
+        dialect,
+        PlanOp::Project {
+            input: id,
+            exprs: proj_exprs,
+        },
+        out_schema,
+        out_names,
+    ))
 }
 
 fn is_minmax_supported_type(ty: &LogicalType) -> bool {
@@ -2392,6 +2562,37 @@ fn apply_pruning(
             }
             None
         }
+        PlanOp::Pivot {
+            input,
+            mut on_col,
+            in_values,
+            mut group_by,
+            mut aggs,
+            dynamic,
+        } => {
+            if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
+                on_col = map[on_col];
+                for g in &mut group_by {
+                    *g = map[*g];
+                }
+                for (op, _) in &mut aggs {
+                    if let Some(c) = agg_op_col(*op) {
+                        *op = replace_agg_col(*op, map[c]);
+                    }
+                }
+                if let Some(n) = plan.node_mut(id) {
+                    n.op = PlanOp::Pivot {
+                        input,
+                        on_col,
+                        in_values,
+                        group_by,
+                        aggs,
+                        dynamic,
+                    };
+                }
+            }
+            None
+        }
         PlanOp::HashJoin {
             left,
             right,
@@ -2492,6 +2693,22 @@ fn mark_live(
             let mut cn: BTreeSet<usize> = spec.group_by.iter().copied().collect();
             for agg in &spec.aggs {
                 if let Some(c) = agg_op_col(*agg) {
+                    cn.insert(c);
+                }
+            }
+            mark_live(plan, *input, &cn, out);
+        }
+        PlanOp::Pivot {
+            input,
+            on_col,
+            group_by,
+            aggs,
+            ..
+        } => {
+            let mut cn: BTreeSet<usize> = group_by.iter().copied().collect();
+            cn.insert(*on_col);
+            for (op, _) in aggs {
+                if let Some(c) = agg_op_col(*op) {
                     cn.insert(c);
                 }
             }
@@ -3561,5 +3778,132 @@ mod tests {
             run_relational_passes(&mut pr, &OptimizerConfig::default(), &mut strk).unwrap();
             assert_eq!(strk.top_n_windows_eliminated, 0);
         }
+    }
+
+    #[test]
+    fn dynamic_and_wide_pivot_push_streaming_preagg_and_prune_scan_cols() {
+        // 1. Dynamic PIVOT with SUM pushes HashAggregate(group_by=[cat, part], aggs=[SUM(val)])
+        //    and prunes unused scan columns (ts, tag).
+        let mut p = PlanArena::new();
+        let scan = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("events")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![
+                LogicalType::Int64,
+                LogicalType::Int64,
+                LogicalType::Utf8,
+                LogicalType::Int64,
+                LogicalType::Float64,
+            ],
+            vec![
+                String::from("ts"),
+                String::from("cat"),
+                String::from("tag"),
+                String::from("part"),
+                String::from("val"),
+            ],
+        );
+        let piv = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Pivot {
+                input: scan,
+                on_col: 3,
+                in_values: Vec::new(),
+                group_by: vec![1],
+                aggs: vec![(AggOp::Sum(4), String::from("sum"))],
+                dynamic: true,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("cat")],
+        );
+        p.set_root(piv);
+        let mut st = OptStats::default();
+        run_relational_passes(&mut p, &OptimizerConfig::default(), &mut st).unwrap();
+        assert_eq!(st.scans_pruned, 1);
+        let root_node = p.node(p.root().unwrap()).unwrap();
+        let PlanOp::Pivot {
+            input: agg_id,
+            on_col,
+            group_by,
+            aggs,
+            ..
+        } = &root_node.op
+        else {
+            panic!("expected Pivot root");
+        };
+        assert_eq!(*group_by, vec![0]);
+        assert_eq!(*on_col, 1);
+        assert_eq!(aggs.len(), 1);
+        assert!(matches!(aggs[0].0, AggOp::Sum(2)));
+        let PlanOp::HashAggregate {
+            input: sc_id, spec, ..
+        } = &p.node(*agg_id).unwrap().op
+        else {
+            panic!("expected pushed HashAggregate below Pivot");
+        };
+        assert_eq!(spec.group_by.len(), 2);
+        let PlanOp::Scan {
+            projection: Some(proj),
+            ..
+        } = &p.node(*sc_id).unwrap().op
+        else {
+            panic!("expected pruned Scan below HashAggregate");
+        };
+        assert_eq!(proj, &vec![1, 3, 4]);
+
+        // 2. Dynamic PIVOT with COUNT(*) cannot coalesce unknown dynamic columns, so it stays
+        //    PlanOp::Pivot directly over Scan while still pruning unused Scan columns.
+        let mut p2 = PlanArena::new();
+        let sc2 = p2.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("events")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![
+                LogicalType::Int64,
+                LogicalType::Int64,
+                LogicalType::Utf8,
+                LogicalType::Int64,
+            ],
+            vec![
+                String::from("ts"),
+                String::from("cat"),
+                String::from("tag"),
+                String::from("part"),
+            ],
+        );
+        let piv2 = p2.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Pivot {
+                input: sc2,
+                on_col: 3,
+                in_values: Vec::new(),
+                group_by: vec![1],
+                aggs: vec![(AggOp::CountStar, String::from("cnt"))],
+                dynamic: true,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("cat")],
+        );
+        p2.set_root(piv2);
+        let mut st2 = OptStats::default();
+        run_relational_passes(&mut p2, &OptimizerConfig::default(), &mut st2).unwrap();
+        assert_eq!(st2.scans_pruned, 1);
+        let PlanOp::Scan {
+            projection: Some(proj2),
+            ..
+        } = &p2.node(sc2).unwrap().op
+        else {
+            panic!("expected pruned Scan under dynamic COUNT(*) Pivot");
+        };
+        assert_eq!(proj2, &vec![1, 3]);
     }
 }
