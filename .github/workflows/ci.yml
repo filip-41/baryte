@@ -121,6 +121,7 @@ jobs:
           - name: engine-host-ir-ops-lang
             filter: "engine:: host:: io:: ir:: ops:: lang:: api::"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
@@ -135,10 +136,11 @@ jobs:
       - if: matrix.shard.name == 'model'
         env:
           MIRIFLAGS: ${{ matrix.mode.flags }}
-        run: cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
+        run: "cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml -- model::"
 
   asan:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly

@@ -141,7 +141,9 @@ mod tests {
         assert!(!is_valid_iregexp("(){1}{2}"));
         assert!(IRegexp::compile("(){1}*").is_none());
         assert!(IRegexp::compile("(){1}{2}").is_none());
-        assert!(IRegexp::compile("(){1000000}").unwrap().is_full_match(""));
+        if !cfg!(miri) {
+            assert!(IRegexp::compile("(){1000000}").unwrap().is_full_match(""));
+        }
         assert!(is_valid_iregexp("a{5000}"));
         assert!(IRegexp::compile("a{5000}").is_none());
     }

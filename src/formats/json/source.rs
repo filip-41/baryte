@@ -1237,6 +1237,7 @@ mod tests {
         assert_eq!(rtotal, n_rows * 2);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn read_at_rejects_record_exceeding_max_stream_record_bytes() {
         use crate::host::IoError;

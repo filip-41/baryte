@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn deep_nesting_2000_levels_iterative_no_stack_overflow() {
-        const DEPTH: usize = 2000;
+        const DEPTH: usize = if cfg!(miri) { 64 } else { 2000 };
         let mut raw = vec![b'['; DEPTH];
         raw.push(b'1');
         raw.resize(DEPTH * 2 + 1, b']');

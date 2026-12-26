@@ -1133,6 +1133,9 @@ mod tests {
             (r"(?i)foo(?-i)bar", RegexOptions::default()),
         ];
         for (pat, opts) in specs {
+            if cfg!(miri) && opts.unicode {
+                continue;
+            }
             let re = CompiledRegex::compile(pat, opts).unwrap();
             let mut sc = re.new_scratch();
             for &buf in corpora {
@@ -1201,6 +1204,9 @@ mod tests {
             ),
         ];
         for (pat, opts, buf, want) in cases {
+            if cfg!(miri) && opts.unicode {
+                continue;
+            }
             let re = CompiledRegex::compile(pat, opts).unwrap();
             let mut sc = re.new_scratch();
             let got = re.count_matching_lines(buf, &mut sc);
