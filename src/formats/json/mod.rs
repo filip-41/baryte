@@ -46,6 +46,7 @@
 mod common;
 #[cfg(feature = "cst")]
 pub mod cst;
+pub mod cursor;
 mod gaps;
 mod ndjson;
 mod numblocks;
@@ -64,6 +65,10 @@ pub mod write;
 #[doc(hidden)]
 pub use crate::model::columnar::{ColSpec, Duplicates, ProjectionPlan};
 pub use common::ParseOptions;
+pub use cursor::{
+    FlatObject, JsonCursor, JsonEncoder, JsonKind, SturyDecode, SturyEncode, from_json_slice,
+    from_json_slice_with_options, to_json_vec,
+};
 #[allow(unused_imports)]
 pub(crate) use gaps::MemberGaps;
 pub use ndjson::{
@@ -95,6 +100,138 @@ pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
 #[cfg(feature = "__columnar")]
 pub use write::JsonBatchWriter;
 pub use write::JsonWriter;
+
+#[inline]
+pub(super) fn cursor_skip_ws(src: &[u8], pos: usize) -> usize {
+    if pos < src.len() && src[pos] > b' ' {
+        return pos;
+    }
+    let base = src.as_ptr();
+    // SAFETY: `pos.min(src.len()) <= src.len()`, so `p` and `end` bound `src`.
+    let (p, end) = unsafe { (base.add(pos.min(src.len())), base.add(src.len())) };
+    #[inline(always)]
+    fn dispatch(p: *const u8, end: *const u8) -> *const u8 {
+        use tier::ParserTier as _;
+        tier::dispatch_parser_tier!(crate::kern::detect_tier(), skip_ws_slow(p, end))
+    }
+    let q = dispatch(p, end);
+    // SAFETY: `skip_ws_slow` always returns a pointer in `base..=end`.
+    unsafe { q.offset_from(base) as usize }
+}
+
+#[inline]
+pub(super) fn cursor_scan_string(
+    src: &[u8],
+    start: usize,
+) -> Result<(usize, u16), crate::model::ParseError> {
+    use crate::model::{MAX_SCALAR_LEN, ParseError, ParseErrorKind, node_flags};
+
+    let tail = &src[start..];
+    let k = crate::kern::write::find_json_escape_ascii(tail, b'"');
+    if tail.get(k) == Some(&b'"') {
+        if k > MAX_SCALAR_LEN {
+            return Err(ParseError::new(start, ParseErrorKind::NodeLimitExceeded));
+        }
+        return Ok((start + k, node_flags::PURE_ASCII));
+    }
+    let base = src.as_ptr();
+    // SAFETY: `start + k <= src.len()`, so `p` and `end` bound `src`.
+    let (p, end) = unsafe { (base.add(start + k), base.add(src.len())) };
+    #[inline(always)]
+    fn dispatch(p: *const u8, end: *const u8) -> scan::ScanRes {
+        use tier::ParserTier as _;
+        tier::dispatch_parser_tier!(crate::kern::detect_tier(), scan_string_utf8(p, end))
+    }
+    let sr = dispatch(p, end);
+    if sr.is_err() {
+        // SAFETY: `sr.ptr` lies in `base..=end`.
+        return Err(unsafe { sr.into_err(base) });
+    }
+    // SAFETY: `sr.ptr` points at the closing `'"'` inside `base..end`.
+    let end_pos = unsafe { sr.ptr.offset_from(base) as usize };
+    if end_pos - start > MAX_SCALAR_LEN {
+        return Err(ParseError::new(start, ParseErrorKind::NodeLimitExceeded));
+    }
+    Ok((end_pos, sr.flags()))
+}
+
+#[inline]
+pub(super) fn cursor_scan_number(
+    src: &[u8],
+    pos: usize,
+) -> Result<(usize, u16), crate::model::ParseError> {
+    use crate::model::{MAX_SCALAR_LEN, ParseError, ParseErrorKind};
+
+    let base = src.as_ptr();
+    // SAFETY: Caller guarantees `pos < src.len()` and `src[pos]` is `'-'` or `'0'..='9'`.
+    let (p, end) = unsafe { (base.add(pos), base.add(src.len())) };
+    // SAFETY: `p < end` in one readable slice.
+    let nr = unsafe { scan::scan_number_ptr(p, end) };
+    if nr.is_err() {
+        // SAFETY: `nr.ptr` lies in `base..=end`.
+        return Err(unsafe { nr.into_err(base) });
+    }
+    // SAFETY: `nr.ptr` lies in `p..=end`.
+    let end_pos = unsafe { nr.ptr.offset_from(base) as usize };
+    if end_pos - pos > MAX_SCALAR_LEN {
+        return Err(ParseError::new(pos, ParseErrorKind::NodeLimitExceeded));
+    }
+    Ok((end_pos, nr.flags()))
+}
+
+#[inline]
+pub(super) fn cursor_scan_literal(
+    src: &[u8],
+    pos: usize,
+) -> Result<(usize, crate::model::NodeKind), crate::model::ParseError> {
+    let base = src.as_ptr();
+    // SAFETY: Caller guarantees `pos < src.len()`.
+    let (p, end) = unsafe { (base.add(pos), base.add(src.len())) };
+    // SAFETY: `p < end` in one readable slice.
+    match unsafe { common::scan_literal_ptr(p, end) } {
+        Ok((np, kind)) => {
+            // SAFETY: `np` lies in `p..=end`.
+            Ok((unsafe { np.offset_from(base) as usize }, kind))
+        }
+        Err((ep, kind)) => {
+            // SAFETY: `ep` lies in `base..=end`.
+            Err(crate::model::ParseError::new(
+                unsafe { ep.offset_from(base) as usize },
+                kind,
+            ))
+        }
+    }
+}
+
+#[inline]
+pub(super) fn cursor_skip_value(
+    src: &[u8],
+    pos: usize,
+    depth: usize,
+    max_depth: usize,
+) -> Result<usize, crate::model::ParseError> {
+    let base = src.as_ptr();
+    // SAFETY: `pos <= src.len()`, so `p` and `end` bound `src`.
+    let (p, end) = unsafe { (base.add(pos.min(src.len())), base.add(src.len())) };
+    let dk = common::pack_dk(depth, false);
+    #[inline(always)]
+    fn dispatch(
+        p: *const u8,
+        base: *const u8,
+        end: *const u8,
+        dk: usize,
+        max_depth: usize,
+    ) -> Result<*const u8, crate::model::ParseError> {
+        use tier::ParserTier as _;
+        tier::dispatch_parser_tier!(
+            crate::kern::detect_tier(),
+            skip_json_value(p, base, end, dk, max_depth)
+        )
+    }
+    let np = dispatch(p, base, end, dk, max_depth)?;
+    // SAFETY: `np` lies in `base..=end`.
+    Ok(unsafe { np.offset_from(base) as usize })
+}
 
 #[cfg(feature = "__columnar")]
 crate::model::columnar::impl_format_morsel_source!(

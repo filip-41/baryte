@@ -153,8 +153,12 @@ pub mod lang;
 pub mod model;
 #[cfg(any(feature = "cst", feature = "query-core", feature = "dbsty"))]
 pub mod ops;
+#[cfg(feature = "serde")]
+pub mod serde_bridge;
 
 pub use api::*;
+#[cfg(feature = "derive")]
+pub use stury_derive::{SturyDecode, SturyEncode};
 
 /// Crate version string (`CARGO_PKG_VERSION`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
