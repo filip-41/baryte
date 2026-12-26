@@ -11,19 +11,21 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
-use crate::host::{Executor, SyncLock};
+use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{CmpMode, JoinKind, JoinSpec, SortKey};
-use crate::model::columnar::hash::hash_numeric_i64;
+use crate::model::columnar::hash::{hash_bytes, hash_numeric_i64, hash_string_view};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilter, DynamicFilterConfig,
-    LogicalType, Sbbf256, ScalarValue, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, ValidityBitmap,
-    VariantRef, VectorBatch,
+    LogicalType, Sbbf256, ScalarValue, StringView, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS,
+    ValidityBitmap, VariantRef, VectorBatch,
 };
 
 use super::super::EngineError;
-use super::super::eval_ops::{cmp_scalars, extract_col_i64, extract_col_i128, hash_batch_key_cols};
+use super::super::eval_ops::{
+    cmp_scalars, extract_col_bytes, extract_col_i64, extract_col_i128, hash_batch_key_cols,
+};
 use super::super::row_store::{RowBlockStore, RowId};
 use super::super::sort::col_row_is_null;
 use super::super::unwrap_dict_type;
@@ -321,6 +323,49 @@ fn parallel_range_chunks<T: Send>(
         }
     });
     slots.into_iter().filter_map(SyncLock::into_inner).collect()
+}
+
+fn parallel_range_chunks_checked<T: Send>(
+    n_rows: usize,
+    exec: &dyn Executor,
+    cancel: Option<&dyn CancelToken>,
+    f: impl Fn(usize, usize) -> Result<T, EngineError> + Sync,
+) -> Result<Vec<T>, EngineError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(EngineError::Cancelled);
+    }
+    let workers = exec.parallelism().min(n_rows / 4_096).max(1);
+    let slots: Vec<SyncLock<Option<T>>> = (0..workers).map(|_| SyncLock::new(None)).collect();
+    let aborted = AtomicBool::new(false);
+    let err_slot: SyncLock<Option<EngineError>> = SyncLock::new(None);
+    exec.run_parallel(workers, &|wid, active| {
+        let active = active.clamp(1, workers);
+        if wid >= active || aborted.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        let chunk_len = n_rows.div_ceil(active);
+        let start = wid.saturating_mul(chunk_len);
+        if start < n_rows {
+            match f(start, start.saturating_add(chunk_len).min(n_rows)) {
+                Ok(val) => slots[wid].with(|dst| *dst = Some(val)),
+                Err(e) => {
+                    aborted.store(true, AtomicOrdering::Release);
+                    err_slot.with(|slot| {
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                    });
+                }
+            }
+        }
+    });
+    if let Some(e) = err_slot.into_inner() {
+        return Err(e);
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(EngineError::Cancelled);
+    }
+    Ok(slots.into_iter().filter_map(SyncLock::into_inner).collect())
 }
 
 /// Precomputed build-side key statistics accumulated incrementally during `BuildWorker::consume_*`
@@ -700,22 +745,63 @@ impl InlinePayloadLayout {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RadixEntry<P: Copy + Send + Sync> {
-    hash: u64,
-    key: i64,
-    val: P,
+/// Compact 24-byte string/binary key entry stored inline in [`UnchainedPayload::InlineStr`].
+/// - For inline strings (`(lo as u32) <= 12`): `(lo, hi)` are exact `StringView::words_u64()`,
+///   enabling zero-`RowBlockStore` equality verification.
+/// - For out-of-line strings (`(lo as u32) > 12`): `lo` is `StringView::head_u64()` (len + 4B
+///   prefix) and `hi` is the full 64-bit hash, filtering collisions to ~2^-64 before touching
+///   [`RowBlockStore`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StrKeyEntry {
+    pub(crate) lo: u64,
+    pub(crate) hi: u64,
+    pub(crate) rid: RowId,
 }
 
-type RadixBuckets<P> = Vec<Vec<RadixEntry<P>>>;
-type RadixBuildOut<P, F> = (u32, Vec<u64>, Vec<(i64, P)>, Option<F>);
+#[inline(always)]
+fn encode_sv_key_entry(sv: StringView, hash: u64, rid: RowId) -> StrKeyEntry {
+    if sv.is_inline() {
+        let (lo, hi) = sv.words_u64();
+        StrKeyEntry { lo, hi, rid }
+    } else {
+        StrKeyEntry {
+            lo: sv.head_u64(),
+            hi: hash,
+            rid,
+        }
+    }
+}
 
-/// Payload storage inside [`UnchainedTable`]: bare [`RowId`]s, `(i64, RowId)` pairs, or
-/// self-contained inline fixed-width tuples eliminating [`RowBlockStore`] lookups completely.
+#[inline(always)]
+fn encode_bytes_key_entry(bytes: &[u8], hash: u64, rid: RowId) -> StrKeyEntry {
+    if let Some(sv) = StringView::try_new_inline(bytes) {
+        let (lo, hi) = sv.words_u64();
+        StrKeyEntry { lo, hi, rid }
+    } else {
+        let p = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let lo = (bytes.len() as u64) | ((p as u64) << 32);
+        StrKeyEntry { lo, hi: hash, rid }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RadixItem<E: Copy + Send + Sync> {
+    hash: u64,
+    entry: E,
+}
+
+type RadixBuckets<E> = Vec<Vec<RadixItem<E>>>;
+type RadixBuildOut<E, F> = (u32, Vec<u64>, Vec<E>, Option<F>);
+
+/// Payload storage inside [`UnchainedTable`]: bare [`RowId`]s, hash-tagged `(u32, RowId)` pairs
+/// for multi-key joins, inline `(i64, RowId)` / `StrKeyEntry` keys, or self-contained inline
+/// fixed-width tuples eliminating [`RowBlockStore`] lookups completely.
 #[derive(Debug)]
 pub(crate) enum UnchainedPayload {
     RowIds(Vec<RowId>),
+    HashedRowIds(Vec<(u32, RowId)>),
     InlineI64(Vec<(i64, RowId)>),
+    InlineStr(Vec<StrKeyEntry>),
     InlinePack8 {
         entries: Vec<(i64, u64)>,
         layout: InlinePayloadLayout,
@@ -818,16 +904,30 @@ impl UnchainedTable {
         }
     }
 
-    fn build_seq_entries<P: Copy + Send + Sync>(
-        items: &[RadixEntry<P>],
-    ) -> (u32, Vec<u64>, Vec<(i64, P)>) {
+    pub(crate) fn build_hashed_rids(entries: &[(u64, RowId)]) -> Self {
+        let n = entries.len();
+        let (slot_shift, dir, offsets) = Self::build_seq_dir(n, entries.iter().map(|&(h, _)| h));
+        let payload = UnchainedPayload::HashedRowIds(Self::scatter_seq(
+            n,
+            slot_shift,
+            offsets,
+            entries.iter().map(|&(h, rid)| (h, (h as u32, rid))),
+        ));
+        Self {
+            slot_shift,
+            dir,
+            payload,
+        }
+    }
+
+    fn build_seq_items<E: Copy + Send + Sync>(items: &[RadixItem<E>]) -> (u32, Vec<u64>, Vec<E>) {
         let (slot_shift, dir, offsets) =
             Self::build_seq_dir(items.len(), items.iter().map(|it| it.hash));
         let out = Self::scatter_seq(
             items.len(),
             slot_shift,
             offsets,
-            items.iter().map(|&it| (it.hash, (it.key, it.val))),
+            items.iter().map(|&it| (it.hash, it.entry)),
         );
         (slot_shift, dir, out)
     }
@@ -835,12 +935,12 @@ impl UnchainedTable {
     /// Lock-free parallel build from packed 64-way radix-partitioned per-worker buckets (1 `Vec`
     /// per partition per worker), using `~0.48` load factor, parallel `MaybeUninit` initialization
     /// of `dir` and payload, and optional fused parallel [`Sbbf256`] population.
-    fn build_from_packed_radix_64<P: Copy + Send + Sync>(
-        worker_parts: &[RadixBuckets<P>],
+    fn build_from_packed_radix_64<E: Copy + Send + Sync>(
+        worker_parts: &[RadixBuckets<E>],
         total_rows: usize,
         want_sbbf: bool,
         exec: &dyn Executor,
-    ) -> RadixBuildOut<P, Sbbf256> {
+    ) -> RadixBuildOut<E, Sbbf256> {
         let num_slots = total_rows
             .saturating_mul(2)
             .next_power_of_two()
@@ -866,7 +966,7 @@ impl UnchainedTable {
             .map(|s| SyncLock::new(Some(s)))
             .collect();
 
-        let mut out: Vec<(i64, P)> = Vec::with_capacity(total_rows);
+        let mut out: Vec<E> = Vec::with_capacity(total_rows);
         let out_slices =
             split_radix_uninit(&mut out.spare_capacity_mut()[..total_rows], &part_counts);
 
@@ -950,7 +1050,7 @@ impl UnchainedTable {
                         let ls = ((it.hash >> slot_shift) as usize) - slot_base;
                         let dst = offsets[ls] as usize;
                         offsets[ls] += 1;
-                        my_out[dst].write((it.key, it.val));
+                        my_out[dst].write(it.entry);
                     }
                 }
                 done_parts.fetch_add(1, AtomicOrdering::Release);
@@ -991,7 +1091,9 @@ impl UnchainedTable {
     pub(crate) fn memory_bytes(&self) -> usize {
         let p_bytes = match &self.payload {
             UnchainedPayload::RowIds(v) => v.len() * 4,
+            UnchainedPayload::HashedRowIds(v) => v.len() * core::mem::size_of::<(u32, RowId)>(),
             UnchainedPayload::InlineI64(v) => v.len() * core::mem::size_of::<(i64, RowId)>(),
+            UnchainedPayload::InlineStr(v) => v.len() * core::mem::size_of::<StrKeyEntry>(),
             UnchainedPayload::InlinePack8 { entries, .. } => {
                 entries.len() * core::mem::size_of::<(i64, u64)>()
             }
@@ -1022,6 +1124,7 @@ pub(crate) struct JoinHashTable {
     pub(crate) seed: u64,
     pub(crate) primary: PrimaryIndex,
     pub(crate) build_key_is_date32: bool,
+    pub(crate) build_key_is_binary: bool,
     pub(crate) ht_proj: Vec<ProjIndex>,
     pub(crate) total_build_rows: usize,
     pub(crate) global_build_non_empty: bool,
@@ -1235,7 +1338,7 @@ fn exact_probe_i64_for_build(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_unchained_radix<P: Copy + Send + Sync>(
-    worker_parts: &[RadixBuckets<P>],
+    worker_parts: &[RadixBuckets<(i64, P)>],
     total_non_null: usize,
     bounds: (i64, i64),
     spec: &JoinSpec,
@@ -1243,7 +1346,7 @@ fn finalize_unchained_radix<P: Copy + Send + Sync>(
     build_dynamic_filter: bool,
     df_cfg: DynamicFilterConfig,
     exec: &dyn Executor,
-) -> RadixBuildOut<P, DynamicFilter> {
+) -> RadixBuildOut<(i64, P), DynamicFilter> {
     let span = if total_non_null > 0 {
         ((bounds.1 as i128) - (bounds.0 as i128)) as u64
     } else {
@@ -1268,7 +1371,7 @@ fn finalize_unchained_radix<P: Copy + Send + Sync>(
             let mut keys = Vec::with_capacity(total_non_null);
             for wp in worker_parts {
                 for p in wp {
-                    keys.extend(p.iter().map(|it| it.key));
+                    keys.extend(p.iter().map(|it| it.entry.0));
                 }
             }
             return DynamicFilter::build_from_i64(probe_col, keys, seed, df_cfg, Some(exec));
@@ -1326,21 +1429,32 @@ fn build_inline_radix_or_seq<P: Copy + Send + Sync>(
     build_dynamic_filter: bool,
     df_cfg: DynamicFilterConfig,
     exec: Option<&dyn Executor>,
-    scatter_batch: impl Fn(&VectorBatch<'_>, &mut dyn FnMut(RadixEntry<P>)) + Sync,
-) -> RadixBuildOut<P, DynamicFilter> {
+    cancel: Option<&dyn CancelToken>,
+    scatter_batch: impl Fn(&VectorBatch<'_>, &mut dyn FnMut(RadixItem<(i64, P)>)) + Sync,
+) -> Result<RadixBuildOut<(i64, P), DynamicFilter>, EngineError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(EngineError::Cancelled);
+    }
     if let Some(ex) = exec
         && ex.parallelism() > 1
         && total_rows >= 16_384
     {
         let workers = ex.parallelism().min(batches.len()).max(1);
         let next_b = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
         let per = (total_rows / workers) / RADIX_PARTS + 32;
-        let slots: Vec<SyncLock<Option<RadixBuckets<P>>>> =
-            (0..workers).map(|_| SyncLock::new(None)).collect();
+        type PairSlot<P> = SyncLock<Option<RadixBuckets<(i64, P)>>>;
+        let slots: Vec<PairSlot<P>> = (0..workers).map(|_| SyncLock::new(None)).collect();
         ex.run_parallel(workers, &|wid, _| {
-            let mut parts: RadixBuckets<P> =
+            let mut parts: RadixBuckets<(i64, P)> =
                 (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
             loop {
+                if aborted.load(AtomicOrdering::Acquire)
+                    || cancel.is_some_and(CancelToken::is_cancelled)
+                {
+                    aborted.store(true, AtomicOrdering::Release);
+                    return;
+                }
                 let bi = next_b.fetch_add(1, AtomicOrdering::Relaxed);
                 if bi >= batches.len() {
                     break;
@@ -1354,9 +1468,12 @@ fn build_inline_radix_or_seq<P: Copy + Send + Sync>(
             }
             slots[wid].with(|dst| *dst = Some(parts));
         });
-        let worker_parts: Vec<RadixBuckets<P>> =
+        if aborted.load(AtomicOrdering::Acquire) || cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(EngineError::Cancelled);
+        }
+        let worker_parts: Vec<RadixBuckets<(i64, P)>> =
             slots.into_iter().filter_map(SyncLock::into_inner).collect();
-        return finalize_unchained_radix(
+        return Ok(finalize_unchained_radix(
             &worker_parts,
             total_rows,
             bounds,
@@ -1365,10 +1482,13 @@ fn build_inline_radix_or_seq<P: Copy + Send + Sync>(
             build_dynamic_filter,
             df_cfg,
             ex,
-        );
+        ));
     }
     let mut items = Vec::with_capacity(total_rows);
     for &b in batches {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(EngineError::Cancelled);
+        }
         if !b.is_empty() {
             scatter_batch(b, &mut |it| items.push(it));
         }
@@ -1377,12 +1497,233 @@ fn build_inline_radix_or_seq<P: Copy + Send + Sync>(
         if total_rows == 0 {
             DynamicFilter::always_false(spec.left_keys[0], seed)
         } else {
-            let keys: Vec<i64> = items.iter().map(|it| it.key).collect();
+            let keys: Vec<i64> = items.iter().map(|it| it.entry.0).collect();
             DynamicFilter::build_from_i64(spec.left_keys[0], keys, seed, df_cfg, exec)
         }
     });
-    let (slot_shift, dir, out) = UnchainedTable::build_seq_entries(&items);
-    (slot_shift, dir, out, df_opt)
+    let (slot_shift, dir, out) = UnchainedTable::build_seq_items(&items);
+    Ok((slot_shift, dir, out, df_opt))
+}
+
+#[derive(Default)]
+struct StrDfSummary {
+    min_b: Option<Vec<u8>>,
+    max_b: Option<Vec<u8>>,
+    exact: Vec<Vec<u8>>,
+    keep_exact: bool,
+}
+
+impl StrDfSummary {
+    fn new(enabled: bool) -> Self {
+        Self {
+            min_b: None,
+            max_b: None,
+            exact: Vec::new(),
+            keep_exact: enabled,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, bytes: &[u8]) {
+        if self.min_b.as_deref().is_none_or(|m| bytes < m) {
+            self.min_b = Some(bytes.to_vec());
+        }
+        if self.max_b.as_deref().is_none_or(|m| bytes > m) {
+            self.max_b = Some(bytes.to_vec());
+        }
+        if self.keep_exact && !self.exact.iter().any(|x| x.as_slice() == bytes) {
+            if self.exact.len() >= TIER1_MAX_KEYS {
+                self.keep_exact = false;
+                self.exact.clear();
+            } else {
+                self.exact.push(bytes.to_vec());
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if let Some(mn) = other.min_b
+            && self.min_b.as_deref().is_none_or(|m| mn.as_slice() < m)
+        {
+            self.min_b = Some(mn);
+        }
+        if let Some(mx) = other.max_b
+            && self.max_b.as_deref().is_none_or(|m| mx.as_slice() > m)
+        {
+            self.max_b = Some(mx);
+        }
+        if !other.keep_exact {
+            self.keep_exact = false;
+            self.exact.clear();
+        } else if self.keep_exact {
+            for v in other.exact {
+                if !self.exact.iter().any(|x| x == &v) {
+                    if self.exact.len() >= TIER1_MAX_KEYS {
+                        self.keep_exact = false;
+                        self.exact.clear();
+                        break;
+                    }
+                    self.exact.push(v);
+                }
+            }
+        }
+    }
+
+    fn into_dynamic_filter(
+        self,
+        probe_col: usize,
+        hashes: Vec<u64>,
+        is_binary: bool,
+        seed: u64,
+        cfg: DynamicFilterConfig,
+        exec: Option<&dyn Executor>,
+    ) -> DynamicFilter {
+        if hashes.is_empty() {
+            return DynamicFilter::always_false(probe_col, seed);
+        }
+        let to_scalar = |b: Vec<u8>| {
+            if is_binary {
+                ScalarValue::Binary(b)
+            } else {
+                ScalarValue::Utf8(alloc::string::String::from_utf8(b).unwrap_or_else(|e| {
+                    alloc::string::String::from_utf8_lossy(e.as_bytes()).into_owned()
+                }))
+            }
+        };
+        let bounds = self
+            .min_b
+            .zip(self.max_b)
+            .map(|(a, b)| (to_scalar(a), to_scalar(b)));
+        let exact = self
+            .keep_exact
+            .then(|| self.exact.into_iter().map(to_scalar).collect());
+        DynamicFilter::build_from_hashes(probe_col, hashes, bounds, exact, seed, cfg, exec)
+    }
+}
+
+struct ScalarDfSummary {
+    key0_hashes: Vec<u64>,
+    min_s: Option<ScalarValue>,
+    max_s: Option<ScalarValue>,
+    has_nan: bool,
+    exact: Vec<ScalarValue>,
+    keep_exact: bool,
+}
+
+impl ScalarDfSummary {
+    fn new(enabled: bool, cap: usize) -> Self {
+        Self {
+            key0_hashes: if enabled {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            },
+            min_s: None,
+            max_s: None,
+            has_nan: false,
+            exact: Vec::new(),
+            keep_exact: enabled,
+        }
+    }
+
+    fn record(&mut self, key0_hash: u64, sc: ScalarValue) {
+        self.key0_hashes.push(key0_hash);
+        if sc.is_null_or_absent() {
+            return;
+        }
+        let asc = SortKey::asc(0);
+        let is_nan = matches!(sc, ScalarValue::Float64(v) if v.is_nan());
+        let already = if is_nan {
+            self.has_nan
+        } else {
+            self.exact.contains(&sc)
+        };
+        if is_nan {
+            self.has_nan = true;
+        } else {
+            if self
+                .min_s
+                .as_ref()
+                .is_none_or(|m| cmp_scalars(&sc, m, &asc, CmpMode::Sql3vl) == Ordering::Less)
+            {
+                self.min_s = Some(sc.clone());
+            }
+            if self
+                .max_s
+                .as_ref()
+                .is_none_or(|m| cmp_scalars(&sc, m, &asc, CmpMode::Sql3vl) == Ordering::Greater)
+            {
+                self.max_s = Some(sc.clone());
+            }
+        }
+        if self.keep_exact && !already {
+            self.exact.push(sc);
+            if self.exact.len() > TIER1_MAX_KEYS {
+                self.keep_exact = false;
+                self.exact.clear();
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        let asc = SortKey::asc(0);
+        self.key0_hashes.extend(other.key0_hashes);
+        self.has_nan |= other.has_nan;
+        if let Some(mn) = other.min_s
+            && self
+                .min_s
+                .as_ref()
+                .is_none_or(|m| cmp_scalars(&mn, m, &asc, CmpMode::Sql3vl) == Ordering::Less)
+        {
+            self.min_s = Some(mn);
+        }
+        if let Some(mx) = other.max_s
+            && self
+                .max_s
+                .as_ref()
+                .is_none_or(|m| cmp_scalars(&mx, m, &asc, CmpMode::Sql3vl) == Ordering::Greater)
+        {
+            self.max_s = Some(mx);
+        }
+        if !other.keep_exact {
+            self.keep_exact = false;
+            self.exact.clear();
+        } else if self.keep_exact {
+            for sc in other.exact {
+                if !self.exact.contains(&sc) {
+                    self.exact.push(sc);
+                    if self.exact.len() > TIER1_MAX_KEYS {
+                        self.keep_exact = false;
+                        self.exact.clear();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn into_dynamic_filter(
+        self,
+        probe_col: usize,
+        seed: u64,
+        cfg: DynamicFilterConfig,
+        exec: Option<&dyn Executor>,
+    ) -> DynamicFilter {
+        if self.key0_hashes.is_empty() {
+            return DynamicFilter::always_false(probe_col, seed);
+        }
+        DynamicFilter::build_from_hashes(
+            probe_col,
+            self.key0_hashes,
+            (!self.has_nan)
+                .then(|| self.min_s.zip(self.max_s))
+                .flatten(),
+            self.keep_exact.then_some(self.exact),
+            seed,
+            cfg,
+            exec,
+        )
+    }
 }
 
 impl JoinHashTable {
@@ -1421,6 +1762,7 @@ impl JoinHashTable {
             seed,
             primary,
             build_key_is_date32: false,
+            build_key_is_binary: false,
             ht_proj: Vec::new(),
             total_build_rows,
             global_build_non_empty: total_build_rows > 0,
@@ -1432,6 +1774,7 @@ impl JoinHashTable {
 
     /// Builds an inline fixed-width [`JoinHashTable`] (and optional [`DynamicFilter`]) directly
     /// from build batches, skipping [`RowBlockStore`] construction completely.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_inline_from_batches(
         batches: &[&VectorBatch<'_>],
         layout: InlinePayloadLayout,
@@ -1440,6 +1783,7 @@ impl JoinHashTable {
         seed: u64,
         build_dynamic_filter: bool,
         exec: Option<&dyn Executor>,
+        cancel: Option<&dyn CancelToken>,
     ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
         let (total_rows, df_cfg, kc, bounds) = (
             stats.total_rows,
@@ -1458,8 +1802,9 @@ impl JoinHashTable {
                     build_dynamic_filter,
                     df_cfg,
                     exec,
+                    cancel,
                     $scatter,
-                );
+                )?;
                 (
                     UnchainedTable {
                         slot_shift,
@@ -1483,10 +1828,9 @@ impl JoinHashTable {
                         ($ks:expr, $ps:expr, $conv:expr) => {{
                             for r in 0..n {
                                 let k = $ks[r];
-                                emit(RadixEntry {
+                                emit(RadixItem {
                                     hash: hash_numeric_i64(k, seed),
-                                    key: k,
-                                    val: ($conv)($ps[r]),
+                                    entry: (k, ($conv)($ps[r])),
                                 });
                             }
                             return;
@@ -1512,10 +1856,9 @@ impl JoinHashTable {
                     if layout.payload_bytes > 0 {
                         layout.pack_row_bytes(b, phys, &mut buf);
                     }
-                    emit(RadixEntry {
+                    emit(RadixItem {
                         hash: hash_numeric_i64(k, seed),
-                        key: k,
-                        val: u64::from_le_bytes(buf),
+                        entry: (k, u64::from_le_bytes(buf)),
                     });
                 }
             })
@@ -1527,10 +1870,9 @@ impl JoinHashTable {
                     let k = batch_flat_key_i64(b, kc, phys);
                     let mut buf = [0u8; 24];
                     layout.pack_row_bytes(b, phys, &mut buf);
-                    emit(RadixEntry {
+                    emit(RadixItem {
                         hash: hash_numeric_i64(k, seed),
-                        key: k,
-                        val: buf,
+                        entry: (k, buf),
                     });
                 }
             })
@@ -1557,19 +1899,34 @@ impl JoinHashTable {
         build_dynamic_filter: bool,
         exec: Option<&dyn Executor>,
     ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
-        Self::build_with_stats(store, spec, seed, build_dynamic_filter, exec, None)
+        Self::build_with_stats_and_batches(
+            store,
+            None,
+            spec,
+            seed,
+            build_dynamic_filter,
+            exec,
+            None,
+            None,
+        )
     }
 
-    /// Builds [`JoinHashTable`] over `store`, optionally reusing precomputed [`BuildKeyStats`] to
-    /// skip Pass #1 min/max/null scanning.
-    pub(crate) fn build_with_stats(
+    /// Builds [`JoinHashTable`] over `store`, optionally reusing precomputed [`BuildKeyStats`]
+    /// and source build batches `batches` for vectorized `StringView` / 64-shard radix builds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_stats_and_batches(
         store: &RowBlockStore,
+        batches: Option<&[&VectorBatch<'_>]>,
         spec: &JoinSpec,
         seed: u64,
         build_dynamic_filter: bool,
         exec: Option<&dyn Executor>,
+        cancel: Option<&dyn CancelToken>,
         precomputed_stats: Option<&BuildKeyStats>,
     ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(EngineError::Cancelled);
+        }
         let n_rows = store.len();
         let n_keys = spec.right_keys.len();
         let track_matches = matches!(spec.kind, JoinKind::Right | JoinKind::Full);
@@ -1577,11 +1934,14 @@ impl JoinHashTable {
         let dedup_build = spec.kind == JoinKind::RightDelim;
         let build_key0_ty = unwrap_dict_type(&store.schema()[spec.right_keys[0]]);
         let build_key_is_date32 = n_keys == 1 && build_key0_ty == LogicalType::Date32;
+        let build_key_is_binary = n_keys == 1 && build_key0_ty == LogicalType::Binary;
         let single_i64_key = n_keys == 1
             && matches!(
                 build_key0_ty,
                 LogicalType::Int32 | LogicalType::Int64 | LogicalType::Date32
             );
+        let single_str_key =
+            n_keys == 1 && matches!(build_key0_ty, LogicalType::Utf8 | LogicalType::Binary);
 
         let track_proj = spec.kind == JoinKind::Mark && n_keys > 1 && n_keys <= 16;
 
@@ -1603,7 +1963,48 @@ impl JoinHashTable {
                 build_dynamic_filter,
                 track_matches,
                 ex,
+                cancel,
                 precomputed_stats,
+            );
+        }
+
+        // Vectorized single-key `Utf8`/`Binary` inline `StringView` build (64-shard parallel
+        // radix when `n_rows >= 16_384 && parallelism > 1`, sequential inline otherwise).
+        if single_str_key
+            && !dedup_build
+            && !spec.key_null_eq(0)
+            && let Some(refs) = batches
+        {
+            return Self::build_str_from_batches(
+                refs,
+                n_rows,
+                build_key_is_binary,
+                spec,
+                seed,
+                build_dynamic_filter,
+                track_matches,
+                exec,
+                cancel,
+            );
+        }
+
+        // 64-shard parallel radix build for large multi-key and general non-integral joins.
+        if let Some(ex) = exec
+            && ex.parallelism() > 1
+            && n_rows >= 16_384
+            && !dedup_build
+            && !track_proj
+            && !single_i64_key
+        {
+            return Self::build_parallel_general(
+                store,
+                spec,
+                seed,
+                build_dynamic_filter,
+                track_matches,
+                build_key_is_binary,
+                ex,
+                cancel,
             );
         }
 
@@ -1622,6 +2023,9 @@ impl JoinHashTable {
         let dedup_mask = dedup_slots.len().saturating_sub(1);
 
         for r in 0..n_rows {
+            if (r & 1023) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(EngineError::Cancelled);
+            }
             let rid = RowId(r as u32);
             let (mut bad_null, mut non_null_mask) = (false, 0u32);
             for (ki, &rc) in spec.right_keys.iter().enumerate() {
@@ -1690,11 +2094,11 @@ impl JoinHashTable {
             && PerfectArrayTable::can_use(min_i64, max_i64, i64_pairs.len())
         {
             PrimaryIndex::Perfect(PerfectArrayTable::build(&i64_pairs, min_i64, max_i64))
+        } else if single_i64_key && i64_pairs.len() == indexed.len() {
+            let inline_keys: Vec<i64> = i64_pairs.iter().map(|&(k, _)| k).collect();
+            PrimaryIndex::Unchained(UnchainedTable::build(&indexed, Some(&inline_keys)))
         } else {
-            let inline_keys: Option<Vec<i64>> = (single_i64_key
-                && i64_pairs.len() == indexed.len())
-            .then(|| i64_pairs.iter().map(|&(k, _)| k).collect());
-            PrimaryIndex::Unchained(UnchainedTable::build(&indexed, inline_keys.as_deref()))
+            PrimaryIndex::Unchained(UnchainedTable::build_hashed_rids(&indexed))
         };
 
         let mut ht_proj = Vec::new();
@@ -1733,6 +2137,7 @@ impl JoinHashTable {
                 seed,
                 primary,
                 build_key_is_date32,
+                build_key_is_binary,
                 ht_proj,
                 total_build_rows: n_rows,
                 global_build_non_empty: n_rows > 0,
@@ -1744,6 +2149,303 @@ impl JoinHashTable {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_str_from_batches(
+        batches: &[&VectorBatch<'_>],
+        n_rows: usize,
+        build_key_is_binary: bool,
+        spec: &JoinSpec,
+        seed: u64,
+        build_dynamic_filter: bool,
+        track_matches: bool,
+        exec: Option<&dyn Executor>,
+        cancel: Option<&dyn CancelToken>,
+    ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
+        let rc0 = spec.right_keys[0];
+        let mut bases = Vec::with_capacity(batches.len());
+        let mut acc = 0usize;
+        for &b in batches {
+            bases.push(acc);
+            acc += b.len();
+        }
+        debug_assert_eq!(acc, n_rows);
+
+        let scatter_one = |b: &VectorBatch<'_>,
+                           base_rid: usize,
+                           df: &mut StrDfSummary,
+                           nulls: &mut Vec<RowId>,
+                           emit: &mut dyn FnMut(RadixItem<StrKeyEntry>)| {
+            let col = &b.columns[rc0];
+            let sel = b.sel.as_deref();
+            if let ColumnData::StringView { views, buffers } = &col.data {
+                let bufs = buffers.as_slice();
+                if sel.is_none() && col.is_fast_all_valid() {
+                    for (i, &sv) in views[..b.raw_len].iter().enumerate() {
+                        let h = hash_string_view(sv, bufs, seed);
+                        if build_dynamic_filter {
+                            df.record(sv.as_bytes(bufs));
+                        }
+                        emit(RadixItem {
+                            hash: h,
+                            entry: encode_sv_key_entry(sv, h, RowId((base_rid + i) as u32)),
+                        });
+                    }
+                    return;
+                }
+                for i in 0..b.len() {
+                    let phys = sel.map_or(i, |s| s[i] as usize);
+                    let rid = RowId((base_rid + i) as u32);
+                    if !col.is_valid(phys) {
+                        nulls.push(rid);
+                        continue;
+                    }
+                    let sv = views[phys];
+                    let h = hash_string_view(sv, bufs, seed);
+                    if build_dynamic_filter {
+                        df.record(sv.as_bytes(bufs));
+                    }
+                    emit(RadixItem {
+                        hash: h,
+                        entry: encode_sv_key_entry(sv, h, rid),
+                    });
+                }
+                return;
+            }
+            for i in 0..b.len() {
+                let phys = sel.map_or(i, |s| s[i] as usize);
+                let rid = RowId((base_rid + i) as u32);
+                if col_row_is_null(col, phys) {
+                    nulls.push(rid);
+                    continue;
+                }
+                let bytes = extract_col_bytes(col, phys).unwrap_or(&[]);
+                let h = hash_bytes(bytes, seed);
+                if build_dynamic_filter {
+                    df.record(bytes);
+                }
+                emit(RadixItem {
+                    hash: h,
+                    entry: encode_bytes_key_entry(bytes, h, rid),
+                });
+            }
+        };
+
+        let df_cfg = join_df_config(spec);
+        let (slot_shift, dir, entries, null_key_rows, df_opt) = if let Some(ex) = exec
+            && ex.parallelism() > 1
+            && n_rows >= 16_384
+        {
+            let workers = ex.parallelism().min(batches.len()).max(1);
+            let next_b = AtomicUsize::new(0);
+            let aborted = AtomicBool::new(false);
+            let per = (n_rows / workers) / RADIX_PARTS + 32;
+            type StrWorkerOut = (RadixBuckets<StrKeyEntry>, Vec<RowId>, StrDfSummary);
+            let slots: Vec<SyncLock<Option<StrWorkerOut>>> =
+                (0..workers).map(|_| SyncLock::new(None)).collect();
+            ex.run_parallel(workers, &|wid, _| {
+                let mut parts: RadixBuckets<StrKeyEntry> =
+                    (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
+                let mut local_nulls = Vec::new();
+                let mut local_df = StrDfSummary::new(build_dynamic_filter);
+                loop {
+                    if aborted.load(AtomicOrdering::Acquire)
+                        || cancel.is_some_and(CancelToken::is_cancelled)
+                    {
+                        aborted.store(true, AtomicOrdering::Release);
+                        return;
+                    }
+                    let bi = next_b.fetch_add(1, AtomicOrdering::Relaxed);
+                    if bi >= batches.len() {
+                        break;
+                    }
+                    let b = batches[bi];
+                    if !b.is_empty() {
+                        scatter_one(b, bases[bi], &mut local_df, &mut local_nulls, &mut |it| {
+                            parts[(it.hash >> RADIX_SHIFT) as usize].push(it);
+                        });
+                    }
+                }
+                slots[wid].with(|dst| *dst = Some((parts, local_nulls, local_df)));
+            });
+            if aborted.load(AtomicOrdering::Acquire)
+                || cancel.is_some_and(CancelToken::is_cancelled)
+            {
+                return Err(EngineError::Cancelled);
+            }
+            let mut worker_parts = Vec::with_capacity(workers);
+            let mut all_nulls = Vec::new();
+            let mut merged_df = StrDfSummary::new(build_dynamic_filter);
+            for slot in slots {
+                if let Some((parts, nulls, df)) = slot.into_inner() {
+                    worker_parts.push(parts);
+                    all_nulls.extend(nulls);
+                    if build_dynamic_filter {
+                        merged_df.merge(df);
+                    }
+                }
+            }
+            let total_non_null = n_rows - all_nulls.len();
+            let (slot_shift, dir, entries, _) = UnchainedTable::build_from_packed_radix_64(
+                &worker_parts,
+                total_non_null,
+                false,
+                ex,
+            );
+            let df_opt = build_dynamic_filter.then(|| {
+                let mut hashes = Vec::with_capacity(total_non_null);
+                for wp in &worker_parts {
+                    for p in wp {
+                        hashes.extend(p.iter().map(|it| it.hash));
+                    }
+                }
+                merged_df.into_dynamic_filter(
+                    spec.left_keys[0],
+                    hashes,
+                    build_key_is_binary,
+                    seed,
+                    df_cfg,
+                    Some(ex),
+                )
+            });
+            (slot_shift, dir, entries, all_nulls, df_opt)
+        } else {
+            let mut items = Vec::with_capacity(n_rows);
+            let mut all_nulls = Vec::new();
+            let mut df_sum = StrDfSummary::new(build_dynamic_filter);
+            for (bi, &b) in batches.iter().enumerate() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(EngineError::Cancelled);
+                }
+                if !b.is_empty() {
+                    scatter_one(b, bases[bi], &mut df_sum, &mut all_nulls, &mut |it| {
+                        items.push(it);
+                    });
+                }
+            }
+            let (slot_shift, dir, entries) = UnchainedTable::build_seq_items(&items);
+            let df_opt = build_dynamic_filter.then(|| {
+                let hashes: Vec<u64> = items.iter().map(|it| it.hash).collect();
+                df_sum.into_dynamic_filter(
+                    spec.left_keys[0],
+                    hashes,
+                    build_key_is_binary,
+                    seed,
+                    df_cfg,
+                    exec,
+                )
+            });
+            (slot_shift, dir, entries, all_nulls, df_opt)
+        };
+
+        let has_any_null_build_key = !null_key_rows.is_empty();
+        let matched_bits = alloc_matched_bits(n_rows, track_matches);
+        let mut ht = Self::new_simple(
+            seed,
+            PrimaryIndex::Unchained(UnchainedTable {
+                slot_shift,
+                dir,
+                payload: UnchainedPayload::InlineStr(entries),
+            }),
+            n_rows,
+            null_key_rows,
+            has_any_null_build_key,
+            matched_bits,
+        );
+        ht.build_key_is_binary = build_key_is_binary;
+        Ok((ht, df_opt))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_parallel_general(
+        store: &RowBlockStore,
+        spec: &JoinSpec,
+        seed: u64,
+        build_dynamic_filter: bool,
+        track_matches: bool,
+        build_key_is_binary: bool,
+        ex: &dyn Executor,
+        cancel: Option<&dyn CancelToken>,
+    ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
+        let n_rows = store.len();
+        let n_keys = spec.right_keys.len();
+        let rc0 = spec.right_keys[0];
+        let want_df = build_dynamic_filter && n_keys >= 1 && !spec.key_null_eq(0);
+
+        let worker_outs = parallel_range_chunks_checked(n_rows, ex, cancel, |start, end| {
+            let per = (end - start) / RADIX_PARTS + 16;
+            let mut parts: RadixBuckets<(u32, RowId)> =
+                (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
+            let mut local_nulls = Vec::new();
+            let mut local_df = ScalarDfSummary::new(want_df, end - start);
+            for r in start..end {
+                if (r & 1023) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(EngineError::Cancelled);
+                }
+                let rid = RowId(r as u32);
+                let mut bad_null = false;
+                for (ki, &rc) in spec.right_keys.iter().enumerate() {
+                    if store.is_null_col(rid, rc) && !spec.key_null_eq(ki) {
+                        bad_null = true;
+                        break;
+                    }
+                }
+                if bad_null {
+                    local_nulls.push(rid);
+                    continue;
+                }
+                let h = store.hash_row_cols(rid, &spec.right_keys, seed);
+                parts[(h >> RADIX_SHIFT) as usize].push(RadixItem {
+                    hash: h,
+                    entry: (h as u32, rid),
+                });
+                if want_df {
+                    let h0 = if n_keys == 1 {
+                        h
+                    } else {
+                        store.hash_row_cols(rid, &[rc0], seed)
+                    };
+                    local_df.record(h0, store.read_scalar_col(rid, rc0));
+                }
+            }
+            Ok((parts, local_nulls, local_df))
+        })?;
+
+        let mut worker_parts = Vec::with_capacity(worker_outs.len());
+        let mut null_key_rows = Vec::new();
+        let mut merged_df = ScalarDfSummary::new(want_df, 0);
+        for (parts, nulls, df) in worker_outs {
+            worker_parts.push(parts);
+            null_key_rows.extend(nulls);
+            if want_df {
+                merged_df.merge(df);
+            }
+        }
+        let total_non_null = n_rows - null_key_rows.len();
+        let (slot_shift, dir, entries, _) =
+            UnchainedTable::build_from_packed_radix_64(&worker_parts, total_non_null, false, ex);
+        let df_opt = want_df.then(|| {
+            merged_df.into_dynamic_filter(spec.left_keys[0], seed, join_df_config(spec), Some(ex))
+        });
+
+        let has_any_null_build_key = !null_key_rows.is_empty();
+        let matched_bits = alloc_matched_bits(n_rows, track_matches);
+        let mut ht = Self::new_simple(
+            seed,
+            PrimaryIndex::Unchained(UnchainedTable {
+                slot_shift,
+                dir,
+                payload: UnchainedPayload::HashedRowIds(entries),
+            }),
+            n_rows,
+            null_key_rows,
+            has_any_null_build_key,
+            matched_bits,
+        );
+        ht.build_key_is_binary = build_key_is_binary;
+        Ok((ht, df_opt))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_parallel_i64(
         store: &RowBlockStore,
         spec: &JoinSpec,
@@ -1751,6 +2453,7 @@ impl JoinHashTable {
         build_dynamic_filter: bool,
         track_matches: bool,
         ex: &dyn Executor,
+        cancel: Option<&dyn CancelToken>,
         precomputed_stats: Option<&BuildKeyStats>,
     ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
         let n_rows = store.len();
@@ -1768,7 +2471,7 @@ impl JoinHashTable {
                     st.null_keys > 0,
                 )
             } else {
-                let stats = parallel_range_chunks(n_rows, ex, |start, end| {
+                let stats = parallel_range_chunks_checked(n_rows, ex, cancel, |start, end| {
                     let (mut mn, mut mx, mut cnt, mut nulls) =
                         (i64::MAX, i64::MIN, 0usize, Vec::new());
                     store.scan_i64_col_range(rc0, start, end, |rid, opt_k| match opt_k {
@@ -1779,8 +2482,8 @@ impl JoinHashTable {
                         }
                         None => nulls.push(rid),
                     });
-                    (mn, mx, cnt, nulls)
-                });
+                    Ok((mn, mx, cnt, nulls))
+                })?;
                 let (mut mn_all, mut mx_all, mut non_null, mut nulls_all) =
                     (i64::MAX, i64::MIN, 0usize, Vec::new());
                 for (mn, mx, cnt, nulls) in stats {
@@ -1819,22 +2522,21 @@ impl JoinHashTable {
             });
             (PrimaryIndex::Perfect(perf), df_opt)
         } else {
-            let worker_parts = parallel_range_chunks(n_rows, ex, |start, end| {
+            let worker_parts = parallel_range_chunks_checked(n_rows, ex, cancel, |start, end| {
                 let per = (end - start) / RADIX_PARTS + 16;
-                let mut parts: RadixBuckets<RowId> =
+                let mut parts: RadixBuckets<(i64, RowId)> =
                     (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
                 store.scan_i64_col_range(rc0, start, end, |rid, opt_k| {
                     if let Some(k) = opt_k {
                         let h = hash_numeric_i64(k, seed);
-                        parts[(h >> RADIX_SHIFT) as usize].push(RadixEntry {
+                        parts[(h >> RADIX_SHIFT) as usize].push(RadixItem {
                             hash: h,
-                            key: k,
-                            val: rid,
+                            entry: (k, rid),
                         });
                     }
                 });
-                parts
-            });
+                Ok(parts)
+            })?;
             let (slot_shift, dir, pairs, df_opt) = finalize_unchained_radix(
                 &worker_parts,
                 total_non_null,
@@ -2023,6 +2725,73 @@ impl JoinHashTable {
                                 &spec.null_eq,
                                 default_null_eq,
                             ) {
+                                out_rids.push(rid);
+                            }
+                        }
+                    }
+                    UnchainedPayload::InlineStr(entries) => {
+                        let col = &probe_batch.columns[spec.left_keys[0]];
+                        if !col_row_is_null(col, phys) {
+                            let probe_ty = unwrap_dict_type(&col.logical_type);
+                            let str_compat = matches!(
+                                (self.build_key_is_binary, probe_ty),
+                                (false, LogicalType::Utf8) | (true, LogicalType::Binary)
+                            );
+                            if str_compat && let ColumnData::StringView { views, .. } = &col.data {
+                                let sv = views[phys];
+                                let (sv_lo, sv_hi) = if sv.is_inline() {
+                                    sv.words_u64()
+                                } else {
+                                    (sv.head_u64(), h)
+                                };
+                                for ent in &entries[s..e] {
+                                    if ent.lo == sv_lo
+                                        && ent.hi == sv_hi
+                                        && (sv.is_inline()
+                                            || store.eq_row_vs_batch_mapped(
+                                                ent.rid,
+                                                probe_batch,
+                                                phys,
+                                                &spec.right_keys,
+                                                &spec.left_keys,
+                                                &spec.null_eq,
+                                                default_null_eq,
+                                            ))
+                                    {
+                                        out_rids.push(ent.rid);
+                                    }
+                                }
+                                return;
+                            }
+                            for ent in &entries[s..e] {
+                                if store.eq_row_vs_batch_mapped(
+                                    ent.rid,
+                                    probe_batch,
+                                    phys,
+                                    &spec.right_keys,
+                                    &spec.left_keys,
+                                    &spec.null_eq,
+                                    default_null_eq,
+                                ) {
+                                    out_rids.push(ent.rid);
+                                }
+                            }
+                        }
+                    }
+                    UnchainedPayload::HashedRowIds(entries) => {
+                        let h32 = h as u32;
+                        for &(eh, rid) in &entries[s..e] {
+                            if eh == h32
+                                && store.eq_row_vs_batch_mapped(
+                                    rid,
+                                    probe_batch,
+                                    phys,
+                                    &spec.right_keys,
+                                    &spec.left_keys,
+                                    &spec.null_eq,
+                                    default_null_eq,
+                                )
+                            {
                                 out_rids.push(rid);
                             }
                         }

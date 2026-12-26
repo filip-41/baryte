@@ -519,12 +519,38 @@ fn match_struct_pat(
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SearchScope {
+    #[default]
+    Values,
+    Keys,
+    All,
+}
+
 #[derive(Default)]
 struct SearchOpts {
     overlap: bool,
     ignore_case: bool,
     comments: bool,
     max_matches: Option<usize>,
+    scope: SearchScope,
+    rule: Option<String>,
+}
+
+enum PathSeg {
+    Key(String),
+    Index(usize),
+}
+
+fn path_to_vh(path: &[PathSeg], st: &mut VmStore<'_>) -> VH {
+    let elems: Vec<VH> = path
+        .iter()
+        .map(|seg| match seg {
+            PathSeg::Key(k) => st.alloc_owned_str(k.as_bytes()),
+            PathSeg::Index(i) => VH::from_i64(*i as i64),
+        })
+        .collect();
+    st.alloc_array(elems)
 }
 
 pub(super) fn eval_sq_search(
@@ -553,7 +579,25 @@ pub(super) fn eval_sq_search(
                             .max(0) as usize,
                     );
                 }
-                "scope" | "rule" => {}
+                "scope" => {
+                    let s = vh_str(v, st).ok_or_else(|| String::from("scope must be string"))?;
+                    o.scope = match s.as_str() {
+                        "values" => SearchScope::Values,
+                        "keys" => SearchScope::Keys,
+                        "all" => SearchScope::All,
+                        other => {
+                            return Err(alloc::format!(
+                                "invalid search scope '{other}' (expected 'values', 'keys', or 'all')"
+                            ));
+                        }
+                    };
+                }
+                "rule" => {
+                    o.rule = Some(
+                        vh_str(v, st)
+                            .ok_or_else(|| String::from("option 'rule' must be a string"))?,
+                    );
+                }
                 other => return Err(alloc::format!("unknown search option '{other}'")),
             }
         }
@@ -568,7 +612,7 @@ pub(super) fn eval_sq_search(
             args[0],
             spec,
             prog.sq_specs(),
-            o.max_matches,
+            &o,
             hit_cap,
             st,
             hooks,
@@ -588,28 +632,79 @@ fn search_struct_tree(
     root: VH,
     spec: &SqPatternSpec,
     sq_specs: Option<&SqSpecs>,
-    max_m: Option<usize>,
+    o: &SearchOpts,
     hit_cap: usize,
     st: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
     limits: EvalLimits<'_>,
     hits: &mut Vec<VH>,
 ) -> Result<(), String> {
-    let mut stack = vec![(root, 0usize)];
+    enum Step {
+        Visit {
+            node: VH,
+            depth: usize,
+            seg: Option<PathSeg>,
+        },
+        MatchKey {
+            key: String,
+        },
+        PopPath,
+    }
+
+    let mut stack = vec![Step::Visit {
+        node: root,
+        depth: 0,
+        seg: None,
+    }];
+    let mut path: Vec<PathSeg> = Vec::new();
     let mut work = 0usize;
-    while let Some((node, depth)) = stack.pop() {
-        if max_m.is_some_and(|m| hits.len() >= m) {
+    while let Some(step) = stack.pop() {
+        if o.max_matches.is_some_and(|m| hits.len() >= m) {
             break;
         }
+        let (node, depth) = match step {
+            Step::PopPath => {
+                path.pop();
+                continue;
+            }
+            Step::MatchKey { key } => {
+                limits.check_work(&mut work, "search work budget exceeded")?;
+                check_sq_mem(st, limits, "search exceeds memory limit")?;
+                let kv = st.alloc_owned_str(key.as_bytes());
+                if let Some(caps) = match_pattern_spec(kv, spec, sq_specs, st, hooks, limits)? {
+                    if hits.len() >= hit_cap {
+                        return Err(String::from("search exceeds memory limit"));
+                    }
+                    path.push(PathSeg::Key(key));
+                    let ph = path_to_vh(&path, st);
+                    path.pop();
+                    let kh = st.alloc_owned_str(b"node");
+                    hits.push(
+                        obj!(st; "kind" => kh, "value" => kv, "path" => ph, "captures" => caps),
+                    );
+                }
+                continue;
+            }
+            Step::Visit { node, depth, seg } => {
+                if let Some(s) = seg {
+                    path.push(s);
+                    stack.push(Step::PopPath);
+                }
+                (node, depth)
+            }
+        };
         limits.check_work(&mut work, "search work budget exceeded")?;
         check_sq_mem(st, limits, "search exceeds memory limit")?;
-        if let Some(caps) = match_pattern_spec(node, spec, sq_specs, st, hooks, limits)? {
+        if o.scope != SearchScope::Keys
+            && let Some(caps) = match_pattern_spec(node, spec, sq_specs, st, hooks, limits)?
+        {
             if hits.len() >= hit_cap {
                 return Err(String::from("search exceeds memory limit"));
             }
             let kh = st.alloc_owned_str(b"node");
-            hits.push(obj!(st; "kind" => kh, "value" => node, "captures" => caps));
-            if max_m.is_some_and(|m| hits.len() >= m) {
+            let ph = path_to_vh(&path, st);
+            hits.push(obj!(st; "kind" => kh, "value" => node, "path" => ph, "captures" => caps));
+            if o.max_matches.is_some_and(|m| hits.len() >= m) {
                 break;
             }
         }
@@ -618,8 +713,15 @@ fn search_struct_tree(
                 if depth >= MAX_JSON_DEPTH {
                     return Err(String::from("search exceeds the depth limit"));
                 }
-                for (_, v) in es.into_iter().rev() {
-                    stack.push((v, depth + 1));
+                for (k, v) in es.into_iter().rev() {
+                    stack.push(Step::Visit {
+                        node: v,
+                        depth: depth + 1,
+                        seg: Some(PathSeg::Key(k.clone())),
+                    });
+                    if o.scope != SearchScope::Values {
+                        stack.push(Step::MatchKey { key: k });
+                    }
                 }
             }
         } else if !matches!(unwrap_val(node, st).tag(), VT::Null | VT::Absent)
@@ -629,8 +731,12 @@ fn search_struct_tree(
             if depth >= MAX_JSON_DEPTH {
                 return Err(String::from("search exceeds the depth limit"));
             }
-            for el in xs.into_iter().rev() {
-                stack.push((el, depth + 1));
+            for (idx, el) in xs.into_iter().enumerate().rev() {
+                stack.push(Step::Visit {
+                    node: el,
+                    depth: depth + 1,
+                    seg: Some(PathSeg::Index(idx)),
+                });
             }
         }
     }
@@ -650,42 +756,81 @@ fn search_text_tree(
     hits: &mut Vec<VH>,
 ) -> Result<(), String> {
     enum Item {
-        Node(VH, usize),
+        Node {
+            node: VH,
+            depth: usize,
+            seg: Option<PathSeg>,
+        },
+        KeyText {
+            key: String,
+        },
         Comment(String),
+        PopPath,
     }
 
-    let mut stack = vec![Item::Node(root, 0)];
+    let mut stack = vec![Item::Node {
+        node: root,
+        depth: 0,
+        seg: None,
+    }];
+    let mut path: Vec<PathSeg> = Vec::new();
     let mut work = 0usize;
     while let Some(item) = stack.pop() {
         if o.max_matches.is_some_and(|m| hits.len() >= m) {
             break;
         }
-        limits.check_work(&mut work, "search work budget exceeded")?;
-        check_sq_mem(st, limits, "search exceeds memory limit")?;
         let (node, depth) = match item {
+            Item::PopPath => {
+                path.pop();
+                continue;
+            }
+            Item::KeyText { key } => {
+                limits.check_work(&mut work, "search work budget exceeded")?;
+                check_sq_mem(st, limits, "search exceeds memory limit")?;
+                path.push(PathSeg::Key(key.clone()));
+                let res = search_text_slice(
+                    &key, pat, o, &path, hit_cap, prog, st, hooks, &mut work, limits, hits,
+                );
+                path.pop();
+                res?;
+                continue;
+            }
             Item::Comment(cs) => {
+                limits.check_work(&mut work, "search work budget exceeded")?;
+                check_sq_mem(st, limits, "search exceeds memory limit")?;
                 search_text_slice(
-                    &cs, pat, o, hit_cap, prog, st, hooks, &mut work, limits, hits,
+                    &cs, pat, o, &path, hit_cap, prog, st, hooks, &mut work, limits, hits,
                 )?;
                 continue;
             }
-            Item::Node(n, d) => (n, d),
+            Item::Node { node, depth, seg } => {
+                if let Some(s) = seg {
+                    path.push(s);
+                    stack.push(Item::PopPath);
+                }
+                (node, depth)
+            }
         };
+        limits.check_work(&mut work, "search work budget exceeded")?;
+        check_sq_mem(st, limits, "search exceeds memory limit")?;
         if o.comments
+            && o.scope != SearchScope::Keys
             && let Ok(cs) = vh_to_arr(eval_fact_step(node, "comment", false, true, st)?, st)
         {
             for c in cs {
                 if let Some(s) = vh_str(c, st) {
                     search_text_slice(
-                        &s, pat, o, hit_cap, prog, st, hooks, &mut work, limits, hits,
+                        &s, pat, o, &path, hit_cap, prog, st, hooks, &mut work, limits, hits,
                     )?;
                 }
             }
         }
         if let Some(s) = vh_str(node, st) {
-            search_text_slice(
-                &s, pat, o, hit_cap, prog, st, hooks, &mut work, limits, hits,
-            )?;
+            if o.scope != SearchScope::Keys {
+                search_text_slice(
+                    &s, pat, o, &path, hit_cap, prog, st, hooks, &mut work, limits, hits,
+                )?;
+            }
             continue;
         }
         if o.comments
@@ -694,10 +839,14 @@ fn search_text_tree(
             && let Some(tf) = st.tape_facts(tid)
             && tv.nodes.get(nidx as usize).and_then(|n| n.kind()) == Some(NK::Object)
         {
-            let pairs: Vec<(Vec<String>, VH)> = tv
+            let mut key_buf = Vec::new();
+            let pairs: Vec<(String, Vec<String>, VH)> = tv
                 .object_pairs(nidx as usize)
                 .into_iter()
                 .map(|(ki, vi)| {
+                    let kname =
+                        String::from_utf8_lossy(tv.key_bytes(tv.nodes[ki as usize], &mut key_buf))
+                            .into_owned();
                     let kcs = tf
                         .entries()
                         .iter()
@@ -709,17 +858,26 @@ fn search_text_tree(
                             _ => None,
                         })
                         .collect();
-                    (kcs, VH::from_tree_node(tid, vi))
+                    (kname, kcs, VH::from_tree_node(tid, vi))
                 })
                 .collect();
             if !pairs.is_empty() {
                 if depth >= MAX_JSON_DEPTH {
                     return Err(String::from("search exceeds the depth limit"));
                 }
-                for (kcs, vh) in pairs.into_iter().rev() {
-                    stack.push(Item::Node(vh, depth + 1));
-                    for cs in kcs.into_iter().rev() {
-                        stack.push(Item::Comment(cs));
+                for (kname, kcs, vh) in pairs.into_iter().rev() {
+                    stack.push(Item::Node {
+                        node: vh,
+                        depth: depth + 1,
+                        seg: Some(PathSeg::Key(kname.clone())),
+                    });
+                    if o.scope != SearchScope::Values {
+                        stack.push(Item::KeyText { key: kname });
+                    }
+                    if o.scope != SearchScope::Keys {
+                        for cs in kcs.into_iter().rev() {
+                            stack.push(Item::Comment(cs));
+                        }
                     }
                 }
             }
@@ -730,8 +888,15 @@ fn search_text_tree(
                 if depth >= MAX_JSON_DEPTH {
                     return Err(String::from("search exceeds the depth limit"));
                 }
-                for (_, v) in es.into_iter().rev() {
-                    stack.push(Item::Node(v, depth + 1));
+                for (k, v) in es.into_iter().rev() {
+                    stack.push(Item::Node {
+                        node: v,
+                        depth: depth + 1,
+                        seg: Some(PathSeg::Key(k.clone())),
+                    });
+                    if o.scope != SearchScope::Values {
+                        stack.push(Item::KeyText { key: k });
+                    }
                 }
             }
         } else if !matches!(unwrap_val(node, st).tag(), VT::Null | VT::Absent)
@@ -741,8 +906,12 @@ fn search_text_tree(
             if depth >= MAX_JSON_DEPTH {
                 return Err(String::from("search exceeds the depth limit"));
             }
-            for el in xs.into_iter().rev() {
-                stack.push(Item::Node(el, depth + 1));
+            for (idx, el) in xs.into_iter().enumerate().rev() {
+                stack.push(Item::Node {
+                    node: el,
+                    depth: depth + 1,
+                    seg: Some(PathSeg::Index(idx)),
+                });
             }
         }
     }
@@ -752,6 +921,7 @@ fn search_text_tree(
 #[allow(clippy::too_many_arguments)]
 fn push_text_hit(
     text: &str,
+    path: &[PathSeg],
     hits: &mut Vec<VH>,
     hit_cap: usize,
     limits: EvalLimits<'_>,
@@ -768,9 +938,10 @@ fn push_text_hit(
     let (s, e) = (s.min(text.len()), e.min(text.len()));
     let kh = st.alloc_owned_str(b"text");
     let vh = val.unwrap_or_else(|| st.alloc_owned_str(&text.as_bytes()[s..e]));
+    let ph = path_to_vh(path, st);
     let ch = caps.unwrap_or_else(|| make_obj(Vec::new(), st));
     hits.push(obj!(st;
-        "kind" => kh, "value" => vh,
+        "kind" => kh, "value" => vh, "path" => ph,
         "offset" => VH::from_i64(text[..s].chars().count() as i64),
         "length" => VH::from_i64(text[s..e].chars().count() as i64),
         "captures" => ch,
@@ -783,6 +954,7 @@ fn search_text_slice(
     text: &str,
     pat: VH,
     o: &SearchOpts,
+    path: &[PathSeg],
     hit_cap: usize,
     prog: &JqProgram,
     st: &mut VmStore<'_>,
@@ -807,7 +979,7 @@ fn search_text_slice(
                 break;
             };
             let (s, e) = (pos + rel, pos + rel + n.len());
-            push_text_hit(text, hits, hit_cap, limits, None, s, e, None, st)?;
+            push_text_hit(text, path, hits, hit_cap, limits, None, s, e, None, st)?;
             pos = if o.overlap { next_char_pos(text, s) } else { e };
         }
         return Ok(());
@@ -829,7 +1001,18 @@ fn search_text_slice(
                 glob_matches(&spec.source, text)
             };
             if ok && o.max_matches.is_none_or(|m| hits.len() < m) {
-                push_text_hit(text, hits, hit_cap, limits, None, 0, text.len(), None, st)?;
+                push_text_hit(
+                    text,
+                    path,
+                    hits,
+                    hit_cap,
+                    limits,
+                    None,
+                    0,
+                    text.len(),
+                    None,
+                    st,
+                )?;
             }
         }
         SqPatternKind::Regex => {
@@ -855,7 +1038,7 @@ fn search_text_slice(
                     break;
                 };
                 let ch = make_obj(caps, st);
-                push_text_hit(text, hits, hit_cap, limits, None, s, e, Some(ch), st)?;
+                push_text_hit(text, path, hits, hit_cap, limits, None, s, e, Some(ch), st)?;
                 pos = if o.overlap || e == s {
                     if s >= text.len() {
                         break;
@@ -871,12 +1054,19 @@ fn search_text_slice(
             while pos < text.len() && o.max_matches.is_none_or(|m| hits.len() < m) {
                 limits.check_work(work, "search work budget exceeded")?;
                 if let Some((val, len)) = host_mut(hooks, "PEG parsing requires host bridge")?
-                    .eval_peg(&spec.source, &text.as_bytes()[pos..], None, true, st)?
+                    .eval_peg(
+                        &spec.source,
+                        &text.as_bytes()[pos..],
+                        o.rule.as_deref(),
+                        true,
+                        st,
+                    )?
                     && len > 0
                 {
                     let caps = vh_to_obj(val, st).ok().map(|_| val);
                     push_text_hit(
                         text,
+                        path,
                         hits,
                         hit_cap,
                         limits,
@@ -899,4 +1089,190 @@ fn search_text_slice(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::vm::handle_to_scalar;
+    use crate::model::columnar::ScalarValue;
+
+    struct MockPegHost {
+        seen_rules: Vec<Option<String>>,
+    }
+
+    impl SqHostHook for MockPegHost {
+        fn eval_peg(
+            &mut self,
+            _src: &str,
+            input: &[u8],
+            rule: Option<&str>,
+            _partial: bool,
+            st: &mut VmStore<'_>,
+        ) -> Result<Option<(VH, usize)>, String> {
+            self.seen_rules.push(rule.map(String::from));
+            if input.starts_with(b"hit") {
+                Ok(Some((st.alloc_owned_str(b"HIT"), 3)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    fn default_limits() -> EvalLimits<'static> {
+        EvalLimits::UNBOUNDED
+    }
+
+    #[test]
+    fn search_scope_path_and_invalid_scope() {
+        let mut st = VmStore::new(&[]);
+        let mut hooks = JqRuntimeHooks::default();
+        let prog = JqProgram::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::ir::EvalDialect::Sq,
+        );
+
+        // { "foo_key": ["bar", { "foo_nested": "foo_val" }] }
+        let inner = make_obj(
+            vec![(String::from("foo_nested"), st.alloc_owned_str(b"foo_val"))],
+            &mut st,
+        );
+        let bar = st.alloc_owned_str(b"bar");
+        let arr = st.alloc_array(vec![bar, inner]);
+        let root = make_obj(vec![(String::from("foo_key"), arr)], &mut st);
+        let pat = st.alloc_owned_str(b"foo");
+
+        // Default scope ("values")
+        let hits = eval_sq_search(&[root, pat], &prog, &mut st, &mut hooks, default_limits())
+            .expect("values search");
+        assert_eq!(hits.len(), 1);
+        let hit0 = handle_to_scalar(hits[0], &st);
+        let ScalarValue::Struct(fields) = hit0 else {
+            panic!("expected struct hit");
+        };
+        let path_val = fields.iter().find(|(k, _)| k.as_ref() == "path").unwrap();
+        assert_eq!(
+            path_val.1,
+            ScalarValue::List(vec![
+                ScalarValue::Utf8(String::from("foo_key")),
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8(String::from("foo_nested")),
+            ])
+        );
+
+        // scope: "keys"
+        let opt_keys = make_obj(
+            vec![(String::from("scope"), st.alloc_owned_str(b"keys"))],
+            &mut st,
+        );
+        let key_hits = eval_sq_search(
+            &[root, pat, opt_keys],
+            &prog,
+            &mut st,
+            &mut hooks,
+            default_limits(),
+        )
+        .expect("keys search");
+        assert_eq!(key_hits.len(), 2);
+        let paths: Vec<ScalarValue> = key_hits
+            .iter()
+            .map(|&h| {
+                let ScalarValue::Struct(fs) = handle_to_scalar(h, &st) else {
+                    panic!("expected struct");
+                };
+                fs.into_iter()
+                    .find(|(k, _)| k.as_ref() == "path")
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ScalarValue::List(vec![ScalarValue::Utf8(String::from("foo_key"))]),
+                ScalarValue::List(vec![
+                    ScalarValue::Utf8(String::from("foo_key")),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Utf8(String::from("foo_nested")),
+                ]),
+            ]
+        );
+
+        // scope: "all"
+        let opt_all = make_obj(
+            vec![(String::from("scope"), st.alloc_owned_str(b"all"))],
+            &mut st,
+        );
+        let all_hits = eval_sq_search(
+            &[root, pat, opt_all],
+            &prog,
+            &mut st,
+            &mut hooks,
+            default_limits(),
+        )
+        .expect("all search");
+        assert_eq!(all_hits.len(), 3);
+
+        // Invalid scope string rejected
+        let opt_bad = make_obj(
+            vec![(String::from("scope"), st.alloc_owned_str(b"bogus"))],
+            &mut st,
+        );
+        let err = eval_sq_search(
+            &[root, pat, opt_bad],
+            &prog,
+            &mut st,
+            &mut hooks,
+            default_limits(),
+        )
+        .expect_err("invalid scope must fail");
+        assert!(err.contains("invalid search scope"));
+    }
+
+    #[test]
+    fn search_peg_forwards_rule_option() {
+        let mut st = VmStore::new(&[]);
+        let mut host = MockPegHost {
+            seen_rules: Vec::new(),
+        };
+        let mut prog = JqProgram::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::ir::EvalDialect::Sq,
+        );
+        prog.patterns.push(SqPatternSpec {
+            kind: SqPatternKind::Peg,
+            source: String::from("entry <- 'hit'"),
+            flags: String::new(),
+            typed_captures: Vec::new(),
+            struct_pat: None,
+        });
+        let text = st.alloc_owned_str(b"xxhityy");
+        let pat = VH::from_pattern(SqPatternKind::Peg as u8, 0);
+        let opts = make_obj(
+            vec![(String::from("rule"), st.alloc_owned_str(b"entry"))],
+            &mut st,
+        );
+        let mut hooks = JqRuntimeHooks {
+            sq_host: Some(&mut host),
+            ..JqRuntimeHooks::default()
+        };
+        let hits = eval_sq_search(
+            &[text, pat, opts],
+            &prog,
+            &mut st,
+            &mut hooks,
+            default_limits(),
+        )
+        .expect("peg search");
+        assert_eq!(hits.len(), 1);
+        assert!(
+            host.seen_rules
+                .iter()
+                .all(|r| r.as_deref() == Some("entry"))
+        );
+    }
 }

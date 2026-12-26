@@ -4,8 +4,9 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
+use crate::host::parallel::DisjointBuf;
 use crate::host::{CancelToken, Executor, SpillFile};
 use crate::ir::{CmpMode, SortKey};
 use crate::model::columnar::{BATCH_SIZE, BudgetAccount, LogicalType, OwnedBatch, VectorBatch};
@@ -21,10 +22,10 @@ use super::super::spill::{
 };
 use super::super::unwrap_dict_type;
 use super::gather::{
-    concat_to_owned_batch, concat_to_owned_batch_parallel, gather_to_owned_batches,
-    gather_to_owned_batches_chunked, spill_chunk_rows_for_budget,
+    concat_to_owned_batch, concat_to_owned_batch_parallel, gather_to_owned_batch_ex,
+    gather_to_owned_batches, gather_to_owned_batches_chunked, spill_chunk_rows_for_budget,
 };
-use super::radix::sort_dense_indices;
+use super::radix::{sort_dense_indices, sort_dense_indices_parallel};
 use super::{check_sort_keys, cmp_batch_rows};
 
 /// Maximum number of sorted runs merged concurrently in one k-way merge pass.
@@ -77,6 +78,60 @@ fn sort_and_chunk_run(
     ))
 }
 
+/// Bounded-wave multi-core gather streaming ordered [`BATCH_SIZE`] chunks directly into `sink`
+/// so gather scales linearly across cores without doubling peak memory.
+fn gather_into_sink_parallel(
+    combined: &OwnedBatch,
+    order: &[u32],
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
+    if order.len() < 16_384 || exec.parallelism() <= 1 {
+        for b in gather_to_owned_batches(combined, order) {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            sink.push_batch(b)?;
+        }
+        return Ok(());
+    }
+
+    let num_chunks = order.len().div_ceil(BATCH_SIZE);
+    let workers = exec.parallelism().min(num_chunks).max(1);
+    let wave_chunks = (workers * 4).clamp(16, 128);
+    let mut wave_start = 0usize;
+    while wave_start < num_chunks {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let wave_len = (num_chunks - wave_start).min(wave_chunks);
+        let mut wave_out: Vec<Option<OwnedBatch>> = (0..wave_len).map(|_| None).collect();
+        let next_idx = AtomicUsize::new(0);
+        {
+            let view = DisjointBuf::from_slice(&mut wave_out);
+            exec.run_parallel(workers, &|_wid, _active| loop {
+                let i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+                if i >= wave_len {
+                    break;
+                }
+                let seq = wave_start + i;
+                let lo = seq * BATCH_SIZE;
+                let hi = (lo + BATCH_SIZE).min(order.len());
+                let mut b = gather_to_owned_batch_ex(combined, &order[lo..hi], false);
+                b.batch_seq = seq as u64;
+                // SAFETY: each `i` in `0..wave_len` is claimed at most once via atomic `fetch_add`.
+                unsafe { view.slice_mut(i, 1)[0] = Some(b) };
+            });
+        }
+        for b in wave_out.into_iter().flatten() {
+            sink.push_batch(b)?;
+        }
+        wave_start += wave_len;
+    }
+    Ok(())
+}
+
 fn sort_and_emit_in_memory(
     batches: &[VectorBatch<'_>],
     schema: &[LogicalType],
@@ -93,11 +148,8 @@ fn sort_and_emit_in_memory(
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-    let order = sort_dense_indices(&combined, keys, cmp_mode)?;
-    for b in gather_to_owned_batches(&combined, &order) {
-        sink.push_batch(b)?;
-    }
-    Ok(())
+    let order = sort_dense_indices_parallel(&combined, keys, cmp_mode, exec)?;
+    gather_into_sink_parallel(&combined, &order, exec, cancel, sink)
 }
 
 /// Stateful external-memory sort collector with embedded [`MemoryReservation`], 1-FD

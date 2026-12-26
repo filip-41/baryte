@@ -528,15 +528,15 @@ fn scan_dyn_morsels<'src>(
     }
 }
 
-struct OpChain<'a, 'b> {
+struct OpChain<'a, 'b, 's> {
     ops: &'a mut [Box<dyn PushOperator>],
     profiles: &'a mut [OperatorProfile],
-    bridge: &'a mut WorkerSinkBridge<'b>,
+    bridge: &'a mut WorkerSinkBridge<'b, 's>,
     cancel: &'a dyn CancelToken,
     clock: &'a dyn Clock,
 }
 
-impl OpChain<'_, '_> {
+impl OpChain<'_, '_, '_> {
     fn drain_loop(
         &mut self,
         idx: usize,
@@ -564,7 +564,7 @@ impl OpChain<'_, '_> {
 
     fn drive_from(&mut self, idx: usize, initial: OwnedBatch) -> Result<bool, EngineError> {
         if idx >= self.ops.len() {
-            return self.bridge.push_owned(initial);
+            return self.bridge.push_owned(initial, self.cancel);
         }
         self.profiles[idx].rows_in += initial.len() as u64;
         self.profiles[idx].batches += 1;
@@ -598,7 +598,7 @@ impl OpChain<'_, '_> {
     fn drive_borrowed(
         &mut self,
         batch: &mut VectorBatch<'_>,
-        schema: &[LogicalType],
+        reuse_schema: Option<&[LogicalType]>,
         budget_acct: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<bool, EngineError> {
         let mut idx = 0;
@@ -626,7 +626,13 @@ impl OpChain<'_, '_> {
                 return self.drain_loop(idx, res?, out);
             }
         }
-        let taken = core::mem::replace(batch, VectorBatch::new_with_schema(schema, BATCH_SIZE));
+        let taken = core::mem::replace(
+            batch,
+            reuse_schema.map_or_else(
+                || VectorBatch::dense(Vec::new(), 0, 0),
+                |s| VectorBatch::new_with_schema(s, BATCH_SIZE),
+            ),
+        );
         self.drive_from(idx, take_to_owned_batch(taken, budget_acct)?)
     }
 }
@@ -679,19 +685,18 @@ fn execute_stage_into_sink<'src>(
         stage_cancel.cancel();
     }
     let mut out_slot = Some(out_sink);
-    let stream_bridge: Option<StreamCollect<'_>> =
-        (stage.sink.is_passthrough_collect() && stage.op_factories.is_empty()).then(|| {
-            let cap = (8 * 1024 * 1024).min(budget.limit() / 4).max(256 * 1024);
-            OrderedStream::new(
-                workers,
-                Some(budget.register_reservation(0)),
-                (cap, (workers * 3).clamp(16, 64)),
-                CountingSink {
-                    inner: out_slot.take().expect("out_sink"),
-                    rows_out: 0,
-                },
-            )
-        });
+    let stream_bridge: Option<StreamCollect<'_>> = stage.sink.is_passthrough_collect().then(|| {
+        let cap = (8 * 1024 * 1024).min(budget.limit() / 4).max(256 * 1024);
+        OrderedStream::new(
+            workers,
+            Some(budget.register_reservation(0)),
+            (cap, (workers * 3).clamp(16, 64)),
+            CountingSink {
+                inner: out_slot.take().expect("out_sink"),
+                rows_out: 0,
+            },
+        )
+    });
     let exec_ctx = StageExec {
         stage,
         sink_ctx: SinkContext {
@@ -827,10 +832,10 @@ fn execute_stage_into_sink<'src>(
     ))
 }
 
-fn run_stage_worker<'src>(
-    ctx: &StageExec<'_>,
+fn run_stage_worker<'src, 's>(
+    ctx: &StageExec<'s>,
     wid: usize,
-    stream_collect: Option<&StreamCollect<'_>>,
+    stream_collect: Option<&StreamCollect<'s>>,
     source: &dyn DynMorselSource<'src>,
     scan_schema: &[LogicalType],
     post_proj_schema: &[LogicalType],
@@ -863,9 +868,12 @@ fn run_stage_worker<'src>(
     };
     let mut bridge = WorkerSinkBridge {
         ctx,
+        wid,
+        stream: stream_collect,
         acc: (!has_factories && stream_collect.is_none())
             .then(|| stage.sink.new_worker(post_proj_schema, &ctx.sink_ctx))
             .transpose()?,
+        schema_resolved: !has_factories,
         sink_prof: OperatorProfile::new(stage.sink.name()),
     };
 
@@ -906,36 +914,7 @@ fn run_stage_worker<'src>(
             } else {
                 None
             };
-            if let Some(st) = stream_collect {
-                let ts0 = ctx.clock.now_ns();
-                let taken = projected_opt.unwrap_or_else(|| {
-                    core::mem::replace(batch, VectorBatch::new_with_schema(scan_schema, BATCH_SIZE))
-                });
-                bridge.sink_prof.rows_in += taken.len() as u64;
-                bridge.sink_prof.batches += 1;
-                let owned = take_to_owned_batch(taken, Some(ctx.sink_ctx.budget_acct))?;
-                if !owned.is_empty() {
-                    if ctx.sink_ctx.workers <= 1 {
-                        st.out.with(|o| o.push_batch(owned))?;
-                    } else {
-                        let (s, bs, e) = (
-                            owned.seq(),
-                            owned.batch_seq,
-                            estimate_batch_untracked_bytes(&owned),
-                        );
-                        st.step(
-                            wid,
-                            Some((s, bs, owned, e)),
-                            Some(&combined_cancel),
-                            |o, b| o.push_batch(b),
-                        )?;
-                    }
-                }
-                bridge.sink_prof.time_ns += ctx.clock.now_ns().saturating_sub(ts0);
-                Ok(false)
-            } else if !has_factories {
-                bridge.consume_borrowed(projected_opt.as_ref().unwrap_or(batch))
-            } else {
+            if has_factories {
                 let mut chain = OpChain {
                     ops: &mut worker_ops,
                     profiles: &mut worker_op_profs,
@@ -943,12 +922,24 @@ fn run_stage_worker<'src>(
                     cancel: &combined_cancel,
                     clock: ctx.clock,
                 };
-                if let Some(projected) = projected_opt {
-                    let owned = take_to_owned_batch(projected, Some(ctx.sink_ctx.budget_acct))?;
-                    chain.drive_from(0, owned)
+                if let Some(mut projected) = projected_opt {
+                    chain.drive_borrowed(&mut projected, None, Some(ctx.sink_ctx.budget_acct))
                 } else {
-                    chain.drive_borrowed(batch, scan_schema, Some(ctx.sink_ctx.budget_acct))
+                    chain.drive_borrowed(batch, Some(scan_schema), Some(ctx.sink_ctx.budget_acct))
                 }
+            } else if let Some(st) = stream_collect {
+                let ts0 = ctx.clock.now_ns();
+                let taken = projected_opt.unwrap_or_else(|| {
+                    core::mem::replace(batch, VectorBatch::new_with_schema(scan_schema, BATCH_SIZE))
+                });
+                bridge.sink_prof.rows_in += taken.len() as u64;
+                bridge.sink_prof.batches += 1;
+                let owned = take_to_owned_batch(taken, Some(ctx.sink_ctx.budget_acct))?;
+                bridge.emit_stream(st, owned, &combined_cancel)?;
+                bridge.sink_prof.time_ns += ctx.clock.now_ns().saturating_sub(ts0);
+                Ok(false)
+            } else {
+                bridge.consume_borrowed(projected_opt.as_ref().unwrap_or(batch))
             }
         },
     );
@@ -966,13 +957,6 @@ fn run_stage_worker<'src>(
     if ctx.error_aborted.load(Ordering::Acquire) {
         return Err(EngineError::Cancelled);
     }
-    if let Some(st) = stream_collect
-        && ctx.sink_ctx.workers > 1
-    {
-        let ts0 = ctx.clock.now_ns();
-        st.step(wid, None, None, |o, b| o.push_batch(b))?;
-        bridge.sink_prof.time_ns += ctx.clock.now_ns().saturating_sub(ts0);
-    }
     if has_factories && stop != ScanStop::OperatorStopped {
         let mut chain = OpChain {
             ops: &mut worker_ops,
@@ -982,6 +966,13 @@ fn run_stage_worker<'src>(
             clock: ctx.clock,
         };
         let _ = chain.finish_all()?;
+    }
+    if let Some(st) = stream_collect
+        && ctx.sink_ctx.workers > 1
+    {
+        let ts0 = ctx.clock.now_ns();
+        st.step(wid, None, None, |o, b| o.push_batch(b))?;
+        bridge.sink_prof.time_ns += ctx.clock.now_ns().saturating_sub(ts0);
     }
     if let Some(acc) = bridge.acc.as_deref_mut() {
         let ts0 = ctx.clock.now_ns();
@@ -1005,13 +996,16 @@ fn add_prof(dst: &mut OperatorProfile, src: &OperatorProfile) {
     dst.time_ns += src.time_ns;
 }
 
-struct WorkerSinkBridge<'a> {
-    ctx: &'a StageExec<'a>,
+struct WorkerSinkBridge<'a, 's> {
+    ctx: &'a StageExec<'s>,
+    wid: usize,
+    stream: Option<&'a StreamCollect<'s>>,
     acc: Option<Box<dyn WorkerSink>>,
+    schema_resolved: bool,
     sink_prof: OperatorProfile,
 }
 
-impl WorkerSinkBridge<'_> {
+impl WorkerSinkBridge<'_, '_> {
     #[inline]
     fn record(
         &mut self,
@@ -1034,11 +1028,39 @@ impl WorkerSinkBridge<'_> {
         self.record(batch.len(), |acc, ctx| acc.consume_borrowed(batch, ctx))
     }
 
-    fn push_owned(&mut self, batch: OwnedBatch) -> Result<bool, EngineError> {
+    #[inline]
+    fn emit_stream(
+        &self,
+        st: &StreamCollect<'_>,
+        owned: OwnedBatch,
+        cancel: &dyn CancelToken,
+    ) -> Result<(), EngineError> {
+        if owned.is_empty() {
+            return Ok(());
+        }
+        if self.ctx.sink_ctx.workers <= 1 {
+            st.out.with(|o| o.push_batch(owned))
+        } else {
+            let (s, bs, e) = (
+                owned.seq(),
+                owned.batch_seq,
+                estimate_batch_untracked_bytes(&owned),
+            );
+            st.step(self.wid, Some((s, bs, owned, e)), Some(cancel), |o, b| {
+                o.push_batch(b)
+            })
+        }
+    }
+
+    fn push_owned(
+        &mut self,
+        batch: OwnedBatch,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, EngineError> {
         if batch.is_empty() {
             return Ok(false);
         }
-        if self.acc.is_none() {
+        if !self.schema_resolved {
             let schema: Vec<LogicalType> = batch
                 .columns
                 .iter()
@@ -1048,12 +1070,23 @@ impl WorkerSinkBridge<'_> {
             self.ctx.resolved_schema.with(|slot| {
                 slot.get_or_insert_with(|| schema.clone());
             });
-            self.acc = Some(
-                self.ctx
-                    .stage
-                    .sink
-                    .new_worker(&schema, &self.ctx.sink_ctx)?,
-            );
+            if self.stream.is_none() {
+                self.acc = Some(
+                    self.ctx
+                        .stage
+                        .sink
+                        .new_worker(&schema, &self.ctx.sink_ctx)?,
+                );
+            }
+            self.schema_resolved = true;
+        }
+        if let Some(st) = self.stream {
+            let ts0 = self.ctx.clock.now_ns();
+            self.sink_prof.rows_in += batch.len() as u64;
+            self.sink_prof.batches += 1;
+            self.emit_stream(st, batch, cancel)?;
+            self.sink_prof.time_ns += self.ctx.clock.now_ns().saturating_sub(ts0);
+            return Ok(false);
         }
         let n = batch.len();
         self.record(n, |acc, ctx| acc.consume_owned(batch, ctx))
@@ -1064,4 +1097,169 @@ struct WorkerResult {
     sink: Option<Box<dyn WorkerSink>>,
     stage_profs: [OperatorProfile; 4],
     op_profiles: Vec<OperatorProfile>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{InlineExecutor, NeverCancel, NoopClock};
+    use crate::ir::{BinaryOp, ColId};
+    use crate::model::columnar::{BatchSliceSource, ColumnData, ScalarValue};
+    use core::sync::atomic::AtomicUsize;
+
+    struct CountingBorrowedOp {
+        borrowed_calls: Arc<AtomicUsize>,
+        owned_calls: Arc<AtomicUsize>,
+    }
+
+    impl PushOperator for CountingBorrowedOp {
+        fn name(&self) -> &'static str {
+            "CountingBorrowed"
+        }
+
+        fn try_execute_borrowed(
+            &mut self,
+            batch: &VectorBatch<'_>,
+            output: &mut Option<OwnedBatch>,
+            _cancel: &dyn CancelToken,
+        ) -> Option<Result<OpStatus, EngineError>> {
+            self.borrowed_calls.fetch_add(1, Ordering::Relaxed);
+            *output = Some(batch.clone().into_owned());
+            Some(Ok(OpStatus::NeedMoreInput))
+        }
+
+        fn execute(
+            &mut self,
+            input: Option<OwnedBatch>,
+            output: &mut Option<OwnedBatch>,
+        ) -> Result<OpStatus, EngineError> {
+            self.owned_calls.fetch_add(1, Ordering::Relaxed);
+            *output = input;
+            Ok(OpStatus::NeedMoreInput)
+        }
+    }
+
+    struct StreamingRecorderSink {
+        seen_seqs: Vec<(u64, u32)>,
+        finished: bool,
+    }
+
+    impl BatchSink for StreamingRecorderSink {
+        fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+            self.seen_seqs.push((batch.batch_seq, batch.batch_sub_seq));
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), EngineError> {
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn projected_batch_drives_borrowed_op_and_streams_into_passthrough_sink() {
+        let n_batches = if cfg!(miri) { 4usize } else { 12usize };
+        let mut batches = Vec::with_capacity(n_batches);
+        for seq in 0..n_batches {
+            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
+            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
+                let base = (seq as i64) * 4;
+                v.extend_from_slice(&[base, base + 1, base + 2, base + 3]);
+            }
+            b.raw_len = 4;
+            b.batch_seq = seq as u64;
+            batches.push(b);
+        }
+
+        let mut arena = ExprArena::new();
+        let c0 = arena.col(ColId(0));
+        let ten = arena.lit_expr(ScalarValue::Int64(10));
+        let plus = arena.binary(BinaryOp::Add, c0, ten);
+
+        let borrowed_calls = Arc::new(AtomicUsize::new(0));
+        let owned_calls = Arc::new(AtomicUsize::new(0));
+        let b_clone = Arc::clone(&borrowed_calls);
+        let o_clone = Arc::clone(&owned_calls);
+
+        let graph = PipelineGraph::new()
+            .with_project_arena(Arc::new(arena), vec![plus])
+            .with_operator_factory(Arc::new(move || {
+                Box::new(CountingBorrowedOp {
+                    borrowed_calls: Arc::clone(&b_clone),
+                    owned_calls: Arc::clone(&o_clone),
+                })
+            }))
+            .with_sink(Sink::Collect);
+
+        let src = BatchSliceSource::from_batches(&batches);
+        let src_ref: &dyn DynMorselSource<'_> = &src;
+        let mut sink = StreamingRecorderSink {
+            seen_seqs: Vec::new(),
+            finished: false,
+        };
+        let (_, prof) = graph
+            .execute_dag_into_sink(
+                &[src_ref],
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+                &mut sink,
+            )
+            .unwrap();
+
+        assert!(sink.finished);
+        assert_eq!(borrowed_calls.load(Ordering::Relaxed), n_batches);
+        assert_eq!(owned_calls.load(Ordering::Relaxed), 0);
+        let expected: Vec<(u64, u32)> = (0..n_batches as u64).map(|s| (s, 0)).collect();
+        assert_eq!(sink.seen_seqs, expected);
+        assert_eq!(prof.ops.last().unwrap().rows_out, (n_batches * 4) as u64);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn parallel_passthrough_collect_with_op_factory_streams_in_batch_seq_order() {
+        let n_batches = if cfg!(miri) { 6usize } else { 24usize };
+        let mut batches = Vec::with_capacity(n_batches);
+        for seq in 0..n_batches {
+            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
+            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
+                let base = (seq as i64) * 4;
+                v.extend_from_slice(&[base, base + 1, base + 2, base + 3]);
+            }
+            b.raw_len = 4;
+            b.batch_seq = seq as u64;
+            batches.push(b);
+        }
+
+        let borrowed_calls = Arc::new(AtomicUsize::new(0));
+        let owned_calls = Arc::new(AtomicUsize::new(0));
+        let b_clone = Arc::clone(&borrowed_calls);
+        let o_clone = Arc::clone(&owned_calls);
+        let graph = PipelineGraph::new()
+            .with_operator_factory(Arc::new(move || {
+                Box::new(CountingBorrowedOp {
+                    borrowed_calls: Arc::clone(&b_clone),
+                    owned_calls: Arc::clone(&o_clone),
+                })
+            }))
+            .with_sink(Sink::Collect);
+
+        let src = BatchSliceSource::from_batches(&batches);
+        let src_ref: &dyn DynMorselSource<'_> = &src;
+        let mut sink = StreamingRecorderSink {
+            seen_seqs: Vec::new(),
+            finished: false,
+        };
+        let exec = crate::host::ThreadPoolExecutor::new(4);
+        let (_, prof) = graph
+            .execute_dag_into_sink(&[src_ref], &exec, &NeverCancel, &NoopClock, &mut sink)
+            .unwrap();
+
+        assert!(sink.finished);
+        assert_eq!(borrowed_calls.load(Ordering::Relaxed), n_batches);
+        assert_eq!(owned_calls.load(Ordering::Relaxed), 0);
+        let expected: Vec<(u64, u32)> = (0..n_batches as u64).map(|s| (s, 0)).collect();
+        assert_eq!(sink.seen_seqs, expected);
+        assert_eq!(prof.ops.last().unwrap().rows_out, (n_batches * 4) as u64);
+    }
 }

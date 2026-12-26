@@ -383,6 +383,7 @@ impl Int64AggTable {
         }
     }
 
+    #[inline(never)]
     pub(super) fn consume_batch(
         &mut self,
         batch: &VectorBatch<'_>,
@@ -930,6 +931,7 @@ impl GeneralAggTable {
         }
     }
 
+    #[inline(never)]
     pub(super) fn consume_batch_with_hashes(
         &mut self,
         batch: &VectorBatch<'_>,
@@ -1272,22 +1274,8 @@ impl StringAggTable {
     /// Stage 1 hashes + prefetches `slots[slot]`, Stage 2 walks linear-probe slots in-line +
     /// prefetches `keys[gid]`, Stage 3 verifies inline hits and prefetches `str_arena[off]` for
     /// outline candidates before verifying arena bytes, delegating inserts/collisions to scalar.
+    #[inline(never)]
     fn probe_string_views_mlp(
-        &mut self,
-        col: &ColumnVector<'_>,
-        views: &[StringView],
-        buffers: &[BufferBacking<'_>],
-        pre_hashes: Option<&[u64]>,
-        group_ids: &mut Vec<u32>,
-    ) -> Result<(), EngineError> {
-        if col.is_fast_all_valid() {
-            self.probe_string_views_mlp_inner::<true>(col, views, buffers, pre_hashes, group_ids)
-        } else {
-            self.probe_string_views_mlp_inner::<false>(col, views, buffers, pre_hashes, group_ids)
-        }
-    }
-
-    fn probe_string_views_mlp_inner<const ALL_VALID: bool>(
         &mut self,
         col: &ColumnVector<'_>,
         views: &[StringView],
@@ -1297,6 +1285,7 @@ impl StringAggTable {
     ) -> Result<(), EngineError> {
         const CHUNK: usize = 64;
         let n = views.len();
+        let all_valid = col.is_fast_all_valid();
         let single_buf = (buffers.len() == 1).then(|| buffers[0].as_slice());
         let outline_bytes = |sv: StringView| -> &[u8] {
             let off = sv.offset().unwrap_or(0) as usize;
@@ -1319,27 +1308,26 @@ impl StringAggTable {
             if self.slots.len() < 4096 {
                 let end = (pos + CHUNK).min(n);
                 for i in pos..end {
-                    let g = if !ALL_VALID && !col.is_valid(i) {
+                    let g = if !all_valid && !col.is_valid(i) {
                         self.get_or_insert_null()
                     } else {
                         let sv = views[i];
-                        if let Some(hs) = pre_hashes {
-                            let h = hs[i];
-                            if sv.is_inline() {
-                                self.get_or_insert_inline(sv, h)
-                            } else {
-                                self.get_or_insert_outline(sv.head_u64(), outline_bytes(sv), h)?
-                            }
-                        } else if sv.is_inline() {
-                            let (lo, hi) = sv.words_u64();
-                            self.get_or_insert_inline(sv, hash_inline_words(lo, hi, self.seed))
+                        if sv.is_inline() {
+                            let h = match pre_hashes {
+                                Some(hs) => hs[i],
+                                None => {
+                                    let (lo, hi) = sv.words_u64();
+                                    hash_inline_words(lo, hi, self.seed)
+                                }
+                            };
+                            self.get_or_insert_inline(sv, h)
                         } else {
                             let b = outline_bytes(sv);
-                            self.get_or_insert_outline(
-                                sv.head_u64(),
-                                b,
-                                hash_bytes_long(b, self.seed),
-                            )?
+                            let h = match pre_hashes {
+                                Some(hs) => hs[i],
+                                None => hash_bytes_long(b, self.seed),
+                            };
+                            self.get_or_insert_outline(sv.head_u64(), b, h)?
                         }
                     };
                     group_ids.push(g);
@@ -1351,8 +1339,9 @@ impl StringAggTable {
             let (mask, seed) = (self.mask, self.seed);
             let slots = self.slots.as_slice();
             let chunk_views = &views[pos..pos + clen];
+            let mut any_null = false;
 
-            if ALL_VALID && let Some(hs) = pre_hashes {
+            if all_valid && let Some(hs) = pre_hashes {
                 let ch = &hs[pos..pos + clen];
                 for j in 0..clen {
                     let h = ch[j];
@@ -1366,13 +1355,14 @@ impl StringAggTable {
             } else {
                 for j in 0..clen {
                     let idx = pos + j;
-                    if !ALL_VALID && !col.is_valid(idx) {
+                    if !all_valid && !col.is_valid(idx) {
+                        any_null = true;
                         c_null[j] = true;
                         c_hash[j] = 0;
                         c_slot[j] = 0;
                         continue;
                     }
-                    if !ALL_VALID {
+                    if !all_valid {
                         c_null[j] = false;
                     }
                     let sv = chunk_views[j];
@@ -1394,7 +1384,7 @@ impl StringAggTable {
             }
             let keys = self.keys.as_slice();
             for j in 0..clen {
-                if !ALL_VALID && c_null[j] {
+                if any_null && c_null[j] {
                     c_entry[j] = StrSlot::EMPTY;
                     continue;
                 }
@@ -1416,7 +1406,7 @@ impl StringAggTable {
             let mut n_outline = 0usize;
             let mut n_retry = 0usize;
             for j in 0..clen {
-                if !ALL_VALID && c_null[j] {
+                if any_null && c_null[j] {
                     retry[n_retry] = j;
                     n_retry += 1;
                     continue;
@@ -1452,7 +1442,7 @@ impl StringAggTable {
                 }
             }
             for &j in &retry[..n_retry] {
-                out_g[j] = if !ALL_VALID && c_null[j] {
+                out_g[j] = if any_null && c_null[j] {
                     self.get_or_insert_null()
                 } else {
                     let sv = chunk_views[j];
@@ -1470,6 +1460,7 @@ impl StringAggTable {
         Ok(())
     }
 
+    #[inline(never)]
     pub(super) fn consume_batch_with_hashes(
         &mut self,
         batch: &VectorBatch<'_>,
@@ -1921,5 +1912,107 @@ mod tests {
             check_arena_cap(usize::MAX, 1),
             Err(EngineError::OutOfMemory)
         );
+    }
+
+    #[test]
+    fn probe_string_views_mlp_all_valid_and_nullable_prehashed_parity() {
+        let input_schema = [LogicalType::Utf8, LogicalType::Int64];
+        let ops = [AggOp::CountStar, AggOp::Sum(1)];
+        let n_keys = if cfg!(miri) { 64usize } else { 3_200usize };
+
+        // 1. All-valid StringView batch (both unhashed and pre-hashed).
+        let mut arena = Vec::new();
+        let mut views = Vec::with_capacity(n_keys * 2);
+        let mut vals = Vec::with_capacity(n_keys * 2);
+        let mut hashes = Vec::with_capacity(n_keys * 2);
+        for _ in 0..2 {
+            for k in 0..n_keys {
+                let s = if k % 2 == 0 {
+                    alloc::format!("in_{k:05}")
+                } else {
+                    alloc::format!("outline_string_key_{k:06}")
+                };
+                let b = s.as_bytes();
+                let (sv, h) = if let Some(inl) = StringView::try_new_inline(b) {
+                    let (lo, hi) = inl.words_u64();
+                    (inl, hash_inline_words(lo, hi, 77))
+                } else {
+                    let off = arena.len() as u32;
+                    arena.extend_from_slice(b);
+                    (StringView::new_outline(b, 0, off), hash_bytes_long(b, 77))
+                };
+                views.push(sv);
+                vals.push((k + 1) as i64);
+                hashes.push(h);
+            }
+        }
+        let all_valid_batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views: views.clone(),
+                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena.clone())),
+                    },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals.clone())),
+            ],
+            views.len(),
+            0,
+        );
+        let mut t_plain =
+            StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &input_schema, 77, 256)
+                .unwrap();
+        let mut t_pre =
+            StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &input_schema, 77, 256)
+                .unwrap();
+        let mut gids = Vec::new();
+        t_plain
+            .consume_batch_with_hashes(&all_valid_batch, None, &mut gids)
+            .unwrap();
+        t_pre
+            .consume_batch_with_hashes(&all_valid_batch, Some(&hashes), &mut gids)
+            .unwrap();
+        assert_eq!(t_plain.num_groups(), n_keys);
+        assert_eq!(t_pre.num_groups(), n_keys);
+
+        // 2. Nullable StringView batch with pre_hashes = Some(...) exercising any_null path.
+        let mut bm = ValidityBitmap::all_valid(views.len());
+        let mut null_rows = 0usize;
+        for i in (0..views.len()).step_by(17) {
+            bm.set_null(i);
+            hashes[i] = hash_null_key(77);
+            null_rows += 1;
+        }
+        let nullable_batch = VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views,
+                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+                    },
+                    Some(bm),
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
+            ],
+            hashes.len(),
+            0,
+        );
+        let mut t_null_a =
+            StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &input_schema, 77, 256)
+                .unwrap();
+        let mut t_null_b =
+            StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &input_schema, 77, 256)
+                .unwrap();
+        t_null_a
+            .consume_batch_with_hashes(&nullable_batch, None, &mut gids)
+            .unwrap();
+        t_null_b
+            .consume_batch_with_hashes(&nullable_batch, Some(&hashes), &mut gids)
+            .unwrap();
+        assert_eq!(t_null_a.num_groups(), t_null_b.num_groups());
+        assert!(t_null_a.null_group.is_some());
+        assert!(null_rows > 0);
     }
 }
