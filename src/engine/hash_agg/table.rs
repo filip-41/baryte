@@ -25,8 +25,8 @@ use super::super::sort::{
 use super::super::spill::{decode_scalar_slice, encode_scalar_into};
 use super::super::unwrap_dict_type;
 use super::state::{
-    GroupAggStates, build_variant_column_from_framed, extract_bool, extract_bytes, extract_f64,
-    extract_i64, extract_i128, extract_variant_framed, prefetch_read, prefetch_write,
+    CS_HAS_BIT, GroupAggStates, build_variant_column_from_framed, extract_bool, extract_bytes,
+    extract_f64, extract_i64, extract_i128, extract_variant_framed, prefetch_read, prefetch_write,
     unpack_i64_col, unpack_i128_col,
 };
 use super::{EMPTY_DIR_U64, EMPTY_GROUP_U32};
@@ -312,32 +312,25 @@ impl Int64AggTable {
                 continue;
             }
             let clen = (n - pos).min(CHUNK);
-            let (mask, seed) = (self.mask, self.seed);
+            let mask = self.mask;
             let slots = self.slots.as_slice();
+            let mut stage1 = |hash_fn: fn(&Self, i64) -> u64| {
+                for (j, &raw) in vals[pos..pos + clen].iter().enumerate() {
+                    let k = to_i64(raw);
+                    let h = hash_fn(self, k);
+                    let s = (h as usize) & mask;
+                    c_key[j] = k;
+                    c_hash[j] = h;
+                    c_slot[j] = s;
+                    if let Some(p) = slots.get(s) {
+                        prefetch_read(p);
+                    }
+                }
+            };
             if plain_hash {
-                for (j, &raw) in vals[pos..pos + clen].iter().enumerate() {
-                    let k = to_i64(raw);
-                    let h = hash_i64(k, seed);
-                    let s = (h as usize) & mask;
-                    c_key[j] = k;
-                    c_hash[j] = h;
-                    c_slot[j] = s;
-                    if let Some(p) = slots.get(s) {
-                        prefetch_read(p);
-                    }
-                }
+                stage1(|s, k| hash_i64(k, s.seed));
             } else {
-                for (j, &raw) in vals[pos..pos + clen].iter().enumerate() {
-                    let k = to_i64(raw);
-                    let h = self.hash_key(k);
-                    let s = (h as usize) & mask;
-                    c_key[j] = k;
-                    c_hash[j] = h;
-                    c_slot[j] = s;
-                    if let Some(p) = slots.get(s) {
-                        prefetch_read(p);
-                    }
-                }
+                stage1(Self::hash_key);
             }
             let keys = self.keys.as_slice();
             for j in 0..clen {
@@ -436,55 +429,6 @@ impl Int64AggTable {
         self.aggs.update_batch(batch, group_ids)
     }
 
-    fn update_fused_cs_vals(&mut self, vals: &[f64], null_vals: &[u16], group_ids: &[u32]) {
-        const CS_HAS_BIT: u64 = 1u64 << 63;
-        let dst = self
-            .aggs
-            .fused_cs
-            .as_mut()
-            .expect("compact path requires fused CountSumF64");
-        let n = vals.len();
-        if null_vals.is_empty() {
-            if dst.len() > 4096 {
-                const PREFETCH_DIST: usize = 32;
-                let lim = dst.len();
-                let main_n = n.saturating_sub(PREFETCH_DIST);
-                for i in 0..main_n {
-                    let pg = group_ids[i + PREFETCH_DIST] as usize;
-                    if pg < lim {
-                        prefetch_write(&dst[pg]);
-                    }
-                    let e = &mut dst[group_ids[i] as usize];
-                    e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                    e.sum += vals[i];
-                }
-                for i in main_n..n {
-                    let e = &mut dst[group_ids[i] as usize];
-                    e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                    e.sum += vals[i];
-                }
-            } else {
-                for i in 0..n {
-                    let e = &mut dst[group_ids[i] as usize];
-                    e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                    e.sum += vals[i];
-                }
-            }
-            return;
-        }
-        let mut nv = 0usize;
-        for i in 0..n {
-            let e = &mut dst[group_ids[i] as usize];
-            if nv < null_vals.len() && null_vals[nv] as usize == i {
-                e.count_and_has += 1;
-                nv += 1;
-            } else {
-                e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                e.sum += vals[i];
-            }
-        }
-    }
-
     pub(super) fn consume_compact_int_f64<T: Copy>(
         &mut self,
         keys: &[T],
@@ -499,11 +443,29 @@ impl Int64AggTable {
         group_ids.clear();
         group_ids.reserve(keys.len());
         self.consume_flat_i64_slice(keys, group_ids, to_i64);
-        self.update_fused_cs_vals(vals, null_vals, group_ids);
+        if null_vals.is_empty() {
+            self.aggs.update_fused_cs_slice::<32>(vals, group_ids);
+            return;
+        }
+        let dst = self
+            .aggs
+            .fused_cs
+            .as_mut()
+            .expect("compact path requires fused CountSumF64");
+        let mut nv = 0usize;
+        for i in 0..vals.len() {
+            let e = &mut dst[group_ids[i] as usize];
+            if nv < null_vals.len() && null_vals[nv] as usize == i {
+                e.count_and_has += 1;
+                nv += 1;
+            } else {
+                e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                e.sum += vals[i];
+            }
+        }
     }
 
     pub(super) fn consume_compact_null_keys_f64(&mut self, count: u64, sum: f64, has_sum: bool) {
-        const CS_HAS_BIT: u64 = 1u64 << 63;
         if count == 0 {
             return;
         }
@@ -1037,52 +999,32 @@ impl GeneralAggTable {
     ) {
         let seed = self.seed;
         for (&raw0, &raw1) in a.iter().zip(b) {
-            let k0 = to0(raw0);
-            let k1 = to1(raw1);
-            let h0 = hash_i64(k0, seed);
-            let h1 = hash_i64(k1, seed);
+            let (k0, k1) = (to0(raw0), to1(raw1));
             let h = mix64(
-                mix64(seed ^ h0.wrapping_add(0x9e37_79b9_7f4a_7c15))
-                    ^ h1.wrapping_add(0x9e37_79b9_7f4a_7c15),
+                mix64(seed ^ hash_i64(k0, seed).wrapping_add(0x9e37_79b9_7f4a_7c15))
+                    ^ hash_i64(k1, seed).wrapping_add(0x9e37_79b9_7f4a_7c15),
             );
-            if self.hashes.len() + 1 >= (self.dir.len() >> 2) * 3 {
-                self.grow();
-            }
-            let salt = (h >> 48) & 0x7fff;
-            let mut slot = (h as usize) & self.mask;
-            let gid = loop {
-                let entry = self.dir[slot];
-                if entry == EMPTY_DIR_U64 {
-                    let new_g = self.hashes.len() as u32;
-                    let [ka0, ka1] = self.key_arena.as_mut_slice() else {
-                        unreachable!()
-                    };
-                    if let (KeyArenaCol::I64(v0, n0), KeyArenaCol::I64(v1, n1)) = (ka0, ka1) {
+            let gid = self
+                .get_or_insert_with(
+                    h,
+                    |_, ka, _, g| {
+                        let [KeyArenaCol::I64(v0, n0), KeyArenaCol::I64(v1, n1)] = ka else {
+                            unreachable!()
+                        };
+                        n0[g] == 0 && n1[g] == 0 && v0[g] == k0 && v1[g] == k1
+                    },
+                    |_, ka, _| {
+                        let [KeyArenaCol::I64(v0, n0), KeyArenaCol::I64(v1, n1)] = ka else {
+                            unreachable!()
+                        };
                         v0.push(k0);
                         n0.push(0);
                         v1.push(k1);
                         n1.push(0);
-                    }
-                    self.dir[slot] = make_dir_entry(h, new_g);
-                    self.hashes.push(h);
-                    self.aggs.push_empty_group();
-                    break new_g;
-                }
-                if (entry >> 48) == salt {
-                    let g = (entry & 0xffff_ffff) as usize;
-                    if self.hashes[g] == h
-                        && let [KeyArenaCol::I64(v0, n0), KeyArenaCol::I64(v1, n1)] =
-                            self.key_arena.as_slice()
-                        && n0[g] == 0
-                        && n1[g] == 0
-                        && v0[g] == k0
-                        && v1[g] == k1
-                    {
-                        break g as u32;
-                    }
-                }
-                slot = (slot + 1) & self.mask;
-            };
+                        Ok(())
+                    },
+                )
+                .expect("infallible two-int key push");
             group_ids.push(gid);
         }
     }
@@ -1115,40 +1057,24 @@ impl GeneralAggTable {
             let c0 = &batch.columns[self.key_cols_idx[0]];
             let c1 = &batch.columns[self.key_cols_idx[1]];
             if c0.is_fast_all_valid() && c1.is_fast_all_valid() {
+                macro_rules! two_int_arm {
+                    ($a:expr, $b:expr, $f0:expr, $f1:expr) => {{
+                        self.consume_flat_two_int_keys(&$a[..n], &$b[..n], $f0, $f1, group_ids);
+                        return self.aggs.update_batch(batch, group_ids);
+                    }};
+                }
                 match (&c0.data, &c1.data) {
                     (ColumnData::FlatI64(a), ColumnData::FlatI64(b)) => {
-                        self.consume_flat_two_int_keys(&a[..n], &b[..n], |x| x, |x| x, group_ids);
-                        return self.aggs.update_batch(batch, group_ids);
+                        two_int_arm!(a, b, |x| x, |x| x)
                     }
                     (ColumnData::FlatI32(a), ColumnData::FlatI32(b)) => {
-                        self.consume_flat_two_int_keys(
-                            &a[..n],
-                            &b[..n],
-                            i64::from,
-                            i64::from,
-                            group_ids,
-                        );
-                        return self.aggs.update_batch(batch, group_ids);
+                        two_int_arm!(a, b, i64::from, i64::from)
                     }
                     (ColumnData::FlatI64(a), ColumnData::FlatI32(b)) => {
-                        self.consume_flat_two_int_keys(
-                            &a[..n],
-                            &b[..n],
-                            |x| x,
-                            i64::from,
-                            group_ids,
-                        );
-                        return self.aggs.update_batch(batch, group_ids);
+                        two_int_arm!(a, b, |x| x, i64::from)
                     }
                     (ColumnData::FlatI32(a), ColumnData::FlatI64(b)) => {
-                        self.consume_flat_two_int_keys(
-                            &a[..n],
-                            &b[..n],
-                            i64::from,
-                            |x| x,
-                            group_ids,
-                        );
-                        return self.aggs.update_batch(batch, group_ids);
+                        two_int_arm!(a, b, i64::from, |x| x)
                     }
                     _ => {}
                 }
@@ -1479,10 +1405,101 @@ impl StringAggTable {
         }
     }
 
-    /// `CHUNK = 64` 3-stage software-pipelined MLP probe for dense `StringView` columns:
-    /// Stage 1 hashes + prefetches `slots[slot]`, Stage 2 walks linear-probe slots in-line +
-    /// prefetches `keys[gid]`, Stage 3 verifies inline hits and prefetches `str_arena[off]` for
-    /// outline candidates before verifying arena bytes, delegating inserts/collisions to scalar.
+    /// Shared `CHUNK = 64` 3-stage software-pipelined MLP chunk probe for `StringAggTable`:
+    /// Stage 2 walks linear-probe slots and prefetches `keys[gid]`, Stage 3 verifies inline hits
+    /// and prefetches `str_arena[off]` for outline candidates, Stage 4 verifies arena bytes, and
+    /// Stage 5 retries misses/inserts/nulls via scalar `get_or_insert_*`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn probe_str_chunk_mlp<'a>(
+        &mut self,
+        clen: usize,
+        any_null: bool,
+        c_null: &[bool; 64],
+        c_hash: &[u64; 64],
+        c_slot: &[usize; 64],
+        out_g: &mut [u32; 64],
+        is_inline: impl Fn(usize) -> bool,
+        inline_view: impl Fn(usize) -> StringView,
+        outline_head: impl Fn(usize) -> u64,
+        outline_bytes: impl Fn(usize) -> &'a [u8],
+    ) -> Result<(), EngineError> {
+        let mask = self.mask;
+        let slots = self.slots.as_slice();
+        let keys = self.keys.as_slice();
+        let mut c_entry = [StrSlot::EMPTY; 64];
+        for j in 0..clen {
+            if any_null && c_null[j] {
+                c_entry[j] = StrSlot::EMPTY;
+                continue;
+            }
+            let want_hi = (c_hash[j] >> 32) as u32;
+            let mut sl = c_slot[j];
+            let mut entry = slots[sl];
+            while entry.gid != EMPTY_GROUP_U32 && entry.hash_hi != want_hi {
+                sl = (sl + 1) & mask;
+                entry = slots[sl];
+            }
+            c_entry[j] = entry;
+            if entry.gid != EMPTY_GROUP_U32
+                && let Some(p) = keys.get(entry.gid as usize)
+            {
+                prefetch_read(p);
+            }
+        }
+        let str_arena = self.str_arena.as_slice();
+        let mut outline_chk = [(0usize, 0u32, 0usize); 64];
+        let mut retry = [0usize; 64];
+        let mut n_outline = 0usize;
+        let mut n_retry = 0usize;
+        for j in 0..clen {
+            if any_null && c_null[j] {
+                retry[n_retry] = j;
+                n_retry += 1;
+                continue;
+            }
+            let entry = c_entry[j];
+            if entry.gid != EMPTY_GROUP_U32 {
+                let stored = keys[entry.gid as usize];
+                if is_inline(j) {
+                    if stored.words_u64() == inline_view(j).words_u64() {
+                        out_g[j] = entry.gid;
+                        continue;
+                    }
+                } else if stored.head_u64() == outline_head(j) {
+                    let off = stored.offset().unwrap_or(0) as usize;
+                    if let Some(p) = str_arena.get(off) {
+                        prefetch_read(p);
+                    }
+                    outline_chk[n_outline] = (j, entry.gid, off);
+                    n_outline += 1;
+                    continue;
+                }
+            }
+            retry[n_retry] = j;
+            n_retry += 1;
+        }
+        for &(j, gid, off) in &outline_chk[..n_outline] {
+            if eq_outline_arena(str_arena, off, outline_bytes(j)) {
+                out_g[j] = gid;
+            } else {
+                retry[n_retry] = j;
+                n_retry += 1;
+            }
+        }
+        for &j in &retry[..n_retry] {
+            out_g[j] = if any_null && c_null[j] {
+                self.get_or_insert_null()
+            } else if is_inline(j) {
+                self.get_or_insert_inline(inline_view(j), c_hash[j])
+            } else {
+                self.get_or_insert_outline(outline_head(j), outline_bytes(j), c_hash[j])?
+            };
+        }
+        Ok(())
+    }
+
+    /// `CHUNK = 64` 3-stage software-pipelined MLP probe for dense `StringView` columns.
     #[inline(never)]
     fn probe_string_views_mlp(
         &mut self,
@@ -1498,62 +1515,56 @@ impl StringAggTable {
         let single_buf = (buffers.len() == 1).then(|| buffers[0].as_slice());
         let outline_bytes = |sv: StringView| -> &[u8] {
             let off = sv.offset().unwrap_or(0) as usize;
-            let buf = match single_buf {
-                Some(b0) => b0,
-                None => buffers[sv.buf_idx().unwrap_or(0) as usize].as_slice(),
-            };
+            let buf = single_buf
+                .unwrap_or_else(|| buffers[sv.buf_idx().unwrap_or(0) as usize].as_slice());
             &buf[off..off + sv.len()]
         };
-        let mut pos = 0usize;
-        let mut c_hash = [0u64; CHUNK];
-        let mut c_slot = [0usize; CHUNK];
-        let mut c_entry = [StrSlot::EMPTY; CHUNK];
-        let mut c_null = [false; CHUNK];
-        let mut out_g = [0u32; CHUNK];
-        let mut outline_chk = [(0usize, 0u32, 0usize); CHUNK];
-        let mut retry = [0usize; CHUNK];
+        let hash_sv = |sv: StringView, idx: usize, seed: u64| -> u64 {
+            if let Some(hs) = pre_hashes {
+                hs[idx]
+            } else if sv.is_inline() {
+                let (lo, hi) = sv.words_u64();
+                hash_inline_words(lo, hi, seed)
+            } else {
+                hash_bytes_long(outline_bytes(sv), seed)
+            }
+        };
+        let (mut pos, mut c_hash, mut c_slot, mut c_null, mut out_g) = (
+            0usize,
+            [0u64; CHUNK],
+            [0usize; CHUNK],
+            [false; CHUNK],
+            [0u32; CHUNK],
+        );
 
         while pos < n {
+            let clen = (n - pos).min(CHUNK);
             if self.slots.len() < 4096 {
-                let end = (pos + CHUNK).min(n);
-                for i in pos..end {
+                let seed = self.seed;
+                for (j, &sv) in views[pos..pos + clen].iter().enumerate() {
+                    let i = pos + j;
                     let g = if !all_valid && !col.is_valid(i) {
                         self.get_or_insert_null()
                     } else {
-                        let sv = views[i];
+                        let h = hash_sv(sv, i, seed);
                         if sv.is_inline() {
-                            let h = match pre_hashes {
-                                Some(hs) => hs[i],
-                                None => {
-                                    let (lo, hi) = sv.words_u64();
-                                    hash_inline_words(lo, hi, self.seed)
-                                }
-                            };
                             self.get_or_insert_inline(sv, h)
                         } else {
-                            let b = outline_bytes(sv);
-                            let h = match pre_hashes {
-                                Some(hs) => hs[i],
-                                None => hash_bytes_long(b, self.seed),
-                            };
-                            self.get_or_insert_outline(sv.head_u64(), b, h)?
+                            self.get_or_insert_outline(sv.head_u64(), outline_bytes(sv), h)?
                         }
                     };
                     group_ids.push(g);
                 }
-                pos = end;
+                pos += clen;
                 continue;
             }
-            let clen = (n - pos).min(CHUNK);
             let (mask, seed) = (self.mask, self.seed);
             let slots = self.slots.as_slice();
             let chunk_views = &views[pos..pos + clen];
             let mut any_null = false;
 
             if all_valid && let Some(hs) = pre_hashes {
-                let ch = &hs[pos..pos + clen];
-                for j in 0..clen {
-                    let h = ch[j];
+                for (j, &h) in hs[pos..pos + clen].iter().enumerate() {
                     let s = (h as usize) & mask;
                     c_hash[j] = h;
                     c_slot[j] = s;
@@ -1567,22 +1578,12 @@ impl StringAggTable {
                     if !all_valid && !col.is_valid(idx) {
                         any_null = true;
                         c_null[j] = true;
-                        c_hash[j] = 0;
-                        c_slot[j] = 0;
                         continue;
                     }
                     if !all_valid {
                         c_null[j] = false;
                     }
-                    let sv = chunk_views[j];
-                    let h = if let Some(hs) = pre_hashes {
-                        hs[idx]
-                    } else if sv.is_inline() {
-                        let (lo, hi) = sv.words_u64();
-                        hash_inline_words(lo, hi, seed)
-                    } else {
-                        hash_bytes_long(outline_bytes(sv), seed)
-                    };
+                    let h = hash_sv(chunk_views[j], idx, seed);
                     let s = (h as usize) & mask;
                     c_hash[j] = h;
                     c_slot[j] = s;
@@ -1591,78 +1592,18 @@ impl StringAggTable {
                     }
                 }
             }
-            let keys = self.keys.as_slice();
-            for j in 0..clen {
-                if any_null && c_null[j] {
-                    c_entry[j] = StrSlot::EMPTY;
-                    continue;
-                }
-                let want_hi = (c_hash[j] >> 32) as u32;
-                let mut s = c_slot[j];
-                let mut entry = slots[s];
-                while entry.gid != EMPTY_GROUP_U32 && entry.hash_hi != want_hi {
-                    s = (s + 1) & mask;
-                    entry = slots[s];
-                }
-                c_entry[j] = entry;
-                if entry.gid != EMPTY_GROUP_U32
-                    && let Some(p) = keys.get(entry.gid as usize)
-                {
-                    prefetch_read(p);
-                }
-            }
-            let str_arena = self.str_arena.as_slice();
-            let mut n_outline = 0usize;
-            let mut n_retry = 0usize;
-            for j in 0..clen {
-                if any_null && c_null[j] {
-                    retry[n_retry] = j;
-                    n_retry += 1;
-                    continue;
-                }
-                let entry = c_entry[j];
-                if entry.gid != EMPTY_GROUP_U32 {
-                    let sv = chunk_views[j];
-                    let stored = keys[entry.gid as usize];
-                    if sv.is_inline() {
-                        if stored.words_u64() == sv.words_u64() {
-                            out_g[j] = entry.gid;
-                            continue;
-                        }
-                    } else if stored.head_u64() == sv.head_u64() {
-                        let off = stored.offset().unwrap_or(0) as usize;
-                        if let Some(p) = str_arena.get(off) {
-                            prefetch_read(p);
-                        }
-                        outline_chk[n_outline] = (j, entry.gid, off);
-                        n_outline += 1;
-                        continue;
-                    }
-                }
-                retry[n_retry] = j;
-                n_retry += 1;
-            }
-            for &(j, gid, off) in &outline_chk[..n_outline] {
-                if eq_outline_arena(str_arena, off, outline_bytes(chunk_views[j])) {
-                    out_g[j] = gid;
-                } else {
-                    retry[n_retry] = j;
-                    n_retry += 1;
-                }
-            }
-            for &j in &retry[..n_retry] {
-                out_g[j] = if any_null && c_null[j] {
-                    self.get_or_insert_null()
-                } else {
-                    let sv = chunk_views[j];
-                    let h = c_hash[j];
-                    if sv.is_inline() {
-                        self.get_or_insert_inline(sv, h)
-                    } else {
-                        self.get_or_insert_outline(sv.head_u64(), outline_bytes(sv), h)?
-                    }
-                };
-            }
+            self.probe_str_chunk_mlp(
+                clen,
+                any_null,
+                &c_null,
+                &c_hash,
+                &c_slot,
+                &mut out_g,
+                |j| chunk_views[j].is_inline(),
+                |j| chunk_views[j],
+                |j| chunk_views[j].head_u64(),
+                |j| outline_bytes(chunk_views[j]),
+            )?;
             group_ids.extend_from_slice(&out_g[..clen]);
             pos += clen;
         }
@@ -1835,54 +1776,37 @@ impl StringAggTable {
         rows: usize,
     ) -> Result<(), EngineError> {
         const CHUNK: usize = 64;
-        const CS_HAS_BIT: u64 = 1u64 << 63;
         const TAG_LONG: u8 = 126;
         const TAG_NULL: u8 = 127;
 
         if rows == 0 {
             return Ok(());
         }
-        let mut cur = 0usize;
-        let mut pos = 0usize;
-        let mut c_off = [0usize; CHUNK];
-        let mut c_len = [0usize; CHUNK];
-        let mut c_null_key = [false; CHUNK];
-        let mut c_null_val = [false; CHUNK];
-        let mut c_val = [0.0f64; CHUNK];
-        let mut c_inline = [StringView::EMPTY; CHUNK];
-        let mut c_head = [0u64; CHUNK];
-        let mut c_hash = [0u64; CHUNK];
-        let mut c_slot = [0usize; CHUNK];
-        let mut c_entry = [StrSlot::EMPTY; CHUNK];
-        let mut out_g = [0u32; CHUNK];
-        let mut outline_chk = [(0usize, 0u32, 0usize); CHUNK];
-        let mut retry = [0usize; CHUNK];
+        let (mut cur, mut pos) = (0usize, 0usize);
+        let (mut c_off, mut c_len) = ([0usize; CHUNK], [0usize; CHUNK]);
+        let (mut c_null_key, mut c_null_val) = ([false; CHUNK], [false; CHUNK]);
+        let (mut c_val, mut c_inline, mut c_head) =
+            ([0.0f64; CHUNK], [StringView::EMPTY; CHUNK], [0u64; CHUNK]);
+        let (mut c_hash, mut c_slot, mut out_g) = ([0u64; CHUNK], [0usize; CHUNK], [0u32; CHUNK]);
 
         while pos < rows {
             let clen = (rows - pos).min(CHUNK);
-            let mut any_null_key = false;
-            let mut any_null_val = false;
+            let (mut any_null_key, mut any_null_val) = (false, false);
             for j in 0..clen {
                 let tag = data[cur];
                 cur += 1;
                 let v_null = (tag & 0x80) != 0;
-                if v_null {
-                    any_null_val = true;
-                    c_null_val[j] = true;
-                    c_val[j] = 0.0;
-                } else {
-                    c_null_val[j] = false;
+                c_null_val[j] = v_null;
+                any_null_val |= v_null;
+                if !v_null {
                     c_val[j] = f64::from_le_bytes(data[cur..cur + 8].try_into().unwrap());
                     cur += 8;
                 }
                 let ktag = tag & 0x7f;
-                if ktag == TAG_NULL {
-                    any_null_key = true;
-                    c_null_key[j] = true;
-                    c_off[j] = 0;
-                    c_len[j] = 0;
-                } else {
-                    c_null_key[j] = false;
+                let k_null = ktag == TAG_NULL;
+                c_null_key[j] = k_null;
+                any_null_key |= k_null;
+                if !k_null {
                     let len = if ktag == TAG_LONG {
                         let l = u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap()) as usize;
                         cur += 4;
@@ -1902,14 +1826,7 @@ impl StringAggTable {
                         self.get_or_insert_null()
                     } else {
                         let s = &data[c_off[j]..c_off[j] + c_len[j]];
-                        if let Some(inl) = StringView::try_new_inline(s) {
-                            let (lo, hi) = inl.words_u64();
-                            self.get_or_insert_inline(inl, hash_inline_words(lo, hi, self.seed))
-                        } else {
-                            let p = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                            let head = (s.len() as u64) | ((p as u64) << 32);
-                            self.get_or_insert_outline(head, s, hash_bytes_long(s, self.seed))?
-                        }
+                        self.get_or_insert_bytes(s, hash_bytes(s, self.seed))?
                     };
                 }
             } else {
@@ -1938,104 +1855,29 @@ impl StringAggTable {
                         prefetch_read(p);
                     }
                 }
-                let keys = self.keys.as_slice();
-                for j in 0..clen {
-                    if any_null_key && c_null_key[j] {
-                        c_entry[j] = StrSlot::EMPTY;
-                        continue;
-                    }
-                    let want_hi = (c_hash[j] >> 32) as u32;
-                    let mut sl = c_slot[j];
-                    let mut entry = slots[sl];
-                    while entry.gid != EMPTY_GROUP_U32 && entry.hash_hi != want_hi {
-                        sl = (sl + 1) & mask;
-                        entry = slots[sl];
-                    }
-                    c_entry[j] = entry;
-                    if entry.gid != EMPTY_GROUP_U32
-                        && let Some(p) = keys.get(entry.gid as usize)
-                    {
-                        prefetch_read(p);
-                    }
-                }
-                let str_arena = self.str_arena.as_slice();
-                let mut n_outline = 0usize;
-                let mut n_retry = 0usize;
-                for j in 0..clen {
-                    if any_null_key && c_null_key[j] {
-                        retry[n_retry] = j;
-                        n_retry += 1;
-                        continue;
-                    }
-                    let entry = c_entry[j];
-                    if entry.gid != EMPTY_GROUP_U32 {
-                        let stored = keys[entry.gid as usize];
-                        if c_len[j] <= 12 {
-                            if stored.words_u64() == c_inline[j].words_u64() {
-                                out_g[j] = entry.gid;
-                                continue;
-                            }
-                        } else if stored.head_u64() == c_head[j] {
-                            let off = stored.offset().unwrap_or(0) as usize;
-                            if let Some(p) = str_arena.get(off) {
-                                prefetch_read(p);
-                            }
-                            outline_chk[n_outline] = (j, entry.gid, off);
-                            n_outline += 1;
-                            continue;
-                        }
-                    }
-                    retry[n_retry] = j;
-                    n_retry += 1;
-                }
-                for &(j, gid, off) in &outline_chk[..n_outline] {
-                    let s = &data[c_off[j]..c_off[j] + c_len[j]];
-                    if eq_outline_arena(str_arena, off, s) {
-                        out_g[j] = gid;
-                    } else {
-                        retry[n_retry] = j;
-                        n_retry += 1;
-                    }
-                }
-                for &j in &retry[..n_retry] {
-                    out_g[j] = if any_null_key && c_null_key[j] {
-                        self.get_or_insert_null()
-                    } else if c_len[j] <= 12 {
-                        self.get_or_insert_inline(c_inline[j], c_hash[j])
-                    } else {
-                        let s = &data[c_off[j]..c_off[j] + c_len[j]];
-                        self.get_or_insert_outline(c_head[j], s, c_hash[j])?
-                    };
-                }
+                self.probe_str_chunk_mlp(
+                    clen,
+                    any_null_key,
+                    &c_null_key,
+                    &c_hash,
+                    &c_slot,
+                    &mut out_g,
+                    |j| c_len[j] <= 12,
+                    |j| c_inline[j],
+                    |j| c_head[j],
+                    |j| &data[c_off[j]..c_off[j] + c_len[j]],
+                )?;
             }
 
-            let dst = self
-                .aggs
-                .fused_cs
-                .as_mut()
-                .expect("compact path requires fused CountSumF64");
             if !any_null_val {
-                if dst.len() > 4096 {
-                    const PD: usize = 16;
-                    let lim = dst.len();
-                    for j in 0..clen {
-                        if let Some(&pg) = out_g[..clen].get(j + PD)
-                            && (pg as usize) < lim
-                        {
-                            prefetch_write(&dst[pg as usize]);
-                        }
-                        let e = &mut dst[out_g[j] as usize];
-                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                        e.sum += c_val[j];
-                    }
-                } else {
-                    for j in 0..clen {
-                        let e = &mut dst[out_g[j] as usize];
-                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                        e.sum += c_val[j];
-                    }
-                }
+                self.aggs
+                    .update_fused_cs_slice::<16>(&c_val[..clen], &out_g[..clen]);
             } else {
+                let dst = self
+                    .aggs
+                    .fused_cs
+                    .as_mut()
+                    .expect("compact path requires fused CountSumF64");
                 for j in 0..clen {
                     let e = &mut dst[out_g[j] as usize];
                     if c_null_val[j] {
@@ -2213,38 +2055,6 @@ impl LocalTable {
 
     pub(super) fn into_batches(self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
         delegate_local!(self, |t| t.into_batches(out_schema))
-    }
-
-    pub(super) fn consume_compact_int_f64<T: Copy>(
-        &mut self,
-        keys: &[T],
-        vals: &[f64],
-        null_vals: &[u16],
-        group_ids: &mut Vec<u32>,
-        to_i64: impl Fn(T) -> i64 + Copy,
-    ) {
-        let Self::Int64(t) = self else {
-            unreachable!("compact int slab requires Int64AggTable");
-        };
-        t.consume_compact_int_f64(keys, vals, null_vals, group_ids, to_i64);
-    }
-
-    pub(super) fn consume_compact_null_keys_f64(&mut self, count: u64, sum: f64, has_sum: bool) {
-        let Self::Int64(t) = self else {
-            unreachable!("compact int slab requires Int64AggTable");
-        };
-        t.consume_compact_null_keys_f64(count, sum, has_sum);
-    }
-
-    pub(super) fn consume_compact_str_f64(
-        &mut self,
-        data: &[u8],
-        rows: usize,
-    ) -> Result<(), EngineError> {
-        let Self::String(t) = self else {
-            unreachable!("compact str slab requires StringAggTable");
-        };
-        t.consume_compact_str_f64(data, rows)
     }
 }
 
@@ -2518,6 +2328,6 @@ mod tests {
         assert_eq!(t1.num_groups(), t2.num_groups());
         let p1 = t1.into_partial_batch().unwrap();
         t2.merge_partial_batch(&p1, &mut gids).unwrap();
-        assert_eq!(t2.num_groups(), 77);
+        assert_eq!(t2.num_groups(), n.min(77));
     }
 }

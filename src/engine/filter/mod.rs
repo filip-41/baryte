@@ -424,43 +424,29 @@ pub(super) fn push_col_row_as_variant(
     let out_row = out_vc.values.len();
     scratch.clear();
     let single;
-    let (meta, raw): (&[u8], &[u8]) = match &src.data {
-        ColumnData::Variant(v) if !v.raw_value(row).is_empty() => {
-            (v.meta_for_row(row), v.raw_value(row))
-        }
+    let (meta, raw): (&[u8], &[u8]) = if let Some((m, r)) = match &src.data {
+        ColumnData::Variant(v) => Some((v.meta_for_row(row), v.raw_value(row))),
         ColumnData::Constant {
             value: ScalarValue::Variant(f),
             ..
-        } => match decode_variant_framed(f) {
-            Some((m, r)) if !r.is_empty() => (m, r),
-            _ => {
-                variant_enc::encode_null(scratch);
-                (&VARIANT_EMPTY_METADATA, scratch)
-            }
-        },
-        ColumnData::Variant(_) => {
+        } => decode_variant_framed(f),
+        _ => None,
+    }
+    .filter(|(_, r)| !r.is_empty())
+    {
+        (m, r)
+    } else if let Some(view) = src.decode().row_view(row)
+        && variant_enc::encode_value_view(scratch, view)
+    {
+        (&VARIANT_EMPTY_METADATA, scratch)
+    } else {
+        single =
+            crate::model::columnar::variant_column_from_scalars(&[src.slice_row_typed_scalar(row)]);
+        if single.raw_value(0).is_empty() {
             variant_enc::encode_null(scratch);
             (&VARIANT_EMPTY_METADATA, scratch)
-        }
-        ColumnData::Struct { .. }
-        | ColumnData::List { .. }
-        | ColumnData::Constant {
-            value: ScalarValue::Struct(_) | ScalarValue::List(_),
-            ..
-        } => {
-            single = crate::model::columnar::variant_column_from_scalars(&[
-                src.slice_row_typed_scalar(row)
-            ]);
-            if single.raw_value(0).is_empty() {
-                variant_enc::encode_null(scratch);
-                (&VARIANT_EMPTY_METADATA, scratch)
-            } else {
-                (single.meta_for_row(0), single.raw_value(0))
-            }
-        }
-        _ => {
-            variant_enc::encode_scalar(scratch, &src.slice_row_typed_scalar(row));
-            (&VARIANT_EMPTY_METADATA, scratch)
+        } else {
+            (single.meta_for_row(0), single.raw_value(0))
         }
     };
     out_vc.metadata.push_row_meta(out_row, meta);
@@ -471,50 +457,48 @@ pub(super) fn push_col_row_as_variant(
 }
 
 pub(super) fn col_row_as_variant_ref<'a>(col: &'a ColumnVector<'_>, row: usize) -> VariantRef<'a> {
-    use crate::model::value_view::ValueView;
+    use crate::model::value_view::ValueView as V;
     let dec = col.decode();
     if let Some(vr) = dec.row_variant_ref(row) {
         return vr;
     }
     match dec.row_view(row) {
-        Some(ValueView::Bool(b)) => VariantRef::Bool(b),
-        Some(ValueView::Int32(v)) => VariantRef::Int32(v),
-        Some(ValueView::Int64(v)) => VariantRef::Int64(v),
-        Some(ValueView::UInt64(v)) => VariantRef::Decimal16 {
+        Some(V::Bool(b)) => VariantRef::Bool(b),
+        Some(V::Int32(v)) => VariantRef::Int32(v),
+        Some(V::Int64(v)) => VariantRef::Int64(v),
+        Some(V::UInt64(v)) => VariantRef::Decimal16 {
             value: i128::from(v),
             scale: 0,
         },
-        Some(ValueView::Int128(v)) => VariantRef::Decimal16 {
+        Some(V::Int128(v)) => VariantRef::Decimal16 {
             value: v.get(),
             scale: 0,
         },
-        Some(ValueView::Decimal128 {
+        Some(V::Decimal128 {
             value,
             precision,
             scale,
         }) => {
+            let v = value.get();
             if precision <= 9
-                && let Ok(v32) = i32::try_from(value.get())
+                && let Ok(v32) = i32::try_from(v)
             {
                 VariantRef::Decimal4 { value: v32, scale }
             } else if precision <= 18
-                && let Ok(v64) = i64::try_from(value.get())
+                && let Ok(v64) = i64::try_from(v)
             {
                 VariantRef::Decimal8 { value: v64, scale }
             } else {
-                VariantRef::Decimal16 {
-                    value: value.get(),
-                    scale,
-                }
+                VariantRef::Decimal16 { value: v, scale }
             }
         }
-        Some(ValueView::Date32(d)) => VariantRef::Date32(d),
-        Some(ValueView::Timestamp64 { ticks, unit, tz_id }) => {
+        Some(V::Date32(d)) => VariantRef::Date32(d),
+        Some(V::Timestamp64 { ticks, unit, tz_id }) => {
             VariantRef::Timestamp64 { ticks, tz_id, unit }
         }
-        Some(ValueView::Float64(f)) => VariantRef::Float64(f),
-        Some(ValueView::Utf8(b)) => VariantRef::Str(b),
-        Some(ValueView::Binary(b)) => VariantRef::Binary(b),
+        Some(V::Float64(f)) => VariantRef::Float64(f),
+        Some(V::Utf8(b)) => VariantRef::Str(b),
+        Some(V::Binary(b)) => VariantRef::Binary(b),
         _ => VariantRef::Null,
     }
 }
@@ -1618,112 +1602,41 @@ fn splice_try_catch<'src>(
         materialize_flat_if_needed(fallback, len),
     );
     if b_flat.logical_type == f_flat.logical_type {
-        match (&b_flat.data, &f_flat.data) {
-            (ColumnData::FlatI32(ba), ColumnData::FlatI32(fa)) => {
-                return splice_flat_slice(
-                    &b_flat,
-                    &f_flat,
-                    ba,
-                    fa,
-                    body_err,
-                    fb_err,
-                    len,
-                    0,
-                    ColumnData::FlatI32,
-                );
-            }
-            (ColumnData::FlatI64(ba), ColumnData::FlatI64(fa)) => {
-                return splice_flat_slice(
-                    &b_flat,
-                    &f_flat,
-                    ba,
-                    fa,
-                    body_err,
-                    fb_err,
-                    len,
-                    0,
-                    ColumnData::FlatI64,
-                );
-            }
-            (ColumnData::FlatU64(ba), ColumnData::FlatU64(fa)) => {
-                return splice_flat_slice(
-                    &b_flat,
-                    &f_flat,
-                    ba,
-                    fa,
-                    body_err,
-                    fb_err,
-                    len,
-                    0,
-                    ColumnData::FlatU64,
-                );
-            }
-            (ColumnData::FlatI128(ba), ColumnData::FlatI128(fa)) => {
-                return splice_flat_slice(
-                    &b_flat,
-                    &f_flat,
-                    ba,
-                    fa,
-                    body_err,
-                    fb_err,
-                    len,
-                    0,
-                    ColumnData::FlatI128,
-                );
-            }
-            (ColumnData::FlatF64(ba), ColumnData::FlatF64(fa)) => {
-                return splice_flat_slice(
-                    &b_flat,
-                    &f_flat,
-                    ba,
-                    fa,
-                    body_err,
-                    fb_err,
-                    len,
-                    0.0,
-                    ColumnData::FlatF64,
-                );
-            }
-            (ColumnData::FlatBool(ba), ColumnData::FlatBool(fa)) => {
-                return splice_flat_slice(
-                    &b_flat,
-                    &f_flat,
-                    ba,
-                    fa,
-                    body_err,
-                    fb_err,
-                    len,
-                    0,
-                    ColumnData::FlatBool,
-                );
-            }
-            (
-                ColumnData::StringView {
-                    views: ba,
-                    buffers: b_bufs,
-                },
-                ColumnData::StringView {
-                    views: fa,
-                    buffers: f_bufs,
-                },
-            ) => {
-                let mut buffers = b_bufs.clone();
-                let f_base = StringView::merge_buffer_lists(&mut buffers, f_bufs);
-                let sfa: Vec<StringView> = fa.iter().map(|&sv| sv.shift_buf_idx(f_base)).collect();
-                return splice_flat_slice(
-                    &b_flat,
-                    &f_flat,
-                    ba,
-                    &sfa,
-                    body_err,
-                    fb_err,
-                    len,
-                    StringView::EMPTY,
-                    |views| ColumnData::StringView { views, buffers },
-                );
-            }
-            _ => {}
+        macro_rules! for_flat_data {
+            ($($var:ident => $zero:expr),+ $(,)?) => {
+                match (&b_flat.data, &f_flat.data) {
+                    $((ColumnData::$var(ba), ColumnData::$var(fa)) => {
+                        return splice_flat_slice(
+                            &b_flat, &f_flat, ba, fa, body_err, fb_err, len, $zero, ColumnData::$var,
+                        );
+                    })+
+                    (
+                        ColumnData::StringView { views: ba, buffers: b_bufs },
+                        ColumnData::StringView { views: fa, buffers: f_bufs },
+                    ) => {
+                        let mut buffers = b_bufs.clone();
+                        let f_base = StringView::merge_buffer_lists(&mut buffers, f_bufs);
+                        let sfa: Vec<StringView> =
+                            fa.iter().map(|&sv| sv.shift_buf_idx(f_base)).collect();
+                        return splice_flat_slice(
+                            &b_flat,
+                            &f_flat,
+                            ba,
+                            &sfa,
+                            body_err,
+                            fb_err,
+                            len,
+                            StringView::EMPTY,
+                            |views| ColumnData::StringView { views, buffers },
+                        );
+                    }
+                    _ => {}
+                }
+            };
         }
+        for_flat_data!(
+            FlatI32 => 0, FlatI64 => 0, FlatU64 => 0, FlatI128 => 0, FlatF64 => 0.0, FlatBool => 0,
+        );
     }
 
     if body_err.entries().len() == len {
@@ -2031,51 +1944,36 @@ fn read_num_arm<T: Copy>(
     from_u64: impl Fn(u64) -> T,
     read_leaf: impl Fn(&ColumnVector<'_>, usize) -> Option<T>,
 ) -> (Option<T>, bool) {
+    macro_rules! read_flat {
+        ($vals:expr, $col:expr, $all_valid:expr, $conv:expr) => {
+            if *$all_valid || $col.is_valid(row) {
+                (Some($conv($vals[row])), false)
+            } else {
+                (None, $col.is_absent(row))
+            }
+        };
+    }
     match arm {
         CaseNumArm::Flat {
             vals,
             col,
             all_valid,
-        } => {
-            if *all_valid || col.is_valid(row) {
-                (Some(vals[row]), false)
-            } else {
-                (None, col.is_absent(row))
-            }
-        }
+        } => read_flat!(vals, col, all_valid, |x| x),
         CaseNumArm::FlatI32 {
             vals,
             col,
             all_valid,
-        } => {
-            if *all_valid || col.is_valid(row) {
-                (Some(from_i32(vals[row])), false)
-            } else {
-                (None, col.is_absent(row))
-            }
-        }
+        } => read_flat!(vals, col, all_valid, from_i32),
         CaseNumArm::FlatI64 {
             vals,
             col,
             all_valid,
-        } => {
-            if *all_valid || col.is_valid(row) {
-                (Some(from_i64(vals[row])), false)
-            } else {
-                (None, col.is_absent(row))
-            }
-        }
+        } => read_flat!(vals, col, all_valid, from_i64),
         CaseNumArm::FlatU64 {
             vals,
             col,
             all_valid,
-        } => {
-            if *all_valid || col.is_valid(row) {
-                (Some(from_u64(vals[row])), false)
-            } else {
-                (None, col.is_absent(row))
-            }
-        }
+        } => read_flat!(vals, col, all_valid, from_u64),
         CaseNumArm::Dict { keys, values, col } => {
             if !col.is_valid(row) {
                 return (None, col.is_absent(row));
@@ -2146,6 +2044,19 @@ fn gather_case_num<'src, T: Copy + Default>(
     }
     // Ultra-fast branchless 2-arm PIVOT / CASE WHEN c THEN a ELSE b END path.
     if allow_two_arm_fast && arms.len() == 2 {
+        #[inline(always)]
+        fn build_two<'src, T: Copy>(
+            out_ty: LogicalType,
+            branch_idx: &[u8],
+            wrap: fn(Vec<T>) -> ColumnData<'src>,
+            mut pick: impl FnMut(usize, u8) -> T,
+        ) -> ColumnVector<'src> {
+            let mut out = Vec::with_capacity(branch_idx.len());
+            for (row, &tag) in branch_idx.iter().enumerate() {
+                out.push(pick(row, tag));
+            }
+            ColumnVector::new(out_ty, wrap(out))
+        }
         match (&arms[0], &arms[1]) {
             (
                 CaseNumArm::Flat {
@@ -2156,11 +2067,12 @@ fn gather_case_num<'src, T: Copy + Default>(
                 CaseNumArm::ConstValid(b),
             ) => {
                 let b = *b;
-                let mut out = Vec::with_capacity(len);
-                for (row, &tag) in branch_idx.iter().enumerate() {
-                    out.push(if tag == 0 { a[row] } else { b });
-                }
-                return ColumnVector::new(out_ty, wrap(out));
+                return build_two(
+                    out_ty,
+                    branch_idx,
+                    wrap,
+                    |r, t| if t == 0 { a[r] } else { b },
+                );
             }
             (
                 CaseNumArm::ConstValid(a),
@@ -2171,11 +2083,12 @@ fn gather_case_num<'src, T: Copy + Default>(
                 },
             ) => {
                 let a = *a;
-                let mut out = Vec::with_capacity(len);
-                for (row, &tag) in branch_idx.iter().enumerate() {
-                    out.push(if tag == 0 { a } else { b[row] });
-                }
-                return ColumnVector::new(out_ty, wrap(out));
+                return build_two(
+                    out_ty,
+                    branch_idx,
+                    wrap,
+                    |r, t| if t == 0 { a } else { b[r] },
+                );
             }
             (
                 CaseNumArm::Flat {
@@ -2189,19 +2102,16 @@ fn gather_case_num<'src, T: Copy + Default>(
                     ..
                 },
             ) => {
-                let mut out = Vec::with_capacity(len);
-                for (row, &tag) in branch_idx.iter().enumerate() {
-                    out.push(if tag == 0 { a[row] } else { b[row] });
-                }
-                return ColumnVector::new(out_ty, wrap(out));
+                return build_two(
+                    out_ty,
+                    branch_idx,
+                    wrap,
+                    |r, t| if t == 0 { a[r] } else { b[r] },
+                );
             }
             (CaseNumArm::ConstValid(a), CaseNumArm::ConstValid(b)) => {
                 let (a, b) = (*a, *b);
-                let mut out = Vec::with_capacity(len);
-                for &tag in branch_idx {
-                    out.push(if tag == 0 { a } else { b });
-                }
-                return ColumnVector::new(out_ty, wrap(out));
+                return build_two(out_ty, branch_idx, wrap, |_, t| if t == 0 { a } else { b });
             }
             _ => {}
         }
@@ -2260,8 +2170,14 @@ fn try_gather_case_typed<'src>(
     allow_two_arm_fast: bool,
 ) -> Option<ColumnVector<'src>> {
     let len = branch_idx.len();
-    macro_rules! gather_simple_num {
-        ($exact:expr, $flat:ident, $const_pat:pat => $const_val:expr) => {{
+    macro_rules! gather_num {
+        (
+            exact: $exact:expr, $flat:ident, $fi32:expr, $fi64:expr, $fu64:expr,
+            extra: { $( $ep:pat => $ev:ident ($ev_vals:ident) ),* },
+            consts: { $( $cp:pat => $ce:expr ),+ },
+            dict: $dp:pat,
+            leaf: $leaf:expr
+        ) => {{
             let mut parsed = Vec::with_capacity(arms.len());
             for &col in arms {
                 if $exact
@@ -2271,54 +2187,8 @@ fn try_gather_case_typed<'src>(
                     return None;
                 }
                 parsed.push(match &col.data {
-                    ColumnData::$flat(vals) => CaseNumArm::Flat {
-                        vals,
-                        col,
-                        all_valid: col.is_fast_all_valid(),
-                    },
-                    ColumnData::Constant { value, .. } => match value {
-                        $const_pat => CaseNumArm::ConstValid($const_val),
-                        ScalarValue::Null => CaseNumArm::ConstNull,
-                        ScalarValue::Absent => CaseNumArm::ConstAbsent,
-                        _ => return None,
-                    },
-                    ColumnData::Dictionary { keys, values }
-                        if matches!(values.data, ColumnData::$flat(_)) =>
-                    {
-                        CaseNumArm::Dict { keys, values, col }
-                    }
-                    _ => return None,
-                });
-            }
-            Some(gather_case_num(
-                out_ty.clone(),
-                &parsed,
-                branch_idx,
-                allow_two_arm_fast,
-                ColumnData::$flat,
-                |_| Default::default(),
-                |_| Default::default(),
-                |_| Default::default(),
-                |v, r| match &v.data {
-                    ColumnData::$flat(s) => Some(s[r]),
-                    _ => None,
-                },
-            ))
-        }};
-    }
-    macro_rules! gather_widen_num {
-        (
-            $flat:ident, $fi32:expr, $fi64:expr, $fu64:expr,
-            extra: { $( $ep:pat => $ev:ident ($ev_vals:ident) ),+ },
-            consts: { $( $cp:pat => $ce:expr ),+ },
-            dict: $dp:pat,
-            leaf: $leaf:expr
-        ) => {{
-            let mut parsed = Vec::with_capacity(arms.len());
-            for &col in arms {
-                parsed.push(match &col.data {
                     ColumnData::$flat(vals) => CaseNumArm::Flat { vals, col, all_valid: col.is_fast_all_valid() },
-                    $( $ep => CaseNumArm::$ev { vals: $ev_vals, col, all_valid: col.is_fast_all_valid() }, )+
+                    $( $ep => CaseNumArm::$ev { vals: $ev_vals, col, all_valid: col.is_fast_all_valid() }, )*
                     ColumnData::Constant { value, .. } => match value {
                         $( $cp => CaseNumArm::ConstValid($ce), )+
                         ScalarValue::Null => CaseNumArm::ConstNull,
@@ -2333,10 +2203,19 @@ fn try_gather_case_typed<'src>(
             }
             Some(gather_case_num(out_ty.clone(), &parsed, branch_idx, allow_two_arm_fast, ColumnData::$flat, $fi32, $fi64, $fu64, $leaf))
         }};
+        ($exact:expr, $flat:ident, $const_pat:pat => $const_val:expr) => {
+            gather_num!(
+                exact: $exact, $flat, |_| Default::default(), |_| Default::default(), |_| Default::default(),
+                extra: {},
+                consts: { $const_pat => $const_val },
+                dict: ColumnData::$flat(_),
+                leaf: |v, r| match &v.data { ColumnData::$flat(s) => Some(s[r]), _ => None }
+            )
+        };
     }
     match out_ty {
-        LogicalType::Int64 => gather_widen_num!(
-            FlatI64, i64::from, |x| x, |_| 0,
+        LogicalType::Int64 => gather_num!(
+            exact: false, FlatI64, i64::from, |x| x, |_| 0,
             extra: { ColumnData::FlatI32(v) => FlatI32(v) },
             consts: { ScalarValue::Int64(v) => *v, ScalarValue::Int32(v) => i64::from(*v) },
             dict: ColumnData::FlatI64(_) | ColumnData::FlatI32(_),
@@ -2346,12 +2225,12 @@ fn try_gather_case_typed<'src>(
                 _ => None,
             }
         ),
-        LogicalType::UInt64 => gather_simple_num!(false, FlatU64, ScalarValue::UInt64(v) => *v),
+        LogicalType::UInt64 => gather_num!(false, FlatU64, ScalarValue::UInt64(v) => *v),
         LogicalType::Int32 | LogicalType::Date32 => {
-            gather_simple_num!(false, FlatI32, ScalarValue::Int32(v) | ScalarValue::Date32(v) => *v)
+            gather_num!(false, FlatI32, ScalarValue::Int32(v) | ScalarValue::Date32(v) => *v)
         }
-        LogicalType::Float64 => gather_widen_num!(
-            FlatF64, f64::from, |x| x as f64, |x| x as f64,
+        LogicalType::Float64 => gather_num!(
+            exact: false, FlatF64, f64::from, |x| x as f64, |x| x as f64,
             extra: {
                 ColumnData::FlatI64(v) => FlatI64(v),
                 ColumnData::FlatI32(v) => FlatI32(v),
@@ -2372,14 +2251,12 @@ fn try_gather_case_typed<'src>(
                 _ => None,
             }
         ),
-        LogicalType::Bool => {
-            gather_simple_num!(false, FlatBool, ScalarValue::Bool(v) => u8::from(*v))
-        }
+        LogicalType::Bool => gather_num!(false, FlatBool, ScalarValue::Bool(v) => u8::from(*v)),
         LogicalType::Timestamp64 { .. } => {
-            gather_simple_num!(true, FlatI64, ScalarValue::Timestamp64 { ticks, .. } => *ticks)
+            gather_num!(true, FlatI64, ScalarValue::Timestamp64 { ticks, .. } => *ticks)
         }
         LogicalType::Decimal { precision, .. } if *precision > 18 => {
-            gather_simple_num!(true, FlatI128, ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => *v)
+            gather_num!(true, FlatI128, ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => *v)
         }
         LogicalType::Utf8 | LogicalType::Binary => {
             let mut buffers: BufferBackingList<'src> = BufferBackingList::Empty;
@@ -2416,30 +2293,28 @@ fn try_gather_case_typed<'src>(
                         }
                     }
                     ColumnData::Constant { value, .. } => match value {
-                        ScalarValue::Utf8(s) if *out_ty == LogicalType::Utf8 => {
-                            let bytes = s.as_bytes();
-                            let sv = if let Some(inl) = StringView::try_new_inline(bytes) {
-                                inl
-                            } else {
-                                let idx = u32::try_from(buffers.len()).ok()?;
-                                buffers.push(BufferBacking::from_vec(bytes.to_vec()));
-                                StringView::new_outline(bytes, idx, 0)
-                            };
-                            CaseStrArm::ConstValid(sv)
-                        }
-                        ScalarValue::Binary(b) if *out_ty == LogicalType::Binary => {
-                            let sv = if let Some(inl) = StringView::try_new_inline(b) {
-                                inl
-                            } else {
-                                let idx = u32::try_from(buffers.len()).ok()?;
-                                buffers.push(BufferBacking::from_vec(b.clone()));
-                                StringView::new_outline(b, idx, 0)
-                            };
-                            CaseStrArm::ConstValid(sv)
-                        }
                         ScalarValue::Null => CaseStrArm::ConstNull,
                         ScalarValue::Absent => CaseStrArm::ConstAbsent,
-                        _ => return None,
+                        _ => {
+                            let bytes = match value {
+                                ScalarValue::Utf8(s) if *out_ty == LogicalType::Utf8 => {
+                                    s.as_bytes()
+                                }
+                                ScalarValue::Binary(b) if *out_ty == LogicalType::Binary => {
+                                    b.as_slice()
+                                }
+                                _ => return None,
+                            };
+                            let sv = match StringView::try_new_inline(bytes) {
+                                Some(inl) => inl,
+                                None => {
+                                    let idx = u32::try_from(buffers.len()).ok()?;
+                                    buffers.push(BufferBacking::from_vec(bytes.to_vec()));
+                                    StringView::new_outline(bytes, idx, 0)
+                                }
+                            };
+                            CaseStrArm::ConstValid(sv)
+                        }
                     },
                     _ => return None,
                 };
