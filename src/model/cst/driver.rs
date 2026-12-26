@@ -433,68 +433,21 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
     }
 }
 
-/// Default-implemented path- and fact-level convenience helpers over any [`CstEditDriver`].
+/// Resolves a logical path from the root value node via `driver`.
 #[allow(dead_code)]
-pub(crate) trait CstEditDriverExt: CstEditDriver {
-    fn resolve_path_mut(
-        &self,
-        tree: &mut CstTree,
-        path: &[EditStep<'_>],
-    ) -> Result<NodeId, EditError> {
-        let mut cur = self.root_value_node(tree).ok_or(EditError::InvalidTarget)?;
-        for &step in path {
-            cur = self.resolve_step(tree, cur, step)?;
-        }
-        Ok(cur)
+pub(crate) fn resolve_path_mut<T: CstEditDriver + ?Sized>(
+    driver: &T,
+    tree: &mut CstTree,
+    path: &[EditStep<'_>],
+) -> Result<NodeId, EditError> {
+    let mut cur = driver
+        .root_value_node(tree)
+        .ok_or(EditError::InvalidTarget)?;
+    for &step in path {
+        cur = driver.resolve_step(tree, cur, step)?;
     }
-    fn set_path(&self, t: &mut CstTree, p: &[EditStep<'_>], v: ValueSpec) -> Result<(), EditError> {
-        let n = self.resolve_path_mut(t, p)?;
-        self.set(t, ChildId::node(n)?, v)
-    }
-    fn insert_at(
-        &self,
-        t: &mut CstTree,
-        p: &[EditStep<'_>],
-        pos: Position,
-        s: InsertSpec,
-    ) -> Result<NodeId, EditError> {
-        let c = self.resolve_path_mut(t, p)?;
-        self.insert(t, ChildId::node(c)?, pos, s)
-    }
-    fn delete_path(
-        &self,
-        t: &mut CstTree,
-        p: &[EditStep<'_>],
-        pol: CommentPolicy,
-    ) -> Result<(), EditError> {
-        let n = self.resolve_path_mut(t, p)?;
-        self.delete(t, ChildId::node(n)?, pol).map(|_| ())
-    }
-    fn rename_path(&self, t: &mut CstTree, p: &[EditStep<'_>], k: &str) -> Result<(), EditError> {
-        let n = self.resolve_path_mut(t, p)?;
-        self.rename(t, ChildId::node(n)?, k)
-    }
-    fn set_fact_at(
-        &self,
-        t: &mut CstTree,
-        p: &[EditStep<'_>],
-        f: FactEdit,
-    ) -> Result<(), EditError> {
-        let n = self.resolve_path_mut(t, p)?;
-        self.set_fact(t, ChildId::node(n)?, f)
-    }
-    fn delete_fact_at(
-        &self,
-        t: &mut CstTree,
-        p: &[EditStep<'_>],
-        s: FactSelector,
-    ) -> Result<(), EditError> {
-        let n = self.resolve_path_mut(t, p)?;
-        self.delete_fact(t, ChildId::node(n)?, s)
-    }
+    Ok(cur)
 }
-
-impl<T: CstEditDriver + ?Sized> CstEditDriverExt for T {}
 
 #[allow(unused_macros)]
 macro_rules! impl_path_cst_adapter {
@@ -527,7 +480,8 @@ macro_rules! impl_path_cst_adapter {
                 path: &[EditStep<'_>],
                 value: ValueSpec,
             ) -> Result<(), EditError> {
-                $crate::model::cst::driver::CstEditDriverExt::set_path(&self, tree, path, value)
+                let n = $crate::model::cst::driver::resolve_path_mut(&self, tree, path)?;
+                CstEditDriver::set(&self, tree, ChildId::node(n)?, value)
             }
             /// Inserts a member or item into the container at `container_path`.
             pub fn insert_at(
@@ -537,13 +491,8 @@ macro_rules! impl_path_cst_adapter {
                 pos: Position,
                 spec: InsertSpec,
             ) -> Result<NodeId, EditError> {
-                $crate::model::cst::driver::CstEditDriverExt::insert_at(
-                    &self,
-                    tree,
-                    container_path,
-                    pos,
-                    spec,
-                )
+                let c = $crate::model::cst::driver::resolve_path_mut(&self, tree, container_path)?;
+                CstEditDriver::insert(&self, tree, ChildId::node(c)?, pos, spec)
             }
             /// Deletes the target at `path`.
             pub fn delete_path(
@@ -552,7 +501,8 @@ macro_rules! impl_path_cst_adapter {
                 path: &[EditStep<'_>],
                 policy: CommentPolicy,
             ) -> Result<(), EditError> {
-                $crate::model::cst::driver::CstEditDriverExt::delete_path(&self, tree, path, policy)
+                let n = $crate::model::cst::driver::resolve_path_mut(&self, tree, path)?;
+                CstEditDriver::delete(&self, tree, ChildId::node(n)?, policy).map(|_| ())
             }
             /// Renames the leaf key at `path`.
             pub fn rename_path(
@@ -561,9 +511,8 @@ macro_rules! impl_path_cst_adapter {
                 path: &[EditStep<'_>],
                 new_key: &str,
             ) -> Result<(), EditError> {
-                $crate::model::cst::driver::CstEditDriverExt::rename_path(
-                    &self, tree, path, new_key,
-                )
+                let n = $crate::model::cst::driver::resolve_path_mut(&self, tree, path)?;
+                CstEditDriver::rename(&self, tree, ChildId::node(n)?, new_key)
             }
             /// Sets a comment fact on `path`.
             pub fn set_fact_at(
@@ -572,7 +521,8 @@ macro_rules! impl_path_cst_adapter {
                 path: &[EditStep<'_>],
                 fact: FactEdit,
             ) -> Result<(), EditError> {
-                $crate::model::cst::driver::CstEditDriverExt::set_fact_at(&self, tree, path, fact)
+                let n = $crate::model::cst::driver::resolve_path_mut(&self, tree, path)?;
+                CstEditDriver::set_fact(&self, tree, ChildId::node(n)?, fact)
             }
             /// Deletes a comment fact from `path`.
             pub fn delete_fact_at(
@@ -581,7 +531,8 @@ macro_rules! impl_path_cst_adapter {
                 path: &[EditStep<'_>],
                 sel: FactSelector,
             ) -> Result<(), EditError> {
-                $crate::model::cst::driver::CstEditDriverExt::delete_fact_at(&self, tree, path, sel)
+                let n = $crate::model::cst::driver::resolve_path_mut(&self, tree, path)?;
+                CstEditDriver::delete_fact(&self, tree, ChildId::node(n)?, sel)
             }
         }
     };
@@ -600,7 +551,7 @@ macro_rules! impl_kv_cst_adapter {
             /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from `tree`.
             pub fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> { CstEditDriver::project_tape(self, tree) }
             /// Resolves a key/index path from the root value node.
-            pub fn resolve_path(&self, tree: &mut CstTree, path: &[EditStep<'_>]) -> Result<NodeId, EditError> { $crate::model::cst::driver::CstEditDriverExt::resolve_path_mut(self, tree, path) }
+            pub fn resolve_path(&self, tree: &mut CstTree, path: &[EditStep<'_>]) -> Result<NodeId, EditError> { $crate::model::cst::driver::resolve_path_mut(self, tree, path) }
             /// Replaces the value at `target` with `value`, preserving untargeted bytes and EOL.
             pub fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EditError> { CstEditDriver::set(self, tree, target, value) }
             /// Replaces the value at `target` with a validated raw syntax fragment.

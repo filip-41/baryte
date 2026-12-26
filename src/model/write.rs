@@ -183,6 +183,29 @@ impl Default for WriteOptions {
     }
 }
 
+/// Howard Hinnant `days_from_civil` in full `i128` range (zero overflow for any `i64` inputs).
+#[inline]
+#[must_use]
+#[allow(dead_code)]
+pub(crate) const fn days_from_civil_i128(year: i64, month: i64, day: i64) -> i128 {
+    let adj_m = month as i128 - 1;
+    let y = year as i128 + adj_m.div_euclid(12);
+    let m = (adj_m.rem_euclid(12) + 1) as u32;
+    let y1 = y - if m <= 2 { 1 } else { 0 };
+    let era = if y1 >= 0 { y1 } else { y1 - 399 } / 400;
+    let yoe = (y1 - era * 400) as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5;
+    era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i128 + day as i128 - 1 - 719_468
+}
+
+/// Howard Hinnant `days_from_civil` for valid proleptic Gregorian `(year, month 1..=12, day)`.
+#[inline]
+#[must_use]
+#[allow(dead_code)]
+pub(crate) const fn days_from_civil_i64(year: i64, month: u32, day: u32) -> i64 {
+    days_from_civil_i128(year, month as i64, day as i64) as i64
+}
+
 /// Howard Hinnant `civil_from_days` in pure `no_std` for ISO-8601 date/timestamp rendering.
 #[inline]
 #[must_use]
@@ -1199,43 +1222,122 @@ pub(crate) fn find_first_elem(tape: &TreeTape<'_>, doc_idx: usize) -> Option<usi
     None
 }
 
-#[cfg(feature = "fmt-binary")]
+/// Emits all `FactKind::Comment` facts attached to `idx` as indented line comments (`inline = false`)
+/// or trailing inline comments (`inline = true`). Returns `true` if at least one line was written.
+#[cfg(feature = "fmt-config")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_comments_with(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    idx: usize,
+    prefix: &[u8],
+    keep_prefixes: &[&[u8]],
+    inline: bool,
+    mut push_indent: impl FnMut(&mut Vec<u8>),
+    out: &mut Vec<u8>,
+) -> bool {
+    let (Some(f), Ok(ni)) = (facts, u32::try_from(idx)) else {
+        return false;
+    };
+    let (src, mut wrote) = (tape.src(), false);
+    for e in f.facts_for(ni) {
+        if let crate::model::facts::FactKind::Comment(sp) = e.kind
+            && let Some(raw) = f.resolve_span(sp, src)
+            && !raw.is_empty()
+        {
+            for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if inline {
+                    if !wrote {
+                        out.push(b' ');
+                    } else {
+                        out.push(b'\n');
+                        push_indent(out);
+                    }
+                } else {
+                    push_indent(out);
+                }
+                if li > 0 || !keep_prefixes.iter().any(|p| line.starts_with(p)) {
+                    out.extend_from_slice(prefix);
+                }
+                for &b in line {
+                    out.push(if (b < 0x20 && b != b'\t') || b == 0x7F {
+                        b' '
+                    } else {
+                        b
+                    });
+                }
+                if !inline {
+                    out.push(b'\n');
+                }
+                wrote = true;
+            }
+        }
+    }
+    wrote
+}
+
+#[cfg(any(feature = "fmt-binary", feature = "fmt-yaml"))]
 #[allow(clippy::type_complexity)]
 pub(crate) fn collect_markup_element<'a>(
     tape: &'a TreeTape<'a>,
     idx: usize,
+    collect_attrs: bool,
+    fallback_tag: Option<&'a [u8]>,
     scratch: &mut Vec<u8>,
 ) -> (
     Vec<(String, &'a [u8])>,
     Vec<(&'a [u8], Vec<usize>)>,
     Vec<u8>,
+    bool,
 ) {
     let nodes = tape.nodes();
     let end = idx
         .saturating_add(nodes.get(idx).map_or(0, |n| n.n() as usize))
         .min(nodes.len());
-    let (mut attrs, mut children, mut text) = (
+    let (mut attrs, mut children, mut text, mut has_comment) = (
         Vec::<(String, &'a [u8])>::new(),
         Vec::<(&'a [u8], Vec<usize>)>::new(),
         Vec::<u8>::new(),
+        false,
     );
+    let mut tag_index: Option<alloc::collections::BTreeMap<&'a [u8], usize>> = None;
     let mut cur = idx + 2;
     while cur < end {
         let n = nodes[cur];
         match n.kind() {
             Some(NodeKind::String) if n.role() == Some(NodeRole::Key) => {
-                if cur + 1 < end && nodes[cur + 1].kind() == Some(NodeKind::Attr) {
+                if collect_attrs && cur + 1 < end && nodes[cur + 1].kind() == Some(NodeKind::Attr) {
                     let k = alloc::format!("@{}", tape.decode_string_lossy(n, scratch));
                     attrs.push((k, tape.raw_bytes(nodes[cur + 1]).unwrap_or(&[])));
                 }
                 cur += 2;
             }
             Some(NodeKind::Element) => {
-                if let Some(tag) = nodes.get(cur + 1).and_then(|tn| tape.raw_bytes(*tn)) {
-                    if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
+                if let Some(tag) = nodes
+                    .get(cur + 1)
+                    .and_then(|tn| tape.raw_bytes(*tn))
+                    .or(fallback_tag)
+                {
+                    if let Some(map) = tag_index.as_mut() {
+                        if let Some(&pos) = map.get(tag) {
+                            children[pos].1.push(cur);
+                        } else {
+                            let pos = children.len();
+                            children.push((tag, alloc::vec![cur]));
+                            map.insert(tag, pos);
+                        }
+                    } else if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
                         list.push(cur);
                     } else {
                         children.push((tag, alloc::vec![cur]));
+                        if children.len() == 16 {
+                            let mut map = alloc::collections::BTreeMap::new();
+                            for (i, &(t, _)) in children.iter().enumerate() {
+                                map.insert(t, i);
+                            }
+                            tag_index = Some(map);
+                        }
                     }
                 }
                 cur = tape.next_sibling(cur);
@@ -1246,10 +1348,14 @@ pub(crate) fn collect_markup_element<'a>(
                 }
                 cur += 1;
             }
+            Some(NodeKind::Comment) => {
+                has_comment = true;
+                cur += 1;
+            }
             _ => cur = tape.next_sibling(cur),
         }
     }
-    (attrs, children, text)
+    (attrs, children, text, has_comment)
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]

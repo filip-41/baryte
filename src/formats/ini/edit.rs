@@ -17,9 +17,10 @@ use crate::model::cst::driver::{
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
     apply_hoisted_comment, capture_file_prefix, collect_hws_bytes, compute_hoisted_comment,
-    detect_newline_with_ancestors, has_nl, move_within_container, mutate_kv_comment,
-    push_indent_trivia, reorder_slot_nodes, resolve_child_slot, resolve_entry_by_kind,
-    splice_reordered_slots, synth_tok, transfer_file_prefix,
+    detect_kv_comment_style, detect_newline_with_ancestors, has_nl, move_within_container,
+    mutate_kv_comment, push_indent_trivia, reorder_slot_nodes, resolve_child_slot,
+    resolve_entry_by_kind, splice_reordered_slots, synth_tok, transfer_file_prefix,
+    unwrap_kv_comment_entry,
 };
 use crate::model::cst::layout::{EditError as EE, EditError};
 use crate::model::cst::source::SourceBuf;
@@ -210,29 +211,9 @@ fn mutate_comment(
     sel: FactSelector,
     body: Option<&str>,
 ) -> Result<(), EE> {
-    let style = (0..tree.tokens().len())
-        .find_map(|i| {
-            let t = TokenId(i as u32);
-            tree.leading_trivia(t)
-                .iter()
-                .chain(tree.trailing_trivia(t))
-                .find(|p| p.kind().is_comment())
-                .map(|&p| {
-                    if tree.trivia_bytes(p).starts_with(b"#") {
-                        CommentStyle::HASH_LINE
-                    } else {
-                        SEMI_STYLE
-                    }
-                })
-        })
-        .unwrap_or(SEMI_STYLE);
-    let nid = target.as_node().ok_or(EE::InvalidTarget)?;
-    let entry = if tree.kind_of(nid) == Some(SK::SCALAR) {
-        tree.parent_of(nid)
-    } else {
-        nid
-    };
+    let style = detect_kv_comment_style(tree, true, b'#', CommentStyle::HASH_LINE, SEMI_STYLE);
     let inline = if sel == FactSelector::InlineComment {
+        let entry = unwrap_kv_comment_entry(tree, target)?;
         Some(if tree.kind_of(entry) == Some(SK::MAPPING) {
             (
                 entry,
@@ -248,7 +229,7 @@ fn mutate_comment(
         None
     };
     let last_tok = root_value_node(tree).and_then(|n| tree.last_token_with_owner(n));
-    mutate_kv_comment(tree, entry, sel, body, style, inline, |ed, nl, _| {
+    mutate_kv_comment(tree, target, sel, body, style, inline, |ed, nl, _| {
         if let Some((o, lt)) = last_tok {
             ensure_tok_nl(ed, o, lt, nl)?;
         }

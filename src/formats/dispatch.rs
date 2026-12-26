@@ -575,6 +575,29 @@ pub fn with_doc_tape<T, E: From<SourceError>>(
     }
 }
 
+/// Returns the starting index of a truncated top-level RFC 7464 JSON number record lacking
+/// trailing whitespace, if `seg` matches that condition (RFC 7464 §2.3).
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn is_truncated_rs_number(seg: &[u8]) -> Option<usize> {
+    if seg
+        .last()
+        .is_some_and(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        && let Some(fi) = seg
+            .iter()
+            .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        && (seg[fi] == b'-' || seg[fi].is_ascii_digit())
+        && seg[fi..]
+            .iter()
+            .all(|&b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+    {
+        Some(fi)
+    } else {
+        None
+    }
+}
+
 #[inline(never)]
 fn for_each_doc_tape_dyn(
     bytes: &[u8],
@@ -644,18 +667,7 @@ fn for_each_doc_tape_dyn(
                 let s = pos + usize::from(rs);
                 let e = memchr::memchr(delim, &body[s..]).map_or(body.len(), |r| s + r);
                 let raw_rec = &body[s..e];
-                if rs
-                    && raw_rec
-                        .last()
-                        .is_some_and(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                    && let Some(fi) = raw_rec
-                        .iter()
-                        .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                    && (raw_rec[fi] == b'-' || raw_rec[fi].is_ascii_digit())
-                    && raw_rec[fi..].iter().all(|&b| {
-                        b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')
-                    })
-                {
+                if rs && is_truncated_rs_number(raw_rec).is_some() {
                     return Err(se(
                         fmt,
                         K::Corrupt,

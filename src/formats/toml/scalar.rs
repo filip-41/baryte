@@ -75,7 +75,6 @@ const_fns!(
     #[inline] #[must_use] pub const fn is_value_terminator(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}');
     /// Returns `true` if `b` is a permitted unescaped ASCII byte inside TOML comments/strings.
     #[inline] #[must_use] pub const fn is_plain_toml_ascii(b: u8) -> bool = (b >= 0x20 && b != 0x7F) || b == b'\t';
-    #[inline] const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 = { let y = if month <= 2 { year - 1 } else { year }; let era = if y >= 0 { y } else { y - 399 } / 400; let (yoe, m) = ((y - era * 400) as u64, month as u64); let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1; era * 146_097 + ((yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64) - 719_468 };
     #[inline] const fn days_in_month(y: u32, m: u32) -> u32 = { let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400); match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => 28 + leap as u32, _ => 0 } };
 );
 
@@ -421,7 +420,7 @@ pub(crate) fn scan_toml_datetime(
     if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
         return Err(EE::SyntaxError);
     }
-    let days = days_from_civil(i64::from(y), mo, d);
+    let days = crate::model::write::days_from_civil_i64(i64::from(y), mo, d);
     let mut pos = 10;
     let has_t = matches!(rem.get(pos), Some(b'T' | b't'))
         || (rem.get(pos) == Some(&b' ') && rem.get(pos + 1).is_some_and(u8::is_ascii_digit));

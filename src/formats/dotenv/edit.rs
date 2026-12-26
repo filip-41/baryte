@@ -19,6 +19,7 @@ use crate::model::cst::helpers::{
     capture_file_prefix, detect_newline_with_ancestors, ensure_node_nl, ensure_prev_newline,
     has_nl, kv_delete_member, kv_member_slots, kv_move_member_same, kv_reorder_members,
     mutate_kv_comment, resolve_child_slot, resolve_entry_by_kind, synth_tok, transfer_file_prefix,
+    unwrap_kv_comment_entry,
 };
 use crate::model::cst::layout::{EditError as EE, EditError};
 use crate::model::cst::source::SourceBuf;
@@ -101,13 +102,8 @@ fn mutate_comment(
     sel: FactSelector,
     body: Option<&str>,
 ) -> Result<(), EE> {
-    let nid = target.as_node().ok_or(EE::InvalidTarget)?;
-    let entry = if tree.kind_of(nid) == Some(SK::SCALAR) {
-        tree.parent_of(nid)
-    } else {
-        nid
-    };
     let inline = if sel == FactSelector::InlineComment {
+        let entry = unwrap_kv_comment_entry(tree, target)?;
         Some(tree.last_token_with_owner(entry).ok_or(EE::InvalidTarget)?)
     } else {
         None
@@ -117,7 +113,7 @@ fn mutate_comment(
         .is_some_and(|lt| !has_nl(tree.trailing_trivia(lt)));
     mutate_kv_comment(
         tree,
-        entry,
+        target,
         sel,
         body,
         CommentStyle::HASH_LINE,

@@ -5,13 +5,13 @@
 
 use alloc::vec::Vec;
 
+use crate::model::NodeKind;
 use crate::model::cst::helpers::{
     decode_tape_str, define_config_writer, finish_buf_write, format_kv_tape_scalar, write_u_escape,
 };
-use crate::model::facts::{FactKind, FactMask, TreeFacts};
+use crate::model::facts::FactMask;
 use crate::model::format::FormatId;
-use crate::model::write::{WriteError, present_facts};
-use crate::model::{NodeKind, TreeTape};
+use crate::model::write::{WriteError, emit_comments_with, present_facts};
 
 /// Escapes a Java `.properties` key (`is_key = true`) or value (`is_key = false`) into `out`.
 pub(crate) fn escape_prop_bytes(s: &str, is_key: bool, ascii: bool, out: &mut Vec<u8>) {
@@ -45,38 +45,6 @@ pub(crate) fn escape_prop_bytes(s: &str, is_key: bool, ascii: bool, out: &mut Ve
             '#' | '!' if is_key && idx == 0 => out.extend_from_slice(&[b'\\', cp as u8]),
             _ if cp < 0x20 || cp == 0x7F => write_u_escape(cp, false, out),
             _ => out.push(cp as u8),
-        }
-    }
-}
-
-fn emit_prop_comments(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    idx: usize,
-    out: &mut Vec<u8>,
-) {
-    let Some(f) = facts else { return };
-    let Ok(ni) = u32::try_from(idx) else { return };
-    let src = tape.src();
-    for e in f.facts_for(ni) {
-        if let FactKind::Comment(sp) = e.kind
-            && let Some(raw) = f.resolve_span(sp, src)
-            && !raw.is_empty()
-        {
-            for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                if li > 0 || (!line.starts_with(b"#") && !line.starts_with(b"!")) {
-                    out.extend_from_slice(b"# ");
-                }
-                for &b in line {
-                    out.push(if (b < 0x20 && b != b'\t') || b == 0x7F {
-                        b' '
-                    } else {
-                        b
-                    });
-                }
-                out.push(b'\n');
-            }
         }
     }
 }
@@ -115,10 +83,37 @@ define_config_writer!(
             entries.sort_by(|a, b| a.0.cmp(&b.0));
         }
         let mut buf = Vec::new();
-        emit_prop_comments(tape, facts, 0, &mut buf);
+        emit_comments_with(
+            tape,
+            facts,
+            0,
+            b"# ",
+            &[b"#", b"!"],
+            false,
+            |_| {},
+            &mut buf,
+        );
         for (k, ki, vi, v) in entries {
-            emit_prop_comments(tape, facts, ki, &mut buf);
-            emit_prop_comments(tape, facts, vi, &mut buf);
+            emit_comments_with(
+                tape,
+                facts,
+                ki,
+                b"# ",
+                &[b"#", b"!"],
+                false,
+                |_| {},
+                &mut buf,
+            );
+            emit_comments_with(
+                tape,
+                facts,
+                vi,
+                b"# ",
+                &[b"#", b"!"],
+                false,
+                |_| {},
+                &mut buf,
+            );
             escape_prop_bytes(&k, true, ascii, &mut buf);
             buf.push(b'=');
             buf.extend_from_slice(&v);

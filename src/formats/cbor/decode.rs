@@ -5,14 +5,15 @@
 use alloc::vec::Vec;
 
 use crate::kern::utf8::validate_utf8;
+use crate::model::binary_codec::{define_binary_decode_drivers, epoch_to_timestamp64};
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
 use crate::model::{
     DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, ValidateSink, node_flags,
 };
 
 use super::{
-    CborDocument, CborError, CborOptions, epoch_to_timestamp64, f16_to_f64_bits,
-    format_be_bignum_decimal, parse_rfc3339_timestamp64, strip_leading_zeros,
+    CborDocument, CborError, CborOptions, f16_to_f64_bits, format_be_bignum_decimal,
+    parse_rfc3339_timestamp64, strip_leading_zeros,
 };
 
 const MAX_TAG_EMBED_DEPTH: u8 = 16;
@@ -27,135 +28,13 @@ fn bad_tag(pos: usize, m: &'static str) -> CborError {
     CborError::InvalidTagContent(pos as u64, m)
 }
 
-/// Validates a single RFC 8949 CBOR document with default [`CborOptions`] without allocating a
-/// tape or facts side-table.
-pub fn validate(src: &[u8]) -> Result<(), CborError> {
-    validate_with_options(src, CborOptions::default())
-}
-
-/// Validates a single RFC 8949 CBOR document with explicit [`CborOptions`] without allocating a
-/// tape or facts side-table.
-pub fn validate_with_options(src: &[u8], opts: CborOptions) -> Result<(), CborError> {
-    need(!src.is_empty(), CborError::Empty)?;
-    let (mut dec, mut stack) = (
-        Decoder::<ValidateSink, false>::with_sink(src, opts, 0, ValidateSink),
-        Vec::with_capacity(16),
-    );
-    let end = dec.decode_one(0, &mut stack)?;
-    need(end == src.len(), CborError::TrailingBytes(end as u64))?;
-    Ok(())
-}
-
-/// Validates an RFC 8742 CBOR sequence (zero or more concatenated CBOR items) with default
-/// [`CborOptions`] without allocating a tape or facts side-table.
-pub fn validate_stream(src: &[u8]) -> Result<(), CborError> {
-    validate_stream_with_options(src, CborOptions::default())
-}
-
-/// Validates an RFC 8742 CBOR sequence with explicit [`CborOptions`] without allocating a tape or
-/// facts side-table.
-pub fn validate_stream_with_options(src: &[u8], opts: CborOptions) -> Result<(), CborError> {
-    let mut dec = Decoder::<ValidateSink, false>::with_sink(src, opts, 0, ValidateSink);
-    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
-    while pos < src.len() {
-        dec.tags.clear();
-        (dec.node_count, dec.allocated_bytes) = (0, 0);
-        dec.regs = dec.sink.init_regs();
-        pos = dec.decode_one(pos, &mut stack)?;
-    }
-    Ok(())
-}
-
-/// Parses a single RFC 8949 CBOR document into a [`CborDocument`] with default [`CborOptions`].
-pub fn parse(src: &[u8]) -> Result<CborDocument<'_>, CborError> {
-    parse_with_options(src, CborOptions::default())
-}
-
-/// Parses a single RFC 8949 CBOR document into a [`CborDocument`] with explicit [`CborOptions`].
-pub fn parse_with_options(src: &[u8], opts: CborOptions) -> Result<CborDocument<'_>, CborError> {
-    need(!src.is_empty(), CborError::Empty)?;
-    let (mut dec, mut stack) = (
-        Decoder::new(src, opts, 0, src.len() >> 4),
-        Vec::with_capacity(16),
-    );
-    let end = dec.decode_one(0, &mut stack).map_err(|e| dec.map_err(e))?;
-    need(end == src.len(), CborError::TrailingBytes(end as u64))?;
-    let tape = dec.sink.finish(end as u64)?;
-    dec.facts.finalize();
-    Ok(CborDocument {
-        tape,
-        facts: dec.facts,
-    })
-}
-
-/// Parses an RFC 8742 CBOR sequence (zero or more concatenated CBOR items) with default options.
-pub fn parse_stream(src: &[u8]) -> Result<Vec<CborDocument<'_>>, CborError> {
-    parse_stream_with_options(src, CborOptions::default())
-}
-
-/// Parses an RFC 8742 CBOR sequence (zero or more concatenated CBOR items) with explicit options.
-pub fn parse_stream_with_options(
-    src: &[u8],
-    opts: CborOptions,
-) -> Result<Vec<CborDocument<'_>>, CborError> {
-    let (mut docs, mut total) = (Vec::new(), 0usize);
-    parse_stream_each_with_options(src, opts, |tape, facts| {
-        let tape = tape.clone();
-        let facts = facts.map_or_else(TreeFacts::new, Clone::clone);
-        let bytes = core::mem::size_of::<CborDocument<'_>>()
-            .saturating_add(tape.nodes().len().saturating_mul(16) + tape.arena().len())
-            .saturating_add(facts.entries().len().saturating_mul(16) + facts.arena().len());
-        total = total.saturating_add(bytes);
-        need(total <= opts.max_bytes, CborError::LimitExceeded(0))?;
-        docs.try_reserve(1)
-            .map_err(|_| CborError::LimitExceeded(0))?;
-        docs.push(CborDocument { tape, facts });
-        Ok::<(), CborError>(())
-    })?;
-    Ok(docs)
-}
-
-/// Streams an RFC 8742 CBOR sequence record-by-record into a reused tape buffer, invoking
-/// `on_doc` with each decoded `(&TreeTape, Option<&TreeFacts>)` without retaining documents.
-pub fn parse_stream_each<'src, E: From<CborError>>(
-    src: &'src [u8],
-    on_doc: impl FnMut(&TreeTape<'src>, Option<&TreeFacts>) -> Result<(), E>,
-) -> Result<(), E> {
-    parse_stream_each_with_options(src, CborOptions::default(), on_doc)
-}
-
-/// Streams an RFC 8742 CBOR sequence record-by-record with explicit [`CborOptions`].
-pub fn parse_stream_each_with_options<'src, E: From<CborError>>(
-    src: &'src [u8],
-    opts: CborOptions,
-    mut on_doc: impl FnMut(&TreeTape<'src>, Option<&TreeFacts>) -> Result<(), E>,
-) -> Result<(), E> {
-    let mut dec = Decoder::new(src, opts, 0, (src.len() >> 4).min(256));
-    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
-    while pos < src.len() {
-        dec.sink.reset();
-        dec.regs = dec.sink.init_regs();
-        if !dec.facts.is_empty() {
-            dec.facts = TreeFacts::new();
-        }
-        dec.tags.clear();
-        (dec.node_count, dec.allocated_bytes) = (0, 0);
-        let next = dec
-            .decode_one(pos, &mut stack)
-            .map_err(|e| dec.map_err(e))?;
-        let tape = dec
-            .sink
-            .finish_in_place(next as u64)
-            .map_err(CborError::from)?;
-        let facts = (!dec.facts.is_empty()).then(|| {
-            dec.facts.finalize();
-            &dec.facts
-        });
-        on_doc(tape, facts)?;
-        pos = next;
-    }
-    Ok(())
-}
+define_binary_decode_drivers!(
+    CborOptions,
+    CborDocument,
+    CborError,
+    "RFC 8949 CBOR",
+    "RFC 8742 CBOR sequence"
+);
 
 #[inline(always)]
 pub(crate) fn read_head(src: &[u8], pos: usize) -> Result<(u8, u8, u64, usize), CborError> {
@@ -179,28 +58,10 @@ pub(crate) fn read_head(src: &[u8], pos: usize) -> Result<(u8, u8, u64, usize), 
     Ok((mt, ai, arg, 1 + nb))
 }
 
-pub(super) fn decode_stream_to_sink<S: DemandSink>(
-    src: &[u8],
-    opts: CborOptions,
-    sink: S,
-    mut on_doc: impl FnMut(&mut S, usize) -> Result<(), CborError>,
-) -> Result<S, CborError> {
-    let mut dec = Decoder::<S, false>::with_sink(src, opts, 0, sink);
-    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
-    while pos < src.len() {
-        dec.tags.clear();
-        dec.allocated_bytes = 0;
-        dec.regs = dec.sink.init_regs();
-        pos = dec.decode_one(pos, &mut stack)?;
-        on_doc(&mut dec.sink, pos)?;
-    }
-    Ok(dec.sink)
-}
-
 #[derive(Clone, Copy)]
-struct Frame(bool, Option<u64>, bool); // (is_map, rem, key)
+pub(super) struct Frame(bool, Option<u64>, bool); // (is_map, rem, key)
 
-struct Decoder<'src, S: DemandSink = TapeSink<'src>, const TRACK_FACTS: bool = true> {
+pub(super) struct Decoder<'src, S: DemandSink = TapeSink<'src>, const TRACK_FACTS: bool = true> {
     src: &'src [u8],
     opts: CborOptions,
     sink: S,
@@ -214,9 +75,6 @@ struct Decoder<'src, S: DemandSink = TapeSink<'src>, const TRACK_FACTS: bool = t
 }
 
 impl<'src> Decoder<'src, TapeSink<'src>, true> {
-    fn new(src: &'src [u8], opts: CborOptions, embed_depth: u8, cap: usize) -> Self {
-        Self::with_sink(src, opts, embed_depth, TapeSink::with_capacity(src, cap))
-    }
     fn map_err(&self, e: CborError) -> CborError {
         if let CborError::LimitExceeded(pos) = e
             && let Some(k) = self.sink.failure_kind()
@@ -228,6 +86,14 @@ impl<'src> Decoder<'src, TapeSink<'src>, true> {
 }
 
 impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS> {
+    fn make(src: &'src [u8], opts: CborOptions, sink: S) -> Self {
+        Self::with_sink(src, opts, 0, sink)
+    }
+    fn reset_item(&mut self) {
+        self.tags.clear();
+        (self.node_count, self.allocated_bytes) = (0, 0);
+        self.regs = self.sink.init_regs();
+    }
     fn with_sink(src: &'src [u8], opts: CborOptions, embed_depth: u8, mut sink: S) -> Self {
         let regs = sink.init_regs();
         Self {

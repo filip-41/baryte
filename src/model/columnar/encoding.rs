@@ -65,13 +65,6 @@ pub(crate) const fn zigzag_decode(n: u64) -> i64 {
     ((n >> 1) as i64) ^ -((n & 1) as i64)
 }
 
-/// Encodes a signed 32-bit integer into an unsigned 32-bit integer using ZigZag coding.
-#[inline]
-#[must_use]
-pub(crate) const fn zigzag_encode_i32(v: i32) -> u32 {
-    ((v << 1) ^ (v >> 31)) as u32
-}
-
 /// Decodes a ZigZag-encoded unsigned 32-bit integer back into a signed 32-bit integer.
 #[inline]
 #[must_use]
@@ -827,67 +820,69 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
     }
 }
 
-/// Encodes `values` in `DELTA_BINARY_PACKED` wire format (128-value blocks, 4 miniblocks of 32)
-/// into `out`.
-pub(crate) fn encode_delta_binary_packed(values: &[i64], out: &mut Vec<u8>) {
-    const BLOCK_SIZE: usize = 128;
-    const MINIBLOCKS: usize = 4;
-    const MINI_SIZE: usize = 32;
-
-    write_uleb128(BLOCK_SIZE as u64, out);
-    write_uleb128(MINIBLOCKS as u64, out);
-    write_uleb128(values.len() as u64, out);
-    write_zigzag_i64(values.first().copied().unwrap_or(0), out);
-    if values.len() <= 1 {
-        return;
-    }
-
-    let mut deltas = [0i64; BLOCK_SIZE];
-    let mut adj = [0u64; MINI_SIZE];
-    let mut packed = [0u8; 256];
-    let mut prev = values[0];
-    for chunk in values[1..].chunks(BLOCK_SIZE) {
-        let count = chunk.len();
-        let mut min_delta = i64::MAX;
-        for (i, &v) in chunk.iter().enumerate() {
-            let d = v.wrapping_sub(prev);
-            prev = v;
-            deltas[i] = d;
-            if d < min_delta {
-                min_delta = d;
-            }
-        }
-        write_zigzag_i64(min_delta, out);
-        let used_minis = count.div_ceil(MINI_SIZE);
-        let mut bws = [0u8; MINIBLOCKS];
-        for (m, bw_slot) in bws.iter_mut().enumerate().take(used_minis) {
-            let start = m * MINI_SIZE;
-            let end = (start + MINI_SIZE).min(count);
-            let mut max_adj = 0u64;
-            for &d in &deltas[start..end] {
-                max_adj |= d.wrapping_sub(min_delta) as u64;
-            }
-            *bw_slot = bit_width(max_adj);
-        }
-        out.extend_from_slice(&bws);
-        for (m, &bw) in bws.iter().enumerate().take(used_minis) {
-            let start = m * MINI_SIZE;
-            let end = (start + MINI_SIZE).min(count);
-            adj.fill(0);
-            for (j, &d) in deltas[start..end].iter().enumerate() {
-                adj[j] = d.wrapping_sub(min_delta) as u64;
-            }
-            let bytes = usize::from(bw) * 4;
-            pack32_u64(&adj, bw, &mut packed[..bytes]);
-            out.extend_from_slice(&packed[..bytes]);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+
+    const fn zigzag_encode_i32(v: i32) -> u32 {
+        ((v << 1) ^ (v >> 31)) as u32
+    }
+
+    fn encode_delta_binary_packed(values: &[i64], out: &mut Vec<u8>) {
+        const BLOCK_SIZE: usize = 128;
+        const MINIBLOCKS: usize = 4;
+        const MINI_SIZE: usize = 32;
+
+        write_uleb128(BLOCK_SIZE as u64, out);
+        write_uleb128(MINIBLOCKS as u64, out);
+        write_uleb128(values.len() as u64, out);
+        write_zigzag_i64(values.first().copied().unwrap_or(0), out);
+        if values.len() <= 1 {
+            return;
+        }
+
+        let mut deltas = [0i64; BLOCK_SIZE];
+        let mut adj = [0u64; MINI_SIZE];
+        let mut packed = [0u8; 256];
+        let mut prev = values[0];
+        for chunk in values[1..].chunks(BLOCK_SIZE) {
+            let count = chunk.len();
+            let mut min_delta = i64::MAX;
+            for (i, &v) in chunk.iter().enumerate() {
+                let d = v.wrapping_sub(prev);
+                prev = v;
+                deltas[i] = d;
+                if d < min_delta {
+                    min_delta = d;
+                }
+            }
+            write_zigzag_i64(min_delta, out);
+            let used_minis = count.div_ceil(MINI_SIZE);
+            let mut bws = [0u8; MINIBLOCKS];
+            for (m, bw_slot) in bws.iter_mut().enumerate().take(used_minis) {
+                let start = m * MINI_SIZE;
+                let end = (start + MINI_SIZE).min(count);
+                let mut max_adj = 0u64;
+                for &d in &deltas[start..end] {
+                    max_adj |= d.wrapping_sub(min_delta) as u64;
+                }
+                *bw_slot = bit_width(max_adj);
+            }
+            out.extend_from_slice(&bws);
+            for (m, &bw) in bws.iter().enumerate().take(used_minis) {
+                let start = m * MINI_SIZE;
+                let end = (start + MINI_SIZE).min(count);
+                adj.fill(0);
+                for (j, &d) in deltas[start..end].iter().enumerate() {
+                    adj[j] = d.wrapping_sub(min_delta) as u64;
+                }
+                let bytes = usize::from(bw) * 4;
+                pack32_u64(&adj, bw, &mut packed[..bytes]);
+                out.extend_from_slice(&packed[..bytes]);
+            }
+        }
+    }
 
     #[test]
     fn bit_width_uleb128_and_zigzag_roundtrips() {

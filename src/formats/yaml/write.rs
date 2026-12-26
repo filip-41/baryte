@@ -12,9 +12,9 @@ use crate::host::ByteWrite;
 use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatWriter, WriteError, WriteOptions, WriteReport, decode_tape_str_bytes as decode_tape_str,
-    encode_base64_std, present_facts, write_date32_bytes, write_decimal128_bytes,
-    write_f64_display_bytes, write_i64_bytes, write_u64_bytes,
+    FormatWriter, WriteError, WriteOptions, WriteReport, collect_markup_element,
+    decode_tape_str_bytes as decode_tape_str, encode_base64_std, present_facts, write_date32_bytes,
+    write_decimal128_bytes, write_f64_display_bytes, write_i64_bytes, write_u64_bytes,
 };
 use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
 
@@ -924,54 +924,10 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
                 "YAML nesting depth limit exceeded",
             ));
         }
-        let nodes = self.tape.nodes();
-        let (mut cur, end) = (
-            idx + 2,
-            idx.saturating_add(nodes[idx].n() as usize).min(nodes.len()),
-        );
-        let (mut children, mut text) = (Vec::<(&[u8], Vec<usize>)>::new(), Vec::new());
-        let mut tag_index: Option<BTreeMap<&[u8], usize>> = None;
-        while cur < end {
-            let n = nodes[cur];
-            match n.kind() {
-                Some(NodeKind::String) if n.role() == Some(NodeRole::Key) => cur += 2,
-                Some(NodeKind::Element) => {
-                    let tag = nodes
-                        .get(cur + 1)
-                        .and_then(|tn| self.tape.raw_bytes(*tn))
-                        .unwrap_or(b"item");
-                    if let Some(map) = tag_index.as_mut() {
-                        if let Some(&pos) = map.get(tag) {
-                            children[pos].1.push(cur);
-                        } else {
-                            let pos = children.len();
-                            children.push((tag, alloc::vec![cur]));
-                            map.insert(tag, pos);
-                        }
-                    } else if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
-                        list.push(cur);
-                    } else {
-                        children.push((tag, alloc::vec![cur]));
-                        if children.len() == 16 {
-                            let mut map = BTreeMap::new();
-                            for (i, &(t, _)) in children.iter().enumerate() {
-                                map.insert(t, i);
-                            }
-                            tag_index = Some(map);
-                        }
-                    }
-                    cur = self.tape.next_sibling(cur);
-                }
-                Some(NodeKind::Text) if !n.is_ws_only() => {
-                    text.extend_from_slice(self.tape.raw_bytes(n).unwrap_or(&[]));
-                    cur += 1;
-                }
-                Some(NodeKind::Comment) => {
-                    self.dropped_extra.insert(FactMask::COMMENT);
-                    cur += 1;
-                }
-                _ => cur = self.tape.next_sibling(cur),
-            }
+        let (_, mut children, text, has_comment) =
+            collect_markup_element(self.tape, idx, false, Some(b"item"), &mut Vec::new());
+        if has_comment {
+            self.dropped_extra.insert(FactMask::COMMENT);
         }
         if children.is_empty() {
             return self.sink.emit_string(&text, flow, false, indent, None);

@@ -123,14 +123,7 @@ impl BufferedSpillWriter {
     #[inline]
     #[must_use]
     pub(crate) fn new(file: Box<dyn SpillFile>) -> Self {
-        Self::with_block_size(file, SPILL_BLOCK_BYTES)
-    }
-
-    /// Creates a new writer backed by `file` using an explicit `block_size` (`>= 1024`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn with_block_size(file: Box<dyn SpillFile>, block_size: usize) -> Self {
-        Self::from_shared(Arc::from(file), 0, block_size)
+        Self::from_shared(Arc::from(file), 0, SPILL_BLOCK_BYTES)
     }
 
     /// Creates a new writer appending to a shared `Arc<dyn SpillFile>` starting at `start_offset`.
@@ -274,13 +267,6 @@ impl<'a> BufferedSpillReader<'a> {
     #[inline]
     #[must_use]
     pub(crate) fn new(file: &'a dyn SpillFile) -> Self {
-        Self::with_block_size(file, SPILL_BLOCK_BYTES)
-    }
-
-    /// Creates a new reader over `file` using an explicit `block_size` (`>= 1024`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn with_block_size(file: &'a dyn SpillFile, block_size: usize) -> Self {
         let len = file.len();
         Self {
             file,
@@ -289,7 +275,7 @@ impl<'a> BufferedSpillReader<'a> {
             buf: Vec::new(),
             buf_pos: 0,
             buf_len: 0,
-            block_size: block_size.max(256),
+            block_size: SPILL_BLOCK_BYTES,
         }
     }
 
@@ -458,7 +444,6 @@ impl<'a> BufferedSpillReader<'a> {
 /// `outlier_mask`, `outlier_rows`, and `buffers`) into a single lock-free [`SpillFile`].
 pub(crate) struct SpillBatchWriter {
     writer: BufferedSpillWriter,
-    batches_written: u64,
 }
 
 #[allow(dead_code)]
@@ -469,7 +454,6 @@ impl SpillBatchWriter {
     pub(crate) fn new(file: Box<dyn SpillFile>) -> Self {
         Self {
             writer: BufferedSpillWriter::new(file),
-            batches_written: 0,
         }
     }
 
@@ -479,15 +463,7 @@ impl SpillBatchWriter {
     pub(crate) fn from_shared(file: Arc<dyn SpillFile>, start_offset: u64) -> Self {
         Self {
             writer: BufferedSpillWriter::from_shared(file, start_offset, SPILL_BLOCK_BYTES),
-            batches_written: 0,
         }
-    }
-
-    /// Returns the number of batches written so far.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn batches_written(&self) -> u64 {
-        self.batches_written
     }
 
     /// Returns total bytes written so far (including buffered bytes).
@@ -532,7 +508,6 @@ impl SpillBatchWriter {
             }
         }
 
-        self.batches_written += 1;
         Ok(())
     }
 

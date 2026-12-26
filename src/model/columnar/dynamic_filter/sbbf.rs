@@ -236,6 +236,7 @@ impl Sbbf256 {
     }
 
     /// Builds an [`Sbbf256`] directly from 64-bit hashes with zero scratch memory.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn from_hashes(hashes: &[u64]) -> Self {
         let mut f = Self::with_ndv(hashes.len());
@@ -1114,7 +1115,7 @@ impl Sbbf256 {
         flush_chunk!(n_cand);
     }
 
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(all(test, target_arch = "x86_64", not(miri)))]
     #[target_feature(enable = "avx2")]
     unsafe fn merge_or_avx2(&mut self, other: &Self) {
         use core::arch::x86_64::{
@@ -1134,6 +1135,7 @@ impl Sbbf256 {
     }
 
     /// Merges `other` into `self` via block-wise bitwise OR.
+    #[cfg(test)]
     pub(crate) fn merge_or(&mut self, other: &Self) {
         debug_assert_eq!(
             (self.blocks.len(), self.shift),

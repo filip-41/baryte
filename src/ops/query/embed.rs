@@ -752,6 +752,23 @@ const DEFAULT_WIRE_CFG: JqRunConfig = JqRunConfig {
     exit_status: false,
 };
 
+macro_rules! cached_embed {
+    ($self:ident, $lang:expr, $body:expr, $params:expr, $sq_ctx:expr, $var:ident, $build:expr) => {{
+        let key = EmbedCacheKey {
+            lang: String::from($lang),
+            body: String::from($body),
+            param_names: $params,
+            sq_ctx: $sq_ctx,
+        };
+        if let Some(CachedEmbed::$var(c)) = $self.cache.get(&key) {
+            return Ok(Arc::clone(c));
+        }
+        let c = Arc::new(($build)(&key)?);
+        $self.insert_cache(key, CachedEmbed::$var(Arc::clone(&c)));
+        Ok(c)
+    }};
+}
+
 impl<'a> RegistryEmbedHook<'a> {
     const fn init(registry: &'a EmbedRegistry, engine: Option<&'a QueryEngine>) -> Self {
         Self {
@@ -805,19 +822,18 @@ impl<'a> RegistryEmbedHook<'a> {
         body: &str,
         param_names: Vec<String>,
     ) -> Result<Arc<CompiledJq>, String> {
-        let key = EmbedCacheKey {
-            lang: String::from("jq"),
-            body: String::from(body),
+        cached_embed!(
+            self,
+            "jq",
+            body,
             param_names,
-            sq_ctx: None,
-        };
-        if let Some(CachedEmbed::Jq(c)) = self.cache.get(&key) {
-            return Ok(Arc::clone(c));
-        }
-        let vrefs: Vec<&str> = key.param_names.iter().map(String::as_str).collect();
-        let compiled = Arc::new(compile_jq_vars(body, &vrefs)?);
-        self.insert_cache(key, CachedEmbed::Jq(Arc::clone(&compiled)));
-        Ok(compiled)
+            None,
+            Jq,
+            |k: &EmbedCacheKey| {
+                let vrefs: Vec<&str> = k.param_names.iter().map(String::as_str).collect();
+                compile_jq_vars(body, &vrefs)
+            }
+        )
     }
 
     fn get_or_compile_sq(
@@ -827,22 +843,12 @@ impl<'a> RegistryEmbedHook<'a> {
         sq_opts: &SqRunOptions<'_>,
         param_names: Vec<String>,
     ) -> Result<Arc<CompiledSq>, String> {
-        let key = EmbedCacheKey {
-            lang: String::from("sq"),
-            body: String::from(body),
-            param_names,
-            sq_ctx: Some(SqCompileCacheKey::from_opts(&sq_opts.compile, sub_eng)),
-        };
-        if let Some(CachedEmbed::Sq(c)) = self.cache.get(&key) {
-            return Ok(Arc::clone(c));
-        }
-        let compiled = Arc::new(
+        let sq_ctx = Some(SqCompileCacheKey::from_opts(&sq_opts.compile, sub_eng));
+        cached_embed!(self, "sq", body, param_names, sq_ctx, Sq, |_| {
             sub_eng
                 .compile_sq_with_options(body, &sq_opts.compile)
-                .map_err(|e| alloc::format!("{e}"))?,
-        );
-        self.insert_cache(key, CachedEmbed::Sq(Arc::clone(&compiled)));
-        Ok(compiled)
+                .map_err(|e| alloc::format!("{e}"))
+        })
     }
 
     fn get_or_compile_nav(&mut self, lang: &str, body: &str) -> Result<Arc<NavPlan>, String> {
@@ -850,36 +856,18 @@ impl<'a> RegistryEmbedHook<'a> {
             .engine
             .map(|e| e.options_ref().xpath_ns.as_slice())
             .unwrap_or(&[]);
-        let key = EmbedCacheKey {
-            lang: String::from(lang),
-            body: String::from(body),
-            param_names: Vec::new(),
-            sq_ctx: None,
-        };
-        if let Some(CachedEmbed::Nav(p)) = self.cache.get(&key) {
-            return Ok(Arc::clone(p));
-        }
-        let plan = Arc::new(compile_nav_plan(lang, body, ns).map_err(|e| alloc::format!("{e}"))?);
-        self.insert_cache(key, CachedEmbed::Nav(Arc::clone(&plan)));
-        Ok(plan)
+        cached_embed!(self, lang, body, Vec::new(), None, Nav, |_| {
+            compile_nav_plan(lang, body, ns).map_err(|e| alloc::format!("{e}"))
+        })
     }
 
     fn get_or_compile_peg(
         &mut self,
         body: &str,
     ) -> Result<Arc<crate::engine::auto::PegEngine>, String> {
-        let key = EmbedCacheKey {
-            lang: String::from("peg"),
-            body: String::from(body),
-            param_names: Vec::new(),
-            sq_ctx: None,
-        };
-        if let Some(CachedEmbed::Peg(p)) = self.cache.get(&key) {
-            return Ok(Arc::clone(p));
-        }
-        let eng = Arc::new(compile_peg_engine(body).map_err(|e| alloc::format!("{e}"))?);
-        self.insert_cache(key, CachedEmbed::Peg(Arc::clone(&eng)));
-        Ok(eng)
+        cached_embed!(self, "peg", body, Vec::new(), None, Peg, |_| {
+            compile_peg_engine(body).map_err(|e| alloc::format!("{e}"))
+        })
     }
 }
 

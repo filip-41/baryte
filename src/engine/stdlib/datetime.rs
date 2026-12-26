@@ -8,7 +8,7 @@ use core::fmt::Write as _;
 use crate::ir::FrameInterval;
 use crate::model::columnar::parse_num::{parse_date32_ymd, parse_timestamp64_iso8601};
 use crate::model::columnar::{ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit};
-use crate::model::write::civil_from_days_i64;
+use crate::model::write::{civil_from_days_i64, days_from_civil_i128};
 
 use super::{
     EvalContext, RowState, eval_bytes_rows, eval_flat_rows, eval_i32_rows, eval_i64_rows, req_f64,
@@ -26,20 +26,6 @@ const TS_US: LogicalType = LogicalType::Timestamp64 {
     unit: TimeUnit::Microsecond,
     tz_id: 0,
 };
-
-/// Howard Hinnant `days_from_civil` in full `i128` range (zero overflow for any `i64` inputs).
-#[inline]
-#[must_use]
-const fn days_from_civil_i128(year: i64, month: i64, day: i64) -> i128 {
-    let adj_m = month as i128 - 1;
-    let y = year as i128 + adj_m.div_euclid(12);
-    let m = (adj_m.rem_euclid(12) + 1) as u32;
-    let y1 = y - if m <= 2 { 1 } else { 0 };
-    let era = if y1 >= 0 { y1 } else { y1 - 399 } / 400;
-    let yoe = (y1 - era * 400) as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5;
-    era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i128 + day as i128 - 1 - 719_468
-}
 
 #[inline]
 const fn clamp_i32(d: i128) -> i32 {

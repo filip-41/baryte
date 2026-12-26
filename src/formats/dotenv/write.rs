@@ -6,13 +6,15 @@
 use alloc::vec::Vec;
 
 use super::parse::is_valid_key;
+use crate::model::NodeKind;
 use crate::model::cst::helpers::{
     decode_tape_str, define_config_writer, finish_buf_write, format_kv_tape_scalar, is_hws,
 };
-use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
+use crate::model::facts::{FactMask, FactStyle};
 use crate::model::format::FormatId;
-use crate::model::write::{WriteError, present_facts, write_quoted_escaped_str};
-use crate::model::{NodeKind, TreeTape};
+use crate::model::write::{
+    WriteError, emit_comments_with, present_facts, write_quoted_escaped_str,
+};
 
 pub(crate) fn is_safe_bare_value(s: &str, ascii: bool) -> bool {
     let b = s.as_bytes();
@@ -46,72 +48,6 @@ fn fmt_str(s: &str, st: Option<FactStyle>, ascii: bool, out: &mut Vec<u8>) {
         out.extend_from_slice(s.as_bytes());
     } else {
         write_quoted_escaped_str(s.as_bytes(), b'"', ascii, out);
-    }
-}
-
-fn push_dotenv_comment_line(line: &[u8], force_hash: bool, out: &mut Vec<u8>) {
-    if force_hash || !line.starts_with(b"#") {
-        out.extend_from_slice(b"# ");
-    }
-    for &b in line {
-        out.push(if (b < 0x20 && b != b'\t') || b == 0x7F {
-            b' '
-        } else {
-            b
-        });
-    }
-}
-
-fn emit_dotenv_comments(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    idx: usize,
-    out: &mut Vec<u8>,
-) {
-    let Some(f) = facts else { return };
-    let Ok(ni) = u32::try_from(idx) else { return };
-    let src = tape.src();
-    for e in f.facts_for(ni) {
-        if let FactKind::Comment(sp) = e.kind
-            && let Some(raw) = f.resolve_span(sp, src)
-            && !raw.is_empty()
-        {
-            for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                push_dotenv_comment_line(line, li > 0, out);
-                out.push(b'\n');
-            }
-        }
-    }
-}
-
-fn emit_dotenv_inline_comments(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    idx: usize,
-    out: &mut Vec<u8>,
-) {
-    let Some(f) = facts else { return };
-    let Ok(ni) = u32::try_from(idx) else { return };
-    let src = tape.src();
-    let mut first = true;
-    for e in f.facts_for(ni) {
-        if let FactKind::Comment(sp) = e.kind
-            && let Some(raw) = f.resolve_span(sp, src)
-            && !raw.is_empty()
-        {
-            for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                if first {
-                    out.push(b' ');
-                    push_dotenv_comment_line(line, li > 0, out);
-                    first = false;
-                } else {
-                    out.push(b'\n');
-                    push_dotenv_comment_line(line, li > 0, out);
-                }
-            }
-        }
     }
 }
 
@@ -149,16 +85,16 @@ define_config_writer!(
             entries.sort_by(|a, b| a.0.cmp(&b.0));
         }
         let mut buf = Vec::new();
-        emit_dotenv_comments(tape, facts, 0, &mut buf);
+        emit_comments_with(tape, facts, 0, b"# ", &[b"#"], false, |_| {}, &mut buf);
         for (k, ki, vi, v) in entries {
             if !is_valid_key(&k) {
                 return Err(WriteError::UnsupportedValue("invalid Dotenv key"));
             }
-            emit_dotenv_comments(tape, facts, ki, &mut buf);
+            emit_comments_with(tape, facts, ki, b"# ", &[b"#"], false, |_| {}, &mut buf);
             buf.extend_from_slice(k.as_bytes());
             buf.push(b'=');
             buf.extend_from_slice(&v);
-            emit_dotenv_inline_comments(tape, facts, vi, &mut buf);
+            emit_comments_with(tape, facts, vi, b"# ", &[b"#"], true, |_| {}, &mut buf);
             buf.push(b'\n');
         }
         finish_buf_write(&buf, out, &mut w.bytes_written, dropped)

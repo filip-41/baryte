@@ -14,13 +14,14 @@ use crate::model::cst::driver::{
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
-    capture_file_prefix, collect_hws_bytes, detect_newline_with_ancestors, has_nl,
-    kv_delete_member, kv_member_slots, kv_move_member_same, kv_reorder_members, mutate_kv_comment,
-    push_indent_trivia, resolve_child_slot, resolve_entry_by_kind, synth_tok, transfer_file_prefix,
+    capture_file_prefix, collect_hws_bytes, detect_kv_comment_style, detect_newline_with_ancestors,
+    has_nl, kv_delete_member, kv_member_slots, kv_move_member_same, kv_reorder_members,
+    mutate_kv_comment, push_indent_trivia, resolve_child_slot, resolve_entry_by_kind, synth_tok,
+    transfer_file_prefix,
 };
 use crate::model::cst::layout::{EditError as EE, EditError};
 use crate::model::cst::source::SourceBuf;
-use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaKind as TrK};
+use crate::model::cst::tree::{ChildId, CstTree, NodeId, TriviaKind as TrK};
 use crate::model::cst::trivia::{CommentPolicy, CommentStyle};
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::TreeFacts;
@@ -146,29 +147,10 @@ fn mutate_comment(
     sel: FactSelector,
     body: Option<&str>,
 ) -> Result<(), EE> {
-    let style = (0..tree.tokens().len())
-        .find_map(|i| {
-            tree.leading_trivia(TokenId(i as u32))
-                .iter()
-                .find(|p| p.kind().is_comment())
-                .map(|&p| {
-                    if tree.trivia_bytes(p).starts_with(b"!") {
-                        BANG_STYLE
-                    } else {
-                        CommentStyle::HASH_LINE
-                    }
-                })
-        })
-        .unwrap_or(CommentStyle::HASH_LINE);
-    let nid = target.as_node().ok_or(EE::InvalidTarget)?;
-    let entry = if tree.kind_of(nid) == Some(SK::SCALAR) {
-        tree.parent_of(nid)
-    } else {
-        nid
-    };
+    let style = detect_kv_comment_style(tree, false, b'!', BANG_STYLE, CommentStyle::HASH_LINE);
     let last_m = root_value_node(tree)
         .and_then(|r| tree.children_of(r).iter().rev().find_map(|c| c.as_node()));
-    mutate_kv_comment(tree, entry, sel, body, style, None, |ed, nl, _| {
+    mutate_kv_comment(tree, target, sel, body, style, None, |ed, nl, _| {
         if let Some(m) = last_m {
             ensure_node_nl_prop(ed, m, nl)?;
         }

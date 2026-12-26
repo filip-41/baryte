@@ -22,9 +22,10 @@ use super::diag::{
 use super::edit::run_cst_edit_loop;
 use super::input::{
     Item, OptExit, PrimaryTable, Res, attach_dbsty_files, collect_inputs, drive_inputs,
-    emit_analyze, existing_file_filter_hint, finish_out, for_each_doc, for_each_json,
-    for_each_line, for_each_rs_stream, input_files, into_br, map_write_err, prepare_engine,
-    probe_primary, read_opts_from_cli, resolve_filter, scan_table_to_scalar_rows,
+    emit_analyze, emit_scalar_report, existing_file_filter_hint, finish_out, for_each_doc,
+    for_each_json, for_each_line, for_each_rs_stream, input_files, into_br, map_write_err,
+    prepare_engine, probe_primary, read_opts_from_cli, resolve_filter, scan_table_to_scalar_rows,
+    ss, su,
 };
 use super::io::{
     FsModuleLoader as SqLoader, LazyExecutor, open_input_bounded, read_text_file,
@@ -494,29 +495,24 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
             let sv = if is_err { "error" } else { "warning" };
             if json_out {
                 let mut row = vec![
-                    (
-                        Box::from("file"),
-                        ScalarValue::Utf8(
-                            fnd.loc
-                                .as_ref()
-                                .and_then(|l| l.file.clone())
-                                .unwrap_or_else(|| nm.to_owned()),
-                        ),
+                    ss(
+                        "file",
+                        fnd.loc
+                            .as_ref()
+                            .and_then(|l| l.file.clone())
+                            .unwrap_or_else(|| nm.to_owned()),
                     ),
-                    (Box::from("severity"), ScalarValue::Utf8(sv.to_owned())),
-                    (Box::from("message"), ScalarValue::Utf8(fnd.message.clone())),
+                    ss("severity", sv),
+                    ss("message", fnd.message.clone()),
                 ];
                 if let Some(ref loc) = fnd.loc {
                     if let Some(l) = loc.line {
-                        row.push((
-                            Box::from("line"),
-                            ScalarValue::UInt64(l.saturating_add(loff) as u64),
-                        ));
+                        row.push(su("line", l.saturating_add(loff) as u64));
                     }
                     if let Some(col) = loc.column {
-                        row.push((Box::from("column"), ScalarValue::UInt64(col as u64)));
+                        row.push(su("column", col as u64));
                     }
-                    row.push((Box::from("offset"), ScalarValue::UInt64(loc.offset as u64)));
+                    row.push(su("offset", loc.offset as u64));
                 }
                 json_findings.push(ScalarValue::Struct(row));
                 continue;
@@ -637,26 +633,15 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
     let _ = se.flush();
     drop(se);
     if json_out {
-        let mut out = OutWriter::for_options(o)?;
-        let mut sink = SqValueSink::for_cli(o).map_err(E::use_err)?;
-        let (mut em, mut tr) = (0u64, None);
-        if matches!(o.to, Some(OutputFormat::Format(F::Json))) {
-            if let Err(e) = sink.emit_values(
-                &[ScalarValue::List(json_findings)],
-                &mut out,
-                &mut em,
-                &mut tr,
-            ) {
-                return map_write_err(e);
-            }
-        } else if let Err(e) = sink.emit_values(&json_findings, &mut out, &mut em, &mut tr) {
-            return map_write_err(e);
-        }
-        if let Err(e) = sink.finish(&mut out) {
-            return map_write_err(e);
-        }
-        if let Err(e) = out.flush_final() {
-            return map_write_err(stury::model::write::WriteError::Io(e));
+        let single;
+        let vals = if matches!(o.to, Some(OutputFormat::Format(F::Json))) {
+            single = [ScalarValue::List(json_findings)];
+            &single[..]
+        } else {
+            &json_findings
+        };
+        if let RunExit::BrokenPipe = emit_scalar_report(o, vals)? {
+            return Ok(RunExit::BrokenPipe);
         }
     }
     emit_analyze(

@@ -22,7 +22,7 @@ use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_di
 use super::highlight::maybe_highlight_output;
 use super::input::{
     Res, emit_bytes, input_files, map_write_err, read_opts_from_cli, scan_table_to_scalar_rows,
-    source_err_to_cli, table_source_from_input,
+    source_err_to_cli, ss, su, table_source_from_input,
 };
 use super::io::{InputSource, LazyExecutor, open_input_bounded, refuse_compressed_in_place};
 use super::out::{
@@ -560,6 +560,43 @@ fn diff_ops_to_json(ops: &[DiffOp], left_doc: Option<&DiffValue>) -> String {
     format!("{}\n", compact_json_scalar(&ScalarValue::List(items)))
 }
 
+fn finish_diff_bytes(o: &CliOptions, text: &[u8], eq: bool, out: &mut OutWriter) -> Res {
+    if !text.is_empty()
+        && let Some(ex) = emit_bytes(o, None, text, out)?
+    {
+        return Ok(ex);
+    }
+    if let Err(e) = out.flush_final() {
+        return map_write_err(stury::model::write::WriteError::Io(e));
+    }
+    Ok(RunExit::Code(if eq {
+        EXIT_OK
+    } else {
+        EXIT_FALSE_OR_DIRTY
+    }))
+}
+
+fn finish_diff_table(rows: &[ScalarValue], color: bool, eq: bool, out: &mut OutWriter) -> Res {
+    if let Err(e) =
+        write_scalars_as_display_table(rows, false, color, out).and_then(|()| out.flush_final())
+    {
+        return map_write_err(stury::model::write::WriteError::Io(e));
+    }
+    Ok(RunExit::Code(if eq {
+        EXIT_OK
+    } else {
+        EXIT_FALSE_OR_DIRTY
+    }))
+}
+
+fn push_colored_ln(buf: &mut String, color: bool, ansi: &str, line: &str) {
+    if color {
+        let _ = writeln!(buf, "{ansi}{line}\x1b[0m");
+    } else {
+        let _ = writeln!(buf, "{line}");
+    }
+}
+
 pub(crate) fn run_diff(o: &CliOptions) -> Res {
     use stury::ops::diff::{
         DEFAULT_MAX_DEPTH, DiffOp as DO, DiffOptions, DiffValue as DV, diff_batches,
@@ -611,76 +648,40 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
             .map_err(|e| E::rt_at(pn, e))?;
         let r = diff_batches(&lbs, &rbs, &keys).map_err(E::rt)?;
         let eq = r.added.is_empty() && r.removed.is_empty() && r.modified.is_empty();
-        let force_json = matches!(o.to, Some(OutputFormat::Format(F::Json)));
-        let is_tty = io::stdout().is_terminal();
+        let cname = |ci: usize| {
+            cols.get(ci)
+                .map_or_else(|| format!("col_{ci}"), |c| c.name.clone())
+        };
         if is_table_output(o) {
-            let mut rows = Vec::new();
-            for &ri in &r.added {
-                rows.push(ScalarValue::Struct(vec![
-                    (Box::from("status"), ScalarValue::Utf8("+ added".into())),
-                    (Box::from("row"), ScalarValue::UInt64(ri as u64)),
-                    (
-                        Box::from("changed_columns"),
-                        ScalarValue::Utf8(String::new()),
-                    ),
-                ]));
-            }
-            for &ri in &r.removed {
-                rows.push(ScalarValue::Struct(vec![
-                    (Box::from("status"), ScalarValue::Utf8("- removed".into())),
-                    (Box::from("row"), ScalarValue::UInt64(ri as u64)),
-                    (
-                        Box::from("changed_columns"),
-                        ScalarValue::Utf8(String::new()),
-                    ),
-                ]));
+            let mut rows = Vec::with_capacity(r.added.len() + r.removed.len() + r.modified.len());
+            for (lbl, idxs) in [("+ added", &r.added), ("- removed", &r.removed)] {
+                for &ri in idxs {
+                    rows.push(ScalarValue::Struct(vec![
+                        ss("status", lbl),
+                        su("row", ri as u64),
+                        ss("changed_columns", ""),
+                    ]));
+                }
             }
             for m in &r.modified {
-                let cnames: Vec<String> = m
-                    .changed_columns
-                    .iter()
-                    .map(|&ci| {
-                        cols.get(ci)
-                            .map_or_else(|| format!("col_{ci}"), |c| c.name.clone())
-                    })
-                    .collect();
+                let cnames: Vec<String> = m.changed_columns.iter().map(|&ci| cname(ci)).collect();
                 rows.push(ScalarValue::Struct(vec![
-                    (Box::from("status"), ScalarValue::Utf8("~ modified".into())),
-                    (
-                        Box::from("row"),
-                        ScalarValue::Utf8(format!("{} -> {}", m.left_row, m.right_row)),
-                    ),
-                    (
-                        Box::from("changed_columns"),
-                        ScalarValue::Utf8(cnames.join(", ")),
-                    ),
+                    ss("status", "~ modified"),
+                    ss("row", format!("{} -> {}", m.left_row, m.right_row)),
+                    ss("changed_columns", cnames.join(", ")),
                 ]));
             }
-            if let Err(e) = write_scalars_as_display_table(&rows, false, color, &mut out)
-                .and_then(|()| out.flush_final())
-            {
-                return map_write_err(stury::model::write::WriteError::Io(e));
-            }
-            return Ok(RunExit::Code(if eq {
-                EXIT_OK
-            } else {
-                EXIT_FALSE_OR_DIRTY
-            }));
+            return finish_diff_table(&rows, color, eq, &mut out);
         }
-        if !force_json && (is_tty || o.stat) {
+        if !matches!(o.to, Some(OutputFormat::Format(F::Json)))
+            && (io::stdout().is_terminal() || o.stat)
+        {
             let mut text = String::new();
-            let push_ln = |buf: &mut String, ansi: &str, line: &str| {
-                if color {
-                    let _ = writeln!(buf, "{ansi}{line}\x1b[0m");
-                } else {
-                    let _ = writeln!(buf, "{line}");
-                }
-            };
             for &ri in &r.added {
-                push_ln(&mut text, "\x1b[32m", &format!("+ row {ri}"));
+                push_colored_ln(&mut text, color, "\x1b[32m", &format!("+ row {ri}"));
             }
             for &ri in &r.removed {
-                push_ln(&mut text, "\x1b[31m", &format!("- row {ri}"));
+                push_colored_ln(&mut text, color, "\x1b[31m", &format!("- row {ri}"));
             }
             for m in &r.modified {
                 let cnames: Vec<&str> = m
@@ -688,8 +689,9 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                     .iter()
                     .map(|&ci| cols.get(ci).map_or("?", |c| c.name.as_str()))
                     .collect();
-                push_ln(
+                push_colored_ln(
                     &mut text,
+                    color,
                     "\x1b[33m",
                     &format!(
                         "~ row {} -> {}: changed [{}]",
@@ -709,19 +711,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                     r.unchanged
                 );
             }
-            if !text.is_empty()
-                && let Some(ex) = emit_bytes(o, None, text.as_bytes(), &mut out)?
-            {
-                return Ok(ex);
-            }
-            if let Err(e) = out.flush_final() {
-                return map_write_err(stury::model::write::WriteError::Io(e));
-            }
-            return Ok(RunExit::Code(if eq {
-                EXIT_OK
-            } else {
-                EXIT_FALSE_OR_DIRTY
-            }));
+            return finish_diff_bytes(o, text.as_bytes(), eq, &mut out);
         }
         // Guardrail #2: preserve exact compact JSON on piped non-TTY or `--to json`, with zero `{:?}`.
         let mods: Vec<String> = r
@@ -731,12 +721,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                 let cs: Vec<String> = m
                     .changed_columns
                     .iter()
-                    .map(|&ci| {
-                        compact_json_scalar(&ScalarValue::Utf8(
-                            cols.get(ci)
-                                .map_or_else(|| format!("col_{ci}"), |c| c.name.clone()),
-                        ))
-                    })
+                    .map(|&ci| compact_json_scalar(&ScalarValue::Utf8(cname(ci))))
                     .collect();
                 format!(
                     "{{\"left_row\":{},\"right_row\":{},\"changed_columns\":[{}]}}",
@@ -753,17 +738,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
             mods.join(","),
             r.unchanged
         );
-        if let Some(ex) = emit_bytes(o, None, s.as_bytes(), &mut out)? {
-            return Ok(ex);
-        }
-        if let Err(e) = out.flush_final() {
-            return map_write_err(stury::model::write::WriteError::Io(e));
-        }
-        return Ok(RunExit::Code(if eq {
-            EXIT_OK
-        } else {
-            EXIT_FALSE_OR_DIRTY
-        }));
+        return finish_diff_bytes(o, s.as_bytes(), eq, &mut out);
     }
 
     if o.keys.len() > 1 {
@@ -801,8 +776,8 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
     };
     let (left_dv, right_dv) = (load_dv(so, fo, po)?, load_dv(sn, fn_, pn)?);
     let ops = diff_values(&left_dv, &right_dv, &dopts).map_err(E::rt)?;
+    let sc = |v: &DV| compact_json_scalar(&v.to_scalar());
     if !o.emit_patch && is_table_output(o) {
-        let sc = |v: &DV| compact_json_scalar(&v.to_scalar());
         let rows: Vec<ScalarValue> = ops
             .iter()
             .map(|op| {
@@ -831,30 +806,20 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                     DO::Test { path, value } => ("test", path.as_str(), String::new(), sc(value)),
                 };
                 ScalarValue::Struct(vec![
-                    (Box::from("op"), ScalarValue::Utf8(kind.into())),
-                    (Box::from("path"), ScalarValue::Utf8(path.into())),
-                    (Box::from("old"), ScalarValue::Utf8(old_s)),
-                    (Box::from("new"), ScalarValue::Utf8(new_s)),
+                    ss("op", kind),
+                    ss("path", path),
+                    ss("old", old_s),
+                    ss("new", new_s),
                 ])
             })
             .collect();
-        if let Err(e) = write_scalars_as_display_table(&rows, false, color, &mut out)
-            .and_then(|()| out.flush_final())
-        {
-            return map_write_err(stury::model::write::WriteError::Io(e));
-        }
-        return Ok(RunExit::Code(if ops.is_empty() {
-            EXIT_OK
-        } else {
-            EXIT_FALSE_OR_DIRTY
-        }));
+        return finish_diff_table(&rows, color, ops.is_empty(), &mut out);
     }
     let text = if o.emit_patch {
         format!("{}\n", diff_to_json_patch(&ops).map_err(E::rt)?)
     } else if matches!(o.to, Some(OutputFormat::Format(F::Json))) {
         diff_ops_to_json(&ops, Some(&left_dv))
     } else {
-        let sc = |v: &DV| compact_json_scalar(&v.to_scalar());
         let (mut added, mut removed, mut modified) = (0usize, 0usize, 0usize);
         let mut out_s = String::new();
         for op in &ops {
@@ -896,11 +861,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                 }
                 DO::Test { path, value } => ("\x1b[36m", format!("? {path}: {}", sc(value))),
             };
-            if color {
-                let _ = writeln!(out_s, "{ansi}{line}\x1b[0m");
-            } else {
-                let _ = writeln!(out_s, "{line}");
-            }
+            push_colored_ln(&mut out_s, color, ansi, &line);
         }
         if o.stat && !ops.is_empty() {
             let _ = writeln!(
@@ -910,19 +871,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         }
         out_s
     };
-    if !text.is_empty()
-        && let Some(ex) = emit_bytes(o, None, text.as_bytes(), &mut out)?
-    {
-        return Ok(ex);
-    }
-    if let Err(e) = out.flush_final() {
-        return map_write_err(stury::model::write::WriteError::Io(e));
-    }
-    Ok(RunExit::Code(if ops.is_empty() {
-        EXIT_OK
-    } else {
-        EXIT_FALSE_OR_DIRTY
-    }))
+    finish_diff_bytes(o, text.as_bytes(), ops.is_empty(), &mut out)
 }
 
 fn conflict_kind_label(k: ConflictKind) -> &'static str {

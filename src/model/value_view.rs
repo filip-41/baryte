@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::model::columnar::{
-    LogicalType, ScalarValue, TimeUnit, VariantRef, cmp_decimal_vs_f64, cmp_decimal128_exact,
-    decode_variant_framed, timestamp_to_nanos,
+    LogicalType, ScalarValue, TimeUnit, cmp_decimal_vs_f64, cmp_decimal128_exact,
+    timestamp_to_nanos,
 };
 
 /// 8-byte-aligned little-endian `i128` keeping [`ValueView`] at 24 bytes without `unsafe`.
@@ -206,19 +206,6 @@ impl<'a> ValueView<'a> {
     #[must_use]
     pub(crate) const fn is_numeric(self) -> bool {
         matches!(self, Self::Float64(_)) || self.as_decimal().is_some()
-    }
-
-    /// Decodes a framed `Variant` view into a [`VariantRef`], if valid.
-    #[allow(dead_code)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn as_variant_ref(self) -> Option<VariantRef<'a>> {
-        match self {
-            Self::Variant(framed) => {
-                decode_variant_framed(framed).and_then(|(m, v)| VariantRef::decode(m, v))
-            }
-            _ => None,
-        }
     }
 
     /// Strict same-family comparison for statistics pruning.

@@ -269,22 +269,7 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
             false
         };
 
-        let val = match kind {
-            NodeKind::Null => ScalarValue::Null,
-            NodeKind::False => ScalarValue::Bool(false),
-            NodeKind::True => ScalarValue::Bool(true),
-            NodeKind::String => ScalarValue::Utf8(decode_json_str(
-                self.src,
-                lo,
-                len,
-                flags,
-                &mut self.unesc_buf,
-            )),
-            NodeKind::Number => {
-                decode_scalar_number(&self.src[lo as usize..lo as usize + len as usize], flags)
-            }
-            _ => ScalarValue::Null,
-        };
+        let val = decode_node_scalar(self.src, lo, len, kind, flags, &mut self.unesc_buf);
 
         let act = self.emit(StreamEvent::Leaf {
             path: self.path.clone(),
@@ -331,6 +316,26 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
     }
 }
 
+#[inline]
+fn decode_node_scalar(
+    src: &[u8],
+    lo: u64,
+    len: u32,
+    kind: NodeKind,
+    flags: u16,
+    unesc_buf: &mut Vec<u8>,
+) -> ScalarValue {
+    match kind {
+        NodeKind::False => ScalarValue::Bool(false),
+        NodeKind::True => ScalarValue::Bool(true),
+        NodeKind::String => ScalarValue::Utf8(decode_json_str(src, lo, len, flags, unesc_buf)),
+        NodeKind::Number => {
+            decode_scalar_number(&src[lo as usize..lo as usize + len as usize], flags)
+        }
+        _ => ScalarValue::Null,
+    }
+}
+
 enum FusedFrame {
     Arr {
         elems: Vec<ScalarValue>,
@@ -344,6 +349,46 @@ enum FusedFrame {
         parent_slot: usize,
         had_child: bool,
     },
+}
+
+impl FusedFrame {
+    #[inline]
+    fn empty(kind: NodeKind, parent_slot: usize) -> Self {
+        if kind == NodeKind::Array {
+            Self::Arr {
+                elems: Vec::new(),
+                cursor: 0,
+                parent_slot,
+                had_child: false,
+            }
+        } else {
+            Self::Obj {
+                fields: Vec::new(),
+                pending_key: None,
+                parent_slot,
+                had_child: false,
+            }
+        }
+    }
+
+    #[inline]
+    fn open_in_slot(kind: NodeKind, parent_slot: usize, slot: &mut ScalarValue) -> Self {
+        match (kind, slot) {
+            (NodeKind::Array, ScalarValue::List(existing)) => Self::Arr {
+                elems: core::mem::take(existing),
+                cursor: 0,
+                parent_slot,
+                had_child: false,
+            },
+            (NodeKind::Object, ScalarValue::Struct(existing)) => Self::Obj {
+                fields: core::mem::take(existing),
+                pending_key: None,
+                parent_slot,
+                had_child: false,
+            },
+            _ => Self::empty(kind, parent_slot),
+        }
+    }
 }
 
 /// Direct zero-DOM [`DemandSink`] reconstructing truncated [`ScalarValue`] documents without
@@ -484,23 +529,7 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
             // container out of the parent slot into the new frame, so nested resets (scalars,
             // `null`, empty `{}`/`[]`, or mismatched kinds) wipe the exact slot in document order.
             let next_frame = match self.build_stack.last_mut() {
-                None => {
-                    if kind == NodeKind::Array {
-                        FusedFrame::Arr {
-                            elems: Vec::new(),
-                            cursor: 0,
-                            parent_slot: 0,
-                            had_child: false,
-                        }
-                    } else {
-                        FusedFrame::Obj {
-                            fields: Vec::new(),
-                            pending_key: None,
-                            parent_slot: 0,
-                            had_child: false,
-                        }
-                    }
-                }
+                None => FusedFrame::empty(kind, 0),
                 Some(FusedFrame::Arr {
                     elems,
                     cursor,
@@ -511,32 +540,7 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
                     let idx = *cursor;
                     *cursor += 1;
                     if idx < elems.len() {
-                        match (kind, &mut elems[idx]) {
-                            (NodeKind::Array, ScalarValue::List(existing)) => FusedFrame::Arr {
-                                elems: core::mem::take(existing),
-                                cursor: 0,
-                                parent_slot: idx,
-                                had_child: false,
-                            },
-                            (NodeKind::Object, ScalarValue::Struct(existing)) => FusedFrame::Obj {
-                                fields: core::mem::take(existing),
-                                pending_key: None,
-                                parent_slot: idx,
-                                had_child: false,
-                            },
-                            (NodeKind::Array, _) => FusedFrame::Arr {
-                                elems: Vec::new(),
-                                cursor: 0,
-                                parent_slot: idx,
-                                had_child: false,
-                            },
-                            (_, _) => FusedFrame::Obj {
-                                fields: Vec::new(),
-                                pending_key: None,
-                                parent_slot: idx,
-                                had_child: false,
-                            },
-                        }
+                        FusedFrame::open_in_slot(kind, idx, &mut elems[idx])
                     } else {
                         if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
                             self.error =
@@ -545,21 +549,7 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
                         }
                         self.nodes_used += 1;
                         elems.push(ScalarValue::Null);
-                        if kind == NodeKind::Array {
-                            FusedFrame::Arr {
-                                elems: Vec::new(),
-                                cursor: 0,
-                                parent_slot: idx,
-                                had_child: false,
-                            }
-                        } else {
-                            FusedFrame::Obj {
-                                fields: Vec::new(),
-                                pending_key: None,
-                                parent_slot: idx,
-                                had_child: false,
-                            }
-                        }
+                        FusedFrame::empty(kind, idx)
                     }
                 }
                 Some(FusedFrame::Obj {
@@ -571,32 +561,7 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
                     *had_child = true;
                     let key = pending_key.take().unwrap_or_default();
                     if let Some(idx) = fields.iter().position(|(fk, _)| *fk == key) {
-                        match (kind, &mut fields[idx].1) {
-                            (NodeKind::Array, ScalarValue::List(existing)) => FusedFrame::Arr {
-                                elems: core::mem::take(existing),
-                                cursor: 0,
-                                parent_slot: idx,
-                                had_child: false,
-                            },
-                            (NodeKind::Object, ScalarValue::Struct(existing)) => FusedFrame::Obj {
-                                fields: core::mem::take(existing),
-                                pending_key: None,
-                                parent_slot: idx,
-                                had_child: false,
-                            },
-                            (NodeKind::Array, _) => FusedFrame::Arr {
-                                elems: Vec::new(),
-                                cursor: 0,
-                                parent_slot: idx,
-                                had_child: false,
-                            },
-                            (_, _) => FusedFrame::Obj {
-                                fields: Vec::new(),
-                                pending_key: None,
-                                parent_slot: idx,
-                                had_child: false,
-                            },
-                        }
+                        FusedFrame::open_in_slot(kind, idx, &mut fields[idx].1)
                     } else {
                         if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
                             self.error =
@@ -606,21 +571,7 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
                         self.nodes_used += 1;
                         let idx = fields.len();
                         fields.push((key, ScalarValue::Null));
-                        if kind == NodeKind::Array {
-                            FusedFrame::Arr {
-                                elems: Vec::new(),
-                                cursor: 0,
-                                parent_slot: idx,
-                                had_child: false,
-                            }
-                        } else {
-                            FusedFrame::Obj {
-                                fields: Vec::new(),
-                                pending_key: None,
-                                parent_slot: idx,
-                                had_child: false,
-                            }
-                        }
+                        FusedFrame::empty(kind, idx)
                     }
                 }
             };
@@ -655,22 +606,7 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
             self.error = Some(String::from("fromstream depth limit exceeded"));
             return ((), SinkAction::Abort);
         }
-        let val = match kind {
-            NodeKind::Null => ScalarValue::Null,
-            NodeKind::False => ScalarValue::Bool(false),
-            NodeKind::True => ScalarValue::Bool(true),
-            NodeKind::String => ScalarValue::Utf8(decode_json_str(
-                self.src,
-                lo,
-                len,
-                flags,
-                &mut self.unesc_buf,
-            )),
-            NodeKind::Number => {
-                decode_scalar_number(&self.src[lo as usize..lo as usize + len as usize], flags)
-            }
-            _ => ScalarValue::Null,
-        };
+        let val = decode_node_scalar(self.src, lo, len, kind, flags, &mut self.unesc_buf);
         ((), self.attach_scalar_to_parent(val))
     }
 

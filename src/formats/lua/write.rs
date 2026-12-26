@@ -13,7 +13,8 @@ use crate::model::cst::tree::token_flags as TF;
 use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    WriteError, WriteOptions, present_facts, write_f64_json_bytes, write_i64_bytes, write_u64_bytes,
+    WriteError, WriteOptions, emit_comments_with, present_facts, write_f64_json_bytes,
+    write_i64_bytes, write_u64_bytes,
 };
 use crate::model::{NodeKind, TreeTape};
 
@@ -146,43 +147,39 @@ fn emit_lua_comments(
     compact: bool,
     out: &mut Vec<u8>,
 ) {
-    let Some(f) = facts else { return };
-    let Ok(ni) = u32::try_from(idx) else { return };
+    if !compact {
+        emit_comments_with(
+            tape,
+            facts,
+            idx,
+            b"-- ",
+            &[b"--"],
+            false,
+            |o| push_write_indent(o, depth, opts, 0),
+            out,
+        );
+        return;
+    }
+    let (Some(f), Ok(ni)) = (facts, u32::try_from(idx)) else {
+        return;
+    };
     let src = tape.src();
     for e in f.facts_for(ni) {
         if let FactKind::Comment(sp) = e.kind
             && let Some(raw) = f.resolve_span(sp, src)
             && !raw.is_empty()
         {
-            if compact {
-                let body = raw.strip_prefix(b"--").unwrap_or(raw);
-                let eq = min_long_eq(body);
-                out.extend_from_slice(b"--[");
-                out.resize(out.len() + eq, b'=');
-                out.push(b'[');
-                for &b in body {
-                    out.push(if b == 0 { b' ' } else { b });
-                }
-                out.push(b']');
-                out.resize(out.len() + eq, b'=');
-                out.extend_from_slice(b"] ");
-            } else {
-                for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    push_write_indent(out, depth, opts, 0);
-                    if li > 0 || !line.starts_with(b"--") {
-                        out.extend_from_slice(b"-- ");
-                    }
-                    for &b in line {
-                        out.push(if (b < 0x20 && b != b'\t') || b == 0x7F {
-                            b' '
-                        } else {
-                            b
-                        });
-                    }
-                    out.push(b'\n');
-                }
+            let body = raw.strip_prefix(b"--").unwrap_or(raw);
+            let eq = min_long_eq(body);
+            out.extend_from_slice(b"--[");
+            out.resize(out.len() + eq, b'=');
+            out.push(b'[');
+            for &b in body {
+                out.push(if b == 0 { b' ' } else { b });
             }
+            out.push(b']');
+            out.resize(out.len() + eq, b'=');
+            out.extend_from_slice(b"] ");
         }
     }
 }

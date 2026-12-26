@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 
 use crate::kern::utf8::validate_utf8;
+use crate::model::binary_codec::define_binary_decode_drivers;
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
 use crate::model::{
     DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, ValidateSink, node_flags,
@@ -19,136 +20,13 @@ fn need(ok: bool, e: MsgPackError) -> Result<(), MsgPackError> {
     if ok { Ok(()) } else { Err(e) }
 }
 
-/// Validates a single MessagePack document with default [`MsgPackOptions`] without allocating a
-/// tape or facts side-table.
-pub fn validate(src: &[u8]) -> Result<(), MsgPackError> {
-    validate_with_options(src, MsgPackOptions::default())
-}
-
-/// Validates a single MessagePack document with explicit [`MsgPackOptions`] without allocating a
-/// tape or facts side-table.
-pub fn validate_with_options(src: &[u8], opts: MsgPackOptions) -> Result<(), MsgPackError> {
-    need(!src.is_empty(), MsgPackError::Empty)?;
-    let (mut dec, mut stack) = (
-        Decoder::<ValidateSink, false>::with_sink(src, opts, ValidateSink),
-        Vec::with_capacity(16),
-    );
-    let end = dec.decode_one(0, &mut stack)?;
-    need(end == src.len(), MsgPackError::TrailingBytes(end as u64))?;
-    Ok(())
-}
-
-/// Validates a concatenated MessagePack multi-document stream with default [`MsgPackOptions`]
-/// without allocating a tape or facts side-table.
-pub fn validate_stream(src: &[u8]) -> Result<(), MsgPackError> {
-    validate_stream_with_options(src, MsgPackOptions::default())
-}
-
-/// Validates a concatenated MessagePack multi-document stream with explicit [`MsgPackOptions`]
-/// without allocating a tape or facts side-table.
-pub fn validate_stream_with_options(src: &[u8], opts: MsgPackOptions) -> Result<(), MsgPackError> {
-    let mut dec = Decoder::<ValidateSink, false>::with_sink(src, opts, ValidateSink);
-    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
-    while pos < src.len() {
-        dec.node_count = 0;
-        dec.regs = dec.sink.init_regs();
-        pos = dec.decode_one(pos, &mut stack)?;
-    }
-    Ok(())
-}
-
-/// Parses a single MessagePack document into a [`MsgPackDocument`] with default options.
-pub fn parse(src: &[u8]) -> Result<MsgPackDocument<'_>, MsgPackError> {
-    parse_with_options(src, MsgPackOptions::default())
-}
-
-/// Parses a single MessagePack document into a [`MsgPackDocument`] with explicit options.
-pub fn parse_with_options(
-    src: &[u8],
-    opts: MsgPackOptions,
-) -> Result<MsgPackDocument<'_>, MsgPackError> {
-    need(!src.is_empty(), MsgPackError::Empty)?;
-    let (mut dec, mut stack) = (
-        Decoder::new(src, opts, src.len() >> 4),
-        Vec::with_capacity(16),
-    );
-    let end = dec.decode_one(0, &mut stack).map_err(|e| dec.map_err(e))?;
-    need(end == src.len(), MsgPackError::TrailingBytes(end as u64))?;
-    let tape = dec.sink.finish(end as u64)?;
-    dec.facts.finalize();
-    Ok(MsgPackDocument {
-        tape,
-        facts: dec.facts,
-    })
-}
-
-/// Parses a concatenated MessagePack multi-document stream with default options.
-pub fn parse_stream(src: &[u8]) -> Result<Vec<MsgPackDocument<'_>>, MsgPackError> {
-    parse_stream_with_options(src, MsgPackOptions::default())
-}
-
-/// Parses a concatenated MessagePack multi-document stream with explicit options.
-pub fn parse_stream_with_options(
-    src: &[u8],
-    opts: MsgPackOptions,
-) -> Result<Vec<MsgPackDocument<'_>>, MsgPackError> {
-    let (mut docs, mut total) = (Vec::new(), 0usize);
-    parse_stream_each_with_options(src, opts, |tape, facts| {
-        let tape = tape.clone();
-        let facts = facts.map_or_else(TreeFacts::new, Clone::clone);
-        let bytes = core::mem::size_of::<MsgPackDocument<'_>>()
-            .saturating_add(tape.nodes().len().saturating_mul(16) + tape.arena().len())
-            .saturating_add(facts.entries().len().saturating_mul(16) + facts.arena().len());
-        total = total.saturating_add(bytes);
-        need(total <= opts.max_bytes, MsgPackError::LimitExceeded(0))?;
-        docs.try_reserve(1)
-            .map_err(|_| MsgPackError::LimitExceeded(0))?;
-        docs.push(MsgPackDocument { tape, facts });
-        Ok::<(), MsgPackError>(())
-    })?;
-    Ok(docs)
-}
-
-/// Streams a MessagePack sequence record-by-record into a reused tape buffer, invoking `on_doc`
-/// with each decoded `(&TreeTape, Option<&TreeFacts>)` without retaining documents.
-pub fn parse_stream_each<'src, E: From<MsgPackError>>(
-    src: &'src [u8],
-    on_doc: impl FnMut(&TreeTape<'src>, Option<&TreeFacts>) -> Result<(), E>,
-) -> Result<(), E> {
-    parse_stream_each_with_options(src, MsgPackOptions::default(), on_doc)
-}
-
-/// Streams a MessagePack sequence record-by-record with explicit [`MsgPackOptions`].
-pub fn parse_stream_each_with_options<'src, E: From<MsgPackError>>(
-    src: &'src [u8],
-    opts: MsgPackOptions,
-    mut on_doc: impl FnMut(&TreeTape<'src>, Option<&TreeFacts>) -> Result<(), E>,
-) -> Result<(), E> {
-    let mut dec = Decoder::new(src, opts, (src.len() >> 4).min(256));
-    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
-    while pos < src.len() {
-        dec.sink.reset();
-        dec.regs = dec.sink.init_regs();
-        if !dec.facts.is_empty() {
-            dec.facts = TreeFacts::new();
-        }
-        dec.node_count = 0;
-        let next = dec
-            .decode_one(pos, &mut stack)
-            .map_err(|e| dec.map_err(e))?;
-        let tape = dec
-            .sink
-            .finish_in_place(next as u64)
-            .map_err(MsgPackError::from)?;
-        let facts = (!dec.facts.is_empty()).then(|| {
-            dec.facts.finalize();
-            &dec.facts
-        });
-        on_doc(tape, facts)?;
-        pos = next;
-    }
-    Ok(())
-}
+define_binary_decode_drivers!(
+    MsgPackOptions,
+    MsgPackDocument,
+    MsgPackError,
+    "MessagePack",
+    "concatenated MessagePack multi-document stream"
+);
 
 #[inline(always)]
 fn take_bytes(src: &[u8], pos: usize, n: usize) -> Result<&[u8], MsgPackError> {
@@ -170,26 +48,10 @@ pub(super) fn read_be(src: &[u8], pos: usize, n: usize) -> Result<u64, MsgPackEr
     })
 }
 
-pub(super) fn decode_stream_to_sink<S: DemandSink>(
-    src: &[u8],
-    opts: MsgPackOptions,
-    sink: S,
-    mut on_doc: impl FnMut(&mut S, usize) -> Result<(), MsgPackError>,
-) -> Result<S, MsgPackError> {
-    let mut dec = Decoder::<S, false>::with_sink(src, opts, sink);
-    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
-    while pos < src.len() {
-        dec.regs = dec.sink.init_regs();
-        pos = dec.decode_one(pos, &mut stack)?;
-        on_doc(&mut dec.sink, pos)?;
-    }
-    Ok(dec.sink)
-}
-
 #[derive(Clone, Copy)]
-struct Frame(bool, u64, bool); // (is_map, rem, key)
+pub(super) struct Frame(bool, u64, bool); // (is_map, rem, key)
 
-struct Decoder<'src, S: DemandSink = TapeSink<'src>, const TRACK_FACTS: bool = true> {
+pub(super) struct Decoder<'src, S: DemandSink = TapeSink<'src>, const TRACK_FACTS: bool = true> {
     src: &'src [u8],
     opts: MsgPackOptions,
     sink: S,
@@ -199,9 +61,6 @@ struct Decoder<'src, S: DemandSink = TapeSink<'src>, const TRACK_FACTS: bool = t
 }
 
 impl<'src> Decoder<'src, TapeSink<'src>, true> {
-    fn new(src: &'src [u8], opts: MsgPackOptions, cap: usize) -> Self {
-        Self::with_sink(src, opts, TapeSink::with_capacity(src, cap))
-    }
     fn map_err(&self, e: MsgPackError) -> MsgPackError {
         if let MsgPackError::LimitExceeded(pos) = e
             && let Some(k) = self.sink.failure_kind()
@@ -213,6 +72,13 @@ impl<'src> Decoder<'src, TapeSink<'src>, true> {
 }
 
 impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS> {
+    fn make(src: &'src [u8], opts: MsgPackOptions, sink: S) -> Self {
+        Self::with_sink(src, opts, sink)
+    }
+    fn reset_item(&mut self) {
+        self.node_count = 0;
+        self.regs = self.sink.init_regs();
+    }
     fn with_sink(src: &'src [u8], opts: MsgPackOptions, mut sink: S) -> Self {
         let regs = sink.init_regs();
         Self {
