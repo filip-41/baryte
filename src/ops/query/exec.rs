@@ -1,8 +1,11 @@
 //! Vectorized execution driver mapping every physical [`crate::ir::PlanOp`] onto
-//! [`crate::engine`] operators.
+//! [`crate::engine`] operators, including streaming Grace `HashJoin` over [`BatchSpool`],
+//! multi-`DynamicFilterSlot` scan pushdown, DAG-lowered `DelimJoin`, and vectorized `UnnestOp`.
+
+#![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -10,29 +13,35 @@ use alloc::vec::Vec;
 
 use crate::engine::stdlib::{scalar_to_string, scalars_to_column};
 use crate::engine::{
-    ArtifactStore, BatchSink, BudgetPool, DynMorselSource, EngineConfig, EngineError, FilterOp,
-    HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact, LimitSink,
-    OpFactory, OpStatus, OperatorProfile, OrdScalar, PipelineGraph, PipelineStage, ProjectOp,
-    PushOperator, QueryProfile, Sink, StageId, VmPushOp, aggregate_batches, eval_expr_arena,
-    hash_join_batches,
+    ArtifactStore, BatchSink, BudgetPool, DynMorselCursor, DynMorselSource, EngineConfig,
+    EngineError, FilterOp, HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource,
+    JoinBuildArtifact, LimitSink, OpFactory, OpStatus, OperatorProfile, OrdScalar, PipelineGraph,
+    PipelineSink, PipelineStage, ProjectOp, PushOperator, QueryProfile, Sink, SinkContext,
+    SpillBatchReader, SpillBatchWriter, SpillSegment, StageArtifact, StageId, VmPushOp, WorkerSink,
+    aggregate_batches, eval_expr_arena, hash_join_batches, hash_join_batches_into_sink,
 };
-use crate::host::{CancelToken, Clock, Executor};
+use crate::host::{CancelToken, Clock, Executor, InlineExecutor, SyncLock};
 use crate::ir::{
-    AggOp, AggregateSpec, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind, JqProgram, Op,
-    PlanArena, PlanId, PlanOp, SetOpKind, UnaryOp,
+    AggOp, AggregateSpec, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind, JoinSpec,
+    JqProgram, Op, PlanArena, PlanId, PlanOp, SetOpKind, UnaryOp,
+};
+use crate::model::columnar::hash::{
+    hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash_numeric_u64,
 };
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType,
-    OwnedBatch, ScalarValue,
+    OwnedBatch, ScalarValue, ValidityBitmap, VectorBatch,
 };
+use crate::model::{SourceError, SourceErrorKind};
 
+use super::sources::{OwnedBatchMorselSource, wrap_extra_dynamic_filters};
 use super::{
-    BatchTableSource, OwnedBatchMorselSource, QueryEngine, QueryError, QueryPlan, QueryResult,
-    QueryStreamResult, child_for_embed, col_name, make_batch, make_collect_sink, rows_to_batch,
-    single_col_batch, table_schema_from_batches,
+    QueryEngine, QueryError, QueryPlan, QueryResult, QueryStreamResult, col_name, make_batch,
+    make_collect_sink, rows_to_batch, single_col_batch,
 };
 
 const MAX_RECURSIVE_ITERS: usize = 10_000;
+const GRACE_PARTITIONS: usize = 16;
 
 type EvalOut = (Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>);
 type ExecArtifactOpFactory = Arc<
@@ -68,14 +77,14 @@ fn check_cancel_every(
 
 pub(super) fn resolve_budget(engine: &QueryEngine) -> Arc<BudgetPool> {
     engine
-        .options
+        .options_ref()
         .engine
         .budget_pool
         .clone()
         .unwrap_or_else(|| {
             Arc::new(BudgetPool::new(
-                engine.options.engine.memory_limit,
-                engine.options.engine.spill_io.clone(),
+                engine.options_ref().engine.memory_limit,
+                engine.options_ref().engine.spill_io.clone(),
             ))
         })
 }
@@ -105,9 +114,19 @@ fn join_artifact(
         .ok_or(EngineError::InvalidPlan("missing join build artifact"))
 }
 
+type ExecArtifactSourceFactory = Arc<
+    dyn Fn(
+            &ArtifactStore,
+            &Arc<dyn BudgetAccount>,
+        ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError>
+        + Send
+        + Sync,
+>;
+
 enum OpenInput {
     External(usize),
     UpstreamBatches(Vec<StageId>),
+    ArtifactSource(Vec<StageId>, ExecArtifactSourceFactory),
 }
 
 enum OpenOp {
@@ -177,6 +196,7 @@ impl Lowered {
     }
 }
 
+#[derive(Clone)]
 struct PendingDynFilter {
     slot: Arc<DynamicFilterSlot>,
     build_sid: StageId,
@@ -187,6 +207,7 @@ struct DagBuilder {
     graph: PipelineGraph,
     sources: Vec<Box<dyn DynMorselSource<'static>>>,
     exprs: Arc<ExprArena>,
+    delim_stages: BTreeMap<u32, (StageId, Vec<LogicalType>)>,
 }
 
 impl DagBuilder {
@@ -195,6 +216,7 @@ impl DagBuilder {
             graph: PipelineGraph::empty(config),
             sources: Vec::new(),
             exprs,
+            delim_stages: BTreeMap::new(),
         }
     }
     fn push_source(&mut self, src: Box<dyn DynMorselSource<'static>>) -> usize {
@@ -243,6 +265,14 @@ impl DagBuilder {
             OpenInput::External(src_idx) => self.graph.add_source_stage(src_idx, st.deps, ps),
             OpenInput::UpstreamBatches(up_ids) => {
                 self.graph.add_stage_with_deps(up_ids, st.deps, ps)
+            }
+            OpenInput::ArtifactSource(mut art_deps, make_src) => {
+                for d in st.deps {
+                    if !art_deps.contains(&d) {
+                        art_deps.push(d);
+                    }
+                }
+                self.graph.add_artifact_source_stage(art_deps, make_src, ps)
             }
         }
     }
@@ -305,7 +335,7 @@ fn execute_plan_with_budget_at_depth(
 ) -> Result<QueryStreamResult, QueryError> {
     let t0 = clock.now_ns();
     let mut run_plan = plan.optimized.plan.clone();
-    substitute_params(run_plan.exprs_mut(), &engine.params)?;
+    substitute_params(run_plan.exprs_mut(), engine.params_map())?;
     let mut state = ExecState {
         engine,
         plan_ref: plan,
@@ -389,7 +419,7 @@ fn substitute_params(
             let val = params
                 .get(name)
                 .cloned()
-                .ok_or_else(|| invalid_plan("missing query parameter binding"))?;
+                .ok_or_else(|| QueryError::MissingParam(String::from(name)))?;
             let lit_id = arena.lit_expr(val);
             if let Some(n) = arena.node(lit_id) {
                 arena.set_node(id, n);
@@ -431,7 +461,7 @@ fn single_distinct_agg_col(spec: &AggregateSpec) -> Option<usize> {
         .then_some(d)
 }
 
-fn is_pure_jq_vm_program(program: &JqProgram) -> bool {
+pub(super) fn is_pure_jq_vm_program(program: &JqProgram) -> bool {
     program.embeds.is_empty()
         && program.globals.is_empty()
         && program.module_meta.is_empty()
@@ -457,6 +487,86 @@ fn is_pure_jq_vm_program(program: &JqProgram) -> bool {
         })
 }
 
+// ---------------------------------------------------------------------------
+// Columnar gather & vectorized `UnnestOp` + streaming `NullDefaultsOp`
+// ---------------------------------------------------------------------------
+
+/// Gathers `sel` (which may repeat indices) from `col` directly into a dense owned
+/// [`ColumnVector`] without `ScalarValue` boxing or cloning full flat source buffers.
+fn gather_col_by_sel(col: &ColumnVector<'static>, sel: &[u32]) -> ColumnVector<'static> {
+    let val = col
+        .validity()
+        .map(|bm| bm.compact_by_sel(sel))
+        .filter(|c| !c.all_are_valid());
+    let abs = col
+        .absent()
+        .map(|bm| bm.compact_by_sel(sel))
+        .filter(|c| c.count_valid() > 0)
+        .map(Box::new);
+
+    macro_rules! gather_flat {
+        ($var:ident, $v:expr) => {{
+            let mut out = Vec::with_capacity(sel.len());
+            for &r in sel {
+                out.push($v[r as usize]);
+            }
+            return ColumnVector::with_validity_and_absent(
+                col.logical_type.clone(),
+                ColumnData::$var(out),
+                val,
+                abs,
+            );
+        }};
+    }
+
+    match &col.data {
+        ColumnData::FlatBool(v) => gather_flat!(FlatBool, v),
+        ColumnData::FlatI32(v) => gather_flat!(FlatI32, v),
+        ColumnData::FlatI64(v) => gather_flat!(FlatI64, v),
+        ColumnData::FlatU64(v) => gather_flat!(FlatU64, v),
+        ColumnData::FlatF64(v) => gather_flat!(FlatF64, v),
+        ColumnData::FlatI128(v) => gather_flat!(FlatI128, v),
+        ColumnData::StringView { views, buffers } => {
+            let mut out = Vec::with_capacity(sel.len());
+            for &r in sel {
+                out.push(views[r as usize]);
+            }
+            ColumnVector::with_validity_and_absent(
+                col.logical_type.clone(),
+                ColumnData::StringView {
+                    views: out,
+                    buffers: buffers.clone(),
+                },
+                val,
+                abs,
+            )
+        }
+        ColumnData::Constant { value, .. } => ColumnVector::with_validity_and_absent(
+            col.logical_type.clone(),
+            ColumnData::Constant {
+                value: value.clone(),
+                len: sel.len(),
+            },
+            val,
+            abs,
+        ),
+        _ => {
+            let mut c = col.clone();
+            c.compact_by_sel(sel);
+            c
+        }
+    }
+}
+
+fn gather_batch_by_sel(batch: &OwnedBatch, sel: &[u32]) -> OwnedBatch {
+    let cols = batch
+        .columns
+        .iter()
+        .map(|c| gather_col_by_sel(c, sel))
+        .collect();
+    make_batch(cols, sel.len())
+}
+
 struct UnnestOp {
     col: usize,
     with_ordinality: bool,
@@ -466,8 +576,243 @@ struct UnnestOp {
     cur_batch: Option<OwnedBatch>,
     cur_row: usize,
     cur_item: usize,
-    cached_row: Option<(usize, Vec<ScalarValue>, Option<Vec<ScalarValue>>)>,
     next_sub_seq: u32,
+}
+
+impl UnnestOp {
+    fn build_ord_col(ord_vals: Vec<i64>, null_rows: &[usize]) -> ColumnVector<'static> {
+        let val = if null_rows.is_empty() {
+            None
+        } else {
+            let mut bm = ValidityBitmap::all_valid(ord_vals.len());
+            for &r in null_rows {
+                bm.set_null(r);
+            }
+            Some(bm)
+        };
+        ColumnVector::with_validity(LogicalType::Int64, ColumnData::FlatI64(ord_vals), val)
+    }
+
+    fn execute_list_fast(
+        &mut self,
+        batch: &OwnedBatch,
+        offsets: &[u32],
+        values: &ColumnVector<'static>,
+    ) -> Result<(Option<OwnedBatch>, bool), EngineError> {
+        let in_len = batch.len();
+        let src_seq = batch.batch_seq;
+        let sel = batch.sel.as_deref();
+        let list_col = &batch.columns[self.col];
+        let mut parent_sel = Vec::with_capacity(if self.standalone {
+            0
+        } else {
+            BATCH_SIZE.min(256)
+        });
+        let mut elem_sel = Vec::with_capacity(BATCH_SIZE.min(256));
+        let mut elem_nulls = Vec::new();
+        let mut ord_vals = Vec::with_capacity(if self.with_ordinality {
+            BATCH_SIZE.min(256)
+        } else {
+            0
+        });
+        let mut ord_nulls = Vec::new();
+        let mut emitted = 0usize;
+
+        while self.cur_row < in_len && emitted < BATCH_SIZE {
+            let phys = sel.map_or(self.cur_row, |s| s[self.cur_row] as usize);
+            let (start, end) = if !list_col.is_valid(phys) || list_col.is_absent(phys) {
+                (0usize, 0usize)
+            } else {
+                (offsets[phys] as usize, offsets[phys + 1] as usize)
+            };
+            let len = end.saturating_sub(start);
+            if len == 0 {
+                if self.outer {
+                    if !self.standalone {
+                        parent_sel.push(phys as u32);
+                    }
+                    elem_sel.push(0);
+                    elem_nulls.push(emitted);
+                    if self.with_ordinality {
+                        ord_vals.push(0);
+                        ord_nulls.push(emitted);
+                    }
+                    emitted += 1;
+                }
+                self.cur_row += 1;
+                self.cur_item = 0;
+            } else {
+                let take = (len - self.cur_item).min(BATCH_SIZE - emitted);
+                if !self.standalone {
+                    parent_sel.resize(parent_sel.len() + take, phys as u32);
+                }
+                let base_idx = start + self.cur_item;
+                for k in 0..take {
+                    elem_sel.push((base_idx + k) as u32);
+                    if self.with_ordinality {
+                        ord_vals.push((self.cur_item + k + 1) as i64);
+                    }
+                }
+                emitted += take;
+                self.cur_item += take;
+                if self.cur_item >= len {
+                    self.cur_row += 1;
+                    self.cur_item = 0;
+                }
+            }
+        }
+        let done = self.cur_row >= in_len;
+        if emitted == 0 {
+            return Ok((None, done));
+        }
+
+        let elem_ty = self
+            .out_schema
+            .get(if self.standalone {
+                0
+            } else {
+                batch.columns.len()
+            })
+            .cloned()
+            .unwrap_or_else(|| values.logical_type.clone());
+        let mut out_cols = Vec::with_capacity(
+            (if self.standalone {
+                0
+            } else {
+                batch.columns.len()
+            }) + 1
+                + usize::from(self.with_ordinality),
+        );
+        if !self.standalone {
+            for col in &batch.columns {
+                out_cols.push(gather_col_by_sel(col, &parent_sel));
+            }
+        }
+        let elem_col = if values.is_empty() {
+            ColumnVector::with_validity(
+                elem_ty,
+                ColumnData::Constant {
+                    value: ScalarValue::Null,
+                    len: emitted,
+                },
+                Some(ValidityBitmap::all_null(emitted)),
+            )
+        } else {
+            let mut gathered = gather_col_by_sel(values, &elem_sel);
+            if !elem_nulls.is_empty() {
+                let mut bm = gathered
+                    .validity()
+                    .cloned()
+                    .unwrap_or_else(|| ValidityBitmap::all_valid(emitted));
+                for &r in &elem_nulls {
+                    bm.set_null(r);
+                }
+                gathered.set_arrow_validity(Some(bm));
+            }
+            gathered
+        };
+        out_cols.push(elem_col);
+        if self.with_ordinality {
+            out_cols.push(Self::build_ord_col(ord_vals, &ord_nulls));
+        }
+        let mut out = make_batch(out_cols, emitted);
+        out.batch_seq = src_seq;
+        out.batch_sub_seq = self.next_sub_seq;
+        self.next_sub_seq = self.next_sub_seq.saturating_add(1);
+        Ok((Some(out), done))
+    }
+
+    fn execute_generic(
+        &mut self,
+        batch: &OwnedBatch,
+    ) -> Result<(Option<OwnedBatch>, bool), EngineError> {
+        let in_len = batch.len();
+        let src_seq = batch.batch_seq;
+        let sel = batch.sel.as_deref();
+        let mut parent_sel = Vec::new();
+        let mut out_items = Vec::new();
+        let mut ord_vals = Vec::new();
+        let mut ord_nulls = Vec::new();
+
+        while self.cur_row < in_len && out_items.len() < BATCH_SIZE {
+            let phys = sel.map_or(self.cur_row, |s| s[self.cur_row] as usize);
+            let items = match batch
+                .columns
+                .get(self.col)
+                .map(|c| c.slice_row_typed_scalar(phys))
+            {
+                Some(ScalarValue::List(xs)) => xs,
+                _ => Vec::new(),
+            };
+            if items.is_empty() {
+                if self.outer {
+                    if !self.standalone {
+                        parent_sel.push(phys as u32);
+                    }
+                    if self.with_ordinality {
+                        ord_nulls.push(out_items.len());
+                        ord_vals.push(0);
+                    }
+                    out_items.push(ScalarValue::Null);
+                }
+                self.cur_row += 1;
+                self.cur_item = 0;
+            } else {
+                let list_len = items.len();
+                let take = (list_len - self.cur_item).min(BATCH_SIZE - out_items.len());
+                if !self.standalone {
+                    parent_sel.resize(parent_sel.len() + take, phys as u32);
+                }
+                for (k, item) in items.into_iter().skip(self.cur_item).take(take).enumerate() {
+                    if self.with_ordinality {
+                        ord_vals.push((self.cur_item + k + 1) as i64);
+                    }
+                    out_items.push(item);
+                }
+                self.cur_item += take;
+                if self.cur_item >= list_len {
+                    self.cur_row += 1;
+                    self.cur_item = 0;
+                }
+            }
+        }
+        let done = self.cur_row >= in_len;
+        if out_items.is_empty() {
+            return Ok((None, done));
+        }
+        let emitted = out_items.len();
+        let elem_ty = self
+            .out_schema
+            .get(if self.standalone {
+                0
+            } else {
+                batch.columns.len()
+            })
+            .cloned()
+            .unwrap_or(LogicalType::Variant);
+        let mut out_cols = Vec::with_capacity(
+            (if self.standalone {
+                0
+            } else {
+                batch.columns.len()
+            }) + 1
+                + usize::from(self.with_ordinality),
+        );
+        if !self.standalone {
+            for col in &batch.columns {
+                out_cols.push(gather_col_by_sel(col, &parent_sel));
+            }
+        }
+        out_cols.push(scalars_to_column(elem_ty, &out_items)?);
+        if self.with_ordinality {
+            out_cols.push(Self::build_ord_col(ord_vals, &ord_nulls));
+        }
+        let mut out = make_batch(out_cols, emitted);
+        out.batch_seq = src_seq;
+        out.batch_sub_seq = self.next_sub_seq;
+        self.next_sub_seq = self.next_sub_seq.saturating_add(1);
+        Ok((Some(out), done))
+    }
 }
 
 impl PushOperator for UnnestOp {
@@ -484,86 +829,23 @@ impl PushOperator for UnnestOp {
                 self.cur_batch,
                 self.cur_row,
                 self.cur_item,
-                self.cached_row,
                 self.next_sub_seq,
-            ) = (Some(batch), 0, 0, None, 0);
+            ) = (Some(batch), 0, 0, 0);
         }
-        let Some(batch) = self.cur_batch.as_ref() else {
+        let Some(batch) = self.cur_batch.take() else {
             return Ok(OpStatus::NeedMoreInput);
         };
-        let (in_len, src_seq, mut out_rows) = (batch.len(), batch.batch_seq, Vec::new());
-        while self.cur_row < in_len && out_rows.len() < BATCH_SIZE {
-            if self
-                .cached_row
-                .as_ref()
-                .is_none_or(|(r, _, _)| *r != self.cur_row)
-            {
-                let phys = batch
-                    .sel
-                    .as_ref()
-                    .map_or(self.cur_row, |s| s[self.cur_row] as usize);
-                let items = match batch
-                    .columns
-                    .get(self.col)
-                    .map(|c| c.slice_row_typed_scalar(phys))
-                {
-                    Some(ScalarValue::List(xs)) => xs,
-                    _ => Vec::new(),
-                };
-                let base = (!self.standalone && (!items.is_empty() || self.outer))
-                    .then(|| batch_row_scalars(batch, phys));
-                self.cached_row = Some((self.cur_row, items, base));
+        let (out_batch, done) = match batch.columns.get(self.col).map(|c| &c.data) {
+            Some(ColumnData::List { offsets, values }) => {
+                self.execute_list_fast(&batch, offsets, values)?
             }
-            let (_, ref items, ref base) = *self.cached_row.as_ref().unwrap();
-            let push_one =
-                |out: &mut Vec<Vec<ScalarValue>>, item: ScalarValue, ord: Option<ScalarValue>| {
-                    let mut r = base.as_ref().map_or_else(
-                        || vec![item.clone()],
-                        |b| {
-                            let mut v = b.clone();
-                            v.push(item.clone());
-                            v
-                        },
-                    );
-                    if let Some(o) = ord {
-                        r.push(o);
-                    }
-                    out.push(r);
-                };
-            if items.is_empty() {
-                if self.outer {
-                    push_one(
-                        &mut out_rows,
-                        ScalarValue::Null,
-                        self.with_ordinality.then_some(ScalarValue::Null),
-                    );
-                }
-                (self.cur_row, self.cur_item, self.cached_row) = (self.cur_row + 1, 0, None);
-            } else {
-                while self.cur_item < items.len() && out_rows.len() < BATCH_SIZE {
-                    push_one(
-                        &mut out_rows,
-                        items[self.cur_item].clone(),
-                        self.with_ordinality
-                            .then_some(ScalarValue::Int64((self.cur_item + 1) as i64)),
-                    );
-                    self.cur_item += 1;
-                }
-                if self.cur_item >= items.len() {
-                    (self.cur_row, self.cur_item, self.cached_row) = (self.cur_row + 1, 0, None);
-                }
-            }
+            _ => self.execute_generic(&batch)?,
+        };
+        if !done {
+            self.cur_batch = Some(batch);
         }
-        let done = self.cur_row >= in_len;
-        if done {
-            (self.cur_batch, self.cached_row) = (None, None);
-        }
-        if !out_rows.is_empty() {
-            if let Some(mut b) = rows_to_batch(&self.out_schema, &out_rows)?.pop() {
-                (b.batch_seq, b.batch_sub_seq) = (src_seq, self.next_sub_seq);
-                self.next_sub_seq = self.next_sub_seq.saturating_add(1);
-                *output = Some(b);
-            }
+        if let Some(b) = out_batch {
+            *output = Some(b);
             return Ok(if done {
                 OpStatus::NeedMoreInput
             } else {
@@ -572,6 +854,588 @@ impl PushOperator for UnnestOp {
         }
         Ok(OpStatus::NeedMoreInput)
     }
+}
+
+struct NullDefaultsOp {
+    defaults: Vec<(usize, ScalarValue)>,
+    match_col: Option<usize>,
+}
+
+impl PushOperator for NullDefaultsOp {
+    fn name(&self) -> &'static str {
+        "NullDefaults"
+    }
+    fn execute(
+        &mut self,
+        input: Option<OwnedBatch>,
+        output: &mut Option<OwnedBatch>,
+    ) -> Result<OpStatus, EngineError> {
+        if let Some(mut batch) = input
+            && !batch.is_empty()
+        {
+            apply_null_defaults(
+                core::slice::from_mut(&mut batch),
+                &self.defaults,
+                self.match_col,
+            )?;
+            *output = Some(batch);
+        }
+        Ok(OpStatus::NeedMoreInput)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Grace `HashJoin` over spillable `BatchSpool`s inside `PipelineGraph`
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_bytes_64(bytes: &[u8], seed: u64) -> u64 {
+    let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for chunk in bytes.chunks(8) {
+        let mut arr = [0u8; 8];
+        arr[..chunk.len()].copy_from_slice(chunk);
+        h = mix64(h ^ u64::from_le_bytes(arr));
+    }
+    h
+}
+
+fn hash_scalar_key(v: &ScalarValue, seed: u64) -> Option<u64> {
+    Some(match v {
+        ScalarValue::Null | ScalarValue::Absent => return None,
+        ScalarValue::Bool(b) => mix64(seed ^ u64::from(*b)),
+        ScalarValue::Int32(n) => hash_numeric_i64(i64::from(*n), seed),
+        ScalarValue::Int64(n) => hash_numeric_i64(*n, seed),
+        ScalarValue::UInt64(n) => hash_numeric_u64(*n, seed),
+        ScalarValue::Float64(f) => hash_numeric_f64(*f, seed),
+        ScalarValue::Decimal128 { value, scale, .. } => {
+            hash_numeric_decimal128(*value, *scale, seed)
+        }
+        ScalarValue::Date32(d) => mix64(seed ^ (*d as i64 as u64)),
+        ScalarValue::Timestamp64 { ticks, .. } => mix64(seed ^ (*ticks as u64)),
+        ScalarValue::Utf8(s) => hash_bytes_64(s.as_bytes(), seed),
+        ScalarValue::Binary(b) | ScalarValue::Variant(b) => hash_bytes_64(b, seed),
+        other => hash_bytes_64(scalar_to_string(other).as_bytes(), seed),
+    })
+}
+
+fn hash_col_key_row(col: &ColumnVector<'_>, phys: usize, seed: u64) -> Option<u64> {
+    if !col.is_valid(phys) || col.is_absent(phys) {
+        return None;
+    }
+    match (&col.logical_type, &col.data) {
+        (LogicalType::Int64, ColumnData::FlatI64(v)) => Some(hash_numeric_i64(v[phys], seed)),
+        (LogicalType::Int32, ColumnData::FlatI32(v)) => {
+            Some(hash_numeric_i64(i64::from(v[phys]), seed))
+        }
+        (LogicalType::UInt64, ColumnData::FlatU64(v)) => Some(hash_numeric_u64(v[phys], seed)),
+        (LogicalType::Float64, ColumnData::FlatF64(v)) => Some(hash_numeric_f64(v[phys], seed)),
+        (LogicalType::Bool, ColumnData::FlatBool(v)) => Some(mix64(seed ^ u64::from(v[phys] != 0))),
+        (LogicalType::Utf8, ColumnData::StringView { views, buffers }) => Some(hash_bytes_64(
+            views[phys].as_bytes(buffers.as_slice()),
+            seed,
+        )),
+        (LogicalType::Date32, ColumnData::FlatI32(v)) => {
+            Some(mix64(seed ^ (v[phys] as i64 as u64)))
+        }
+        (LogicalType::Timestamp64 { .. }, ColumnData::FlatI64(v)) => {
+            Some(mix64(seed ^ (v[phys] as u64)))
+        }
+        _ => hash_scalar_key(&col.slice_row_typed_scalar(phys), seed),
+    }
+}
+
+struct GracePartitionSpill {
+    segs: Vec<SpillSegment>,
+    in_mem: Vec<OwnedBatch>,
+}
+
+impl GracePartitionSpill {
+    const fn new() -> Self {
+        Self {
+            segs: Vec::new(),
+            in_mem: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.segs.is_empty() && self.in_mem.is_empty()
+    }
+
+    fn for_each_batch(
+        &self,
+        mut f: impl FnMut(OwnedBatch) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        for seg in &self.segs {
+            let mut r = SpillBatchReader::from_segment(seg)?;
+            while let Some(b) = r.next_batch()? {
+                if !b.is_empty() {
+                    f(b)?;
+                }
+            }
+        }
+        for b in &self.in_mem {
+            if !b.is_empty() {
+                f(b.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn materialize(&self) -> Result<Vec<OwnedBatch>, EngineError> {
+        let mut out = Vec::new();
+        self.for_each_batch(|b| {
+            out.push(b);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+struct GracePartitionArtifact {
+    parts: SyncLock<Vec<Option<GracePartitionSpill>>>,
+    first_null_row: Option<OwnedBatch>,
+}
+
+struct GracePartitionSink {
+    key_cols: Vec<usize>,
+    null_eq: Vec<bool>,
+    seed: u64,
+    record_null_row: bool,
+    shared_file: SyncLock<Option<(Arc<dyn crate::host::SpillFile>, u64)>>,
+}
+
+struct GracePartitionWorker {
+    key_cols: Vec<usize>,
+    null_eq: Vec<bool>,
+    seed: u64,
+    record_null_row: bool,
+    parts: Vec<GracePartitionSpill>,
+    part_rows: Vec<Vec<u32>>,
+    first_null_row: Option<OwnedBatch>,
+    sink: Arc<GracePartitionSink>,
+}
+
+impl GracePartitionSink {
+    fn new(key_cols: Vec<usize>, null_eq: Vec<bool>, seed: u64, record_null_row: bool) -> Self {
+        Self {
+            key_cols,
+            null_eq,
+            seed,
+            record_null_row,
+            shared_file: SyncLock::new(None),
+        }
+    }
+
+    fn write_segment(
+        &self,
+        batch: &OwnedBatch,
+        ctx: &SinkContext<'_>,
+    ) -> Result<Option<SpillSegment>, EngineError> {
+        let Some(sio) = ctx.budget.spill_io() else {
+            return Ok(None);
+        };
+        self.shared_file.with(|slot| {
+            let (file, offset) = match slot.take() {
+                Some(fo) => fo,
+                None => (Arc::from(sio.create_file()?), 0u64),
+            };
+            let mut w = SpillBatchWriter::from_shared(Arc::clone(&file), offset);
+            w.write_batch(batch)?;
+            let (file, end) = w.finish_shared(Some(ctx.spilled_bytes))?;
+            let len = end.saturating_sub(offset);
+            *slot = Some((Arc::clone(&file), end));
+            Ok((len > 0).then_some(SpillSegment { file, offset, len }))
+        })
+    }
+}
+
+impl WorkerSink for GracePartitionWorker {
+    fn consume_borrowed(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        ctx: &SinkContext<'_>,
+    ) -> Result<bool, EngineError> {
+        if batch.is_empty() {
+            return Ok(false);
+        }
+        for v in &mut self.part_rows {
+            v.clear();
+        }
+        let owned = batch.clone().into_owned();
+        let sel = owned.sel.as_deref();
+        for r in 0..owned.len() {
+            let phys = sel.map_or(r, |s| s[r] as usize);
+            let mut h = self.seed;
+            let mut any_null = false;
+            for (ki, &kc) in self.key_cols.iter().enumerate() {
+                let col = &owned.columns[kc];
+                match hash_col_key_row(col, phys, self.seed.wrapping_add(ki as u64)) {
+                    Some(kh) => h = mix64(h ^ kh),
+                    None => {
+                        if !self.null_eq.get(ki).copied().unwrap_or(false) {
+                            any_null = true;
+                        }
+                        h = mix64(h ^ 0x517c_c1b7_2722_0a95);
+                    }
+                }
+            }
+            if any_null {
+                if self.record_null_row && self.first_null_row.is_none() {
+                    self.first_null_row = Some(gather_batch_by_sel(&owned, &[phys as u32]));
+                }
+                self.part_rows[0].push(phys as u32);
+            } else {
+                let p = ((h >> 60) as usize) & (GRACE_PARTITIONS - 1);
+                self.part_rows[p].push(phys as u32);
+            }
+        }
+        for (p, rows) in self.part_rows.iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let sub = gather_batch_by_sel(&owned, rows);
+            if let Some(seg) = self.sink.write_segment(&sub, ctx)? {
+                self.parts[p].segs.push(seg);
+            } else {
+                self.parts[p].in_mem.push(sub);
+            }
+        }
+        Ok(false)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
+        self
+    }
+}
+
+struct GracePartitionSinkWrap(Arc<GracePartitionSink>);
+
+impl PipelineSink for GracePartitionSinkWrap {
+    fn name(&self) -> &'static str {
+        "GracePartition"
+    }
+    fn new_worker(
+        &self,
+        _: &[LogicalType],
+        _: &SinkContext<'_>,
+    ) -> Result<Box<dyn WorkerSink>, EngineError> {
+        Ok(Box::new(GracePartitionWorker {
+            key_cols: self.0.key_cols.clone(),
+            null_eq: self.0.null_eq.clone(),
+            seed: self.0.seed,
+            record_null_row: self.0.record_null_row,
+            parts: (0..GRACE_PARTITIONS)
+                .map(|_| GracePartitionSpill::new())
+                .collect(),
+            part_rows: (0..GRACE_PARTITIONS).map(|_| Vec::new()).collect(),
+            first_null_row: None,
+            sink: Arc::clone(&self.0),
+        }))
+    }
+    fn finalize(
+        &self,
+        workers: Vec<Box<dyn WorkerSink>>,
+        _: &[LogicalType],
+        _: &SinkContext<'_>,
+        _: &dyn Executor,
+        _: &dyn CancelToken,
+        _: &mut dyn BatchSink,
+    ) -> Result<Option<StageArtifact>, EngineError> {
+        let mut merged: Vec<GracePartitionSpill> = (0..GRACE_PARTITIONS)
+            .map(|_| GracePartitionSpill::new())
+            .collect();
+        let mut first_null = None;
+        for w in workers {
+            if let Ok(gw) = w.into_any().downcast::<GracePartitionWorker>() {
+                if first_null.is_none() {
+                    first_null = gw.first_null_row;
+                }
+                for (dst, src) in merged.iter_mut().zip(gw.parts) {
+                    dst.segs.extend(src.segs);
+                    dst.in_mem.extend(src.in_mem);
+                }
+            }
+        }
+        Ok(Some(StageArtifact::Custom(Arc::new(
+            GracePartitionArtifact {
+                parts: SyncLock::new(merged.into_iter().map(Some).collect()),
+                first_null_row: first_null,
+            },
+        ))))
+    }
+}
+
+struct VecBatchSink<'a>(&'a mut VecDeque<OwnedBatch>);
+impl BatchSink for VecBatchSink<'_> {
+    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        if !batch.is_empty() {
+            self.0.push_back(batch);
+        }
+        Ok(())
+    }
+}
+
+struct GraceJoinState {
+    left_parts: Vec<Option<GracePartitionSpill>>,
+    right_parts: Vec<Option<GracePartitionSpill>>,
+    next_part: usize,
+    ready: VecDeque<OwnedBatch>,
+    next_seq: u64,
+}
+
+struct GraceHashJoinSource {
+    spec: JoinSpec,
+    left_schema: Vec<LogicalType>,
+    right_schema: Vec<LogicalType>,
+    out_schema: Vec<LogicalType>,
+    seed: u64,
+    budget: Arc<BudgetPool>,
+    budget_acct: Arc<dyn BudgetAccount>,
+    state: SyncLock<GraceJoinState>,
+}
+
+impl GraceHashJoinSource {
+    fn drain_one_partition(
+        &self,
+        lp: GracePartitionSpill,
+        rp: GracePartitionSpill,
+        out: &mut VecDeque<OwnedBatch>,
+        cancel: &dyn CancelToken,
+    ) -> Result<(), EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let mut spec_no_df = self.spec.clone();
+        spec_no_df.dynamic_filter.enabled = false;
+        if rp.is_empty()
+            && matches!(
+                spec_no_df.kind,
+                JoinKind::Inner | JoinKind::Semi | JoinKind::Right | JoinKind::RightDelim
+            )
+        {
+            return Ok(());
+        }
+        let rp_batches = rp.materialize()?;
+        drop(rp);
+        if spec_no_df.kind != JoinKind::Mark
+            && let Ok(art) = JoinBuildArtifact::build_from_batches(
+                &rp_batches,
+                &self.right_schema,
+                &spec_no_df,
+                self.seed,
+                &self.budget,
+                None,
+            )
+        {
+            drop(rp_batches);
+            let art = Arc::new(art);
+            let mut probe =
+                HashJoinProbeOp::new(Arc::clone(&art)).with_budget(Arc::clone(&self.budget_acct));
+            lp.for_each_batch(|lb| {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                let mut cur_in = Some(lb);
+                loop {
+                    let mut produced = None;
+                    let st = probe.execute_with_cancel(cur_in.take(), &mut produced, cancel)?;
+                    if let Some(b) = produced
+                        && !b.is_empty()
+                    {
+                        out.push_back(b);
+                    }
+                    if st != OpStatus::HaveMoreOutput {
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
+            drop(lp);
+            loop {
+                let mut produced = None;
+                let st = probe.finish(&mut produced)?;
+                if let Some(b) = produced
+                    && !b.is_empty()
+                {
+                    out.push_back(b);
+                }
+                if st != OpStatus::HaveMoreOutput {
+                    break;
+                }
+            }
+            if matches!(spec_no_df.kind, JoinKind::Right | JoinKind::Full) {
+                let emit_src = HashJoinRightEmitSource::new(art, self.left_schema.clone())
+                    .with_budget(Arc::clone(&self.budget_acct));
+                let mut cur = emit_src.new_cursor();
+                let mut b = VectorBatch::new_with_schema(&self.out_schema, 0);
+                while cur.next_batch(&mut b, cancel).map_err(EngineError::from)? {
+                    if !b.is_empty() {
+                        out.push_back(core::mem::replace(
+                            &mut b,
+                            VectorBatch::new_with_schema(&self.out_schema, 0),
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Skewed or Mark partition: fall back to engine's horizontal chunk-sliced Grace join.
+        let lp_batches = lp.materialize()?;
+        drop(lp);
+        let mut sink = VecBatchSink(out);
+        let _ = hash_join_batches_into_sink(
+            &lp_batches,
+            &self.left_schema,
+            &rp_batches,
+            &self.right_schema,
+            &spec_no_df,
+            &self.budget,
+            self.seed,
+            &InlineExecutor,
+            cancel,
+            &mut sink,
+        )?;
+        Ok(())
+    }
+}
+
+struct GraceHashJoinCursor<'a> {
+    parent: &'a GraceHashJoinSource,
+}
+
+impl DynMorselCursor<'static> for GraceHashJoinCursor<'_> {
+    fn next_batch(
+        &mut self,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        if cancel.is_cancelled() {
+            return Err(SourceError::new(
+                "grace_join",
+                SourceErrorKind::Cancelled,
+                "join cancelled",
+            ));
+        }
+        loop {
+            let next_work = self.parent.state.with(|st| {
+                if let Some(mut b) = st.ready.pop_front() {
+                    b.batch_seq = st.next_seq;
+                    b.batch_sub_seq = 0;
+                    st.next_seq += 1;
+                    return Ok(Some(b));
+                }
+                while st.next_part < GRACE_PARTITIONS {
+                    let p = st.next_part;
+                    st.next_part += 1;
+                    let lp = st.left_parts[p].take();
+                    let rp = st.right_parts[p].take();
+                    if let (Some(l), Some(r)) = (lp, rp) {
+                        return Err((l, r));
+                    }
+                }
+                Ok(None)
+            });
+            match next_work {
+                Ok(Some(b)) => {
+                    *out = b;
+                    return Ok(true);
+                }
+                Ok(None) => return Ok(false),
+                Err((lp, rp)) => {
+                    let mut produced = VecDeque::new();
+                    self.parent
+                        .drain_one_partition(lp, rp, &mut produced, cancel)
+                        .map_err(|e| match e {
+                            EngineError::Cancelled => SourceError::new(
+                                "grace_join",
+                                SourceErrorKind::Cancelled,
+                                "join cancelled",
+                            ),
+                            EngineError::OutOfMemory => SourceError::new(
+                                "grace_join",
+                                SourceErrorKind::OutOfMemory,
+                                "grace join memory budget exceeded",
+                            ),
+                            other => SourceError::new(
+                                "grace_join",
+                                SourceErrorKind::InvalidArgument,
+                                alloc::format!("{other}"),
+                            ),
+                        })?;
+                    if !produced.is_empty() {
+                        self.parent.state.with(|st| st.ready.extend(produced));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl DynMorselSource<'static> for GraceHashJoinSource {
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        &self.out_schema
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        1
+    }
+    fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'static> + 'a>
+    where
+        'static: 'a,
+    {
+        Box::new(GraceHashJoinCursor { parent: self })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DAG eligibility & multi-DF pushdown analysis
+// ---------------------------------------------------------------------------
+
+fn subtree_has_delim_get(plan: &PlanArena, id: PlanId, target_delim: u32) -> bool {
+    let Some(node) = plan.node(id) else {
+        return false;
+    };
+    if matches!(node.op, PlanOp::DelimGet { delim_id, .. } if delim_id == target_delim) {
+        return true;
+    }
+    let mut found = false;
+    node.op
+        .for_each_child(|c| found |= subtree_has_delim_get(plan, c, target_delim));
+    found
+}
+
+fn subtree_delim_gets_in_dag(
+    plan: &PlanArena,
+    id: PlanId,
+    target_delim: u32,
+    force_grace_join: bool,
+) -> bool {
+    let Some(node) = plan.node(id) else {
+        return false;
+    };
+    if matches!(node.op, PlanOp::DelimGet { delim_id, .. } if delim_id == target_delim) {
+        return true;
+    }
+    if !subtree_has_delim_get(plan, id, target_delim) {
+        return true;
+    }
+    if !can_lower_to_dag(plan, id, force_grace_join) {
+        return false;
+    }
+    let mut ok = true;
+    node.op.for_each_child(|c| {
+        ok &= subtree_delim_gets_in_dag(plan, c, target_delim, force_grace_join)
+    });
+    ok
 }
 
 fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> bool {
@@ -599,7 +1463,16 @@ fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> boo
             }) || single_distinct_agg_col(spec).is_some()
         }
         PlanOp::Distinct { on_cols, .. } => on_cols.is_empty() && !node.output_schema.is_empty(),
-        PlanOp::HashJoin { spec, .. } => !force_grace_join && !spec.left_keys.is_empty(),
+        PlanOp::HashJoin { spec, .. } => !spec.left_keys.is_empty(),
+        PlanOp::DelimJoin {
+            right,
+            spec,
+            delim_id,
+            ..
+        } => {
+            !spec.left_keys.is_empty()
+                && subtree_delim_gets_in_dag(plan, *right, *delim_id, force_grace_join)
+        }
         PlanOp::SetOp {
             kind: SetOpKind::Union,
             left,
@@ -629,13 +1502,9 @@ fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> boo
     }
 }
 
-fn can_push_df(
-    plan: &PlanArena,
-    left: PlanId,
-    spec: &crate::ir::JoinSpec,
-    force_grace: bool,
-) -> bool {
-    spec.dynamic_filter.enabled
+fn can_push_df(plan: &PlanArena, left: PlanId, spec: &JoinSpec, force_grace: bool) -> bool {
+    !force_grace
+        && spec.dynamic_filter.enabled
         && matches!(spec.kind, JoinKind::Inner | JoinKind::Semi)
         && !spec.key_null_eq(0)
         && find_df_scan_col(plan, left, spec.left_keys[0], force_grace) == Some(spec.left_keys[0])
@@ -660,10 +1529,9 @@ fn find_df_scan_col(
             find_df_scan_col(plan, *input, c as usize, force_grace)
         }
         PlanOp::HashJoin { left, spec, .. } if !force_grace && !spec.left_keys.is_empty() => {
-            if can_push_df(plan, *left, spec, force_grace)
-                || plan
-                    .node(*left)
-                    .is_none_or(|ln| probe_col >= ln.output_schema.len())
+            if plan
+                .node(*left)
+                .is_none_or(|ln| probe_col >= ln.output_schema.len())
             {
                 return None;
             }
@@ -677,7 +1545,7 @@ fn subtree_has_hash_join(plan: &PlanArena, id: PlanId) -> bool {
     let Some(node) = plan.node(id) else {
         return false;
     };
-    if matches!(node.op, PlanOp::HashJoin { .. }) {
+    if matches!(node.op, PlanOp::HashJoin { .. } | PlanOp::DelimJoin { .. }) {
         return true;
     }
     let mut found = false;
@@ -785,10 +1653,10 @@ impl ExecState<'_> {
     ) -> Result<(Vec<String>, Vec<LogicalType>), QueryError> {
         let cfg = EngineConfig {
             budget_pool: Some(Arc::clone(&self.budget)),
-            ..self.engine.options.engine.clone()
+            ..self.engine.options_ref().engine.clone()
         };
         let mut dag = DagBuilder::new(cfg, Arc::new(plan.exprs().clone()));
-        let lowered = self.lower_dag_node(plan, id, &mut dag, None, false)?;
+        let lowered = self.lower_dag_node(plan, id, &mut dag, Vec::new(), false)?;
         let (out_sid, names, expected_schema) = dag.commit_lowered(lowered);
         let graph = dag.graph.with_output_stage(out_sid);
         let src_refs: Vec<&dyn DynMorselSource<'static>> =
@@ -808,7 +1676,7 @@ impl ExecState<'_> {
         zero_col: bool,
     ) -> Result<OpenStage, QueryError> {
         let st = self
-            .lower_dag_node(plan, child, dag, None, zero_col)?
+            .lower_dag_node(plan, child, dag, Vec::new(), zero_col)?
             .into_open(dialect);
         if st.dialect == dialect {
             return Ok(st);
@@ -817,12 +1685,85 @@ impl ExecState<'_> {
         Ok(Lowered::Stage { id, names, schema }.into_open(dialect))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lower_grace_join_stage(
+        &self,
+        dag: &mut DagBuilder,
+        left_open: OpenStage,
+        right_open: OpenStage,
+        spec: &JoinSpec,
+        dialect: EvalDialect,
+        out_names: Vec<String>,
+        out_schema: Vec<LogicalType>,
+    ) -> Lowered {
+        let left_schema = left_open.schema.clone();
+        let right_schema = right_open.schema.clone();
+        let seed = self.seed();
+        let l_sink = Arc::new(GracePartitionSinkWrap(Arc::new(GracePartitionSink::new(
+            spec.left_keys.clone(),
+            spec.null_eq.clone(),
+            seed,
+            false,
+        ))));
+        let r_sink = Arc::new(GracePartitionSinkWrap(Arc::new(GracePartitionSink::new(
+            spec.right_keys.clone(),
+            spec.null_eq.clone(),
+            seed,
+            spec.kind == JoinKind::Mark,
+        ))));
+        let left_sid = dag.commit_open(left_open, Sink::Custom(l_sink));
+        let right_sid = dag.commit_open(right_open, Sink::Custom(r_sink));
+        let spec_c = spec.clone();
+        let out_sc_c = out_schema.clone();
+        let budget = Arc::clone(&self.budget);
+        let make_src: ExecArtifactSourceFactory = Arc::new(move |arts, acct| {
+            let la = arts
+                .custom::<GracePartitionArtifact>(left_sid)
+                .ok_or(EngineError::InvalidPlan("missing grace join left artifact"))?;
+            let ra = arts.custom::<GracePartitionArtifact>(right_sid).ok_or(
+                EngineError::InvalidPlan("missing grace join right artifact"),
+            )?;
+            let left_parts = la.parts.with(core::mem::take);
+            let mut right_parts = ra.parts.with(core::mem::take);
+            if spec_c.kind == JoinKind::Mark
+                && let Some(ref null_b) = ra.first_null_row
+            {
+                for rp in right_parts.iter_mut().skip(1).flatten() {
+                    rp.in_mem.push(null_b.clone());
+                }
+            }
+            Ok(Box::new(GraceHashJoinSource {
+                spec: spec_c.clone(),
+                left_schema: left_schema.clone(),
+                right_schema: right_schema.clone(),
+                out_schema: out_sc_c.clone(),
+                seed,
+                budget: Arc::clone(&budget),
+                budget_acct: Arc::clone(acct),
+                state: SyncLock::new(GraceJoinState {
+                    left_parts,
+                    right_parts,
+                    next_part: 0,
+                    ready: VecDeque::new(),
+                    next_seq: 0,
+                }),
+            }))
+        });
+        Lowered::Open(OpenStage::new(
+            OpenInput::ArtifactSource(vec![left_sid, right_sid], make_src),
+            Vec::new(),
+            dialect,
+            out_names,
+            out_schema,
+        ))
+    }
+
     fn lower_dag_node(
         &mut self,
         plan: &PlanArena,
         id: PlanId,
         dag: &mut DagBuilder,
-        pending_df: Option<PendingDynFilter>,
+        pending_dfs: Vec<PendingDynFilter>,
         zero_col_scan: bool,
     ) -> Result<Lowered, QueryError> {
         check_cancel(self.cancel)?;
@@ -830,6 +1771,20 @@ impl ExecState<'_> {
             .node(id)
             .ok_or_else(|| invalid_plan("PlanId out of bounds"))?;
         let dialect = node.dialect;
+
+        if let PlanOp::DelimGet { delim_id, .. } = &node.op
+            && let Some((dsid, dschema)) = dag.delim_stages.get(delim_id).cloned()
+        {
+            return Ok(Lowered::Stage {
+                id: dsid,
+                names: node.output_names.clone(),
+                schema: if node.output_schema.is_empty() {
+                    dschema
+                } else {
+                    node.output_schema.clone()
+                },
+            });
+        }
 
         if !can_lower_to_dag(plan, id, self.force_grace_join) {
             let (names, schema, batches) = self.eval_node_recursive(plan, id)?;
@@ -893,7 +1848,7 @@ impl ExecState<'_> {
                 value_col,
                 include_nulls,
             } => {
-                let in_low = self.lower_dag_node(plan, *input, dag, None, false)?;
+                let in_low = self.lower_dag_node(plan, *input, dag, Vec::new(), false)?;
                 let (in_sid, in_names, in_schema) = dag.commit_lowered(in_low);
                 let keep: Vec<usize> = (0..in_schema.len())
                     .filter(|i| !value_cols.contains(i))
@@ -961,26 +1916,40 @@ impl ExecState<'_> {
                     .engine
                     .resolve_source(source)
                     .ok_or_else(|| invalid_plan("scan source not registered"))?;
+                let active_dfs: Vec<PendingDynFilter> = if limit.is_none() {
+                    pending_dfs
+                        .into_iter()
+                        .filter(|pdf| pdf.probe_col < node.output_schema.len())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let eff_proj: Option<&[usize]> =
-                    if zero_col_scan && pushed_predicates.is_empty() && pending_df.is_none() {
+                    if zero_col_scan && pushed_predicates.is_empty() && active_dfs.is_empty() {
                         Some(&[])
                     } else {
                         projection.as_deref()
                     };
-                let (df_slot, deps) = match pending_df {
-                    Some(pdf) if pdf.probe_col < node.output_schema.len() && limit.is_none() => {
-                        (Some(pdf.slot), vec![pdf.build_sid])
+                let mut deps = Vec::with_capacity(active_dfs.len());
+                let mut slots = Vec::with_capacity(active_dfs.len());
+                for pdf in active_dfs {
+                    if !deps.contains(&pdf.build_sid) {
+                        deps.push(pdf.build_sid);
                     }
-                    _ => (None, Vec::new()),
-                };
+                    slots.push(pdf.slot);
+                }
+                let mut slot_iter = slots.into_iter();
+                let first_slot = slot_iter.next();
+                let extra_slots: Vec<Arc<DynamicFilterSlot>> = slot_iter.collect();
                 let morsel_src = src.open_source(
                     eff_proj,
                     pushed_predicates,
-                    df_slot,
+                    first_slot,
                     Some(Arc::clone(&self.budget) as Arc<dyn BudgetAccount>),
                     self.exec,
                     self.cancel,
                 )?;
+                let morsel_src = wrap_extra_dynamic_filters(morsel_src, extra_slots);
                 let schema = if eff_proj == Some(&[]) {
                     Vec::new()
                 } else {
@@ -1007,7 +1976,7 @@ impl ExecState<'_> {
             }
             PlanOp::Filter { input, predicate } => {
                 let mut st = self
-                    .lower_dag_node(plan, *input, dag, pending_df, false)?
+                    .lower_dag_node(plan, *input, dag, pending_dfs, false)?
                     .into_open(dialect);
                 if st.filter.is_none()
                     && st.project.is_none()
@@ -1026,18 +1995,22 @@ impl ExecState<'_> {
             }
             PlanOp::Project { input, exprs } => {
                 if is_embed_passthrough_project(plan, *input, exprs, &node.output_names) {
-                    return self.lower_dag_node(plan, *input, dag, None, false);
+                    return self.lower_dag_node(plan, *input, dag, Vec::new(), false);
                 }
-                let child_df = pending_df.and_then(|mut pdf| {
-                    let ExprNode::Col(ColId(c)) = plan.exprs().node(*exprs.get(pdf.probe_col)?)?
-                    else {
-                        return None;
-                    };
-                    pdf.probe_col = c as usize;
-                    Some(pdf)
-                });
+                let child_dfs: Vec<PendingDynFilter> = pending_dfs
+                    .into_iter()
+                    .filter_map(|mut pdf| {
+                        let ExprNode::Col(ColId(c)) =
+                            plan.exprs().node(*exprs.get(pdf.probe_col)?)?
+                        else {
+                            return None;
+                        };
+                        pdf.probe_col = c as usize;
+                        Some(pdf)
+                    })
+                    .collect();
                 let mut st = self
-                    .lower_dag_node(plan, *input, dag, child_df, false)?
+                    .lower_dag_node(plan, *input, dag, child_dfs, false)?
                     .into_open(dialect);
                 if st.project.is_none() && st.ops.is_empty() && st.dialect == dialect {
                     st.project = Some((Arc::clone(&dag.exprs), exprs.clone()));
@@ -1161,6 +2134,19 @@ impl ExecState<'_> {
                 Ok(Lowered::Stage { id, names, schema })
             }
             PlanOp::HashJoin { left, right, spec } => {
+                if self.force_grace_join {
+                    let l_open = self.lower_open(plan, *left, dag, dialect, false)?;
+                    let r_open = self.lower_open(plan, *right, dag, dialect, false)?;
+                    return Ok(self.lower_grace_join_stage(
+                        dag,
+                        l_open,
+                        r_open,
+                        spec,
+                        dialect,
+                        node.output_names.clone(),
+                        node.output_schema.clone(),
+                    ));
+                }
                 let df_slot = can_push_df(plan, *left, spec, self.force_grace_join)
                     .then(|| Arc::new(DynamicFilterSlot::new()));
                 let r_st = self.lower_open(plan, *right, dag, dialect, false)?;
@@ -1169,19 +2155,21 @@ impl ExecState<'_> {
                     build_sink = build_sink.with_dynamic_filter_slot(Arc::clone(slot));
                 }
                 let build_sid = dag.commit_open(r_st, Sink::Custom(Arc::new(build_sink)));
-                let left_df = if let Some(slot) = df_slot {
-                    Some(PendingDynFilter {
-                        slot,
-                        build_sid,
-                        probe_col: spec.left_keys[0],
-                    })
-                } else {
-                    pending_df.filter(|pdf| {
+                let mut left_dfs: Vec<PendingDynFilter> = pending_dfs
+                    .into_iter()
+                    .filter(|pdf| {
                         plan.node(*left)
                             .is_some_and(|ln| pdf.probe_col < ln.output_schema.len())
                     })
-                };
-                let l_low = self.lower_dag_node(plan, *left, dag, left_df, false)?;
+                    .collect();
+                if let Some(slot) = df_slot {
+                    left_dfs.push(PendingDynFilter {
+                        slot,
+                        build_sid,
+                        probe_col: spec.left_keys[0],
+                    });
+                }
+                let l_low = self.lower_dag_node(plan, *left, dag, left_dfs, false)?;
                 let left_schema = l_low.schema().to_vec();
                 let mut probe_st = l_low.into_open(dialect);
                 if !probe_st.deps.contains(&build_sid) {
@@ -1225,6 +2213,137 @@ impl ExecState<'_> {
                     Ok(Lowered::Open(probe_st))
                 }
             }
+            PlanOp::DelimJoin {
+                left,
+                right,
+                spec,
+                delim_id,
+                delim_cols,
+                agg_null_defaults,
+            } => {
+                // Stage 1: Materialize `left` into a spillable `BatchSpool` shared by both the
+                // distinct-delim aggregate and the final join probe.
+                let l_low = self.lower_dag_node(plan, *left, dag, Vec::new(), false)?;
+                let (left_sid, _, left_schema) = dag.commit_lowered(l_low);
+
+                // Stage 2: Distinct `delim_cols` from `left_sid` into a spillable `BatchSpool`.
+                let d_schema = project_schema(&left_schema, delim_cols);
+                let delim_sid = if delim_cols.is_empty() {
+                    let empty = dag.open_batches(Vec::new(), dialect, Vec::new(), d_schema.clone());
+                    dag.commit_lowered(empty).0
+                } else {
+                    let d_open = OpenStage::new(
+                        OpenInput::UpstreamBatches(vec![left_sid]),
+                        Vec::new(),
+                        dialect,
+                        Vec::new(),
+                        left_schema.clone(),
+                    );
+                    dag.commit_open(
+                        d_open,
+                        Sink::HashAggregate(AggregateSpec::new(delim_cols.clone(), Vec::new())),
+                    )
+                };
+
+                // Stage 3: Lower `right` with `DelimGet { delim_id }` bound to `delim_sid`.
+                let prev_delim = dag.delim_stages.insert(*delim_id, (delim_sid, d_schema));
+                let r_low_res = self.lower_dag_node(plan, *right, dag, Vec::new(), false);
+                match prev_delim {
+                    Some(old) => {
+                        dag.delim_stages.insert(*delim_id, old);
+                    }
+                    None => {
+                        dag.delim_stages.remove(delim_id);
+                    }
+                }
+                let r_low = r_low_res?;
+
+                // Stage 4: Join `left_sid` (probe) with `right` (build).
+                let mut out_stage = if self.force_grace_join {
+                    let l_open = OpenStage::new(
+                        OpenInput::UpstreamBatches(vec![left_sid]),
+                        Vec::new(),
+                        dialect,
+                        Vec::new(),
+                        left_schema.clone(),
+                    );
+                    let r_open = r_low.into_open(dialect);
+                    self.lower_grace_join_stage(
+                        dag,
+                        l_open,
+                        r_open,
+                        spec,
+                        dialect,
+                        node.output_names.clone(),
+                        node.output_schema.clone(),
+                    )
+                    .into_open(dialect)
+                } else {
+                    let r_st = r_low.into_open(dialect);
+                    let build_sink = HashJoinBuildSink::new(spec.clone());
+                    let build_sid = dag.commit_open(r_st, Sink::Custom(Arc::new(build_sink)));
+                    let mut probe_st = OpenStage::new(
+                        OpenInput::UpstreamBatches(vec![left_sid]),
+                        vec![build_sid],
+                        dialect,
+                        node.output_names.clone(),
+                        node.output_schema.clone(),
+                    );
+                    probe_st
+                        .ops
+                        .push(OpenOp::Artifact(Arc::new(move |arts, bud| {
+                            Ok(Box::new(
+                                HashJoinProbeOp::new(join_artifact(arts, build_sid)?)
+                                    .with_budget(Arc::clone(bud)),
+                            ))
+                        })));
+                    if matches!(spec.kind, JoinKind::Right | JoinKind::Full) {
+                        let probe_sid = dag.commit_open(probe_st, Sink::Collect);
+                        let ls_c = left_schema.clone();
+                        let right_emit_sid = dag.graph.add_artifact_source_stage(
+                            vec![build_sid, probe_sid],
+                            Arc::new(move |arts, bud| {
+                                Ok(Box::new(
+                                    HashJoinRightEmitSource::new(
+                                        join_artifact(arts, build_sid)?,
+                                        ls_c.clone(),
+                                    )
+                                    .with_budget(Arc::clone(bud)),
+                                ))
+                            }),
+                            PipelineStage::new()
+                                .with_dialect(dialect)
+                                .with_output_schema(node.output_schema.clone()),
+                        );
+                        OpenStage::new(
+                            OpenInput::UpstreamBatches(vec![probe_sid, right_emit_sid]),
+                            Vec::new(),
+                            dialect,
+                            node.output_names.clone(),
+                            node.output_schema.clone(),
+                        )
+                    } else {
+                        probe_st
+                    }
+                };
+
+                // Stage 5: Optional streaming `agg_null_defaults` replacement for unmatched groups.
+                if !agg_null_defaults.is_empty() {
+                    let match_col = node
+                        .output_names
+                        .get(left_schema.len()..)
+                        .and_then(|rn| rn.iter().rposition(|n| n == "_delim_match"))
+                        .map(|p| left_schema.len() + p);
+                    let defs = agg_null_defaults.clone();
+                    out_stage.ops.push(OpenOp::Plain(Arc::new(move || {
+                        Box::new(NullDefaultsOp {
+                            defaults: defs.clone(),
+                            match_col,
+                        })
+                    })));
+                }
+                Ok(Lowered::Open(out_stage))
+            }
             PlanOp::SetOp {
                 kind: SetOpKind::Union,
                 all,
@@ -1232,10 +2351,10 @@ impl ExecState<'_> {
                 right,
             } => {
                 let (l_sid, l_names, l_schema) = {
-                    let l = self.lower_dag_node(plan, *left, dag, None, false)?;
+                    let l = self.lower_dag_node(plan, *left, dag, Vec::new(), false)?;
                     dag.commit_lowered(l)
                 };
-                let r_low = self.lower_dag_node(plan, *right, dag, None, false)?;
+                let r_low = self.lower_dag_node(plan, *right, dag, Vec::new(), false)?;
                 let (r_sid, _, _) = dag.commit_lowered(r_low);
                 let names = if node.output_names.is_empty() {
                     l_names
@@ -1288,7 +2407,6 @@ impl ExecState<'_> {
                         cur_batch: None,
                         cur_row: 0,
                         cur_item: 0,
-                        cached_row: None,
                         next_sub_seq: 0,
                     })
                 })));
@@ -1358,7 +2476,7 @@ impl ExecState<'_> {
 
     #[inline]
     fn seed(&self) -> u64 {
-        self.engine.options.engine.hash_seed
+        self.engine.options_ref().engine.hash_seed
     }
 
     fn run_aggregate(
@@ -1384,7 +2502,7 @@ impl ExecState<'_> {
         ls: &[LogicalType],
         rb: &[OwnedBatch],
         rs: &[LogicalType],
-        spec: &crate::ir::JoinSpec,
+        spec: &JoinSpec,
     ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
         let (out, stats) = hash_join_batches(
             lb,
@@ -1582,72 +2700,23 @@ impl ExecState<'_> {
                 ))
             }
             PlanOp::Embed { input, lang, body } => {
-                if self.embed_depth >= super::MAX_EMBED_DEPTH {
-                    return Err(QueryError::Embed(String::from(
-                        "embedded query nesting depth limit exceeded",
-                    )));
-                }
-                let (base_lang, mode) = super::validate_embed_tag(lang)?;
                 let (in_names, in_schema, in_batches) = match input {
                     Some(inp) => self.eval_node(plan, *inp)?,
                     None => (Vec::new(), Vec::new(), Vec::new()),
                 };
-                let next_depth = self.embed_depth + 1;
-                let (names, batches) = if base_lang == "jq" && !self.engine.embeds.is_custom("jq") {
-                    super::jq_wire::eval_jq_embed_batches_at_depth(
-                        body,
-                        &in_names,
-                        &in_batches,
-                        Some(self.engine),
-                        &self.engine.embeds,
-                        Some(self.clock),
-                        Some(self.cancel),
-                        next_depth,
-                    )?
-                } else if base_lang == "sq" && !self.engine.embeds.is_custom("sq") {
-                    super::sq_wire::eval_sq_embed_batches_at_depth(
-                        body,
-                        &in_names,
-                        &in_batches,
-                        Some(self.engine),
-                        Some(self.clock),
-                        Some(self.cancel),
-                        next_depth,
-                    )?
-                } else if base_lang == "sql" && !self.engine.embeds.is_custom("sql") {
-                    let mut sub_eng = child_for_embed(
-                        Some(self.engine),
-                        &self.engine.embeds,
-                        input.is_none(),
-                        None,
-                    );
-                    if input.is_some() {
-                        let schema = table_schema_from_batches(&in_batches, &in_names, &in_schema);
-                        sub_eng = sub_eng
-                            .with_primary(Arc::new(BatchTableSource::new(schema, in_batches)));
-                    }
-                    let sub_plan = sub_eng.compile_sql(body)?;
-                    let sub_res = execute_plan_at_depth(
-                        &sub_eng,
-                        &sub_plan,
-                        self.exec,
-                        self.cancel,
-                        self.clock,
-                        next_depth,
-                    )?;
-                    (sub_res.column_names, sub_res.batches)
-                } else {
-                    self.engine
-                        .embeds
-                        .get(&base_lang)
-                        .ok_or_else(|| {
-                            QueryError::Embed(alloc::format!(
-                                "no embed provider registered for '~{base_lang}{{...}}'"
-                            ))
-                        })?
-                        .eval_embed(&base_lang, body, &in_batches)?
-                };
-                let (out_names, out_batches) = apply_sql_embed_mode(mode, names, batches)?;
+                let (out_names, out_batches) = super::embed::eval_plan_embed(
+                    self.engine,
+                    lang,
+                    body,
+                    &in_names,
+                    &in_schema,
+                    in_batches,
+                    input.is_some(),
+                    self.exec,
+                    self.cancel,
+                    self.clock,
+                    self.embed_depth,
+                )?;
                 Ok((
                     out_names,
                     infer_batch_schema(&out_batches, &[LogicalType::Variant]),
@@ -1664,7 +2733,7 @@ impl ExecState<'_> {
                     &in_names,
                     &in_batches,
                     Some(self.engine),
-                    &self.engine.embeds,
+                    self.engine.embeds_ref(),
                     Some(self.clock),
                     Some(self.cancel),
                     0,
@@ -1878,7 +2947,7 @@ impl ExecState<'_> {
         l_schema: &[LogicalType],
         r_batches: &[OwnedBatch],
         r_schema: &[LogicalType],
-        spec: &crate::ir::JoinSpec,
+        spec: &JoinSpec,
     ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
         if !spec.left_keys.is_empty() {
             return self.run_hash_join(l_batches, l_schema, r_batches, r_schema, spec);
@@ -2084,75 +3153,6 @@ pub(super) fn batches_to_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
     out
 }
 
-fn apply_sql_embed_mode(
-    mode: Option<crate::ir::EmbedMode>,
-    names: Vec<String>,
-    batches: Vec<OwnedBatch>,
-) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    use crate::ir::EmbedMode;
-    match mode {
-        Some(EmbedMode::Text) => {
-            let mut store = crate::engine::vm::VmStore::new(b"");
-            let text = super::jq_wire::format_rows_as_text(&batches_to_rows(&batches), &mut store);
-            Ok((
-                vec![String::from("text")],
-                single_col_batch(LogicalType::Utf8, &[ScalarValue::Utf8(text)])?,
-            ))
-        }
-        Some(EmbedMode::Scalar) if names.len() > 1 => {
-            let vals: Vec<_> = batches_to_rows(&batches)
-                .into_iter()
-                .map(|row| {
-                    ScalarValue::Struct(
-                        row.into_iter()
-                            .enumerate()
-                            .map(|(i, v)| (col_name(&names, i).into_boxed_str(), v))
-                            .collect(),
-                    )
-                })
-                .collect();
-            Ok((
-                vec![String::from("value")],
-                single_col_batch(LogicalType::Variant, &vals)?,
-            ))
-        }
-        Some(EmbedMode::Table) if names.len() == 1 => {
-            let mut store = crate::engine::vm::VmStore::new(b"");
-            let items: Vec<_> = batches_to_rows(&batches)
-                .into_iter()
-                .filter_map(|mut r| r.pop())
-                .map(|v| crate::engine::vm::handle_to_scalar(store.from_scalar(&v), &store))
-                .flat_map(|v| match v {
-                    ScalarValue::List(xs)
-                        if xs.iter().all(|x| matches!(x, ScalarValue::Struct(_))) =>
-                    {
-                        xs
-                    }
-                    other => vec![other],
-                })
-                .collect();
-            if items.is_empty() || !items.iter().all(|v| matches!(v, ScalarValue::Struct(_))) {
-                return Ok((names, batches));
-            }
-            let src = BatchTableSource::from_scalar(ScalarValue::List(items))?;
-            let out_names = super::TableSource::table_schema(&src)
-                .columns
-                .into_iter()
-                .map(|c| c.name)
-                .collect();
-            let out_batches = super::TableSource::scan(
-                &src,
-                None,
-                &[],
-                &crate::host::InlineExecutor,
-                &crate::host::NeverCancel,
-            )?;
-            Ok((out_names, out_batches))
-        }
-        _ => Ok((names, batches)),
-    }
-}
-
 fn apply_null_defaults(
     batches: &mut [OwnedBatch],
     defaults: &[(usize, ScalarValue)],
@@ -2309,7 +3309,8 @@ mod tests {
             vec![ScalarValue::Int64(3), ScalarValue::Int64(31)]
         );
 
-        let big_list = ScalarValue::List((0..2500i64).map(ScalarValue::Int64).collect());
+        let n = if cfg!(miri) { 64i64 } else { 2500i64 };
+        let big_list = ScalarValue::List((0..n).map(ScalarValue::Int64).collect());
         let us =
             TableSchema::from_pairs([("arr", LogicalType::List(Box::new(LogicalType::Int64)))]);
         let usrc =
@@ -2323,10 +3324,89 @@ mod tests {
         assert_eq!(
             ures.rows()[0],
             vec![
-                ScalarValue::Int64(2500),
+                ScalarValue::Int64(n),
                 ScalarValue::Int64(1),
-                ScalarValue::Int64(2500),
+                ScalarValue::Int64(n),
             ]
         );
+    }
+
+    #[test]
+    fn missing_param_multi_df_and_delim_join_dag() {
+        let fact_s = TableSchema::from_pairs([
+            ("k1", LogicalType::Int64),
+            ("k2", LogicalType::Int64),
+            ("v", LogicalType::Int64),
+        ]);
+        let dim_s = TableSchema::from_pairs([("id", LogicalType::Int64)]);
+        let fact = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                fact_s,
+                &[
+                    vec![
+                        ScalarValue::Int64(1),
+                        ScalarValue::Int64(10),
+                        ScalarValue::Int64(100),
+                    ],
+                    vec![
+                        ScalarValue::Int64(2),
+                        ScalarValue::Int64(20),
+                        ScalarValue::Int64(200),
+                    ],
+                    vec![
+                        ScalarValue::Int64(1),
+                        ScalarValue::Int64(20),
+                        ScalarValue::Int64(300),
+                    ],
+                ],
+            )
+            .unwrap(),
+        );
+        let d1 = Arc::new(
+            super::super::BatchTableSource::from_rows(
+                dim_s.clone(),
+                &[vec![ScalarValue::Int64(1)]],
+            )
+            .unwrap(),
+        );
+        let d2 = Arc::new(
+            super::super::BatchTableSource::from_rows(dim_s, &[vec![ScalarValue::Int64(20)]])
+                .unwrap(),
+        );
+        let eng = QueryEngine::new()
+            .with_table("f", fact)
+            .with_table("d1", d1)
+            .with_table("d2", d2);
+
+        // Missing `$param` returns `QueryError::MissingParam` naming the param.
+        let mp = eng
+            .query_sql_serial("SELECT v FROM f WHERE k1 = $target_k")
+            .unwrap_err();
+        assert_eq!(mp, QueryError::MissingParam(String::from("target_k")));
+        assert!(alloc::format!("{mp}").contains("$target_k"));
+
+        // 3-way star join pushes BOTH dynamic filters onto `f`.
+        let star = eng
+            .query_sql_serial("SELECT f.v FROM f JOIN d1 ON f.k1 = d1.id JOIN d2 ON f.k2 = d2.id")
+            .unwrap();
+        assert_eq!(star.rows(), vec![vec![ScalarValue::Int64(300)]]);
+
+        // Correlated subquery lowers `DelimJoin` directly into `PipelineGraph`.
+        let corr_plan = eng
+            .compile_sql(
+                "SELECT f.v FROM f WHERE f.v > (SELECT AVG(f2.v) FROM f f2 WHERE f2.k1 = f.k1)",
+            )
+            .unwrap();
+        let root = corr_plan.optimized.plan.root().unwrap();
+        assert!(can_lower_to_dag(&corr_plan.optimized.plan, root, false));
+        let corr_res = eng
+            .execute(
+                &corr_plan,
+                &InlineExecutor,
+                &crate::host::NeverCancel,
+                &crate::host::NoopClock,
+            )
+            .unwrap();
+        assert_eq!(corr_res.rows(), vec![vec![ScalarValue::Int64(300)]]);
     }
 }

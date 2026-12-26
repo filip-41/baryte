@@ -1,56 +1,53 @@
 //! Thin `sq` engine bridge wiring [`CompiledSq`] onto the unified vectorized [`PlanArena`]
 //! (`PipelineGraph`), unified `JqSession` VM (`EvalDialect::Sq`, zero-copy `TreeTape` +
-//! `TreeFacts`), lossless CST [`EditSession`], and [`SqEmbedProvider`].
+//! `TreeFacts`, multi-doc YAML iteration, streaming batch-driven input & output), and lossless
+//! CST [`EditSession`] (delegated to [`super::sq_update`]).
 
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
 use crate::engine::auto::RegexCache;
 use crate::engine::vm::{
-    DEFAULT_MAX_STEPS, JqRunConfig, JqRuntimeHooks, SqHostHook, ValueHandle, ValueTag, VmStore,
-    eval_jq_program, handle_to_scalar, handle_to_scalar_checked,
+    DEFAULT_MAX_STEPS, JqRunConfig, JqRuntimeHooks, JqSession, SqHostHook, ValueHandle, ValueTag,
+    VmConstWatermark, VmStore, YieldStop, eval_jq_program, handle_to_scalar,
+    handle_to_scalar_checked,
 };
+use crate::engine::{BatchSink, EngineError, PipelineGraph, QueryProfile};
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::{
     CmpMode, FrameBound, FrameExclude, FrameKind, NullTreatment, SortKey, WindowFrame, WindowOp,
     WindowSpec,
 };
-#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
-use crate::ir::{JqProgram, Op};
-use crate::lang::sq::ast::RelPos;
-use crate::lang::sq::update::{
-    UpdateFacet, UpdateIntent, UpdatePathStep, validate_and_order_intents,
-};
+use crate::lang::sq::update::{UpdateIntent, validate_and_order_intents};
 use crate::lang::sq::{
     CompiledSq, SqCompileOptions, SqTableSchema, SqWarning, compile_sq_with_options,
 };
 #[cfg(feature = "cst")]
 use crate::lang::sq::{SqProgramMode, SqWrapMode};
-use crate::model::columnar::{ColumnVector, LogicalType, OwnedBatch, ScalarValue};
 #[cfg(feature = "cst")]
-use crate::model::{LineIndex, NodeKind};
+use crate::model::LineIndex;
+use crate::model::columnar::{BATCH_SIZE, ColumnVector, LogicalType, OwnedBatch, ScalarValue};
 use crate::model::{TreeTape, format::FormatId};
-#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
-use crate::ops::edit::BatchEditOp;
 #[cfg(all(feature = "cst", feature = "fmt-json"))]
 use crate::ops::edit::fast_json::{
     SurgicalJsonTapeEdit, decode_json_utf8, format_verified_json_scalar,
     try_apply_surgical_json_tape_edits,
 };
 #[cfg(feature = "cst")]
-use crate::ops::edit::{
-    CommitResult, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
-    InsertSpec, Position, ValueSpec, resolve_tape_path,
-};
+use crate::ops::edit::{CommitResult, EditOptions, EditSession};
 
-use super::jq_wire::{RegistryEmbedHook, default_json_parse_hook};
+use super::embed::RegistryEmbedHook;
+use super::jq_wire::{batch_row_handle, default_json_parse_hook, intern_col_keys};
+use super::sources::TableSource;
+use super::sq_update::{apply_intent_in_memory, collect_existing_keys_scalar, record_intent};
+#[cfg(feature = "cst")]
+use super::sq_update::{apply_validated_intents, collect_existing_keys_for_intents};
 use super::{
-    EmbedProvider, MAX_EMBED_DEPTH, QueryEngine, QueryError, QueryPlan, TableSource,
-    scalars_to_column, single_col_batch,
+    QueryEngine, QueryError, QueryPlan, QueryStreamResult, scalars_to_column, single_col_batch,
 };
 
 /// Result of executing a `sq` query on [`QueryEngine`].
@@ -159,91 +156,7 @@ impl Default for SqRunOptions<'_> {
     }
 }
 
-/// Built-in [`EmbedProvider`] executing `~sq{ ... }` from SQL and `jq`.
-pub(super) struct SqEmbedProvider;
-impl EmbedProvider for SqEmbedProvider {
-    fn eval_embed(
-        &self,
-        _: &str,
-        body: &str,
-        input: &[OwnedBatch],
-    ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        let eng = QueryEngine::new();
-        let vals = batches_to_scalars(input, None, false, false);
-        let opts = SqRunOptions {
-            extra_inputs: vals.clone(),
-            ..SqRunOptions::default()
-        };
-        let doc = match vals.len() {
-            0 => ScalarValue::Null,
-            1 => {
-                let single = vals.into_iter().next().unwrap();
-                #[cfg(feature = "fmt-json")]
-                if let ScalarValue::Utf8(ref s) = single
-                    && matches!(s.trim().as_bytes().first(), Some(b'{' | b'['))
-                    && let Ok(tape) = crate::formats::json::build(s.trim().as_bytes())
-                    && !tape.nodes().is_empty()
-                {
-                    tape.to_scalar(0)
-                } else {
-                    single
-                }
-                #[cfg(not(feature = "fmt-json"))]
-                single
-            }
-            _ => ScalarValue::List(vals),
-        };
-        let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
-        let out = eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, 1)?;
-        Ok((
-            vec![String::from("value")],
-            single_col_batch(LogicalType::Variant, &out.values)?,
-        ))
-    }
-}
-
-/// Executes a `~sq{ ... }` embed per row over SQL batches while preserving input column names.
-pub(super) fn eval_sq_embed_batches_at_depth(
-    body: &str,
-    col_names: &[String],
-    batches: &[OwnedBatch],
-    engine: Option<&QueryEngine>,
-    clock: Option<&dyn Clock>,
-    cancel: Option<&dyn CancelToken>,
-    embed_depth: usize,
-) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    if embed_depth > MAX_EMBED_DEPTH {
-        return Err(QueryError::Embed(String::from(
-            "embedded query nesting depth limit exceeded",
-        )));
-    }
-    let owned = engine.is_none().then(QueryEngine::new);
-    let eng = engine.unwrap_or_else(|| owned.as_ref().unwrap());
-    let opts = SqRunOptions {
-        clock,
-        cancel,
-        ..SqRunOptions::default()
-    };
-    let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
-    let rows = if batches.is_empty() {
-        vec![ScalarValue::Null]
-    } else {
-        batches_to_scalars(batches, Some(col_names), false, false)
-    };
-    let mut out = Vec::new();
-    for row_sv in rows {
-        out.extend(
-            eng.eval_compiled_sq_scalar_at_depth(&compiled, row_sv, &opts, embed_depth)?
-                .values,
-        );
-    }
-    Ok((
-        vec![String::from("value")],
-        single_col_batch(LogicalType::Variant, &out)?,
-    ))
-}
-
-fn batches_to_scalars(
+pub(super) fn batches_to_scalars(
     batches: &[OwnedBatch],
     col_names: Option<&[String]>,
     omit_absent: bool,
@@ -284,24 +197,59 @@ fn batches_to_scalars(
     out
 }
 
-fn table_source_to_scalar(
+/// Streams batches from `src` directly into `store` as an array of row objects without
+/// materializing intermediate `Vec<OwnedBatch>` + `Vec<ScalarValue>` copies.
+fn stream_table_source_to_handle(
     src: &dyn TableSource,
+    store: &mut VmStore<'static>,
+    max_mem_bytes: usize,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
-) -> Result<ScalarValue, QueryError> {
-    let names: Vec<_> = src
+) -> Result<ValueHandle, QueryError> {
+    let names: Vec<String> = src
         .table_schema()
         .columns
         .iter()
         .map(|c| c.name.clone())
         .collect();
-    let batches = src.scan(None, &[], exec, cancel)?;
-    Ok(ScalarValue::List(batches_to_scalars(
-        &batches,
-        Some(&names),
-        false,
-        true,
-    )))
+    let col_keys = intern_col_keys(&names, names.len(), store);
+    let ms = src.open_source(None, &[], None, None, exec, cancel)?;
+
+    struct StoreRowSink<'a> {
+        store: &'a mut VmStore<'static>,
+        col_keys: &'a [ValueHandle],
+        rows: Vec<ValueHandle>,
+        max_mem_bytes: usize,
+    }
+    impl BatchSink for StoreRowSink<'_> {
+        fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+            self.rows.reserve(batch.len());
+            for r in 0..batch.len() {
+                let h = batch_row_handle(&batch, r, true, self.col_keys, self.store);
+                self.rows.push(h);
+            }
+            if self.max_mem_bytes > 0 && self.store.scratch_bytes() > self.max_mem_bytes {
+                return Err(EngineError::OutOfMemory);
+            }
+            Ok(())
+        }
+    }
+
+    let mut sink = StoreRowSink {
+        store,
+        col_keys: &col_keys,
+        rows: Vec::with_capacity(src.row_count_hint().unwrap_or(0).min(65_536)),
+        max_mem_bytes,
+    };
+    PipelineGraph::new().execute_dag_into_sink(
+        &[ms.as_ref()],
+        exec,
+        cancel,
+        &NoopClock,
+        &mut sink,
+    )?;
+    let rows = sink.rows;
+    Ok(store.alloc_array(rows))
 }
 
 // ---------------------------------------------------------------------------
@@ -346,6 +294,23 @@ impl QueryEngine {
         compile_sq_with_options(src, &eff).map_err(QueryError::Sq)
     }
 
+    fn build_sq_query_plan(&self, plan: crate::ir::PlanArena) -> Result<QueryPlan, QueryError> {
+        let (output_names, output_schema) = plan
+            .root()
+            .and_then(|rid| plan.node(rid))
+            .map(|n| (n.output_names.clone(), n.output_schema.clone()))
+            .unwrap_or_default();
+        let (_, opt_cfg) = self.build_catalog_and_opt_cfg();
+        let optimized = crate::engine::opt::optimize_plan(plan.clone(), &opt_cfg)?;
+        Ok(QueryPlan {
+            logical_plan: plan,
+            optimized,
+            output_names,
+            output_schema,
+            param_names: Vec::new(),
+        })
+    }
+
     /// Compiles and executes a `sq` query over this [`QueryEngine`]'s registered sources.
     pub fn query_sq(&self, src: &str) -> Result<SqQueryResult, QueryError> {
         self.query_sq_with_options(src, &SqRunOptions::default())
@@ -365,20 +330,8 @@ impl QueryEngine {
         if let Some(plan) = compiled.plan.clone()
             && (self.primary.is_some() || !self.tables.is_empty())
         {
-            let (output_names, output_schema) = plan
-                .root()
-                .and_then(|rid| plan.node(rid))
-                .map(|n| (n.output_names.clone(), n.output_schema.clone()))
-                .unwrap_or_default();
-            let (_, opt_cfg) = self.build_catalog_and_opt_cfg();
-            let optimized = crate::engine::opt::optimize_plan(plan.clone(), &opt_cfg)?;
-            let qp = QueryPlan {
-                logical_plan: plan,
-                optimized,
-                output_names: output_names.clone(),
-                output_schema,
-                param_names: Vec::new(),
-            };
+            let qp = self.build_sq_query_plan(plan)?;
+            let output_names = qp.output_names.clone();
             let res = self.execute(&qp, exec, cancel, opts.clock.unwrap_or(&NoopClock))?;
             return Ok(SqQueryResult {
                 values: batches_to_scalars(
@@ -392,11 +345,152 @@ impl QueryEngine {
                 warnings: compiled.warnings,
             });
         }
-        let input_sv = match &self.primary {
-            Some(p) => table_source_to_scalar(p.as_ref(), exec, cancel)?,
-            None => ScalarValue::Null,
+        let mut store = Box::new(VmStore::new(b""));
+        let input_h = match &self.primary {
+            Some(p) => stream_table_source_to_handle(
+                p.as_ref(),
+                &mut store,
+                opts.max_mem_bytes,
+                exec,
+                cancel,
+            )?,
+            None => ValueHandle::NULL,
         };
-        self.eval_compiled_sq_scalar_at_depth(&compiled, input_sv, opts, 0)
+        let mut host = Box::new(SqHostBridge::new(
+            #[cfg(feature = "cst")]
+            None,
+            opts.max_steps,
+            #[cfg(feature = "cst")]
+            false,
+        ));
+        self.run_vm_sq(&compiled, input_h, &mut store, &mut host, opts, 0, 0)
+    }
+
+    /// Compiles and executes a `sq` query over this [`QueryEngine`]'s registered sources,
+    /// streaming output batches directly into `sink` without buffering the full result in RAM.
+    pub fn query_sq_into_sink(
+        &self,
+        src: &str,
+        opts: &SqRunOptions<'_>,
+        sink: &mut dyn BatchSink,
+    ) -> Result<QueryStreamResult, QueryError> {
+        let compiled = self.compile_sq_with_options(src, &opts.compile)?;
+        let (exec, cancel, clock) = (
+            opts.executor.unwrap_or(&InlineExecutor),
+            opts.cancel.unwrap_or(&NeverCancel),
+            opts.clock.unwrap_or(&NoopClock),
+        );
+        if let Some(plan) = compiled.plan.clone()
+            && (self.primary.is_some() || !self.tables.is_empty())
+        {
+            let qp = self.build_sq_query_plan(plan)?;
+            return self.execute_into_sink(&qp, exec, cancel, clock, sink);
+        }
+        let t0 = clock.now_ns();
+        let Some(prog) = &compiled.bytecode else {
+            return Err(QueryError::SqRuntime(String::from(
+                "sq program did not lower to bytecode",
+            )));
+        };
+        let mut store = Box::new(VmStore::new(b""));
+        let mut input_h = match &self.primary {
+            Some(p) => stream_table_source_to_handle(
+                p.as_ref(),
+                &mut store,
+                opts.max_mem_bytes,
+                exec,
+                cancel,
+            )?,
+            None => ValueHandle::NULL,
+        };
+        let mut host = Box::new(SqHostBridge::new(
+            #[cfg(feature = "cst")]
+            None,
+            opts.max_steps,
+            #[cfg(feature = "cst")]
+            false,
+        ));
+        let vars = self.build_sq_vm_vars(prog, &mut store, opts)?;
+        let extra_inputs = if opts.extra_inputs.is_empty() {
+            vec![input_h]
+        } else {
+            opts.extra_inputs
+                .iter()
+                .map(|sv| store.from_scalar(sv))
+                .collect()
+        };
+        let cfg = JqRunConfig {
+            max_steps: opts.max_steps.max(1),
+            max_mem_bytes: opts.max_mem_bytes,
+            max_call_depth: opts.max_call_depth.max(4),
+            ..JqRunConfig::default()
+        };
+        let mut embed_hook = RegistryEmbedHook::from_engine(self)
+            .with_runtime(cfg, opts.clock, opts.cancel)
+            .with_sq_opts(opts);
+        let mut hooks = JqRuntimeHooks {
+            vars,
+            extra_inputs,
+            clock: opts.clock,
+            cancel: opts.cancel,
+            embed_hook: Some(&mut embed_hook),
+            json_parse: default_json_parse_hook(),
+            sq_host: Some(&mut *host),
+            ..JqRuntimeHooks::default()
+        };
+        let (mem_lim, work_lim) = (
+            opts.max_mem_bytes.max(1024 * 1024),
+            opts.max_steps.min(4_000_000) as usize,
+        );
+        let mut session = JqSession::new(prog);
+        session.reset_for_row(&mut store, &hooks);
+        let mut handle_chunk = Vec::with_capacity(BATCH_SIZE.min(256));
+        let mut scalar_chunk = Vec::with_capacity(BATCH_SIZE.min(256));
+        let mut seq = 0u64;
+        loop {
+            handle_chunk.clear();
+            let step = session.step_row(
+                &mut input_h,
+                &mut handle_chunk,
+                BATCH_SIZE,
+                &mut store,
+                cfg,
+                &mut hooks,
+                None,
+                &mut [],
+            );
+            scalar_chunk.clear();
+            for &h in &handle_chunk {
+                if h.tag() == ValueTag::Absent {
+                    continue;
+                }
+                scalar_chunk.push(
+                    handle_to_scalar_checked(h, &store, mem_lim, work_lim, opts.cancel)
+                        .map_err(QueryError::SqRuntime)?,
+                );
+            }
+            if !scalar_chunk.is_empty() {
+                for mut b in single_col_batch(LogicalType::Variant, &scalar_chunk)? {
+                    b.batch_seq = seq;
+                    seq += 1;
+                    sink.push_batch(b)?;
+                }
+            }
+            match step {
+                Ok(YieldStop::BatchFull) if session.has_live_forks() => {}
+                Ok(_) => break,
+                Err(err) => return Err(QueryError::SqRuntime(err.message)),
+            }
+        }
+        sink.finish()?;
+        Ok(QueryStreamResult {
+            column_names: vec![String::from("value")],
+            schema: vec![LogicalType::Variant],
+            profile: QueryProfile {
+                ops: Vec::new(),
+                total_ns: clock.now_ns().saturating_sub(t0),
+            },
+        })
     }
 
     /// Evaluates a `sq` query directly against an in-memory [`ScalarValue`] document.
@@ -433,7 +527,7 @@ impl QueryEngine {
         #[cfg(feature = "cst")]
         {
             Ok(self
-                .eval_tape_with_facts(compiled, (src, format), tape, None, opts, false)?
+                .eval_tape_with_facts(compiled, (src, format), tape, None, opts, false, 0)?
                 .0)
         }
         #[cfg(not(feature = "cst"))]
@@ -449,11 +543,13 @@ impl QueryEngine {
                 &mut host,
                 opts,
                 0,
+                0,
             )
         }
     }
 
     #[cfg(feature = "cst")]
+    #[allow(clippy::too_many_arguments)]
     fn eval_tape_with_facts(
         &self,
         compiled: &CompiledSq,
@@ -462,6 +558,7 @@ impl QueryEngine {
         facts: Option<&crate::model::facts::TreeFacts>,
         opts: &SqRunOptions<'_>,
         collect_findings: bool,
+        doc_index: i64,
     ) -> Result<(SqQueryResult, Vec<SqFinding>, Vec<UpdateIntent>), QueryError> {
         let mut store = VmStore::new(bytes);
         let tid = store.attach_tape_with_facts(tape, facts);
@@ -478,6 +575,7 @@ impl QueryEngine {
             &mut host,
             opts,
             0,
+            doc_index,
         )?;
         Ok((
             res,
@@ -509,10 +607,54 @@ impl QueryEngine {
                 None,
                 opts,
                 collect_findings,
+                0,
             )?;
             return Ok((res, findings));
         }
         let session = EditSession::parse_encoded(bytes, None, format).map_err(|e| pe(&e))?;
+        #[cfg(feature = "fmt-yaml")]
+        if format == FormatId::Yaml {
+            let tree = session.tree();
+            let doc_count = crate::formats::yaml::cst::document_nodes(tree).len();
+            if doc_count > 1 {
+                let src_bytes = tree.source().as_bytes();
+                let mut all_values = Vec::new();
+                let mut all_findings = Vec::new();
+                for doc_idx in 0..doc_count {
+                    if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+                        return Err(QueryError::Engine(EngineError::Cancelled));
+                    }
+                    let (tape, facts, _) = crate::formats::yaml::cst::project_yaml_document_tape(
+                        tree,
+                        doc_idx,
+                        crate::formats::yaml::cst::DuplicateKeyPolicy::Last,
+                    )
+                    .map_err(|e| {
+                        QueryError::SqRuntime(alloc::format!("tape projection error: {e}"))
+                    })?;
+                    let (res, findings, _) = self.eval_tape_with_facts(
+                        compiled,
+                        (src_bytes, format),
+                        &tape,
+                        facts.as_ref(),
+                        opts,
+                        collect_findings,
+                        doc_idx as i64,
+                    )?;
+                    all_values.extend(res.values);
+                    all_findings.extend(findings);
+                }
+                return Ok((
+                    SqQueryResult {
+                        values: all_values,
+                        used_relational_plan: false,
+                        used_vm_bytecode: true,
+                        warnings: compiled.warnings.clone(),
+                    },
+                    all_findings,
+                ));
+            }
+        }
         let (tape, facts, _) = session
             .project_tape()
             .map_err(|e| QueryError::SqRuntime(alloc::format!("tape projection error: {e}")))?;
@@ -523,6 +665,7 @@ impl QueryEngine {
             facts.as_ref(),
             opts,
             collect_findings,
+            0,
         )?;
         Ok((res, findings))
     }
@@ -602,7 +745,7 @@ impl QueryEngine {
         opts: &SqRunOptions<'_>,
     ) -> Result<Vec<UpdateIntent>, QueryError> {
         let (res, _, recorded) =
-            self.eval_tape_with_facts(compiled, src, tape, facts, opts, false)?;
+            self.eval_tape_with_facts(compiled, src, tape, facts, opts, false, 0)?;
         let intents = if res.values.is_empty() {
             Vec::new()
         } else {
@@ -650,9 +793,13 @@ impl QueryEngine {
         };
 
         #[cfg(any(feature = "fmt-json", feature = "fmt-config"))]
-        if let Some(c) =
-            try_static_root_fast_commit(compiled, bytes, format, edit_opts, opts.cancel)?
-        {
+        if let Some(c) = super::sq_update::try_static_root_fast_commit(
+            compiled,
+            bytes,
+            format,
+            edit_opts,
+            opts.cancel,
+        )? {
             return Ok(c);
         }
 
@@ -728,7 +875,27 @@ impl QueryEngine {
         embed_depth: usize,
     ) -> Result<SqQueryResult, QueryError> {
         let mut store = Box::new(VmStore::new(b""));
-        let input_h = store.from_scalar(&input_sv);
+        let wm = store.const_watermark();
+        self.eval_compiled_sq_scalar_with_store(
+            compiled,
+            &input_sv,
+            &mut store,
+            wm,
+            opts,
+            embed_depth,
+        )
+    }
+
+    pub(super) fn eval_compiled_sq_scalar_with_store(
+        &self,
+        compiled: &CompiledSq,
+        input_sv: &ScalarValue,
+        store: &mut VmStore<'static>,
+        wm: VmConstWatermark,
+        opts: &SqRunOptions<'_>,
+        embed_depth: usize,
+    ) -> Result<SqQueryResult, QueryError> {
+        let input_h = store.from_scalar(input_sv);
         let mut host = Box::new(SqHostBridge::new(
             #[cfg(feature = "cst")]
             None,
@@ -736,9 +903,54 @@ impl QueryEngine {
             #[cfg(feature = "cst")]
             false,
         ));
-        self.run_vm_sq(compiled, input_h, &mut store, &mut host, opts, embed_depth)
+        let res = self.run_vm_sq(compiled, input_h, store, &mut host, opts, embed_depth, 0);
+        if !store.reset_row_keeping_consts(wm) {
+            *store = VmStore::new(b"");
+        }
+        res
     }
 
+    fn build_sq_vm_vars(
+        &self,
+        prog: &crate::ir::JqProgram,
+        store: &mut VmStore<'static>,
+        opts: &SqRunOptions<'_>,
+    ) -> Result<BTreeMap<String, ValueHandle>, QueryError> {
+        let mut vars = BTreeMap::new();
+        if prog.globals.iter().any(|g| g == "args") {
+            let fs = self
+                .params
+                .iter()
+                .map(|(k, v)| (k.clone().into_boxed_str(), v.clone()))
+                .collect();
+            vars.insert(
+                String::from("args"),
+                store.from_scalar(&ScalarValue::Struct(fs)),
+            );
+        }
+        if prog.globals.iter().any(|g| g == "sources") {
+            let (cancel, exec) = (
+                opts.cancel.unwrap_or(&NeverCancel),
+                opts.executor.unwrap_or(&InlineExecutor),
+            );
+            let mut entries = Vec::with_capacity(self.tables.len());
+            for (n, s) in &self.tables {
+                let kh = store.alloc_owned_str(n.as_bytes());
+                let vh = stream_table_source_to_handle(
+                    s.as_ref(),
+                    store,
+                    opts.max_mem_bytes,
+                    exec,
+                    cancel,
+                )?;
+                entries.push((kh, vh));
+            }
+            vars.insert(String::from("sources"), store.alloc_object(entries));
+        }
+        Ok(vars)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_vm_sq<'src>(
         &self,
         compiled: &CompiledSq,
@@ -747,6 +959,7 @@ impl QueryEngine {
         sq_host: &mut SqHostBridge<'_>,
         opts: &SqRunOptions<'_>,
         embed_depth: usize,
+        doc_index: i64,
     ) -> Result<SqQueryResult, QueryError> {
         let Some(prog) = &compiled.bytecode else {
             return Err(QueryError::SqRuntime(String::from(
@@ -770,19 +983,22 @@ impl QueryEngine {
                 opts.cancel.unwrap_or(&NeverCancel),
                 opts.executor.unwrap_or(&InlineExecutor),
             );
-            let fs = self
-                .tables
-                .iter()
-                .map(|(n, s)| {
-                    Ok((
-                        n.clone().into_boxed_str(),
-                        table_source_to_scalar(s.as_ref(), exec, cancel)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, QueryError>>()?;
+            let mut entries = Vec::with_capacity(self.tables.len());
+            for (n, s) in &self.tables {
+                let mut tmp = VmStore::new(b"");
+                let h = stream_table_source_to_handle(
+                    s.as_ref(),
+                    &mut tmp,
+                    opts.max_mem_bytes,
+                    exec,
+                    cancel,
+                )?;
+                let sv = handle_to_scalar(h, &tmp);
+                entries.push((n.clone().into_boxed_str(), sv));
+            }
             vars.insert(
                 String::from("sources"),
-                store.from_scalar(&ScalarValue::Struct(fs)),
+                store.from_scalar(&ScalarValue::Struct(entries)),
             );
         }
         let extra_inputs = if opts.extra_inputs.is_empty() {
@@ -806,6 +1022,7 @@ impl QueryEngine {
         let mut hooks = JqRuntimeHooks {
             vars,
             extra_inputs,
+            doc_index,
             clock: opts.clock,
             cancel: opts.cancel,
             embed_hook: Some(&mut embed_hook),
@@ -836,58 +1053,6 @@ impl QueryEngine {
             used_vm_bytecode: true,
             warnings: compiled.warnings.clone(),
         })
-    }
-}
-
-#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
-fn try_static_root_fast_commit(
-    compiled: &CompiledSq,
-    bytes: &[u8],
-    format: FormatId,
-    edit_opts: EditOptions,
-    cancel: Option<&dyn CancelToken>,
-) -> Result<Option<CommitResult>, QueryError> {
-    let supported = match format {
-        #[cfg(feature = "fmt-json")]
-        FormatId::Json => true,
-        #[cfg(feature = "fmt-config")]
-        FormatId::Hcl => true,
-        _ => false,
-    };
-    if !supported {
-        return Ok(None);
-    }
-    let Some(sets) = compiled
-        .bytecode
-        .as_ref()
-        .and_then(extract_static_root_sets)
-    else {
-        return Ok(None);
-    };
-    if cancel.is_some_and(CancelToken::is_cancelled) {
-        return Err(QueryError::SqRuntime(String::from("cancelled")));
-    }
-    let steps: Vec<_> = sets
-        .iter()
-        .map(|(k, _)| [EditStep::Key(k.as_str())])
-        .collect();
-    let ops: Vec<_> = steps
-        .iter()
-        .zip(&sets)
-        .map(|(p, (_, v))| BatchEditOp::Set {
-            path: p.as_slice(),
-            value: v.clone(),
-        })
-        .collect();
-    let pe = |e: crate::ops::edit::EditError| {
-        QueryError::SqRuntime(alloc::format!("document parse error: {e}"))
-    };
-    match format {
-        #[cfg(feature = "fmt-json")]
-        FormatId::Json => EditSession::try_fast_json_commit(bytes, &ops, edit_opts).map_err(pe),
-        #[cfg(feature = "fmt-config")]
-        FormatId::Hcl => EditSession::try_fast_hcl_commit(bytes, &ops, edit_opts).map_err(pe),
-        _ => Ok(None),
     }
 }
 
@@ -935,19 +1100,6 @@ impl<'a> SqHostBridge<'a> {
     }
 }
 
-fn decode_path_handle(h: ValueHandle, store: &VmStore<'_>) -> Result<Vec<UpdatePathStep>, String> {
-    let ScalarValue::List(xs) = handle_to_scalar(h, store) else {
-        return Ok(Vec::new());
-    };
-    xs.into_iter()
-        .map(|x| match x {
-            ScalarValue::Utf8(s) => Ok(UpdatePathStep::Key(s)),
-            ScalarValue::Int64(i) if i >= 0 => Ok(UpdatePathStep::Index(i as usize)),
-            _ => Err(String::from("invalid path step in update lvalue")),
-        })
-        .collect()
-}
-
 impl SqHostHook for SqHostBridge<'_> {
     fn record_update_intent(
         &mut self,
@@ -961,108 +1113,18 @@ impl SqHostHook for SqHostBridge<'_> {
         src_node_idx: Option<u32>,
         store: &mut VmStore<'_>,
     ) -> Result<(), String> {
-        let (order, path, absent) = (
-            self.intents.len(),
-            decode_path_handle(path_h, store)?,
-            value_h.tag() == ValueTag::Absent,
-        );
-        let facet = facet_raw.and_then(|s| {
-            s.strip_prefix('&')
-                .map(|a| UpdateFacet::Attr(String::from(a)))
-                .or_else(|| {
-                    s.strip_prefix('@')
-                        .map(|f| UpdateFacet::Fact(String::from(f)))
-                })
-        });
-        let val = || handle_to_scalar(value_h, store);
-        let parent = || path[..path.len().saturating_sub(1)].to_vec();
-        let rel = |after: bool| if after { RelPos::After } else { RelPos::Before };
-        let intent = match op_code {
-            0 if absent => {
-                return Err(String::from(
-                    "cannot assign 'absent' with 'set' (use 'set?' to skip absent values or 'drop' to delete)",
-                ));
-            }
-            0 | 1 if !absent => match facet {
-                Some(facet) => UpdateIntent::SetFacet {
-                    path,
-                    node_idx,
-                    facet,
-                    value: val(),
-                },
-                None => UpdateIntent::SetValue {
-                    path,
-                    node_idx,
-                    value: val(),
-                    autovivify: true,
-                },
-            },
-            2 => match facet {
-                Some(facet) => UpdateIntent::DeleteFacet {
-                    path,
-                    node_idx,
-                    facet,
-                },
-                None if node_idx.is_some() || !path.is_empty() => UpdateIntent::Drop {
-                    path,
-                    node_idx: node_idx.unwrap_or(0),
-                },
-                None => return Ok(()),
-            },
-            3 => UpdateIntent::Rename {
-                path,
-                node_idx: node_idx.unwrap_or(0),
-                new_key: String::from(extra.ok_or_else(|| String::from("rename missing new_key"))?),
-            },
-            4 | 5 if !absent => UpdateIntent::Insert {
-                container_path: parent(),
-                anchor_path: path,
-                anchor_node_idx: node_idx.unwrap_or(0),
-                pos: rel(op_code == 5),
-                key: extra.map(String::from),
-                value: val(),
-                order,
-            },
-            6 | 7 => UpdateIntent::Move {
-                container_path: parent(),
-                target_path: decode_path_handle(src_path_h, store)?,
-                target_node_idx: src_node_idx.unwrap_or(0),
-                anchor_path: path,
-                anchor_node_idx: node_idx.unwrap_or(0),
-                pos: rel(op_code == 7),
-                order,
-            },
-            8 if !absent => UpdateIntent::Append {
-                container_path: path,
-                container_node_idx: node_idx,
-                value: val(),
-                order,
-            },
-            9 if !absent => UpdateIntent::Prepend {
-                container_path: path,
-                container_node_idx: node_idx,
-                value: val(),
-                order,
-            },
-            10 => {
-                let ScalarValue::Struct(es) = val() else {
-                    return Err(String::from(
-                        "merge requires an object on the right-hand side",
-                    ));
-                };
-                UpdateIntent::Merge {
-                    path,
-                    node_idx,
-                    entries: es
-                        .into_iter()
-                        .map(|(k, v)| (String::from(k.as_ref()), v))
-                        .collect(),
-                }
-            }
-            _ => return Ok(()),
-        };
-        self.intents.push(intent);
-        Ok(())
+        record_intent(
+            &mut self.intents,
+            op_code,
+            path_h,
+            node_idx,
+            facet_raw,
+            value_h,
+            extra,
+            src_path_h,
+            src_node_idx,
+            store,
+        )
     }
 
     fn begin_doc_update(&mut self) -> usize {
@@ -1424,79 +1486,6 @@ fn eval_window_via_engine(
     Ok(result)
 }
 
-#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
-fn extract_static_root_sets(prog: &JqProgram) -> Option<Vec<(String, ValueSpec)>> {
-    #[rustfmt::skip]
-    const PAT: [Op; 23] = [
-        Op::PushConst, Op::Comma, Op::Pop, Op::PushConst, Op::StoreLocal, Op::LoadInput,
-        Op::StoreLocal, Op::LoadLocal, Op::Field, Op::StoreLocal, Op::LoadLocal, Op::CallBuiltin,
-        Op::StoreLocal, Op::PushConst, Op::LoadLocal, Op::LoadLocal, Op::PushConst, Op::PushConst,
-        Op::PushConst, Op::PushConst, Op::PushConst, Op::CallBuiltin, Op::Pop,
-    ];
-    let code = &prog.code;
-    if !prog.funcs.is_empty()
-        || !prog.globals.is_empty()
-        || !prog.embeds.is_empty()
-        || !prog.patterns.is_empty()
-        || code.len() < 26
-        || code[0].op != Op::Jump
-        || code[0].imm32 != 1
-        || code[code.len() - 1].op != Op::Ret
-        || code[code.len() - 2].op != Op::PushConst
-    {
-        return None;
-    }
-    let body = &code[1..code.len() - 2];
-    if !body.len().is_multiple_of(23) {
-        return None;
-    }
-    let is_null = |imm: u32| matches!(prog.consts.get(imm as usize), Some(ScalarValue::Null));
-    let is_bi = |ins: crate::ir::Instr, id: u16| {
-        (ins.flags & Op::BUILTIN_BY_ID) != 0 && ins.imm32 == u32::from(id)
-    };
-    body.as_chunks::<23>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(ci, b)| {
-            if !b.iter().zip(PAT).all(|(ins, op)| ins.op == op)
-                || b[1].imm32 as usize != 1 + ci * 23 + 22
-                || !is_bi(b[11], Op::SQ_BI_TREE_NODE_IDX)
-                || !is_bi(b[21], Op::SQ_BI_EMIT_INTENT)
-                || !matches!(
-                    prog.consts.get(b[13].imm32 as usize),
-                    Some(ScalarValue::Int64(0))
-                )
-                || b[14].reg_a != b[4].reg_a
-                || b[15].reg_a != b[12].reg_a
-                || ![b[0], b[16], b[18], b[19], b[20]]
-                    .into_iter()
-                    .all(|x| is_null(x.imm32))
-            {
-                return None;
-            }
-            let Some(ScalarValue::List(ks)) = prog.consts.get(b[3].imm32 as usize) else {
-                return None;
-            };
-            let [ScalarValue::Utf8(key)] = ks.as_slice() else {
-                return None;
-            };
-            let val = prog.consts.get(b[17].imm32 as usize)?;
-            if prog.key_consts.get(b[8].imm32 as usize).map(String::as_str) != Some(key.as_str())
-                || matches!(val, ScalarValue::Absent)
-                || matches!(val, ScalarValue::Float64(f) if !f.is_finite())
-            {
-                return None;
-            }
-            Some((key.clone(), ValueSpec::from_scalar(val)))
-        })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Finding decoding + lossless CST / in-memory update application
-// ---------------------------------------------------------------------------
-
 #[cfg(feature = "cst")]
 fn scalar_to_finding(sv: ScalarValue) -> Option<SqFinding> {
     let ScalarValue::Struct(fs) = sv else {
@@ -1536,545 +1525,6 @@ fn scalar_to_finding(sv: ScalarValue) -> Option<SqFinding> {
     })
 }
 
-fn collect_existing_keys_scalar(
-    v: &ScalarValue,
-    path: &mut Vec<UpdatePathStep>,
-    out: &mut BTreeMap<Vec<UpdatePathStep>, BTreeSet<String>>,
-) {
-    match v {
-        ScalarValue::Struct(entries) => {
-            out.insert(
-                path.clone(),
-                entries
-                    .iter()
-                    .map(|(k, _)| String::from(k.as_ref()))
-                    .collect(),
-            );
-            for (k, child) in entries {
-                path.push(UpdatePathStep::Key(String::from(k.as_ref())));
-                collect_existing_keys_scalar(child, path, out);
-                path.pop();
-            }
-        }
-        ScalarValue::List(elems) => {
-            for (i, child) in elems.iter().enumerate() {
-                path.push(UpdatePathStep::Index(i));
-                collect_existing_keys_scalar(child, path, out);
-                path.pop();
-            }
-        }
-        _ => {}
-    }
-}
-
-#[cfg(feature = "cst")]
-fn collect_existing_keys_for_intents(
-    tape: &TreeTape<'_>,
-    intents: &[UpdateIntent],
-) -> BTreeMap<Vec<UpdatePathStep>, BTreeSet<String>> {
-    let mut out = BTreeMap::new();
-    if !intents.iter().any(|it| {
-        matches!(
-            it,
-            UpdateIntent::Rename { .. } | UpdateIntent::Insert { key: Some(_), .. }
-        )
-    }) {
-        return out;
-    }
-    if tape
-        .nodes()
-        .first()
-        .and_then(|n| n.kind())
-        .is_some_and(NodeKind::is_markup)
-    {
-        collect_existing_keys_scalar(&tape.to_scalar(0), &mut Vec::new(), &mut out);
-        return out;
-    }
-    let (mut buf, nodes) = (Vec::new(), tape.nodes());
-    for it in intents {
-        let parent_path = match it {
-            UpdateIntent::Rename { path, .. } if !path.is_empty() => &path[..path.len() - 1],
-            UpdateIntent::Insert {
-                container_path,
-                key: Some(_),
-                ..
-            } => container_path.as_slice(),
-            _ => continue,
-        };
-        if out.contains_key(parent_path) {
-            continue;
-        }
-        let Some(cidx) = resolve_tape_path(tape, &as_edit_steps(parent_path), false) else {
-            continue;
-        };
-        if nodes[cidx].kind() != Some(NodeKind::Object) {
-            continue;
-        }
-        let end = cidx
-            .saturating_add(nodes[cidx].n() as usize)
-            .min(nodes.len());
-        let (mut keys, mut p) = (BTreeSet::new(), cidx + 1);
-        while p + 1 < end {
-            keys.insert(tape.decode_string_lossy(nodes[p], &mut buf));
-            p = tape.next_sibling(p + 1);
-        }
-        out.insert(parent_path.to_vec(), keys);
-    }
-    out
-}
-
-#[cfg(feature = "cst")]
-fn apply_validated_intents(
-    session: &mut EditSession,
-    ordered: &[UpdateIntent],
-    prov: &[crate::model::cst::editor::TapeProvenance],
-    format: FormatId,
-) -> Result<(), QueryError> {
-    if ordered.is_empty() {
-        return Ok(());
-    }
-    let rcid = |n: u32, s: &mut EditSession| {
-        prov.get(n as usize)
-            .and_then(|&p| s.resolve_provenance_for_edit(p).ok())
-    };
-    let rel = |p: RelPos, a| {
-        if p == RelPos::Before {
-            Position::Before(a)
-        } else {
-            Position::After(a)
-        }
-    };
-    let me = |e: crate::ops::edit::EditError| {
-        QueryError::SqRuntime(alloc::format!("CST update failed: {e}"))
-    };
-    let anc = |n: u32, ap: &[UpdatePathStep], s: &mut EditSession| {
-        rcid(n, s).map_or_else(
-            || s.resolve(EditTarget::Path(&as_edit_steps(ap))).map_err(me),
-            Ok,
-        )
-    };
-    macro_rules! on_tgt {
-        ($s:expr, $nidx:expr, $path:expr, |$t:ident| $body:expr) => {{
-            let cid = $nidx.and_then(|n| rcid(n, $s));
-            let steps = as_edit_steps($path);
-            let $t = cid.map_or(EditTarget::Path(&steps), EditTarget::Node);
-            $body.map_err(me)?;
-        }};
-    }
-    session.transaction(|s| {
-        for it in ordered {
-            match it {
-                UpdateIntent::SetValue {
-                    path,
-                    node_idx,
-                    value,
-                    autovivify,
-                } => {
-                    let v = ValueSpec::from_scalar(value);
-                    match node_idx.and_then(|n| rcid(n, s)) {
-                        Some(cid) => s.set(EditTarget::Node(cid), v).map_err(me)?,
-                        None => s
-                            .set_path(&as_edit_steps(path), v, *autovivify)
-                            .map_err(me)?,
-                    }
-                }
-                UpdateIntent::Merge { path, entries, .. } => {
-                    let mut steps = as_edit_steps(path);
-                    for (k, val) in entries {
-                        steps.push(EditStep::Key(k));
-                        s.set_path(&steps, ValueSpec::from_scalar(val), true)
-                            .map_err(me)?;
-                        steps.pop();
-                    }
-                }
-                UpdateIntent::SetFacet {
-                    path,
-                    node_idx,
-                    facet,
-                    value,
-                } => {
-                    let edit = build_fact_edit(facet, value, format)?;
-                    let sel = edit
-                        .is_none()
-                        .then(|| build_fact_selector(facet))
-                        .transpose()?;
-                    on_tgt!(s, *node_idx, path, |t| match edit {
-                        Some(f) => s.set_fact(t, f),
-                        None => s.delete_fact(t, sel.unwrap()),
-                    });
-                }
-                UpdateIntent::DeleteFacet {
-                    path,
-                    node_idx,
-                    facet,
-                } => {
-                    let sel = build_fact_selector(facet)?;
-                    on_tgt!(s, *node_idx, path, |t| s.delete_fact(t, sel));
-                }
-                UpdateIntent::Rename {
-                    path,
-                    node_idx,
-                    new_key,
-                } => {
-                    on_tgt!(s, Some(*node_idx), path, |t| s.rename(t, new_key));
-                }
-                UpdateIntent::Drop { path, node_idx } => {
-                    on_tgt!(s, Some(*node_idx), path, |t| s.delete(t));
-                }
-                UpdateIntent::Move {
-                    container_path,
-                    target_path,
-                    target_node_idx,
-                    anchor_path,
-                    anchor_node_idx,
-                    pos,
-                    ..
-                } => {
-                    let (a, dp) = (
-                        anc(*anchor_node_idx, anchor_path, s)?,
-                        as_edit_steps(container_path),
-                    );
-                    on_tgt!(s, Some(*target_node_idx), target_path, |t| s.move_node(
-                        t,
-                        EditTarget::Path(&dp),
-                        rel(*pos, a)
-                    ));
-                }
-                UpdateIntent::Append {
-                    container_path,
-                    container_node_idx,
-                    value,
-                    ..
-                }
-                | UpdateIntent::Prepend {
-                    container_path,
-                    container_node_idx,
-                    value,
-                    ..
-                } => {
-                    let pos = if matches!(it, UpdateIntent::Append { .. }) {
-                        Position::Last
-                    } else {
-                        Position::First
-                    };
-                    on_tgt!(s, *container_node_idx, container_path, |t| s.insert(
-                        t,
-                        pos,
-                        InsertSpec::Item(ValueSpec::from_scalar(value))
-                    ));
-                }
-                UpdateIntent::Insert {
-                    container_path,
-                    anchor_path,
-                    anchor_node_idx,
-                    pos,
-                    key,
-                    value,
-                    ..
-                } => {
-                    let (a, v) = (
-                        anc(*anchor_node_idx, anchor_path, s)?,
-                        ValueSpec::from_scalar(value),
-                    );
-                    let spec = match key {
-                        Some(k) => InsertSpec::Member {
-                            key: k.clone(),
-                            value: v,
-                        },
-                        None => InsertSpec::Item(v),
-                    };
-                    s.insert(
-                        EditTarget::Path(&as_edit_steps(container_path)),
-                        rel(*pos, a),
-                        spec,
-                    )
-                    .map_err(me)?;
-                }
-            }
-        }
-        Ok(())
-    })
-}
-
-#[cfg(feature = "cst")]
-fn build_fact_selector(facet: &UpdateFacet) -> Result<FactSelector, QueryError> {
-    match facet {
-        UpdateFacet::Attr(name) => Ok(FactSelector::XmlAttr(name.clone())),
-        UpdateFacet::Fact(raw) => match crate::engine::vm::canonical_fact_name(raw) {
-            "comment" => Ok(FactSelector::HeadComment),
-            "comment_inline" => Ok(FactSelector::InlineComment),
-            "comment_foot" => Ok(FactSelector::FooterComment),
-            "tag" => Ok(FactSelector::YamlTag),
-            "anchor" => Ok(FactSelector::YamlAnchor),
-            other => Err(QueryError::SqRuntime(alloc::format!(
-                "unsupported fact selector '@{other}'"
-            ))),
-        },
-    }
-}
-
-#[cfg(feature = "cst")]
-fn build_fact_edit(
-    facet: &UpdateFacet,
-    val: &ScalarValue,
-    format: FormatId,
-) -> Result<Option<FactEdit>, QueryError> {
-    let req_str = |msg: &str| match val {
-        ScalarValue::Utf8(s) => Ok(s.clone()),
-        _ => Err(QueryError::SqRuntime(String::from(msg))),
-    };
-    let err = |m: String| Err(QueryError::SqRuntime(m));
-    match facet {
-        UpdateFacet::Attr(name) if format != FormatId::Xml => err(alloc::format!(
-            "format '{}' does not support XML attribute '&{name}'",
-            format.name()
-        )),
-        UpdateFacet::Attr(name) => Ok(Some(FactEdit::XmlAttr {
-            name: name.clone(),
-            value: req_str("attribute value must be a string")?,
-        })),
-        UpdateFacet::Fact(raw) => match crate::engine::vm::canonical_fact_name(raw) {
-            c @ ("name" | "namespace" | "content" | "pi" | "doctype" | "directives" | "merge") => {
-                err(alloc::format!("fact '@{c}' is read-only"))
-            }
-            c @ ("comment" | "comment_inline" | "comment_foot") => {
-                if format == FormatId::Json {
-                    return err(String::from("plain JSON does not support comments"));
-                }
-                let text = match val {
-                    ScalarValue::List(xs) if xs.is_empty() => return Ok(None),
-                    ScalarValue::List(xs) => xs
-                        .iter()
-                        .map(|x| match x {
-                            ScalarValue::Utf8(s) => Ok(s.as_str()),
-                            _ => Err(QueryError::SqRuntime(String::from(
-                                "comment array elements must be strings",
-                            ))),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                        .join("\n"),
-                    ScalarValue::Utf8(s) => s.clone(),
-                    _ => {
-                        return err(String::from(
-                            "comment fact must be a string or array of strings",
-                        ));
-                    }
-                };
-                Ok(Some(match c {
-                    "comment" => FactEdit::HeadComment(text),
-                    "comment_inline" => FactEdit::InlineComment(text),
-                    _ => FactEdit::FooterComment(text),
-                }))
-            }
-            c @ ("tag" | "anchor") if format != FormatId::Yaml => err(alloc::format!(
-                "format '{}' does not support YAML {c}s",
-                format.name()
-            )),
-            c @ ("tag" | "anchor") => {
-                let s = req_str(&alloc::format!("{c} must be a string"))?;
-                Ok(Some(if c == "tag" {
-                    FactEdit::YamlTag(s)
-                } else {
-                    FactEdit::YamlAnchor(s)
-                }))
-            }
-            c => err(alloc::format!(
-                "unsupported writable fact '@{c}' for format '{}'",
-                format.name()
-            )),
-        },
-    }
-}
-
-#[cfg(feature = "cst")]
-fn as_edit_steps(p: &[UpdatePathStep]) -> Vec<EditStep<'_>> {
-    p.iter()
-        .map(|s| match s {
-            UpdatePathStep::Key(k) => EditStep::Key(k.as_str()),
-            UpdatePathStep::Index(i) => EditStep::Index(*i),
-        })
-        .collect()
-}
-
-fn walk_mut<'a>(
-    mut cur: &'a mut ScalarValue,
-    path: &[UpdatePathStep],
-    autovivify: bool,
-) -> Option<&'a mut ScalarValue> {
-    for step in path {
-        cur = match (cur, step) {
-            (ScalarValue::Struct(es), UpdatePathStep::Key(k)) => {
-                if let Some(p) = es.iter().position(|(ek, _)| ek.as_ref() == k.as_str()) {
-                    &mut es[p].1
-                } else if autovivify {
-                    es.push((k.clone().into_boxed_str(), ScalarValue::Struct(Vec::new())));
-                    &mut es.last_mut().unwrap().1
-                } else {
-                    return None;
-                }
-            }
-            (ScalarValue::List(xs), UpdatePathStep::Index(i)) if *i < xs.len() => &mut xs[*i],
-            _ => return None,
-        };
-    }
-    Some(cur)
-}
-
-fn eval_intent_steps(
-    root: &mut ScalarValue,
-    parent: &[UpdatePathStep],
-    step: &UpdatePathStep,
-    insert: Option<(RelPos, Option<Box<str>>, ScalarValue)>,
-) -> Result<(Option<Box<str>>, ScalarValue), String> {
-    let cont = walk_mut(root, parent, false).ok_or_else(|| String::from("container not found"))?;
-    if let Some((pos, key, value)) = insert {
-        let adj = |i: usize| i + usize::from(pos != RelPos::Before);
-        match (cont, step, key) {
-            (ScalarValue::List(xs), UpdatePathStep::Index(i), None) if *i < xs.len() => {
-                xs.insert(adj(*i), value)
-            }
-            (ScalarValue::Struct(es), UpdatePathStep::Key(ak), Some(k)) => {
-                let p = es
-                    .iter()
-                    .position(|(ek, _)| ek.as_ref() == ak.as_str())
-                    .ok_or_else(|| String::from("anchor key not found"))?;
-                es.insert(adj(p), (k, value));
-            }
-            _ => return Err(String::from("invalid insert/move target or anchor")),
-        }
-        return Ok((None, ScalarValue::Null));
-    }
-    match (cont, step) {
-        (ScalarValue::List(xs), UpdatePathStep::Index(i)) if *i < xs.len() => {
-            Ok((None, xs.remove(*i)))
-        }
-        (ScalarValue::Struct(es), UpdatePathStep::Key(k)) => {
-            let p = es
-                .iter()
-                .position(|(ek, _)| ek.as_ref() == k.as_str())
-                .ok_or_else(|| String::from("target key not found"))?;
-            let (ek, v) = es.remove(p);
-            Ok((Some(ek), v))
-        }
-        _ => Err(String::from("invalid target step")),
-    }
-}
-
-fn upsert_struct_field(es: &mut Vec<(Box<str>, ScalarValue)>, k: &str, v: ScalarValue) {
-    if let Some(p) = es.iter().position(|(ek, _)| ek.as_ref() == k) {
-        es[p].1 = v;
-    } else {
-        es.push((Box::from(k), v));
-    }
-}
-
-fn apply_intent_in_memory(root: &mut ScalarValue, intent: &UpdateIntent) -> Result<(), String> {
-    match intent {
-        UpdateIntent::SetValue { path, value, .. } => {
-            let Some((last, par)) = path.split_last() else {
-                *root = value.clone();
-                return Ok(());
-            };
-            match (
-                walk_mut(root, par, true)
-                    .ok_or_else(|| String::from("cannot traverse update path"))?,
-                last,
-            ) {
-                (ScalarValue::Struct(es), UpdatePathStep::Key(k)) => {
-                    upsert_struct_field(es, k, value.clone())
-                }
-                (ScalarValue::List(xs), UpdatePathStep::Index(i)) if *i < xs.len() => {
-                    xs[*i] = value.clone()
-                }
-                _ => return Err(String::from("cannot assign update target")),
-            }
-        }
-        UpdateIntent::Drop { path, .. } => {
-            if let Some((last, par)) = path.split_last() {
-                let _ = eval_intent_steps(root, par, last, None);
-            }
-        }
-        UpdateIntent::Rename { path, new_key, .. } => {
-            if let Some((UpdatePathStep::Key(old_k), par)) = path.split_last()
-                && let Some(ScalarValue::Struct(es)) = walk_mut(root, par, false)
-                && let Some(p) = es.iter().position(|(ek, _)| ek.as_ref() == old_k.as_str())
-            {
-                es[p].0 = new_key.clone().into_boxed_str();
-            }
-        }
-        UpdateIntent::Append {
-            container_path,
-            value,
-            ..
-        }
-        | UpdateIntent::Prepend {
-            container_path,
-            value,
-            ..
-        } => {
-            let Some(ScalarValue::List(xs)) = walk_mut(root, container_path, false) else {
-                return Err(String::from("target container not found"));
-            };
-            if matches!(intent, UpdateIntent::Append { .. }) {
-                xs.push(value.clone());
-            } else {
-                xs.insert(0, value.clone());
-            }
-        }
-        UpdateIntent::Merge { path, entries, .. } => {
-            let Some(ScalarValue::Struct(es)) = walk_mut(root, path, false) else {
-                return Err(String::from("merge target not found"));
-            };
-            for (k, v) in entries {
-                upsert_struct_field(es, k, v.clone());
-            }
-        }
-        UpdateIntent::Insert {
-            container_path,
-            anchor_path,
-            pos,
-            key,
-            value,
-            ..
-        } => {
-            let a = anchor_path
-                .last()
-                .ok_or_else(|| String::from("insert anchor missing"))?;
-            eval_intent_steps(
-                root,
-                container_path,
-                a,
-                Some((
-                    *pos,
-                    key.as_ref().map(|k| k.clone().into_boxed_str()),
-                    value.clone(),
-                )),
-            )?;
-        }
-        UpdateIntent::Move {
-            container_path,
-            target_path,
-            anchor_path,
-            pos,
-            ..
-        } => {
-            let (Some((tl, tp)), Some(al)) = (target_path.split_last(), anchor_path.last()) else {
-                return Err(String::from("invalid move path"));
-            };
-            let (rk, rv) = eval_intent_steps(root, tp, tl, None)?;
-            let adj_a = match (tp == container_path.as_slice(), tl, al) {
-                (true, UpdatePathStep::Index(ti), UpdatePathStep::Index(ai)) if ti < ai => {
-                    UpdatePathStep::Index(ai - 1)
-                }
-                _ => al.clone(),
-            };
-            eval_intent_steps(root, container_path, &adj_a, Some((*pos, rk, rv)))?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2083,9 +1533,16 @@ mod tests {
     fn sq_builtin_table_100_percent_runtime_parity() {
         let eng = QueryEngine::new();
         let opts = SqRunOptions::default();
-        for name in crate::lang::sq::check::all_builtin_names() {
-            let sig = crate::lang::sq::check::lookup_builtin_sig(name)
-                .unwrap_or_else(|| panic!("missing sig for '{name}'"));
+        let all: Vec<&'static str> = crate::lang::sq::check::all_builtin_names().collect();
+        for &name in &all {
+            assert!(
+                crate::lang::sq::check::lookup_builtin_sig(name).is_some(),
+                "missing sig for '{name}'"
+            );
+        }
+        let step = if cfg!(miri) { 10 } else { 1 };
+        for &name in all.iter().step_by(step) {
+            let sig = crate::lang::sq::check::lookup_builtin_sig(name).unwrap();
             let args: Vec<&str> = (0..sig.min)
                 .map(|i| {
                     if (sig.seq_mask & (1u32 << i.min(30))) != 0 || sig.seq_mask == (1u32 << 31) {
@@ -2116,5 +1573,70 @@ mod tests {
                 "std builtin '{name}' missing from BUILTIN_TABLE"
             );
         }
+    }
+
+    #[cfg(all(feature = "cst", feature = "fmt-yaml"))]
+    #[test]
+    fn sq_multidoc_yaml_iterates_all_documents() {
+        let eng = QueryEngine::new();
+        let yaml = b"---\na: 10\n---\na: 20\n---\na: 30\n";
+        let res = eng
+            .query_sq_doc("input.a", yaml, FormatId::Yaml, &SqRunOptions::default())
+            .unwrap();
+        assert_eq!(
+            res.values,
+            vec![
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(20),
+                ScalarValue::Int64(30),
+            ]
+        );
+    }
+
+    #[test]
+    fn query_sq_into_sink_streams_relational_and_vm_paths() {
+        use crate::engine::CollectBatchSink;
+        use crate::lang::sql::TableSchema;
+        use crate::ops::query::BatchTableSource;
+        use alloc::sync::Arc;
+
+        let schema =
+            TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
+        let src = Arc::new(
+            BatchTableSource::from_rows(
+                schema,
+                &[
+                    vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
+                    vec![ScalarValue::Int64(2), ScalarValue::Int64(25)],
+                ],
+            )
+            .unwrap(),
+        );
+        let eng = QueryEngine::new().with_primary(src);
+
+        // Relational fast path
+        let mut rel_sink = CollectBatchSink::new();
+        let rel_meta = eng
+            .query_sq_into_sink(
+                "for r in input { where r.v >= 10; yield r.id }",
+                &SqRunOptions::default(),
+                &mut rel_sink,
+            )
+            .unwrap();
+        assert_eq!(rel_meta.column_names.len(), 1);
+        assert_eq!(
+            super::super::exec::batches_to_rows(&rel_sink.into_batches()),
+            vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
+        );
+
+        // VM fallback path (count(input) does not lower to relational plan)
+        let mut vm_sink = CollectBatchSink::new();
+        let _ = eng
+            .query_sq_into_sink("count(input)", &SqRunOptions::default(), &mut vm_sink)
+            .unwrap();
+        assert_eq!(
+            super::super::exec::batches_to_rows(&vm_sink.into_batches()),
+            vec![vec![ScalarValue::Int64(2)]]
+        );
     }
 }
