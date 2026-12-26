@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::lang::sql::TableSchema;
-use stury::model::columnar::{ColumnVector, OwnedBatch, ScalarValue, VectorBatch};
+use stury::model::columnar::{
+    ColumnVector, LogicalType, OwnedBatch, ScalarValue, VariantRef, VectorBatch,
+};
 use stury::ops::query::{
     BatchTableSource, QueryEngine, RowLookup, ScanHint, TableSource, TextSearchHint,
 };
@@ -254,9 +256,101 @@ fn oracle_tokenize(s: &str) -> Vec<String> {
 fn oracle_row_text(v: &ScalarValue) -> &str {
     match v {
         ScalarValue::Utf8(s) => s.as_str(),
-        ScalarValue::Variant(b) => core::str::from_utf8(b).unwrap_or(""),
+        ScalarValue::Variant(b) => {
+            if b.len() < 4 {
+                return "";
+            }
+            let mlen = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            let Some(meta) = b.get(4..4 + mlen) else {
+                return "";
+            };
+            match VariantRef::decode(meta, &b[4 + mlen..]) {
+                Some(VariantRef::Str(s) | VariantRef::Binary(s)) => {
+                    core::str::from_utf8(s).unwrap_or("")
+                }
+                _ => "",
+            }
+        }
         _ => "",
     }
+}
+
+fn oracle_bm25f_scores(
+    tmodel: &TableModel,
+    cols: &[usize],
+    col_weights: &[u16],
+    q_toks: &[String],
+    req_all: bool,
+) -> BTreeMap<PkKey, f64> {
+    let n = tmodel.rows.len() as f64;
+    if n == 0.0 || q_toks.is_empty() {
+        return BTreeMap::new();
+    }
+    let fc = cols.len();
+    let weights: Vec<f64> = if col_weights.is_empty() {
+        vec![1.0; fc]
+    } else {
+        col_weights.iter().map(|&w| f64::from(w) / 16.0).collect()
+    };
+    let mut fl_sums = vec![0.0f64; fc];
+    let mut dfs = vec![0u64; q_toks.len()];
+    let mut doc_data = Vec::with_capacity(tmodel.rows.len());
+    for (pk, (_, row)) in &tmodel.rows {
+        let mut flens = vec![0.0f64; fc];
+        let mut tfs = Vec::new();
+        let mut seen = vec![false; q_toks.len()];
+        for (fi, &ci) in cols.iter().enumerate() {
+            let toks = oracle_tokenize(oracle_row_text(&row[ci]));
+            flens[fi] = toks.len() as f64;
+            fl_sums[fi] += flens[fi];
+            for (ti, qt) in q_toks.iter().enumerate() {
+                let tf = toks.iter().filter(|t| *t == qt).count() as u32;
+                if tf > 0 {
+                    if !core::mem::replace(&mut seen[ti], true) {
+                        dfs[ti] += 1;
+                    }
+                    tfs.push((ti, fi, tf));
+                }
+            }
+        }
+        if !tfs.is_empty() {
+            doc_data.push((pk.clone(), flens, tfs));
+        }
+    }
+    let avg_fl: Vec<f64> = fl_sums.into_iter().map(|s| s / n).collect();
+    let (k1, b) = (1.2f64, 0.75f64);
+    let idfs: Vec<f64> = dfs
+        .iter()
+        .map(|&df| {
+            let df_c = (df as f64).min(n);
+            (1.0 + ((n - df_c + 0.5) / (df_c + 0.5)).max(0.0)).ln()
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for (pk, flens, tfs) in doc_data {
+        let mut eff = vec![0.0f64; q_toks.len()];
+        for (ti, fi, tf) in tfs {
+            let ratio = if avg_fl[fi] > 0.0 {
+                flens[fi] / avg_fl[fi]
+            } else {
+                1.0
+            };
+            eff[ti] += weights[fi] * f64::from(tf) / ((1.0 - b) + b * ratio).max(1e-9);
+        }
+        if req_all && eff.iter().any(|&v| v <= 0.0) {
+            continue;
+        }
+        let mut score = 0.0;
+        for (&i, &t) in idfs.iter().zip(&eff) {
+            if t > 0.0 {
+                score += i * t / (k1 + t);
+            }
+        }
+        if score > 0.0 {
+            out.insert(pk, score);
+        }
+    }
+    out
 }
 
 fn oracle_batch_source(tmodel: &TableModel) -> BatchTableSource {
@@ -1078,7 +1172,8 @@ impl ShadowOracle {
                         queries.push(format!("{} {}", sample_toks[0], sample_toks[1]));
                     }
                     for q in &queries {
-                        let q_toks: BTreeSet<String> = oracle_tokenize(q).into_iter().collect();
+                        let q_toks_set: BTreeSet<String> = oracle_tokenize(q).into_iter().collect();
+                        let q_toks_vec: Vec<String> = q_toks_set.iter().cloned().collect();
                         for req_all in [false, true] {
                             let sopts = SearchOptions {
                                 require_all_terms: req_all,
@@ -1088,24 +1183,20 @@ impl ShadowOracle {
                                 rtx.search(tname, &idx.name, q, &sopts).unwrap_or_else(|e| {
                                     panic!("[{ctx}] search({}, `{q}`) failed: {e}", idx.name)
                                 });
-                            let exp_pks: BTreeSet<PkKey> = tmodel
-                                .rows
-                                .iter()
-                                .filter(|(_, (_, r))| {
-                                    let row_toks: BTreeSet<String> = idx
-                                        .cols
-                                        .iter()
-                                        .flat_map(|&c| oracle_tokenize(oracle_row_text(&r[c])))
-                                        .collect();
-                                    !q_toks.is_empty()
-                                        && if req_all {
-                                            q_toks.iter().all(|t| row_toks.contains(t))
-                                        } else {
-                                            q_toks.iter().any(|t| row_toks.contains(t))
-                                        }
-                                })
-                                .map(|(k, _)| k.clone())
-                                .collect();
+                            let col_weights = rtx
+                                .table_indexes(def.table_id)
+                                .into_iter()
+                                .find(|i| i.name == idx.name)
+                                .map(|i| i.col_weights)
+                                .unwrap_or_default();
+                            let exp_scores = oracle_bm25f_scores(
+                                tmodel,
+                                &idx.cols,
+                                &col_weights,
+                                &q_toks_vec,
+                                req_all,
+                            );
+                            let exp_pks: BTreeSet<PkKey> = exp_scores.keys().cloned().collect();
                             let got_pks: BTreeSet<PkKey> =
                                 hits.iter().map(|h| PkKey::from_scalars(&h.pk)).collect();
                             assert_eq!(
@@ -1120,10 +1211,23 @@ impl ShadowOracle {
                                         && w[0].score >= w[1].score,
                                     "[{ctx}] search score ordering broken"
                                 );
+                                if (w[0].score - w[1].score).abs() == 0.0 {
+                                    assert!(
+                                        PkKey::from_scalars(&w[0].pk)
+                                            < PkKey::from_scalars(&w[1].pk),
+                                        "[{ctx}] INVARIANT 4 VIOLATION: search tie-break (score DESC, pk ASC) broken"
+                                    );
+                                }
                             }
                             for h in &hits {
                                 let k = PkKey::from_scalars(&h.pk);
                                 assert!(row_bit_eq(&h.row, &tmodel.rows[&k].1));
+                                let exp_s = exp_scores[&k];
+                                assert!(
+                                    (h.score - exp_s).abs() <= exp_s * 0.15 + 1e-5,
+                                    "[{ctx}] BM25F score parity mismatch for pk={k:?}: got={} exp={exp_s}",
+                                    h.score
+                                );
                             }
                         }
                         let ssrc = rtx
@@ -1140,8 +1244,10 @@ impl ShadowOracle {
                         assert_eq!(srows.len(), hits.len());
                     }
                     let col0 = &def.columns[idx.cols[0]];
-                    if *col0.logical_type.unwrap_dict() == stury::model::columnar::LogicalType::Utf8
-                    {
+                    if matches!(
+                        col0.logical_type.unwrap_dict(),
+                        LogicalType::Utf8 | LogicalType::Variant
+                    ) {
                         let cn = &col0.name;
                         let probe = sample_toks
                             .first()
@@ -1164,36 +1270,56 @@ impl ShadowOracle {
                             "SELECT * FROM {tname} WHERE search({cn}, '__dbsty_absent_tok__')"
                         ));
                         // Verify `TextSearchHint::Regex` pre-filter returns a sound superset of all
-                        // matching rows (zero false negatives) via `open_source_with_hint`.
-                        let mut re_hint = ScanHint::default();
-                        re_hint
-                            .text_hints
-                            .push((idx.cols[0], TextSearchHint::Regex(probe.clone())));
-                        let msrc = src
-                            .open_source_with_hint(
-                                None,
-                                &[],
-                                None,
-                                None,
-                                &re_hint,
-                                &InlineExecutor,
-                                &NeverCancel,
-                            )
-                            .unwrap();
-                        let mut cur = msrc.new_cursor();
-                        let mut re_pks = BTreeSet::new();
-                        let mut b = OwnedBatch::new_with_schema(&[], 0);
-                        while cur.next_batch(&mut b, &NeverCancel).unwrap() {
-                            for r in flatten_owned_batches(core::slice::from_ref(&b)) {
-                                re_pks.insert(PkKey::from_scalars(&tmodel.extract_pk(&r)));
+                        // matching rows (zero false negatives) across literal, alternation, `(?i)`,
+                        // and non-quantifier `{...}` with `|`.
+                        let re_probes = [
+                            (probe.clone(), false),
+                            (format!("{probe}|__dbsty_alt_tok__"), false),
+                            (format!("(?i){}", probe.to_uppercase()), true),
+                            (format!("zzzz{{x|{probe}}}"), false),
+                        ];
+                        for (pat, ci) in re_probes {
+                            let mut re_hint = ScanHint::default();
+                            re_hint
+                                .text_hints
+                                .push((idx.cols[0], TextSearchHint::Regex(pat.clone())));
+                            let msrc = src
+                                .open_source_with_hint(
+                                    None,
+                                    &[],
+                                    None,
+                                    None,
+                                    &re_hint,
+                                    &InlineExecutor,
+                                    &NeverCancel,
+                                )
+                                .unwrap();
+                            let mut cur = msrc.new_cursor();
+                            let mut re_pks = BTreeSet::new();
+                            let mut b = OwnedBatch::new_with_schema(&[], 0);
+                            while cur.next_batch(&mut b, &NeverCancel).unwrap() {
+                                for r in flatten_owned_batches(core::slice::from_ref(&b)) {
+                                    re_pks.insert(PkKey::from_scalars(&tmodel.extract_pk(&r)));
+                                }
                             }
-                        }
-                        for (k, (_, r)) in &tmodel.rows {
-                            if oracle_row_text(&r[idx.cols[0]]).contains(&probe) {
-                                assert!(
-                                    re_pks.contains(k),
-                                    "[{ctx}] INVARIANT 4 VIOLATION: TextSearchHint::Regex missed matching PK {k:?}"
-                                );
+                            let needle = if ci {
+                                probe.to_lowercase()
+                            } else {
+                                probe.clone()
+                            };
+                            for (k, (_, r)) in &tmodel.rows {
+                                let txt = oracle_row_text(&r[idx.cols[0]]);
+                                let matches = if ci {
+                                    txt.to_lowercase().contains(&needle)
+                                } else {
+                                    txt.contains(&needle)
+                                };
+                                if matches {
+                                    assert!(
+                                        re_pks.contains(k),
+                                        "[{ctx}] INVARIANT 4 VIOLATION: TextSearchHint::Regex(`{pat}`) missed matching PK {k:?}"
+                                    );
+                                }
                             }
                         }
                     }

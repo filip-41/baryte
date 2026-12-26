@@ -2967,20 +2967,45 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
     db.compact_all().unwrap();
     assert_eq!(db.status().live_sidx_segments, 1);
 
-    // Enable SimVfs tracing and verify ZERO Read ops on `SEG-*.sty` for 0-hit SQL queries!
+    // Enable SimVfs tracing and verify ZERO Read ops on `SEG-*.sty` for 0-hit SQL & Regex queries!
     let rtx2 = Arc::new(db.begin_read().unwrap());
     let src2 = Arc::new(DbTableSource::from_read_tx(Arc::clone(&rtx2), "docs").unwrap());
-    let qe2 = QueryEngine::new().with_table("docs", src2 as Arc<dyn TableSource>);
+    let qe2 = QueryEngine::new().with_table("docs", Arc::clone(&src2) as Arc<dyn TableSource>);
     vfs.set_tracing(true);
     let before_trace = vfs.op_trace().len();
     for sql in [
         "SELECT * FROM docs WHERE search(body, 'nonexistenttokenxyz')",
         "SELECT * FROM docs WHERE title LIKE '%zzzzmissing%'",
+        "SELECT * FROM docs WHERE title ILIKE '%ZZZZMISSING%'",
         "SELECT * FROM docs WHERE contains(body, 'qqqqabsent')",
     ] {
         let rows = qe2.query_sql_serial(sql).unwrap().rows();
         assert!(rows.is_empty(), "expected 0 rows for `{sql}`");
     }
+    let mut re_miss = stury::ops::query::ScanHint::default();
+    re_miss.text_hints.push((
+        2,
+        stury::ops::query::TextSearchHint::Regex(String::from("qqqqabsent|zzzzmissing")),
+    ));
+    let re_msrc = src2
+        .open_source_with_hint(
+            None,
+            &[],
+            None,
+            None,
+            &re_miss,
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
+        )
+        .unwrap();
+    let mut re_cur = re_msrc.new_cursor();
+    let mut re_batch = stury::model::columnar::OwnedBatch::new_with_schema(&[], 0);
+    assert!(
+        !re_cur
+            .next_batch(&mut re_batch, &stury::host::NeverCancel)
+            .unwrap(),
+        "expected 0 rows for 0-hit TextSearchHint::Regex"
+    );
     let sty_reads: usize = vfs.op_trace()[before_trace..]
         .iter()
         .filter(|r| r.op == OpKind::Read && r.file.starts_with("SEG-"))
@@ -3005,11 +3030,110 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
         .unwrap()
         .rows();
     assert_eq!(q_ilike, vec![vec![ScalarValue::Int64(5)]]);
+    drop(re_cur);
+    drop(re_msrc);
     drop(qe2);
+    drop(src2);
     drop(rtx2);
+
+    // 6. Variant column Search + SQL pushdown (short len 20, short len 40 with 0xA1 header, long len 160).
+    let var_str = |s: &str| {
+        let mut raw = Vec::new();
+        stury::model::columnar::variant_enc::encode_str(&mut raw, s.as_bytes());
+        ScalarValue::variant(&stury::model::columnar::VARIANT_EMPTY_METADATA, &raw)
+    };
+    let mut w = db.begin_write().unwrap();
+    w.create_table(
+        "vdocs",
+        vec![
+            ColumnSpec {
+                name: String::from("id"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            },
+            ColumnSpec {
+                name: String::from("payload"),
+                logical_type: LogicalType::Variant,
+                nullable: true,
+            },
+        ],
+        vec![0],
+    )
+    .unwrap();
+    // Len 20 (header 0x51 = 'Q'), len 40 (header 0xA1 invalid UTF-8!), len 160 (long string).
+    w.put(
+        "vdocs",
+        vec![ScalarValue::Int64(1), var_str("alpha beta gamma 123")],
+    )
+    .unwrap();
+    w.put(
+        "vdocs",
+        vec![
+            ScalarValue::Int64(2),
+            var_str("delta needle forty chars variant string!"),
+        ],
+    )
+    .unwrap();
+    let long_s = format!("omega needle {}", "padding ".repeat(20));
+    w.put("vdocs", vec![ScalarValue::Int64(3), var_str(&long_s)])
+        .unwrap();
+    w.commit().unwrap();
+    db.create_index("vdocs", "idx_vdocs_srch", vec![1], IndexKind::Search)
+        .unwrap();
+    // Verify in MemTable BEFORE flush AND after flush+compact (.sidx)!
+    for phase in 0..2 {
+        if phase == 1 {
+            db.flush_and_checkpoint().unwrap();
+            db.compact_all().unwrap();
+        }
+        let vrtx = Arc::new(db.begin_read().unwrap());
+        let vhits = vrtx
+            .search(
+                "vdocs",
+                "idx_vdocs_srch",
+                "needle",
+                &SearchOptions::default(),
+            )
+            .unwrap();
+        let vpks: Vec<i64> = vhits
+            .iter()
+            .map(|h| match h.pk[0] {
+                ScalarValue::Int64(id) => id,
+                _ => panic!("expected Int64 pk"),
+            })
+            .collect();
+        let mut vpks_sorted = vpks.clone();
+        vpks_sorted.sort_unstable();
+        assert_eq!(
+            vpks_sorted,
+            vec![2, 3],
+            "Variant search failed at phase {phase}"
+        );
+        let vsrc = Arc::new(DbTableSource::from_read_tx(Arc::clone(&vrtx), "vdocs").unwrap());
+        let vqe = QueryEngine::new().with_table("vdocs", vsrc as Arc<dyn TableSource>);
+        let sql_ids = vqe
+            .query_sql_serial("SELECT id FROM vdocs WHERE payload LIKE '%needle%' ORDER BY id")
+            .unwrap()
+            .rows();
+        assert_eq!(
+            sql_ids,
+            vec![vec![ScalarValue::Int64(2)], vec![ScalarValue::Int64(3)]],
+            "Variant SQL LIKE failed at phase {phase}"
+        );
+        let sql_ilike = vqe
+            .query_sql_serial("SELECT id FROM vdocs WHERE payload ILIKE '%GAMMA%' ORDER BY id")
+            .unwrap()
+            .rows();
+        assert_eq!(
+            sql_ilike,
+            vec![vec![ScalarValue::Int64(1)]],
+            "Variant SQL ILIKE failed at phase {phase}"
+        );
+    }
 
     // DropIndex + compact_all unlinks SRCH-*.sidx cleanly with zero leaks!
     db.drop_index("idx_docs_srch").unwrap();
+    db.drop_index("idx_vdocs_srch").unwrap();
     db.flush_and_checkpoint().unwrap();
     db.compact_all().unwrap();
     assert_eq!(db.status().live_sidx_segments, 0);

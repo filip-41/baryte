@@ -21,22 +21,25 @@ use crate::host::{
     StoreLock, StoreVfs, SyncLock, WriteAtByteWrite,
 };
 use crate::io::checksum::xxh64_seed0;
+#[cfg(feature = "query-core")]
+use crate::model::columnar::BudgetAccount;
 use crate::model::columnar::{
-    BATCH_SIZE, ColumnVector, LogicalType, OwnedBatch, Sbbf256, ScalarValue, VectorBatch,
+    BATCH_SIZE, ColumnVector, LogicalType, OwnedBatch, Sbbf256, ScalarValue, VariantRef,
+    VectorBatch, decode_variant_framed,
 };
 use crate::model::write::FormatBatchWriter;
 
 use super::btree::{
-    CowBTreeStore, CowRoots, KvOp, PageDomain, prefix_upper_bound, scan_prefix_in, seek_mvcc_in,
-    verify_index_file,
+    CowBTreeStore, CowRoots, IdxPageCache, KvOp, PageDomain, prefix_upper_bound, scan_prefix_in,
+    seek_mvcc_cached, seek_mvcc_in, verify_index_file,
 };
 use super::manifest::{
     CatalogState, ManifestLog, SidxSegmentMeta, StySegmentMeta, VLogFileMeta, VersionEdit,
     bootstrap_current_file, is_retirable_segment, read_superblock_quorum, write_superblock_slot,
 };
 use super::sidx::{
-    Bm25fDocInput, MemSearchDelta, SearchOptions, SidxBuildSpec, SidxReader, SidxWriter,
-    bm25f_merge_hits, tokenize_utf8,
+    Bm25fDocInput, MODE_HAS_TERMS, MemSearchDelta, SearchOptions, SidxBuildSpec, SidxReader,
+    SidxWriter, bm25f_merge_hits, tokenize_unique, tokenize_utf8,
 };
 #[cfg(feature = "query-core")]
 use super::sidx::{CandidateDocs, MemTrigramResult, TrigramQuery};
@@ -129,6 +132,7 @@ fn open_sidx(
     id: SegmentId,
     smeta: &SidxSegmentMeta,
     sty_rc: u64,
+    expected_fc: Option<usize>,
 ) -> Result<Arc<SidxReader>, DbError> {
     let ra = open_ro(vfs, &seg_name_search(id))?;
     let sr = SidxReader::open(ra, Some(id), Some(smeta.bound_sty_id))?;
@@ -138,18 +142,41 @@ fn open_sidx(
             && h.doc_count == smeta.doc_count
             && u64::from(h.doc_count) == sty_rc
             && h.min_seq == smeta.min_seq
-            && h.max_seq == smeta.max_seq,
+            && h.max_seq == smeta.max_seq
+            && (h.mode_flags & MODE_HAS_TERMS) != 0,
         DbError::CorruptSearch("sidx metadata mismatch")
     );
+    if let Some(fc) = expected_fc {
+        ensure!(
+            usize::from(sr.field_count()?) == fc,
+            DbError::CorruptSearch("sidx field_count mismatch")
+        );
+    }
     Ok(Arc::new(sr))
 }
 #[inline]
 fn scalar_as_search_str(v: &ScalarValue) -> &str {
     match v {
         ScalarValue::Utf8(s) => s.as_str(),
-        ScalarValue::Variant(b) => core::str::from_utf8(b).unwrap_or(""),
+        ScalarValue::Variant(b) => {
+            match decode_variant_framed(b).and_then(|(m, val)| VariantRef::decode(m, val)) {
+                Some(VariantRef::Str(s) | VariantRef::Binary(s)) => {
+                    core::str::from_utf8(s).unwrap_or("")
+                }
+                _ => "",
+            }
+        }
         _ => "",
     }
+}
+fn staged_file_names(
+    segs: &[(SegmentId, StyEntry)],
+    sidxs: &[(SegmentId, Arc<SidxReader>)],
+) -> Vec<String> {
+    let mut ns = Vec::with_capacity(segs.len() + sidxs.len());
+    ns.extend(segs.iter().map(|(s, _)| SegmentKind::Sty.file_name(*s)));
+    ns.extend(sidxs.iter().map(|(s, _)| seg_name_search(*s)));
+    ns
 }
 fn check_vlog_ptr_floor(
     vf: &dyn ReadAt,
@@ -216,10 +243,11 @@ fn fetch_batched_sty(
     let mut rows = Vec::new();
     try_reserve_exact_checked(&mut rows, slots)?;
     rows.resize(slots, None);
-    for (sid, list) in reqs {
+    for (sid, mut list) in reqs {
         if cancel.is_cancelled() {
             return Err(DbError::Cancelled);
         }
+        list.sort_unstable_by_key(|&(_, o)| o);
         let ords: Vec<u64> = list.iter().map(|&(_, o)| o).collect();
         let b = get_sty(sid)?.fetch_rows(&ords, Some(proj), &StyReadOptions::default(), cancel)?;
         if b.len() != list.len() {
@@ -532,7 +560,7 @@ fn lookup_mvcc_layers<'a, V>(
 #[derive(Clone, Copy)]
 struct StoreRead<'a> {
     vfs: &'a dyn StoreVfs,
-    idx: &'a dyn ReadAt,
+    idx: &'a IdxPageCache,
     exp: u8,
     roots: CowRoots,
     sty: &'a BTreeMap<SegmentId, StyEntry>,
@@ -551,7 +579,7 @@ impl<'a> StoreRead<'a> {
         let b = if r.0 == 0 {
             None
         } else {
-            seek_mvcc_in(self.idx, self.exp, dom, r, uk, seq)?
+            seek_mvcc_cached(self.idx, dom, r, uk, seq)?
         };
         Ok(match (m, b) {
             (Some((ms, mv)), Some((bs, _))) if ms >= bs => Some(Ok(mv)),
@@ -734,17 +762,9 @@ fn search_field_names(idx: &IndexDef, def: &TableDef) -> Vec<String> {
         .map(|&c| def.columns[c].name.clone())
         .collect()
 }
-fn search_tokens(q: &str) -> Vec<String> {
-    let mut t = Vec::new();
-    tokenize_utf8(q, &mut t);
-    t.sort();
-    t.dedup();
-    t
-}
 fn upsert_mem_search(
     deltas: &mut BTreeMap<IndexId, Arc<MemSearchDelta>>,
     idxs: &[IndexDef],
-    def: &TableDef,
     uk: &[u8],
     row: Option<&[ScalarValue]>,
 ) {
@@ -753,7 +773,7 @@ fn upsert_mem_search(
         let d = Arc::make_mut(
             deltas
                 .entry(idx.index_id)
-                .or_insert_with(|| Arc::new(MemSearchDelta::new(search_field_names(idx, def)))),
+                .or_insert_with(|| Arc::new(MemSearchDelta::new(idx.cols.len()))),
         );
         if let Some(r) = row {
             texts.clear();
@@ -791,10 +811,10 @@ fn populate_mem_search_from_layers<'a>(
     }
     deltas
         .entry(idx.index_id)
-        .or_insert_with(|| Arc::new(MemSearchDelta::new(search_field_names(idx, def))));
+        .or_insert_with(|| Arc::new(MemSearchDelta::new(idx.cols.len())));
     for (uk, (_, src)) in latest {
         if let Some(row) = rctx.decode_row_src(&def.columns, &uk, src, None)? {
-            upsert_mem_search(deltas, core::slice::from_ref(idx), def, &uk, Some(&row));
+            upsert_mem_search(deltas, core::slice::from_ref(idx), &uk, Some(&row));
         }
     }
     Ok(())
@@ -822,7 +842,7 @@ impl SearchFilterOp {
         match self {
             Self::Trigram(tq) => d.eval_trigram(tq),
             Self::FullText { query, .. } => MemTrigramResult::Keys(
-                d.eval_terms(&search_tokens(query), true)
+                d.eval_terms(&tokenize_unique(query), true)
                     .into_iter()
                     .map(|c| c.key)
                     .collect(),
@@ -926,7 +946,7 @@ fn apply_sec_row_delta(
 }
 
 #[derive(Clone)]
-enum RowSrc {
+pub(crate) enum RowSrc {
     Inline(Vec<u8>),
     VLog(VLogPtr),
     Sty(SegmentId, u32),
@@ -947,6 +967,11 @@ fn leaf_to_src(lv: LeafValue) -> Result<RowSrc, DbError> {
     }
 }
 
+pub(crate) struct StyDeltaPlan {
+    pub shadowed_by_seg: BTreeMap<SegmentId, Vec<u32>>,
+    pub mem_live: Vec<(Vec<u8>, RowSrc)>,
+}
+
 struct PublishedView {
     roots: CowRoots,
     page_size_exp: u8,
@@ -954,14 +979,13 @@ struct PublishedView {
     next_index_id: IndexId,
     #[cfg(feature = "query-core")]
     live_rows: u64,
-    index_reader: Arc<dyn ReadAt>,
+    index_cache: Arc<IdxPageCache>,
     mem_layers: Vec<Arc<BTreeMap<Vec<u8>, MemEntry>>>,
     mem_sec_layers: Vec<Arc<BTreeMap<Vec<u8>, Vec<u8>>>>,
     mem_search: BTreeMap<IndexId, Arc<MemSearchDelta>>,
     mem_search_seq: CommitSeq,
     tables: BTreeMap<TableId, Versioned<TableDef>>,
     indexes: BTreeMap<IndexId, Versioned<IndexDef>>,
-    #[cfg(feature = "query-core")]
     segments: BTreeMap<SegmentId, StySegmentMeta>,
     sidx_segments: BTreeMap<SegmentId, SidxSegmentMeta>,
     sty_readers: BTreeMap<SegmentId, StyEntry>,
@@ -973,7 +997,7 @@ impl PublishedView {
     fn ctx<'a>(&'a self, vfs: &'a dyn StoreVfs) -> StoreRead<'a> {
         StoreRead {
             vfs,
-            idx: self.index_reader.as_ref(),
+            idx: self.index_cache.as_ref(),
             exp: self.page_size_exp,
             roots: self.roots,
             sty: &self.sty_readers,
@@ -989,7 +1013,6 @@ impl PublishedView {
             .cloned()
             .map_or_else(|| open_sty(vfs, id, None), Ok)
     }
-    #[cfg(feature = "query-core")]
     fn table_has_mem_entries(&self, tid: TableId, read_seq: CommitSeq) -> bool {
         let pfx = tid.to_be_bytes();
         let end = prefix_upper_bound(&pfx);
@@ -997,6 +1020,78 @@ impl PublishedView {
         self.mem_layers.iter().any(|l| {
             l.range::<[u8], _>((Bound::Included(pfx.as_slice()), hi))
                 .any(|(mk, _)| split_mvcc_key(mk).is_ok_and(|(_, s)| s <= read_seq))
+        })
+    }
+    fn single_clean_sty(&self, tid: TableId, read_seq: CommitSeq) -> Option<&StySegmentMeta> {
+        if self.mem_search_seq != read_seq
+            || !self.vlog_readers.is_empty()
+            || self.table_has_mem_entries(tid, read_seq)
+        {
+            return None;
+        }
+        let mut it = self.segments.values().filter(|s| s.table_id == tid);
+        let seg = it.next()?;
+        (it.next().is_none()
+            && seg.max_seq <= read_seq
+            && seg.deleted_bitmap.iter().all(|&b| b == 0))
+        .then_some(seg)
+    }
+    fn can_stream_sty_delta(&self, tid: TableId, read_seq: CommitSeq) -> bool {
+        if self.mem_search_seq != read_seq || !self.vlog_readers.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        for s in self.segments.values().filter(|s| s.table_id == tid) {
+            if s.max_seq > read_seq {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+    fn collect_sty_delta(
+        &self,
+        tid: TableId,
+        read_seq: CommitSeq,
+        cancel: &dyn CancelToken,
+    ) -> Result<StyDeltaPlan, DbError> {
+        let pfx = tid.to_be_bytes();
+        let end = prefix_upper_bound(&pfx);
+        let hi = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut latest = BTreeMap::<Vec<u8>, (CommitSeq, RowSrc)>::new();
+        for l in &self.mem_layers {
+            ensure!(!cancel.is_cancelled(), DbError::Cancelled);
+            for (mk, entry) in l.range::<[u8], _>((Bound::Included(pfx.as_slice()), hi)) {
+                let (uk, s) = split_mvcc_key(mk)?;
+                if s <= read_seq && latest.get(uk).is_none_or(|(cs, _)| *cs < s) {
+                    latest.insert(uk.to_vec(), (s, entry.to_row_src()));
+                }
+            }
+        }
+        let mut shadowed_by_seg = BTreeMap::<SegmentId, Vec<u32>>::new();
+        let mut mem_live = Vec::new();
+        let pk_root = self.roots.root(PageDomain::Pk.root_index());
+        for (uk, (_, src)) in latest {
+            ensure!(!cancel.is_cancelled(), DbError::Cancelled);
+            if pk_root.0 != 0
+                && let Some((_, raw)) = seek_mvcc_cached(
+                    self.index_cache.as_ref(),
+                    PageDomain::Pk,
+                    pk_root,
+                    &uk,
+                    read_seq,
+                )?
+                && let RowSrc::Sty(sid, ord) = leaf_to_src(LeafValue::decode(&raw)?)?
+            {
+                shadowed_by_seg.entry(sid).or_default().push(ord);
+            }
+            if !matches!(src, RowSrc::Delete) {
+                mem_live.push((uk, src));
+            }
+        }
+        Ok(StyDeltaPlan {
+            shadowed_by_seg,
+            mem_live,
         })
     }
     fn visible_sources(
@@ -1223,7 +1318,7 @@ impl WriterState {
         }
         Ok(false)
     }
-    fn ctx<'a>(&'a self, vfs: &'a dyn StoreVfs, idx: &'a dyn ReadAt) -> StoreRead<'a> {
+    fn ctx<'a>(&'a self, vfs: &'a dyn StoreVfs, idx: &'a IdxPageCache) -> StoreRead<'a> {
         StoreRead {
             vfs,
             idx,
@@ -1241,14 +1336,13 @@ impl WriterState {
             next_index_id: self.catalog.next_index_id,
             #[cfg(feature = "query-core")]
             live_rows: self.live_rows,
-            index_reader: self.btree.reader_arc(),
+            index_cache: self.btree.page_cache(),
             mem_layers: self.rt.mem_layers.clone(),
             mem_sec_layers: self.rt.mem_sec_layers.clone(),
             mem_search: self.rt.mem_search.clone(),
             mem_search_seq: self.published_seq,
             tables: self.rt.tables_mvcc.clone(),
             indexes: self.rt.indexes_mvcc.clone(),
-            #[cfg(feature = "query-core")]
             segments: self.catalog.segments.clone(),
             sidx_segments: self.catalog.sidx_segments.clone(),
             sty_readers: self.rt.sty_readers.clone(),
@@ -1358,10 +1452,12 @@ impl DbEngine {
         let (mut pending_wal_edits, mut pending_maint_edits) = (Vec::new(), Vec::new());
         let mut sty_readers = BTreeMap::new();
         for (&sid, smeta) in &catalog.segments {
-            sty_readers.insert(
-                sid,
-                open_sty(vfs.as_ref(), sid, catalog.tables.get(&smeta.table_id))?,
+            let entry = open_sty(vfs.as_ref(), sid, catalog.tables.get(&smeta.table_id))?;
+            ensure!(
+                smeta.row_count == entry.1.meta().row_count(),
+                DbError::CorruptManifest("segment row_count mismatch")
             );
+            sty_readers.insert(sid, entry);
         }
         let mut sidx_readers = BTreeMap::new();
         for (&sid, smeta) in &catalog.sidx_segments {
@@ -1369,7 +1465,8 @@ impl DbEngine {
                 .get(&smeta.bound_sty_id)
                 .map(|(_, s)| s.meta().row_count())
                 .ok_or(DbError::CorruptSearch("sidx bound to missing .sty"))?;
-            sidx_readers.insert(sid, open_sidx(vfs.as_ref(), sid, smeta, sty_rc)?);
+            let exp_fc = catalog.indexes.get(&smeta.index_id).map(|i| i.cols.len());
+            sidx_readers.insert(sid, open_sidx(vfs.as_ref(), sid, smeta, sty_rc, exp_fc)?);
         }
         let (mut vlog_readers, mut vlog_floors) = open_vlogs(vfs.as_ref(), &catalog)?;
         let mut tables_mvcc: BTreeMap<TableId, Versioned<TableDef>> = catalog
@@ -1389,7 +1486,7 @@ impl DbEngine {
             slot.min_live_wal_id.max(catalog.min_live_wal_id),
         )?;
         let strict_dur = (slot.state_flags & SUPERBLOCK_FLAG_STRICT_DURABILITY) != 0;
-        let (idx_r_p4, exp_p4) = (btree.reader_arc(), btree.page_size_exp());
+        let (idx_c_p4, exp_p4) = (btree.page_cache(), btree.page_size_exp());
         let (mut live_rows, mut redo_map, mut redo_bytes) =
             (slot.live_rows, BTreeMap::new(), 0usize);
         let (mut redo_sec_map, mut redo_sec_bytes, mut cur_seq) = (BTreeMap::new(), 0usize, 0u64);
@@ -1422,7 +1519,7 @@ impl DbEngine {
                 }
                 let rctx = StoreRead {
                     vfs: vfs.as_ref(),
-                    idx: idx_r_p4.as_ref(),
+                    idx: idx_c_p4.as_ref(),
                     exp: exp_p4,
                     roots,
                     sty: &sty_readers,
@@ -1505,7 +1602,7 @@ impl DbEngine {
                         .map_err(tx_err_to_db)?;
                     }
                     if !search_idxs.is_empty() {
-                        upsert_mem_search(&mut mem_search, &search_idxs, td, uk, new_r.as_deref());
+                        upsert_mem_search(&mut mem_search, &search_idxs, uk, new_r.as_deref());
                     }
                 }
                 let mk = mvcc_key(uk, seq)?;
@@ -2141,14 +2238,20 @@ impl DbEngine {
         for (&sid, smeta) in &cat.segments {
             let (_, sty) = open_sty(vfs, sid, cat.tables.get(&smeta.table_id))?;
             sty.validate(&InlineExecutor, &NeverCancel)?;
-            sty_counts.insert(sid, sty.meta().row_count());
+            let rc = sty.meta().row_count();
+            ensure!(
+                smeta.row_count == rc,
+                DbError::CorruptManifest("segment row_count mismatch")
+            );
+            sty_counts.insert(sid, rc);
         }
         for (&sidx_id, smeta) in &cat.sidx_segments {
             let sty_rc = sty_counts
                 .get(&smeta.bound_sty_id)
                 .copied()
                 .ok_or(DbError::CorruptSearch("sidx bound to missing .sty"))?;
-            open_sidx(vfs, sidx_id, smeta, sty_rc)?.verify()?;
+            let exp_fc = cat.indexes.get(&smeta.index_id).map(|i| i.cols.len());
+            open_sidx(vfs, sidx_id, smeta, sty_rc, exp_fc)?.verify()?;
         }
         if roots.pages[1] != 0 {
             for (mk, val) in scan_prefix_in(
@@ -2450,13 +2553,13 @@ impl DbEngine {
         res
     }
 
-    fn write_sidx_segment(
+    fn write_sidx_segment<D: AsRef<[S]>, S: AsRef<str>>(
         &self,
         ids: (SegmentId, SegmentId),
         seqs: (CommitSeq, CommitSeq),
         idx: &IndexDef,
         def: &TableDef,
-        docs: &[Vec<String>],
+        docs: &[D],
     ) -> Result<(SidxSegmentMeta, Arc<SidxReader>), DbError> {
         let (sidx_id, sty_id) = ids;
         let name = seg_name_search(sidx_id);
@@ -2495,8 +2598,33 @@ impl DbEngine {
         };
         Ok((
             smeta,
-            open_sidx(self.vfs.as_ref(), sidx_id, &smeta, docs.len() as u64)?,
+            open_sidx(
+                self.vfs.as_ref(),
+                sidx_id,
+                &smeta,
+                docs.len() as u64,
+                Some(idx.cols.len()),
+            )?,
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sidx_segment<D: AsRef<[S]>, S: AsRef<str>>(
+        &self,
+        ws: &mut WriterState,
+        sty_id: SegmentId,
+        seqs: (CommitSeq, CommitSeq),
+        idx: &IndexDef,
+        def: &TableDef,
+        docs: &[D],
+        edits: &mut Vec<VersionEdit>,
+        staged_sidxs: &mut Vec<(SegmentId, Arc<SidxReader>)>,
+    ) -> Result<SegmentId, DbError> {
+        let sidx_id = ws.alloc_file_id();
+        let (smeta, sr) = self.write_sidx_segment((sidx_id, sty_id), seqs, idx, def, docs)?;
+        staged_sidxs.push((sidx_id, sr));
+        edits.push(VersionEdit::AddSidx(smeta));
+        Ok(sidx_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2513,53 +2641,57 @@ impl DbEngine {
         staged_sidxs: &mut Vec<(SegmentId, Arc<SidxReader>)>,
     ) -> Result<(), DbError> {
         let seg_id = ws.alloc_file_id();
-        let mut meta = self.write_sty_segment(seg_id, def, level, entries, shadowed_ords)?;
-        let mut local = Vec::new();
-        for idx in active_indexes(&ws.catalog.indexes, def.table_id, true) {
-            let docs: Vec<Vec<String>> = entries
-                .iter()
-                .map(|(_, _, r)| {
-                    idx.cols
-                        .iter()
-                        .map(|&c| String::from(scalar_as_search_str(&r[c])))
-                        .collect()
-                })
-                .collect();
-            let sidx_id = ws.alloc_file_id();
-            match self.write_sidx_segment(
-                (sidx_id, seg_id),
-                (meta.min_seq, meta.max_seq),
-                &idx,
-                def,
-                &docs,
-            ) {
-                Ok((sm, sr)) => {
-                    if meta.bound_sidx_id == 0 {
-                        meta.bound_sidx_id = sidx_id;
-                    }
-                    local.push((sidx_id, sm, sr));
-                }
-                Err(e) => {
-                    let mut ns = vec![SegmentKind::Sty.file_name(seg_id)];
-                    ns.extend(local.iter().map(|(id, _, _)| seg_name_search(*id)));
-                    self.cleanup_staged_if_ready(&ns);
-                    return Err(e);
-                }
+        let meta = self.write_sty_segment(seg_id, def, level, entries, shadowed_ords)?;
+        let (sidx_base, edit_base, pk_base) = (staged_sidxs.len(), edits.len(), pk_ops.len());
+        let res: Result<StyEntry, DbError> = (|| {
+            for idx in active_indexes(&ws.catalog.indexes, def.table_id, true) {
+                let docs: Vec<Vec<&str>> = entries
+                    .iter()
+                    .map(|(_, _, r)| {
+                        idx.cols
+                            .iter()
+                            .map(|&c| scalar_as_search_str(&r[c]))
+                            .collect()
+                    })
+                    .collect();
+                self.emit_sidx_segment(
+                    ws,
+                    seg_id,
+                    (meta.min_seq, meta.max_seq),
+                    &idx,
+                    def,
+                    &docs,
+                    edits,
+                    staged_sidxs,
+                )?;
+            }
+            for (ord, (uk, seq, _)) in entries.iter().enumerate() {
+                pk_ops.push((
+                    mvcc_key(uk, *seq)?,
+                    Some(LeafValue::encode_sty(seg_id, ord as u32)?),
+                ));
+            }
+            open_sty(self.vfs.as_ref(), seg_id, Some(def))
+        })();
+        match res {
+            Ok(entry) => {
+                staged_segs.push((seg_id, entry));
+                edits.push(VersionEdit::AddSegment(meta));
+                Ok(())
+            }
+            Err(e) => {
+                let mut ns = vec![SegmentKind::Sty.file_name(seg_id)];
+                ns.extend(
+                    staged_sidxs
+                        .drain(sidx_base..)
+                        .map(|(id, _)| seg_name_search(id)),
+                );
+                edits.truncate(edit_base);
+                pk_ops.truncate(pk_base);
+                self.cleanup_staged_if_ready(&ns);
+                Err(e)
             }
         }
-        for (ord, (uk, seq, _)) in entries.iter().enumerate() {
-            pk_ops.push((
-                mvcc_key(uk, *seq)?,
-                Some(LeafValue::encode_sty(seg_id, ord as u32)?),
-            ));
-        }
-        staged_segs.push((seg_id, open_sty(self.vfs.as_ref(), seg_id, Some(def))?));
-        for (sid, sm, sr) in local {
-            staged_sidxs.push((sid, sr));
-            edits.push(VersionEdit::AddSidx(sm));
-        }
-        edits.push(VersionEdit::AddSegment(meta));
-        Ok(())
     }
 
     fn missing_sidx_pairs(ws: &WriterState) -> Vec<(IndexDef, StySegmentMeta)> {
@@ -2602,7 +2734,9 @@ impl DbEngine {
                 .ok_or_else(|| {
                     DbError::MissingLiveSegment(SegmentKind::Sty.file_name(sm.seg_id))
                 })?;
-            let mut docs = Vec::with_capacity(sm.row_count as usize);
+            let rc = usize::try_from(sty.meta().row_count()).map_err(|_| DbError::OutOfMemory)?;
+            let mut docs = Vec::new();
+            try_reserve_exact_checked(&mut docs, rc.min(4096))?;
             for st in 0..sty.meta().stripe_count() {
                 let b = sty.read_stripe(st, Some(&idx.cols), &ropts, &NeverCancel)?;
                 for r in 0..b.raw_len {
@@ -2612,20 +2746,20 @@ impl DbEngine {
                             .map(|c| {
                                 String::from(scalar_as_search_str(&c.slice_row_typed_scalar(r)))
                             })
-                            .collect(),
+                            .collect::<Vec<_>>(),
                     );
                 }
             }
-            let sidx_id = ws.alloc_file_id();
-            let (smeta, sr) = self.write_sidx_segment(
-                (sidx_id, sm.seg_id),
+            self.emit_sidx_segment(
+                ws,
+                sm.seg_id,
                 (sm.min_seq, sm.max_seq),
                 &idx,
                 &def,
                 &docs,
+                edits,
+                staged_sidxs,
             )?;
-            staged_sidxs.push((sidx_id, sr));
-            edits.push(VersionEdit::AddSidx(smeta));
         }
         Ok(())
     }
@@ -2726,11 +2860,13 @@ impl DbEngine {
             .with(|ws| self.commit_locked(ws, overlay, opt_check))?;
         if need_sidx_backfill {
             let (pub_seq, gc_h, _) = self.gc_params();
-            if let Err(DbError::IoPoisoned) = self
+            match self
                 .writer
                 .with(|ws| self.flush_locked_inner(ws, pub_seq, gc_h))
             {
-                return Err(TxError::IoPoisoned);
+                Ok(_) | Err(DbError::Io(_)) => {}
+                Err(DbError::IoPoisoned) => return Err(TxError::IoPoisoned),
+                Err(e) => return Err(TxError::Db(e)),
             }
         }
         if self.opts.auto_maintenance_mult > 0 && written_bytes > 0 {
@@ -2780,7 +2916,12 @@ impl DbEngine {
             Vec::new(),
             Vec::new(),
         );
+        let is_exclusive = opt_check.is_none();
+        let mut old_base = overlay.old_base;
+        let idx_cache = ws.btree.page_cache();
+        let mut active_sec_cache = BTreeMap::<TableId, Vec<IndexDef>>::new();
         let mut created_search = Vec::new();
+        let mut staged_mem_search = None::<BTreeMap<IndexId, Arc<MemSearchDelta>>>;
 
         let stage_res: Result<(), TxError> = (|| {
             for op in overlay.ops {
@@ -2805,6 +2946,7 @@ impl DbEngine {
                             return Err(TxError::Db(DbError::NotFound(name)));
                         };
                         st_rows.retain(|k, _| !k.starts_with(&tid.to_be_bytes()));
+                        active_sec_cache.remove(&tid);
                         ddl_t.push(tid);
                         let e = VersionEdit::DropTable(tid, commit_seq);
                         st_cat.apply_edit(e.clone())?;
@@ -2855,6 +2997,7 @@ impl DbEngine {
                         if def.kind == IndexKind::Search {
                             created_search.push(def.clone());
                         }
+                        active_sec_cache.remove(&tid);
                         ddl_t.push(tid);
                         cidx_names.push(def.name.clone());
                         let e = VersionEdit::CreateIndex(def.clone());
@@ -2867,6 +3010,7 @@ impl DbEngine {
                             return Err(TxError::Db(DbError::NotFound(name)));
                         };
                         let tid = st_cat.indexes.get(&iid).unwrap().table_id;
+                        active_sec_cache.remove(&tid);
                         retire_sidx_for_index(&ws.catalog, iid, commit_seq, &mut edits);
                         ddl_t.push(tid);
                         st_cat.apply_edit(VersionEdit::DropIndex(iid))?;
@@ -2882,29 +3026,46 @@ impl DbEngine {
                             return Err(TxError::Db(DbError::NotFound(table_name)));
                         };
                         user_key[0..4].copy_from_slice(&tid.to_be_bytes());
-                        let idx_r = ws.btree.reader_arc();
-                        let rctx = ws.ctx(self.vfs.as_ref(), idx_r.as_ref());
-                        let active_idxs = active_indexes(&st_cat.indexes, tid, false);
+                        let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
+                        let active_idxs = active_sec_cache
+                            .entry(tid)
+                            .or_insert_with(|| active_indexes(&st_cat.indexes, tid, false));
+                        let first_touch = !st_rows.contains_key(&user_key);
+                        let mut known_absent_base = false;
                         if !active_idxs.is_empty() {
                             let tdef = st_cat.tables.get(&tid).unwrap();
-                            let old_row = match st_rows.get(&user_key) {
-                                Some(o) => o.clone(),
-                                None if ws.catalog.tables.contains_key(&tid) => rctx.get_row(
+                            let old_row = if let Some(o) = st_rows.get(&user_key) {
+                                o.clone()
+                            } else if is_exclusive
+                                && let Some(cached) =
+                                    old_base.remove(&(table_name.clone(), user_key.clone()))
+                            {
+                                known_absent_base = cached.is_none();
+                                cached
+                            } else if ws.catalog.tables.contains_key(&tid) {
+                                let r = rctx.get_row(
                                     &ws.rt.mem_layers,
                                     &tdef.columns,
                                     &user_key,
                                     cur_pub,
                                     None,
-                                )?,
-                                None => None,
+                                )?;
+                                known_absent_base = r.is_none();
+                                r
+                            } else {
+                                known_absent_base = true;
+                                None
                             };
                             apply_sec_row_delta(
-                                &active_idxs,
+                                active_idxs,
                                 &user_key,
                                 old_row.as_deref(),
                                 is_put.then_some(row.as_slice()),
                                 &mut st_sec,
                                 |idx, k, cur_sec| {
+                                    if is_exclusive {
+                                        return Ok(());
+                                    }
                                     check_unique_owner(idx, k, &user_key, cur_sec, || {
                                         if ws.catalog.indexes.contains_key(&idx.index_id) {
                                             rctx.resolve_sec_unique(
@@ -2927,9 +3088,11 @@ impl DbEngine {
                                 encode_row_payload(&row, &mut rb).map(|()| rb)
                             })
                             .transpose()?;
-                        let m = lookup_mvcc_layers(&ws.rt.mem_layers, &user_key, cur_pub)?;
-                        if let Some(RowSrc::VLog(p)) = rctx.resolve_pk(m, &user_key, cur_pub)? {
-                            vdead.push((p.vlog_file_id, u64::from(p.stored_val_len) + 32));
+                        if !ws.catalog.vlogs.is_empty() && first_touch && !known_absent_base {
+                            let m = lookup_mvcc_layers(&ws.rt.mem_layers, &user_key, cur_pub)?;
+                            if let Some(RowSrc::VLog(p)) = rctx.resolve_pk(m, &user_key, cur_pub)? {
+                                vdead.push((p.vlog_file_id, u64::from(p.stored_val_len) + 32));
+                            }
                         }
                         written_bytes = written_bytes
                             .saturating_add(user_key.len() + rbytes.as_ref().map_or(0, Vec::len));
@@ -2960,6 +3123,37 @@ impl DbEngine {
                         live_delta += if is_put { 1 } else { -1 };
                     }
                 }
+            }
+            let has_search = !ws.rt.mem_search.is_empty()
+                || !created_search.is_empty()
+                || st_cat.indexes.values().any(|i| i.kind == IndexKind::Search);
+            if has_search {
+                let mut deltas = ws.rt.mem_search.clone();
+                deltas.retain(|id, _| st_cat.indexes.contains_key(id));
+                let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
+                for sd in &created_search {
+                    if st_cat.indexes.contains_key(&sd.index_id)
+                        && let Some(td) = st_cat.tables.get(&sd.table_id)
+                    {
+                        populate_mem_search_from_layers(
+                            &mut deltas,
+                            sd,
+                            td,
+                            ws.rt.mem_layers.iter().map(Arc::as_ref),
+                            &rctx,
+                        )?;
+                    }
+                }
+                for (uk, row_opt) in &st_rows {
+                    if uk.len() >= 4 {
+                        let tid = u32::from_be_bytes(uk[0..4].as_chunks::<4>().0[0]);
+                        let sidxs = active_indexes(&st_cat.indexes, tid, true);
+                        if !sidxs.is_empty() {
+                            upsert_mem_search(&mut deltas, &sidxs, uk, row_opt.as_deref());
+                        }
+                    }
+                }
+                staged_mem_search = Some(deltas);
             }
             Ok(())
         })();
@@ -3019,38 +3213,8 @@ impl DbEngine {
         }
         ws.apply_vdead(vdead);
         ws.live_rows = add_signed(ws.live_rows, live_delta);
-        ws.rt
-            .mem_search
-            .retain(|id, _| ws.catalog.indexes.contains_key(id));
-        if !created_search.is_empty() {
-            let mut deltas = core::mem::take(&mut ws.rt.mem_search);
-            let idx_r = ws.btree.reader_arc();
-            let rctx = ws.ctx(self.vfs.as_ref(), idx_r.as_ref());
-            for sd in &created_search {
-                if ws.catalog.indexes.contains_key(&sd.index_id)
-                    && let Some(td) = ws.catalog.tables.get(&sd.table_id)
-                {
-                    populate_mem_search_from_layers(
-                        &mut deltas,
-                        sd,
-                        td,
-                        ws.rt.mem_layers.iter().map(Arc::as_ref),
-                        &rctx,
-                    )?;
-                }
-            }
+        if let Some(deltas) = staged_mem_search {
             ws.rt.mem_search = deltas;
-        }
-        for (uk, row_opt) in &st_rows {
-            if uk.len() >= 4 {
-                let tid = u32::from_be_bytes(uk[0..4].as_chunks::<4>().0[0]);
-                let sidxs = active_indexes(&ws.catalog.indexes, tid, true);
-                if !sidxs.is_empty()
-                    && let Some(td) = ws.catalog.tables.get(&tid)
-                {
-                    upsert_mem_search(&mut ws.rt.mem_search, &sidxs, td, uk, row_opt.as_deref());
-                }
-            }
         }
         push_layer(
             &mut ws.rt.mem_layers,
@@ -3108,7 +3272,7 @@ impl DbEngine {
         );
         let (mut seg_del_updates, mut seen_uk) =
             (BTreeMap::<SegmentId, Vec<u8>>::new(), BTreeSet::new());
-        let idx_r = ws.btree.reader_arc();
+        let idx_c = ws.btree.page_cache();
         for (mk, entry) in &flat {
             let (uk, seq) = split_mvcc_key(mk)?;
             ensure!(uk.len() >= 4, DbError::CorruptIndex("truncated table_id"));
@@ -3116,9 +3280,8 @@ impl DbEngine {
             let is_shadowed = !seen_uk.insert(uk.to_vec());
             if !is_shadowed
                 && ws.roots.pages[1] != 0
-                && let Some((_, prev_raw)) = seek_mvcc_in(
-                    idx_r.as_ref(),
-                    ws.btree.page_size_exp(),
+                && let Some((_, prev_raw)) = seek_mvcc_cached(
+                    idx_c.as_ref(),
                     PageDomain::Pk,
                     ws.roots.root(1),
                     uk,
@@ -3157,17 +3320,7 @@ impl DbEngine {
             .into_iter()
             .map(|(sid, bm)| VersionEdit::UpdateSegmentDeletes(sid, bm))
             .collect();
-        let (mut staged_segs, mut staged_sidxs, mut staged_names) =
-            (Vec::new(), Vec::new(), Vec::new());
-        let cleanup_stage = |segs: &[(SegmentId, StyEntry)],
-                             sidxs: &[(SegmentId, Arc<SidxReader>)]| {
-            let mut ns: Vec<_> = segs
-                .iter()
-                .map(|(s, _)| SegmentKind::Sty.file_name(*s))
-                .collect();
-            ns.extend(sidxs.iter().map(|(s, _)| seg_name_search(*s)));
-            self.cleanup_staged_if_ready(&ns);
-        };
+        let (mut staged_segs, mut staged_sidxs) = (Vec::new(), Vec::new());
         for (tid, entries) in per_tbl {
             if let Some(def) = ws.rt.tables_mvcc.get(&tid).map(|v| v.def.clone()) {
                 let sh = shadowed.remove(&tid).unwrap_or_default();
@@ -3182,21 +3335,16 @@ impl DbEngine {
                     &mut staged_segs,
                     &mut staged_sidxs,
                 ) {
-                    cleanup_stage(&staged_segs, &staged_sidxs);
+                    self.cleanup_staged_if_ready(&staged_file_names(&staged_segs, &staged_sidxs));
                     return Err(e);
                 }
             }
         }
         if let Err(e) = self.backfill_missing_sidx(ws, &mut edits, &mut staged_sidxs) {
-            cleanup_stage(&staged_segs, &staged_sidxs);
+            self.cleanup_staged_if_ready(&staged_file_names(&staged_segs, &staged_sidxs));
             return Err(e);
         }
-        staged_names.extend(
-            staged_segs
-                .iter()
-                .map(|(s, _)| SegmentKind::Sty.file_name(*s)),
-        );
-        staged_names.extend(staged_sidxs.iter().map(|(s, _)| seg_name_search(*s)));
+        let mut staged_names = staged_file_names(&staged_segs, &staged_sidxs);
         if let Some(ref vw) = ws.rt.active_vlog {
             self.guard_sync(vw.sync_data())?;
             let vid = vw.file_id();
@@ -3584,11 +3732,7 @@ impl DbEngine {
         }
         let mut sec_ops = Vec::new();
         prune_sec_btree(ws, Some(tid), gc_h, elide_tomb, &mut sec_ops)?;
-        let mut staged_names: Vec<_> = staged_segs
-            .iter()
-            .map(|(s, _)| SegmentKind::Sty.file_name(*s))
-            .collect();
-        staged_names.extend(staged_sidxs.iter().map(|(s, _)| seg_name_search(*s)));
+        let staged_names = staged_file_names(&staged_segs, &staged_sidxs);
         stats.reclaimed_pages = self.apply_cow_and_flip(
             ws,
             (&pk_ops, &sec_ops),
@@ -3950,19 +4094,49 @@ impl ReadTx {
             })
             .collect::<Result<_, _>>()?
         };
-        let mut rows = Vec::with_capacity(pks.len());
+        if pks.len() <= 1 {
+            let mut rows = Vec::with_capacity(pks.len());
+            for pk in pks {
+                if let Some(r) = ctx.get_row(
+                    &self.view.mem_layers,
+                    &def.columns,
+                    &pk,
+                    self.read_seq,
+                    proj,
+                )? {
+                    rows.push(r);
+                }
+            }
+            return Ok(rows);
+        }
+        let mut surviving = Vec::with_capacity(pks.len());
         for pk in pks {
-            if let Some(r) = ctx.get_row(
-                &self.view.mem_layers,
-                &def.columns,
-                &pk,
-                self.read_seq,
-                proj,
-            )? {
-                rows.push(r);
+            let m = lookup_mvcc_layers(&self.view.mem_layers, &pk, self.read_seq)?;
+            if let Some(src) = ctx.resolve_pk(m, &pk, self.read_seq)?
+                && !matches!(src, RowSrc::Delete)
+            {
+                surviving.push((pk, src));
             }
         }
-        Ok(rows)
+        if proj.is_some_and(<[usize]>::is_empty) {
+            return Ok(vec![Vec::new(); surviving.len()]);
+        }
+        let proj_vec: Vec<usize> = match proj {
+            Some(p) => p.to_vec(),
+            None => (0..def.columns.len()).collect(),
+        };
+        Ok(self
+            .view
+            .materialize_sources(
+                self.engine.vfs.as_ref(),
+                def,
+                surviving,
+                &proj_vec,
+                &NeverCancel,
+            )?
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect())
     }
     pub(crate) fn get_projected(
         &self,
@@ -3988,6 +4162,33 @@ impl ReadTx {
         cancel: &dyn CancelToken,
     ) -> Result<u64, DbError> {
         let def = self.table_req(table)?;
+        if self.view.can_stream_sty_delta(def.table_id, self.read_seq) {
+            let plan = self
+                .view
+                .collect_sty_delta(def.table_id, self.read_seq, cancel)?;
+            let mut total = plan.mem_live.len() as u64;
+            for sm in self
+                .view
+                .segments
+                .values()
+                .filter(|s| s.table_id == def.table_id)
+            {
+                let mut live = sm.row_count.saturating_sub(bitmap_ones(&sm.deleted_bitmap));
+                if let Some(mut ords) = plan.shadowed_by_seg.get(&sm.seg_id).cloned() {
+                    ords.sort_unstable();
+                    ords.dedup();
+                    for ord in ords {
+                        if u64::from(ord) < sm.row_count
+                            && !bitmap_get(&sm.deleted_bitmap, ord as usize)
+                        {
+                            live = live.saturating_sub(1);
+                        }
+                    }
+                }
+                total = total.saturating_add(live);
+            }
+            return Ok(total);
+        }
         Ok(self
             .view
             .visible_sources(
@@ -4075,7 +4276,7 @@ impl ReadTx {
             idx.kind == IndexKind::Search,
             DbError::InvalidArgument("search requires Search index")
         );
-        let toks = search_tokens(query);
+        let toks = tokenize_unique(query);
         if toks.is_empty() {
             return Ok(Vec::new());
         }
@@ -4094,12 +4295,6 @@ impl ReadTx {
             .collect();
         let fc = idx.cols.len();
         let vfs = self.engine.vfs.as_ref();
-        let vis_map = self
-            .view
-            .visible_sources(vfs, def.table_id, self.read_seq, &NeverCancel)?;
-        let delta = (self.read_seq == self.view.mem_search_seq)
-            .then(|| self.view.mem_search.get(&idx.index_id))
-            .flatten();
         let sidx_by_sty: BTreeMap<SegmentId, Arc<SidxReader>> = self
             .view
             .sidx_segments
@@ -4112,6 +4307,58 @@ impl ReadTx {
                     .map(|r| (s.bound_sty_id, Arc::clone(r)))
             })
             .collect();
+
+        // SingleCleanSty fast path: zero B+Tree scan when one clean `.sty` + bound `.sidx` covers all rows.
+        if let Some(seg) = self.view.single_clean_sty(def.table_id, self.read_seq)
+            && let Some(sr) = sidx_by_sty.get(&seg.seg_id)
+        {
+            let dc = sr.header().doc_count;
+            if dc == 0 {
+                return Ok(Vec::new());
+            }
+            let (sdfs, scands) =
+                sr.collect_bm25f_candidates(&toks, &fnames, eff.require_all_terms)?;
+            if scands.is_empty() {
+                return Ok(Vec::new());
+            }
+            let avg_dls = sr.avg_dl_x16()?;
+            ensure!(
+                avg_dls.len() == fc,
+                DbError::CorruptSearch("sidx field_count mismatch")
+            );
+            let avg_fl: Vec<f64> = avg_dls.into_iter().map(|a| f64::from(a) / 16.0).collect();
+            let scored = bm25f_merge_hits(u64::from(dc), &sdfs, &avg_fl, scands, &eff);
+            if scored.is_empty() {
+                return Ok(Vec::new());
+            }
+            let (_, sty) = self.view.get_sty(vfs, seg.seg_id)?;
+            let proj: Vec<usize> = (0..def.columns.len()).collect();
+            let ords: Vec<u64> = scored.iter().map(|sd| u64::from(sd.key)).collect();
+            let b = sty.fetch_rows(&ords, Some(&proj), &StyReadOptions::default(), &NeverCancel)?;
+            ensure!(
+                b.len() == scored.len(),
+                DbError::CorruptIndex("RowLocator ordinal OOB")
+            );
+            return Ok(scored
+                .into_iter()
+                .enumerate()
+                .map(|(i, sd)| {
+                    let row = row_from_batch(&b, i);
+                    SearchHit {
+                        pk: def.pk_cols.iter().map(|&c| row[c].clone()).collect(),
+                        row,
+                        score: sd.score,
+                    }
+                })
+                .collect());
+        }
+
+        let vis_map = self
+            .view
+            .visible_sources(vfs, def.table_id, self.read_seq, &NeverCancel)?;
+        let delta = (self.read_seq == self.view.mem_search_seq)
+            .then(|| self.view.mem_search.get(&idx.index_id))
+            .flatten();
 
         let (mut total_docs, mut srcs, mut sty_live) = (
             0u64,
@@ -4151,18 +4398,19 @@ impl ReadTx {
             let (sdfs, scands) =
                 sr.collect_bm25f_candidates(&toks, &fnames, clean && eff.require_all_terms)?;
             if clean {
-                for (fi, avg) in sr.avg_dl_x16()?.into_iter().enumerate() {
+                let avg_dls = sr.avg_dl_x16()?;
+                ensure!(
+                    avg_dls.len() == fl_sums.len(),
+                    DbError::CorruptSearch("sidx field_count mismatch")
+                );
+                for (fi, avg) in avg_dls.into_iter().enumerate() {
                     fl_sums[fi] += (f64::from(avg) / 16.0) * f64::from(dc);
                 }
                 for (d, sd) in term_dfs.iter_mut().zip(sdfs) {
                     *d += sd;
                 }
             } else {
-                for &ord in ords.keys() {
-                    for (fi, sum) in fl_sums.iter_mut().enumerate() {
-                        *sum += sr.doc_len(fi, ord)?;
-                    }
-                }
+                sr.sum_doc_lens(ords.keys().copied(), &mut fl_sums)?;
             }
             for c in scands {
                 if let Some(uk) = ords.get(&c.key) {
@@ -4185,7 +4433,7 @@ impl ReadTx {
         if let Some(d) = delta
             && !mem_live.is_empty()
         {
-            for (sum, s) in fl_sums.iter_mut().zip(d.corpus_stats().field_len_sums) {
+            for (sum, &s) in fl_sums.iter_mut().zip(d.field_len_sums()) {
                 *sum += s as f64;
             }
             for (df, tok) in term_dfs.iter_mut().zip(&toks) {
@@ -4233,12 +4481,18 @@ impl ReadTx {
                 }
             }
         }
+        if cands.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let avg_fl: Vec<f64> = fl_sums
             .into_iter()
             .map(|s| s / (total_docs as f64))
             .collect();
         let scored = bm25f_merge_hits(total_docs, &term_dfs, &avg_fl, cands, &eff);
+        if scored.is_empty() {
+            return Ok(Vec::new());
+        }
         let proj: Vec<usize> = (0..def.columns.len()).collect();
         let hit_srcs: Vec<_> = scored
             .iter()
@@ -4289,13 +4543,18 @@ impl ReadTx {
         sty_id: SegmentId,
         ords: &[u32],
         proj: &[usize],
+        budget: Option<Arc<dyn BudgetAccount>>,
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, DbError> {
+        if ords.is_empty() {
+            return Ok(Vec::new());
+        }
         let (_, sty) = self.view.get_sty(self.engine.vfs.as_ref(), sty_id)?;
-        let (ropts, ords64) = (
-            StyReadOptions::default(),
-            ords.iter().map(|&o| u64::from(o)).collect::<Vec<_>>(),
-        );
+        let ropts = StyReadOptions {
+            budget,
+            ..Default::default()
+        };
+        let ords64: Vec<u64> = ords.iter().map(|&o| u64::from(o)).collect();
         ords64
             .chunks(BATCH_SIZE)
             .enumerate()
@@ -4365,9 +4624,48 @@ impl ReadTx {
                 surviving.push((uk, src));
             }
         }
+        if surviving.is_empty() {
+            return Ok(Vec::new());
+        }
         let rows: Vec<_> = self
             .view
             .materialize_sources(vfs, def, surviving, proj, cancel)?
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        let schema: Vec<_> = proj
+            .iter()
+            .map(|&c| def.columns[c].logical_type.clone())
+            .collect();
+        rows_to_batches(&rows, &schema)
+    }
+
+    #[cfg(feature = "query-core")]
+    pub(crate) fn can_stream_sty_delta(&self, tid: TableId) -> bool {
+        self.view.can_stream_sty_delta(tid, self.read_seq)
+    }
+    #[cfg(feature = "query-core")]
+    pub(crate) fn collect_sty_delta(
+        &self,
+        tid: TableId,
+        cancel: &dyn CancelToken,
+    ) -> Result<StyDeltaPlan, DbError> {
+        self.view.collect_sty_delta(tid, self.read_seq, cancel)
+    }
+    #[cfg(feature = "query-core")]
+    pub(crate) fn materialize_mem_delta_batches(
+        &self,
+        def: &TableDef,
+        mem_live: Vec<(Vec<u8>, RowSrc)>,
+        proj: &[usize],
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<OwnedBatch>, DbError> {
+        if mem_live.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<_> = self
+            .view
+            .materialize_sources(self.engine.vfs.as_ref(), def, mem_live, proj, cancel)?
             .into_iter()
             .map(|(_, r)| r)
             .collect();
@@ -4426,7 +4724,10 @@ enum OverlayVal {
 #[derive(Default)]
 struct TxOverlay {
     ops: Vec<OverlayOp>,
+    ddl_tables: BTreeMap<String, Option<TableDef>>,
+    ddl_index_ops: Vec<OverlayOp>,
     rows: BTreeMap<(String, Vec<u8>), OverlayVal>,
+    old_base: BTreeMap<(String, Vec<u8>), Option<Vec<ScalarValue>>>,
     sec: BTreeMap<Vec<u8>, Vec<u8>>,
     read_lock_keys: BTreeSet<Vec<u8>>,
     read_lock_tables: BTreeSet<TableId>,
@@ -4448,12 +4749,8 @@ impl TxOverlay {
         seq: CommitSeq,
         name: &str,
     ) -> Option<(TableDef, bool)> {
-        for op in self.ops.iter().rev() {
-            match op {
-                OverlayOp::CreateTable(d) if d.name == name => return Some((d.clone(), true)),
-                OverlayOp::DropTable(n) if n == name => return None,
-                _ => {}
-            }
+        if let Some(ov) = self.ddl_tables.get(name) {
+            return ov.as_ref().map(|d| (d.clone(), true));
         }
         view.table_by_name(name, seq).map(|d| (d.clone(), false))
     }
@@ -4467,7 +4764,7 @@ impl TxOverlay {
                 ))
             })
             .collect();
-        for op in &self.ops {
+        for op in &self.ddl_index_ops {
             match op {
                 OverlayOp::CreateTable(d) => out.retain(|(t, _, _)| t != &d.name),
                 OverlayOp::DropTable(n) => out.retain(|(t, _, _)| t != n),
@@ -4539,7 +4836,11 @@ impl TxOverlay {
         };
         def.validate()?;
         self.created_table_names.insert(String::from(name));
-        self.ops.push(OverlayOp::CreateTable(def));
+        self.ddl_tables
+            .insert(String::from(name), Some(def.clone()));
+        let op = OverlayOp::CreateTable(def);
+        self.ddl_index_ops.push(op.clone());
+        self.ops.push(op);
         Ok(tid)
     }
     fn drop_table(
@@ -4561,10 +4862,14 @@ impl TxOverlay {
             k.len() < 4 || !drop_iids.contains(&u32::from_be_bytes(k[0..4].as_chunks::<4>().0[0]))
         });
         self.rows.retain(|(t, _), _| t != name);
+        self.old_base.retain(|(t, _), _| t != name);
         if !is_new {
             self.write_touched_tables.insert(def.table_id);
         }
-        self.ops.push(OverlayOp::DropTable(String::from(name)));
+        self.ddl_tables.insert(String::from(name), None);
+        let op = OverlayOp::DropTable(String::from(name));
+        self.ddl_index_ops.push(op.clone());
+        self.ops.push(op);
         Ok(())
     }
     fn create_index(
@@ -4606,8 +4911,9 @@ impl TxOverlay {
             self.write_touched_tables.insert(tdef.table_id);
         }
         self.created_index_names.insert(String::from(name));
-        self.ops
-            .push(OverlayOp::CreateIndex(String::from(table), def));
+        let op = OverlayOp::CreateIndex(String::from(table), def);
+        self.ddl_index_ops.push(op.clone());
+        self.ops.push(op);
         Ok(iid)
     }
     fn drop_index(
@@ -4626,7 +4932,9 @@ impl TxOverlay {
         if !is_new {
             self.write_touched_tables.insert(def.table_id);
         }
-        self.ops.push(OverlayOp::DropIndex(String::from(name)));
+        let op = OverlayOp::DropIndex(String::from(name));
+        self.ddl_index_ops.push(op.clone());
+        self.ops.push(op);
         Ok(())
     }
     fn track_write(&mut self, tid: TableId, is_new: bool, uk: &[u8]) {
@@ -4635,40 +4943,53 @@ impl TxOverlay {
             self.write_conflict_keys.insert(uk.to_vec());
         }
     }
-    fn update_unique_sec(
+    fn uniq_indexes_for(
+        &self,
+        view: &PublishedView,
+        seq: CommitSeq,
+        table: &str,
+    ) -> (Vec<IndexDef>, BTreeSet<IndexId>) {
+        let mut idxs = Vec::new();
+        let mut new_iids = BTreeSet::new();
+        for (t, i, ni) in self.live_indexes(view, seq) {
+            if t == table && i.kind == IndexKind::Unique {
+                if ni {
+                    new_iids.insert(i.index_id);
+                }
+                idxs.push(i);
+            }
+        }
+        (idxs, new_iids)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn update_unique_sec_with(
         &mut self,
         env: (&dyn StoreVfs, &PublishedView, CommitSeq, bool),
         def: &TableDef,
         is_new: bool,
+        idxs: &[IndexDef],
+        new_iids: &BTreeSet<IndexId>,
         uk: &[u8],
         new_row: Option<&[ScalarValue]>,
     ) -> Result<(), TxError> {
-        let (vfs, view, seq, eager) = env;
-        let uniq: Vec<_> = self
-            .live_indexes(view, seq)
-            .into_iter()
-            .filter(|(t, i, _)| t == &def.name && i.kind == IndexKind::Unique)
-            .collect();
-        if uniq.is_empty() {
+        if idxs.is_empty() {
             return Ok(());
         }
-        let new_iids: BTreeSet<_> = uniq
-            .iter()
-            .filter(|(_, _, ni)| *ni)
-            .map(|(_, i, _)| i.index_id)
-            .collect();
-        let idxs: Vec<_> = uniq.into_iter().map(|(_, i, _)| i).collect();
+        let (vfs, view, seq, eager) = env;
         let rctx = view.ctx(vfs);
-        let old_row = match self.rows.get(&(def.name.clone(), uk.to_vec())) {
+        let row_key = (def.name.clone(), uk.to_vec());
+        let old_row = match self.rows.get(&row_key) {
             Some(OverlayVal::Put(r)) => Some(r.clone()),
             Some(OverlayVal::Delete) => None,
             None if eager && !is_new => {
-                rctx.get_row(&view.mem_layers, &def.columns, uk, seq, None)?
+                let base = rctx.get_row(&view.mem_layers, &def.columns, uk, seq, None)?;
+                self.old_base.insert(row_key, base.clone());
+                base
             }
             None => None,
         };
         apply_sec_row_delta(
-            &idxs,
+            idxs,
             uk,
             old_row.as_deref(),
             new_row,
@@ -4684,6 +5005,36 @@ impl TxOverlay {
             },
         )
     }
+    fn update_unique_sec(
+        &mut self,
+        env: (&dyn StoreVfs, &PublishedView, CommitSeq, bool),
+        def: &TableDef,
+        is_new: bool,
+        uk: &[u8],
+        new_row: Option<&[ScalarValue]>,
+    ) -> Result<(), TxError> {
+        let (idxs, new_iids) = self.uniq_indexes_for(env.1, env.2, &def.name);
+        self.update_unique_sec_with(env, def, is_new, &idxs, &new_iids, uk, new_row)
+    }
+    fn put_with(
+        &mut self,
+        env: (&dyn StoreVfs, &PublishedView, CommitSeq, bool),
+        def: &TableDef,
+        is_new: bool,
+        uniq: (&[IndexDef], &BTreeSet<IndexId>),
+        row: Vec<ScalarValue>,
+    ) -> Result<(), TxError> {
+        validate_row_against_cols(&row, &def.columns)?;
+        let pk_vals: Vec<_> = def.pk_cols.iter().map(|&i| row[i].clone()).collect();
+        let mut uk = Vec::new();
+        encode_pk_key(def.table_id, &pk_vals, &mut uk)?;
+        self.update_unique_sec_with(env, def, is_new, uniq.0, uniq.1, &uk, Some(&row))?;
+        self.track_write(def.table_id, is_new, &uk);
+        self.rows
+            .insert((def.name.clone(), uk.clone()), OverlayVal::Put(row.clone()));
+        self.ops.push(OverlayOp::Put(def.name.clone(), uk, row));
+        Ok(())
+    }
     fn put(
         &mut self,
         vfs: &dyn StoreVfs,
@@ -4696,17 +5047,44 @@ impl TxOverlay {
         let (def, is_new) = self
             .resolve_table(view, seq, table)
             .ok_or_else(|| TxError::Db(DbError::NotFound(String::from(table))))?;
-        validate_row_against_cols(&row, &def.columns)?;
-        let pk_vals: Vec<_> = def.pk_cols.iter().map(|&i| row[i].clone()).collect();
-        let mut uk = Vec::new();
-        encode_pk_key(def.table_id, &pk_vals, &mut uk)?;
-        self.update_unique_sec((vfs, view, seq, eager), &def, is_new, &uk, Some(&row))?;
-        let tname = String::from(table);
-        self.track_write(def.table_id, is_new, &uk);
-        self.rows
-            .insert((tname.clone(), uk.clone()), OverlayVal::Put(row.clone()));
-        self.ops.push(OverlayOp::Put(tname, uk, row));
-        Ok(())
+        let (idxs, new_iids) = self.uniq_indexes_for(view, seq, &def.name);
+        self.put_with(
+            (vfs, view, seq, eager),
+            &def,
+            is_new,
+            (&idxs, &new_iids),
+            row,
+        )
+    }
+    fn put_batch(
+        &mut self,
+        vfs: &dyn StoreVfs,
+        view: &PublishedView,
+        seq: CommitSeq,
+        table: &str,
+        batch: &VectorBatch<'_>,
+        eager: bool,
+    ) -> Result<usize, TxError> {
+        let (def, is_new) = self
+            .resolve_table(view, seq, table)
+            .ok_or_else(|| TxError::Db(DbError::NotFound(String::from(table))))?;
+        let (idxs, new_iids) = self.uniq_indexes_for(view, seq, &def.name);
+        let env = (vfs, view, seq, eager);
+        let uniq = (idxs.as_slice(), &new_iids);
+        match &batch.sel {
+            Some(sel) => {
+                for &p in sel {
+                    self.put_with(env, &def, is_new, uniq, row_from_batch(batch, p as usize))?;
+                }
+                Ok(sel.len())
+            }
+            None => {
+                for r in 0..batch.raw_len {
+                    self.put_with(env, &def, is_new, uniq, row_from_batch(batch, r))?;
+                }
+                Ok(batch.raw_len)
+            }
+        }
     }
     fn resolve_pk(
         &self,
@@ -4864,22 +5242,14 @@ macro_rules! impl_tx_overlay_methods {
             batch: &VectorBatch<'_>,
         ) -> Result<usize, TxError> {
             let sp = self.savepoint();
-            let res = (|| -> Result<usize, TxError> {
-                match &batch.sel {
-                    Some(sel) => {
-                        for &p in sel {
-                            self.put(table, row_from_batch(batch, p as usize))?;
-                        }
-                        Ok(sel.len())
-                    }
-                    None => {
-                        for r in 0..batch.raw_len {
-                            self.put(table, row_from_batch(batch, r))?;
-                        }
-                        Ok(batch.raw_len)
-                    }
-                }
-            })();
+            let res = self.overlay.put_batch(
+                self.engine.vfs.as_ref(),
+                &self.view,
+                self.read_seq,
+                table,
+                batch,
+                $eager,
+            );
             if res.is_err() {
                 self.rollback_to(sp);
             }
@@ -5018,12 +5388,21 @@ impl Drop for OptimisticTx {
     }
 }
 
-fn set_bitmap_bit(bm: &mut Vec<u8>, idx: usize) {
+pub(crate) fn set_bitmap_bit(bm: &mut Vec<u8>, idx: usize) {
     let bi = idx / 8;
     if bm.len() <= bi {
         bm.resize(bi + 1, 0);
     }
     bm[bi] |= 1u8 << (idx % 8);
+}
+#[inline]
+pub(crate) fn bitmap_get(bm: &[u8], idx: usize) -> bool {
+    bm.get(idx / 8)
+        .is_some_and(|&b| (b & (1u8 << (idx % 8))) != 0)
+}
+#[inline]
+fn bitmap_ones(bm: &[u8]) -> u64 {
+    bm.iter().map(|b| u64::from(b.count_ones())).sum()
 }
 
 fn mvcc_keep(seq: CommitSeq, gc_h: CommitSeq, anc: &mut bool, del: bool, elide: bool) -> bool {
