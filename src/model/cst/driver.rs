@@ -6,6 +6,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::TreeTape;
+use crate::model::cst::FormatId;
+use crate::model::cst::SyntaxKind;
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
@@ -184,6 +186,64 @@ pub(crate) struct DeleteOutcome {
     pub hoisted: Option<HoistedComment>,
 }
 
+/// Format-specific step classification for RFC 6901 pointer resolution on a live CST.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatchStep<'a> {
+    Exact(EditStep<'a>),
+    IndexOrKey(usize),
+}
+
+/// Request passed to [`CstEditDriver::plan_patch`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PatchReq<'a> {
+    Leaf {
+        seg: &'a str,
+        value: Option<(&'a ValueSpec, bool)>,
+    },
+    Replace {
+        last: Option<EditStep<'a>>,
+        value: &'a ValueSpec,
+    },
+    Add {
+        last: Option<EditStep<'a>>,
+    },
+    Remove {
+        last: Option<EditStep<'a>>,
+    },
+}
+
+/// Format-specific CST patch plan returned by [`CstEditDriver::plan_patch`].
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) enum PatchPlan {
+    Default,
+    ReplaceRaw { target: NodeId, raw: String },
+    SetFact(FactEdit),
+    DeleteFact(FactSelector),
+    ReconcileObject,
+    ReconcileAot { nodes: Vec<NodeId> },
+    DeleteNodes { nodes: Vec<NodeId>, then_add: bool },
+}
+
+#[allow(dead_code)]
+pub(crate) mod patch_caps {
+    pub(crate) const SPECIAL_SEG: u8 = 1 << 0;
+    pub(crate) const MULTI_STEP: u8 = 1 << 1;
+    pub(crate) const MERGE_GUARDS: u8 = 1 << 2;
+}
+
+/// Parses a canonical non-negative RFC 6901 array index (`0` or `[1-9][0-9]*`).
+#[inline]
+pub(crate) fn parse_canonical_index(seg: &str) -> Option<usize> {
+    (!seg.is_empty()
+        && (seg.len() == 1 || !seg.starts_with('0'))
+        && seg.bytes().all(|b| b.is_ascii_digit()))
+    .then(|| seg.parse().ok())
+    .flatten()
+}
+
 /// Format-specific CST editing backend consumed by `ops::edit::EditSession`.
 pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
     fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError>;
@@ -303,6 +363,73 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         _tab: bool,
     ) -> Result<(), EditError> {
         Ok(())
+    }
+
+    fn project_tape_all_keys<'t>(
+        &self,
+        tree: &'t CstTree,
+    ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
+        self.project_tape(tree)
+    }
+
+    fn patch_caps(&self) -> u8 {
+        0
+    }
+
+    fn is_merge_guarded(&self, _tree: &CstTree, _prov: TapeProvenance, _is_key: bool) -> bool {
+        false
+    }
+
+    fn is_virtual_leaf_seg(&self, _seg: &str) -> bool {
+        false
+    }
+
+    fn is_mutable_map_container(&self, tree: &CstTree, nid: NodeId) -> bool {
+        matches!(
+            tree.kind_of(nid),
+            Some(SyntaxKind::OBJECT | SyntaxKind::MAPPING)
+        ) || (tree.format() == FormatId::Hcl
+            && matches!(tree.kind_of(nid), Some(SyntaxKind::ROOT | SyntaxKind(202))))
+    }
+
+    fn is_array_container(
+        &self,
+        tree: &CstTree,
+        nid: NodeId,
+        _last: Option<EditStep<'_>>,
+        _add_key: Option<&str>,
+    ) -> bool {
+        matches!(
+            tree.kind_of(nid),
+            Some(SyntaxKind::ARRAY | SyntaxKind::SEQUENCE)
+        )
+    }
+
+    fn patch_step_override<'s>(
+        &self,
+        _tree: &CstTree,
+        _cur: NodeId,
+        _seg: &'s str,
+    ) -> Option<PatchStep<'s>> {
+        None
+    }
+
+    fn plan_patch(
+        &self,
+        _tree: &CstTree,
+        _nid: NodeId,
+        _req: PatchReq<'_>,
+    ) -> Result<PatchPlan, EditError> {
+        Ok(PatchPlan::Default)
+    }
+
+    fn extract_subtree_doc(
+        &self,
+        _tree: &CstTree,
+        _nid: NodeId,
+        _last: Option<EditStep<'_>>,
+    ) -> Option<(Vec<u8>, bool)> {
+        None
     }
 }
 

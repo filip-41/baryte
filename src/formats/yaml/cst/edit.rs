@@ -41,7 +41,7 @@ use super::{
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
     CstEditDriver, DeleteOutcome, EditStep, FactEdit as FE, FactSelector as FS, InsertSpec as IS,
-    MutationKind, Position, UnshareEvent, ValueSpec as VS,
+    MutationKind, Position, UnshareEvent, ValueSpec as VS, patch_caps,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
@@ -85,8 +85,18 @@ macro_rules! yaml_driver_delegates {
 impl CstEditDriver for YamlCstAdapter {
     yaml_driver_delegates!(
         fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_yaml_cst(src);
-        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = core::str::from_utf8(bytes).map(|_| ()).map_err(|_| EE::InvalidResult);
+        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = {
+            let tree = parse_yaml_cst(SourceBuf::from_utf8(bytes.to_vec()).map_err(|_| EE::InvalidResult)?).map_err(|_| EE::InvalidResult)?;
+            for i in 0..super::document_nodes(&tree).len() {
+                super::project_yaml_document_tape(&tree, i, super::DuplicateKeyPolicy::Last).map_err(|_| EE::InvalidResult)?;
+            }
+            Ok(())
+        };
         fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_yaml_tape(tree);
+        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = super::project_yaml_tape_with_policy(tree, super::DuplicateKeyPolicy::All);
+        fn patch_caps(&self) -> u8 = patch_caps::MERGE_GUARDS;
+        fn is_merge_guarded(&self, tree: &CstTree, prov: TapeProvenance, is_key: bool) -> bool = yaml_prov_is_guarded(tree, prov, is_key);
+        fn extract_subtree_doc(&self, tree: &CstTree, nid: NodeId, _last: Option<EditStep<'_>>) -> Option<(Vec<u8>, bool)> = yaml_extract_subtree_doc(tree, nid);
         fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> = root_value_node(tree);
         fn prepare_mutation(&self, tree: &mut CstTree, target: ChildId, kind: MutationKind, allow_unshare: bool, unshared: &mut Vec<UnshareEvent>) -> Result<ChildId, EE> = prepare_mutation(tree, target, kind, allow_unshare, unshared);
         fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EE> = self.set(tree, target, VS::Raw(String::from(raw)));
@@ -1318,4 +1328,86 @@ pub(super) fn promote_compact_first_entry(
     strip_compact_first_lead(ed, container, &mut lead)?;
     ed.set_lead(owner, ft, lead);
     Ok(())
+}
+
+fn yaml_node_has_guard(t: &CstTree, n: NodeId) -> bool {
+    let is_y = |k| matches!(k, Some(SK::YAML_ALIAS | SK::YAML_MERGE_KEY));
+    is_y(t.kind_of(n))
+        || t.children_of(n).iter().any(|&c| {
+            c.as_token()
+                .is_some_and(|tk| matches!(t.token_kind_of(tk), Some(TK::ANCHOR | TK::ALIAS)))
+                || c.as_node().is_some_and(|cn| is_y(t.kind_of(cn)))
+        })
+}
+
+fn yaml_prov_is_guarded(t: &CstTree, p: TapeProvenance, complex_key: bool) -> bool {
+    let TapeProvenance::Direct(cid) = p else {
+        return true;
+    };
+    cid.as_node().is_some_and(|nid| {
+        let par = t.parent_of(nid);
+        if yaml_node_has_guard(t, nid)
+            || (!par.is_none()
+                && matches!(t.kind_of(par), Some(SK::ENTRY | SK::YAML_MERGE_KEY))
+                && yaml_node_has_guard(t, par))
+        {
+            return true;
+        }
+        if !complex_key || !matches!(t.kind_of(nid), Some(SK::SEQUENCE | SK::MAPPING)) {
+            return false;
+        }
+        let mut st = vec![nid];
+        while let Some(n) = st.pop() {
+            if yaml_node_has_guard(t, n) {
+                return true;
+            }
+            st.extend(t.children_of(n).iter().filter_map(|c| c.as_node()));
+        }
+        false
+    })
+}
+
+fn yaml_extract_subtree_doc(t: &CstTree, nid: NodeId) -> Option<(Vec<u8>, bool)> {
+    if !((t.is_kind(nid, SK::SCALAR) && !is_block_scalar_node(t, nid))
+        || is_delimited_flow_container(t, nid))
+    {
+        return None;
+    }
+    let mut st = vec![nid];
+    while let Some(n) = st.pop() {
+        if matches!(t.kind_of(n), Some(SK::YAML_ALIAS | SK::YAML_MERGE_KEY))
+            || t.node_has_flag(n, NF::MERGED_MAP)
+        {
+            return None;
+        }
+        for &c in t.children_of(n) {
+            if c.as_token().is_some_and(|tk| {
+                matches!(t.token_kind_of(tk), Some(TK::TAG | TK::ALIAS | TK::ANCHOR))
+            }) {
+                return None;
+            }
+            st.extend(c.as_node());
+        }
+    }
+    let mut buf = Vec::new();
+    t.render_subtree_into(nid, &mut buf);
+    Some((buf, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_bytes_rejects_malformed_yaml_and_undefined_aliases() {
+        let drv = YamlCstAdapter::default();
+        assert!(drv.validate_bytes(b"a: 1\nb: [2, 3]\n").is_ok());
+        assert!(drv.validate_bytes(b"---\na: 1\n---\nb: 2\n").is_ok());
+        assert!(drv.validate_bytes(b"a: [1, 2").is_err());
+        assert!(drv.validate_bytes(b"a: *missing\n").is_err());
+        assert!(
+            drv.validate_bytes(b"---\na: 1\n---\nb: *missing\n")
+                .is_err()
+        );
+    }
 }

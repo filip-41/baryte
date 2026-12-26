@@ -8,8 +8,8 @@ use alloc::{vec, vec::Vec};
 
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
-    CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, Position,
-    ValueSpec, impl_path_cst_adapter,
+    CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, PatchPlan,
+    PatchReq, Position, ValueSpec, impl_path_cst_adapter, patch_caps,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
@@ -256,6 +256,23 @@ impl CstEditDriver for TomlCstAdapter {
         fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EE> { let vn = resolve_val(tree, target)?; validate_raw(raw, self.spec)?; let ((p, slot), (l, t)) = (node_parent_and_slot(tree, vn)?, node_outer_trivia(tree, vn)); BatchEditor::run(tree, |ed| { let tk = synth_tok(ed, TK::SCALAR, 0, raw.as_bytes(), &l, &t)?; let n = ed.alloc_synth_node(SK::SCALAR, 0, 0, &[tk])?; ed.replace_subtree(p, slot, ChildId::node(n)?); Ok(()) }) }
         fn delete(&self, tree: &mut CstTree, target: ChildId, policy: CommentPolicy) -> Result<DeleteOutcome, EE> { let tn = target.as_node().ok_or(EE::InvalidTarget)?; let del = match tree.kind_of(tn).ok_or(EE::InvalidTarget)? { SK::ENTRY | SK::ITEM | SK_TABLE_SECTION | SK_ARRAY_TABLE_SECTION => tn, _ => { let p = tree.parent_of(tn); matches!(tree.kind_of(p), Some(SK::ENTRY | SK::ITEM)).then_some(p).ok_or(EE::InvalidTarget)? } }; let ((ctr, idx), ft) = (node_parent_and_slot(tree, del)?, tree.first_token(del)); let hoisted = compute_hoisted_comment(tree, ctr, idx, del, policy); let mut extra = Vec::new(); if tree.kind_of(del) == Some(SK_ARRAY_TABLE_SECTION) && let Ok(base) = section_path(tree, del, self.spec) { for (i, &c) in tree.children_of(ctr).iter().enumerate().skip(idx + 1) { let Some(s) = c.as_node().filter(|&n| is_sec(tree, n)) else { continue }; let Ok(hp) = section_path(tree, s, self.spec) else { continue }; if tree.kind_of(s) == Some(SK_ARRAY_TABLE_SECTION) && base.starts_with(&hp) { break; } else if hp.len() > base.len() && hp.starts_with(&base) { extra.push(i); } } } let flow = matches!(tree.kind_of(ctr), Some(SK::OBJECT | SK::ARRAY)); BatchEditor::run(tree, |ed| { if flow { DelimitedFlow::delete_item(ed, ctr, idx, policy)?; } else { apply_hoisted_comment(ed, hoisted.as_ref()); for &s in extra.iter().rev() { ed.remove_child(ctr, s); } ed.remove_child(ctr, idx); } Ok(()) })?; Ok(DeleteOutcome { deleted_first_token: ft, hoisted }) }
         fn rename(&self, tree: &mut CstTree, target: ChildId, new_key: &str) -> Result<(), EE> { let nid = target.as_node().ok_or(EE::InvalidTarget)?; let (owner, kp) = match tree.kind_of(nid) { Some(SK::ENTRY) => (nid, entry_key_path_node(tree, nid).ok_or(EE::InvalidTarget)?), Some(SK_TABLE_SECTION | SK_ARRAY_TABLE_SECTION) => (nid, section_kp(tree, nid)?), _ => { let p = tree.parent_of(nid); (tree.kind_of(p) == Some(SK::ENTRY)).then(|| entry_key_path_node(tree, p).map(|k| (p, k))).flatten().ok_or(EE::InvalidTarget)? } }; let mut np = decode_key_path(tree, kp, self.spec)?; if let Some(last) = np.last_mut() { *last = String::from(new_key); } let parent = tree.parent_of(owner); if tree.kind_of(owner) == Some(SK::ENTRY) { check_dup(tree, parent, &np, Some(owner), self.spec)?; } else { check_sec_rename(tree, owner, &np, self.spec)?; } let (to, slot, tid) = last_seg_tok(tree, kp).ok_or(EE::InvalidTarget)?; let old = *tree.token(tid).ok_or(EE::InvalidTarget)?; let mut out = Vec::new(); let (nk, nf) = format_toml_key(new_key, Some(&old), false, &mut out); BatchEditor::run(tree, |ed| replace_single_token(ed, to, slot, tid, nk, nf, out, None)) }
+        fn patch_caps(&self) -> u8 { patch_caps::MULTI_STEP }
+        fn is_mutable_map_container(&self, tree: &CstTree, nid: NodeId) -> bool { matches!(tree.kind_of(nid), Some(SK::ROOT | SK::OBJECT | SK_TABLE_SECTION | SK_ARRAY_TABLE_SECTION)) }
+        fn is_array_container(&self, tree: &CstTree, nid: NodeId, last: Option<EditStep<'_>>, _: Option<&str>) -> bool { tree.kind_of(nid) == Some(SK::ARRAY) || is_aot_array(tree, nid, last) }
+        fn plan_patch(&self, tree: &CstTree, nid: NodeId, req: PatchReq<'_>) -> Result<PatchPlan, EE> {
+            Ok(match req {
+                PatchReq::Replace { last, .. } if is_aot_array(tree, nid, last) => PatchPlan::ReconcileAot { nodes: collect_aot_sections(tree, nid, self.spec) },
+                PatchReq::Replace { last, value } if is_section_obj(tree, nid, last) => {
+                    if matches!(value, ValueSpec::Object(_)) { PatchPlan::ReconcileObject } else if !matches!(last, Some(EditStep::Index(_))) { PatchPlan::DeleteNodes { nodes: vec![nid], then_add: true } } else { PatchPlan::Default }
+                }
+                PatchReq::Add { last } if is_aot_array(tree, nid, last) => PatchPlan::ReconcileAot { nodes: collect_aot_sections(tree, nid, self.spec) },
+                PatchReq::Remove { last } if is_aot_array(tree, nid, last) => PatchPlan::DeleteNodes { nodes: collect_aot_sections(tree, nid, self.spec).into_iter().filter(|&n| n != nid).collect(), then_add: false },
+                _ => PatchPlan::Default,
+            })
+        }
+        fn extract_subtree_doc(&self, tree: &CstTree, nid: NodeId, _: Option<EditStep<'_>>) -> Option<(Vec<u8>, bool)> {
+            matches!(tree.kind_of(nid), Some(SK::SCALAR | SK::ARRAY | SK::OBJECT)).then(|| { let mut buf = b"k = ".to_vec(); tree.render_subtree_into(nid, &mut buf); (buf, true) })
+        }
     }
 
     fn insert(
@@ -396,6 +413,9 @@ impl CstEditDriver for TomlCstAdapter {
 
 blk! {
     fn is_sec(t: &CstTree, n: NodeId) -> bool { matches!(t.kind_of(n), Some(SK_TABLE_SECTION | SK_ARRAY_TABLE_SECTION)) }
+    fn is_aot_array(t: &CstTree, n: NodeId, last: Option<EditStep<'_>>) -> bool { t.kind_of(n) == Some(SK_ARRAY_TABLE_SECTION) && !matches!(last, Some(EditStep::Index(_))) }
+    fn is_section_obj(t: &CstTree, n: NodeId, last: Option<EditStep<'_>>) -> bool { t.kind_of(n) == Some(SK_TABLE_SECTION) || (t.kind_of(n) == Some(SK_ARRAY_TABLE_SECTION) && matches!(last, Some(EditStep::Index(_)))) }
+    fn collect_aot_sections(t: &CstTree, first: NodeId, spec: TomlSpec) -> Vec<NodeId> { let Ok(want) = section_path(t, first, spec) else { return vec![first]; }; let kids = t.children_of(t.root()); let Some(pos) = kids.iter().position(|c| c.as_node() == Some(first)) else { return vec![first]; }; let mut out = Vec::new(); for &c in &kids[pos..] { let Some(s) = c.as_node().filter(|&n| t.kind_of(n) == Some(SK_ARRAY_TABLE_SECTION)) else { continue }; let Ok(hp) = section_path(t, s, spec) else { continue }; if hp.len() < want.len() && want.starts_with(&hp) { break; } else if hp == want { out.push(s); } } out }
     fn section_kp(t: &CstTree, s: NodeId) -> Result<NodeId, EE> { let h = t.children_of(s).iter().find_map(|c| c.as_node().filter(|&n| t.kind_of(n) == Some(SK_HEADER))).ok_or(EE::InvalidTarget)?; t.children_of(h).iter().find_map(|c| c.as_node().filter(|&n| t.kind_of(n) == Some(SK_KEY_PATH))).ok_or(EE::InvalidTarget) }
     fn section_path(t: &CstTree, s: NodeId, sp: TomlSpec) -> Result<Vec<String>, EE> { decode_key_path(t, section_kp(t, s)?, sp) }
     fn nth_seg(t: &CstTree, kp: NodeId, i: usize) -> Option<NodeId> { t.children_of(kp).iter().filter_map(|c| c.as_node().filter(|&n| t.kind_of(n) == Some(SK_KEY_SEG))).nth(i) }

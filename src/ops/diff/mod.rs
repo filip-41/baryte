@@ -23,7 +23,7 @@ use crate::model::write::{
     format_decimal128, write_f64_display_bytes, write_i64_bytes, write_json_escaped_str_sink,
     write_u64_bytes,
 };
-use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
+use crate::model::{Node, NodeKind, NodeRole, TreeTape};
 
 #[cfg(feature = "__columnar")]
 pub use columnar::{
@@ -580,7 +580,6 @@ impl<K: Copy> KeyedIndex<K> {
 
 // RFC 6901 JSON Pointer utilities
 
-/// Appends one RFC 6901-escaped segment (`~` -> `~0`, `/` -> `~1`) onto `pointer`.
 fn push_pointer_segment(pointer: &mut String, seg: &str) {
     pointer.push('/');
     if seg.bytes().any(|b| b == b'~' || b == b'/') {
@@ -596,7 +595,6 @@ fn push_pointer_segment(pointer: &mut String, seg: &str) {
     }
 }
 
-/// Encodes a slice of unescaped segments into an RFC 6901 JSON Pointer string.
 #[must_use]
 fn encode_pointer<S: AsRef<str>>(segments: &[S]) -> String {
     let mut out = String::new();
@@ -606,7 +604,6 @@ fn encode_pointer<S: AsRef<str>>(segments: &[S]) -> String {
     out
 }
 
-/// Joins a parent RFC 6901 pointer with one additional unescaped segment.
 #[must_use]
 fn join_pointer(parent: &str, seg: &str) -> String {
     let mut out = String::from(parent);
@@ -614,7 +611,6 @@ fn join_pointer(parent: &str, seg: &str) -> String {
     out
 }
 
-/// Decodes an RFC 6901 JSON Pointer string into unescaped reference tokens.
 fn decode_pointer(pointer: &str) -> Result<Vec<String>, PatchError> {
     let bad = || PatchError::InvalidPointer {
         pointer: pointer.into(),
@@ -647,15 +643,7 @@ fn decode_pointer(pointer: &str) -> Result<Vec<String>, PatchError> {
         .collect()
 }
 
-pub(crate) fn parse_rfc6901_index(seg: &str) -> Option<usize> {
-    if seg.is_empty()
-        || (seg.len() > 1 && seg.starts_with('0'))
-        || !seg.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    seg.parse().ok()
-}
+pub(crate) use crate::model::cst::driver::parse_canonical_index as parse_rfc6901_index;
 
 // Canonical numeric equality, iterative semantic equality, and content hashing
 
@@ -872,102 +860,23 @@ pub(crate) fn from_tape_depth(
             }
             DiffValue::Object(entries)
         }
-        Some(NodeKind::Document) => match first_doc_element(tape, idx, end) {
-            Some(cur) => DiffValue::Object(vec![(
-                elem_tag(tape, cur),
-                element_from_tape(tape, cur, depth + 1, max_depth)?,
-            )]),
-            None => DiffValue::Null,
-        },
+        Some(NodeKind::Document) => {
+            let mut cur = idx + 1;
+            while cur < end && tape.nodes()[cur].kind() != Some(NodeKind::Element) {
+                cur = tape.next_sibling(cur);
+            }
+            if cur < end {
+                DiffValue::Object(vec![(
+                    elem_tag(tape, cur),
+                    element_from_tape(tape, cur, depth + 1, max_depth)?,
+                )])
+            } else {
+                DiffValue::Null
+            }
+        }
         Some(NodeKind::Element) => element_from_tape(tape, idx, depth, max_depth)?,
         _ => DiffValue::Null,
     })
-}
-
-fn first_doc_element(tape: &TreeTape<'_>, idx: usize, end: usize) -> Option<usize> {
-    let mut cur = idx + 1;
-    while cur < end {
-        if tape.nodes()[cur].kind() == Some(NodeKind::Element) {
-            return Some(cur);
-        }
-        cur = tape.next_sibling(cur);
-    }
-    None
-}
-
-/// Walks a [`TreeTape`] directly along RFC 6901 `segs` and materializes only the targeted subtree.
-pub(crate) fn tape_read_at(
-    tape: &TreeTape<'_>,
-    segs: &[String],
-    full_path: &str,
-    max_depth: usize,
-) -> Result<DiffValue, PatchError> {
-    let nf = || PatchError::NotFound {
-        path: full_path.into(),
-    };
-    let oob = || PatchError::IndexOutOfBounds {
-        path: full_path.into(),
-    };
-    let nodes = tape.nodes();
-    if nodes.is_empty() {
-        return Err(nf());
-    }
-    let (mut idx, mut s_i) = (0usize, 0usize);
-    while s_i < segs.len() {
-        if s_i > max_depth {
-            return Err(PatchError::DepthExceeded);
-        }
-        let (seg, end) = (&segs[s_i], tape.next_sibling(idx).min(nodes.len()));
-        idx = match nodes[idx].kind() {
-            Some(NodeKind::Object) => {
-                let (mut ki, mut found) = (idx + 1, None);
-                while ki < end {
-                    let vi = tape.next_sibling(ki);
-                    if vi >= end {
-                        break;
-                    }
-                    let kn = nodes[ki];
-                    let hit = if kn.kind() == Some(NodeKind::String)
-                        && (kn.flags() & node_flags::NEEDS_DECODE) == 0
-                    {
-                        tape.raw_bytes(kn) == Some(seg.as_bytes())
-                    } else {
-                        from_tape_depth(tape, ki, s_i + 1, max_depth)
-                            .map_err(|()| PatchError::DepthExceeded)?
-                            .to_key_string()
-                            == *seg
-                    };
-                    if hit {
-                        found = Some(vi);
-                    }
-                    ki = tape.next_sibling(vi);
-                }
-                found.ok_or_else(nf)?
-            }
-            Some(NodeKind::Array) => {
-                let mut ci = idx + 1;
-                for _ in 0..parse_rfc6901_index(seg).ok_or_else(oob)? {
-                    if ci >= end {
-                        return Err(oob());
-                    }
-                    ci = tape.next_sibling(ci);
-                }
-                (ci < end).then_some(ci).ok_or_else(oob)?
-            }
-            Some(NodeKind::Document) => first_doc_element(tape, idx, end)
-                .filter(|&cur| elem_tag(tape, cur) == *seg)
-                .ok_or_else(nf)?,
-            Some(NodeKind::Element) => {
-                return element_from_tape(tape, idx, s_i, max_depth)
-                    .map_err(|()| PatchError::DepthExceeded)?
-                    .get_path(&segs[s_i..], full_path)
-                    .cloned();
-            }
-            _ => return Err(nf()),
-        };
-        s_i += 1;
-    }
-    from_tape_depth(tape, idx, s_i, max_depth).map_err(|()| PatchError::DepthExceeded)
 }
 
 fn element_from_tape(
@@ -981,11 +890,7 @@ fn element_from_tape(
     }
     let (nodes, mut cur) = (tape.nodes(), idx + 2);
     let end = idx.saturating_add(nodes[idx].n() as usize).min(nodes.len());
-    let (mut attrs, mut children, mut tag_pos) = (
-        Vec::new(),
-        Vec::<(String, Vec<usize>)>::new(),
-        BTreeMap::new(),
-    );
+    let (mut attrs, mut children) = (Vec::new(), Vec::<(String, Vec<usize>)>::new());
     let (mut all_text, mut non_ws, mut buf) = (String::new(), String::new(), Vec::new());
     while cur < end {
         let cn = nodes[cur];
@@ -1001,11 +906,11 @@ fn element_from_tape(
             }
             Some(NodeKind::Element) => {
                 let tag = elem_tag(tape, cur);
-                let pos = *tag_pos.entry(tag.clone()).or_insert_with(|| {
-                    children.push((tag, Vec::new()));
-                    children.len() - 1
-                });
-                children[pos].1.push(cur);
+                if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
+                    list.push(cur);
+                } else {
+                    children.push((tag, vec![cur]));
+                }
                 cur = tape.next_sibling(cur);
             }
             Some(NodeKind::Text) => {
@@ -1074,12 +979,12 @@ fn to_value_spec_depth(val: &DiffValue, depth: usize) -> Result<ValueSpec, Patch
         DiffValue::Array(xs) => xs
             .iter()
             .map(|it| to_value_spec_depth(it, depth + 1))
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<_, _>>()
             .map(ValueSpec::Array),
         DiffValue::Object(es) => es
             .iter()
             .map(|(k, v)| Ok((k.clone(), to_value_spec_depth(v, depth + 1)?)))
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<_, _>>()
             .map(ValueSpec::Object),
     }
 }
@@ -1142,7 +1047,7 @@ fn to_scalar_depth(val: &DiffValue, depth: usize) -> crate::model::columnar::Sca
     }
 }
 
-// JSON serialization & strict RFC 8259 JSON parser
+// JSON serialization & strict RFC 8259 JSON parser (delegating scalar formatting to model::write)
 
 #[inline]
 pub(crate) fn write_json_str(s: &str, out: &mut Vec<u8>) {
@@ -1224,143 +1129,45 @@ pub(crate) fn write_diff_value_fmt(
     Ok(())
 }
 
+#[cfg(feature = "fmt-json")]
 pub(crate) fn parse_json_value(input: &[u8]) -> Result<DiffValue, PatchError> {
-    fn ws(b: &[u8], p: &mut usize) {
-        while b
-            .get(*p)
-            .is_some_and(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            *p += 1;
-        }
-    }
-    fn err(p: usize, msg: &str) -> PatchError {
-        PatchError::InvalidPatchJson {
-            message: format!("{msg} at byte {p}"),
-        }
-    }
-    fn digits(b: &[u8], p: &mut usize) -> bool {
-        let s = *p;
-        while b.get(*p).is_some_and(u8::is_ascii_digit) {
-            *p += 1;
-        }
-        *p > s
-    }
-    fn parse_str(b: &[u8], p: &mut usize) -> Result<String, PatchError> {
-        *p += 1;
-        let (start, mut esc) = (*p, false);
-        while let Some(&c) = b.get(*p) {
-            match c {
-                b'"' => {
-                    let raw = &b[start..*p];
-                    *p += 1;
-                    if !esc {
-                        return core::str::from_utf8(raw)
-                            .map(String::from)
-                            .map_err(|_| err(*p, "invalid UTF-8"));
-                    }
-                    let mut dec = Vec::with_capacity(raw.len());
-                    crate::model::unescape_json_string_append(raw, &mut dec)
-                        .map_err(|_| err(*p, "invalid escape"))?;
-                    return String::from_utf8(dec).map_err(|_| err(*p, "invalid UTF-8"));
-                }
-                b'\\' => (esc, *p) = (true, *p + 2),
-                0..=0x1f => return Err(err(*p, "unescaped control character")),
-                _ => *p += 1,
+    let tape = crate::formats::json::build_with_options(
+        input,
+        crate::formats::json::ParseOptions {
+            max_depth: DEFAULT_MAX_DEPTH,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| {
+        if e.kind == crate::model::ParseErrorKind::DepthExceeded {
+            PatchError::DepthExceeded
+        } else {
+            PatchError::InvalidPatchJson {
+                message: format!("{e}"),
             }
         }
-        Err(err(*p, "unterminated string"))
-    }
-    fn parse_val(b: &[u8], p: &mut usize, depth: usize) -> Result<DiffValue, PatchError> {
-        if depth >= DEFAULT_MAX_DEPTH {
-            return Err(PatchError::DepthExceeded);
-        }
-        ws(b, p);
-        let rest = &b[*p..];
-        match rest.first().copied() {
-            Some(b'n') if rest.starts_with(b"null") => {
-                *p += 4;
-                Ok(DiffValue::Null)
+    })?;
+    let val =
+        from_tape_depth(&tape, 0, 0, DEFAULT_MAX_DEPTH).map_err(|()| PatchError::DepthExceeded)?;
+    let mut stack = vec![&val];
+    while let Some(v) = stack.pop() {
+        match v {
+            DiffValue::Float(f) if !f.is_finite() => {
+                return Err(PatchError::InvalidPatchJson {
+                    message: String::from("JSON number overflows finite f64"),
+                });
             }
-            Some(b't' | b'f') if rest.starts_with(b"true") || rest.starts_with(b"false") => {
-                let t = rest[0] == b't';
-                *p += if t { 4 } else { 5 };
-                Ok(DiffValue::Bool(t))
-            }
-            Some(b'"') => parse_str(b, p).map(DiffValue::String),
-            Some(b'[' | b'{') => {
-                let (is_obj, close) = (rest[0] == b'{', if rest[0] == b'{' { b'}' } else { b']' });
-                *p += 1;
-                ws(b, p);
-                let (mut arr, mut obj) = (Vec::new(), Vec::new());
-                if b.get(*p) != Some(&close) {
-                    loop {
-                        ws(b, p);
-                        if is_obj {
-                            if b.get(*p) != Some(&b'"') {
-                                return Err(err(*p, "expected string key"));
-                            }
-                            let k = parse_str(b, p)?;
-                            ws(b, p);
-                            if b.get(*p) != Some(&b':') {
-                                return Err(err(*p, "expected ':'"));
-                            }
-                            *p += 1;
-                            obj.push((k, parse_val(b, p, depth + 1)?));
-                        } else {
-                            arr.push(parse_val(b, p, depth + 1)?);
-                        }
-                        ws(b, p);
-                        match b.get(*p).copied() {
-                            Some(b',') => *p += 1,
-                            Some(c) if c == close => break,
-                            _ => return Err(err(*p, "expected ',' or closing delimiter")),
-                        }
-                    }
-                }
-                *p += 1;
-                Ok(if is_obj {
-                    DiffValue::Object(obj)
-                } else {
-                    DiffValue::Array(arr)
-                })
-            }
-            Some(b'-' | b'0'..=b'9') => {
-                let start = *p;
-                *p += usize::from(b.get(*p) == Some(&b'-'));
-                match b.get(*p) {
-                    Some(b'0') => *p += 1,
-                    Some(b'1'..=b'9') => {
-                        digits(b, p);
-                    }
-                    _ => return Err(err(*p, "invalid number")),
-                }
-                if b.get(*p) == Some(&b'.') && {
-                    *p += 1;
-                    !digits(b, p)
-                } {
-                    return Err(err(*p, "missing fractional digits"));
-                }
-                if matches!(b.get(*p), Some(b'e' | b'E')) && {
-                    *p += 1 + usize::from(matches!(b.get(*p + 1), Some(b'+' | b'-')));
-                    !digits(b, p)
-                } {
-                    return Err(err(*p, "missing exponent digits"));
-                }
-                match parse_tape_number(&b[start..*p]) {
-                    Some(DiffValue::Float(f)) if !f.is_finite() => {
-                        Err(err(*p, "JSON number overflows finite f64"))
-                    }
-                    Some(v) => Ok(v),
-                    None => Err(err(*p, "invalid JSON number")),
-                }
-            }
-            _ => Err(err(*p, "unexpected byte or EOF")),
+            DiffValue::Array(xs) => stack.extend(xs),
+            DiffValue::Object(es) => stack.extend(es.iter().map(|(_, v)| v)),
+            _ => {}
         }
     }
-    let mut pos = 0;
-    let val = parse_val(input, &mut pos, 0)?;
-    ws(input, &mut pos);
-    (pos == input.len())
-        .then_some(val)
-        .ok_or_else(|| err(pos, "trailing byte"))
+    Ok(val)
+}
+
+#[cfg(not(feature = "fmt-json"))]
+pub(crate) fn parse_json_value(_input: &[u8]) -> Result<DiffValue, PatchError> {
+    Err(PatchError::InvalidPatchJson {
+        message: String::from("JSON Patch parsing requires the `fmt-json` feature"),
+    })
 }

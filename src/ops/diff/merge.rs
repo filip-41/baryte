@@ -8,16 +8,18 @@ use alloc::{format, string::String, vec, vec::Vec};
 use core::cmp::Reverse;
 
 use crate::model::columnar::hash::DEFAULT_HASH_SEED;
-use crate::model::cst::editor::TapeProvenance;
-use crate::model::cst::tree::{CstTree, NodeId};
-use crate::model::cst::{SyntaxKind, TokenKind};
+use crate::model::cst::SyntaxKind;
+use crate::model::cst::driver::{CstEditDriver, patch_caps};
+use crate::model::cst::editor::{TapeProvenance, TextEdit};
+use crate::model::cst::source::{SourceBuf, SourceEncoding};
+use crate::model::cst::tree::{ChildId, CstTree, NodeId};
 use crate::model::{NodeKind, TreeTape};
 use crate::ops::diff::patch::{apply_patch_to_session, apply_patch_value, resolve_cst_steps};
 use crate::ops::diff::{
     DEFAULT_MAX_DEPTH, DiffOp, DiffValue, IndexTable, KeyedIndex, MergeError, decode_pointer,
     encode_pointer, from_tape_depth, join_pointer, parse_rfc6901_index,
 };
-use crate::ops::edit::{EditOptions, EditSession, FormatId};
+use crate::ops::edit::{EditOptions, EditSession, FormatId, driver_for_format};
 
 /// Strategy controlling how detected 3-way merge conflicts are resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,7 +101,7 @@ impl Default for MergeOptions<'_> {
 /// Outcome of a guarded 3-way lossless CST merge ([`merge_cst`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum MergeResult {
-    /// Conflict-free merge producing valid, formatting- and comment-preserving UTF-8 bytes.
+    /// Conflict-free merge producing valid, formatting- and comment-preserving bytes.
     Clean(Vec<u8>),
     /// One or more conflicts were detected.
     Conflicts {
@@ -131,33 +133,29 @@ pub fn merge_cst(
     format: FormatId,
     opts: &MergeOptions<'_>,
 ) -> Result<MergeResult, MergeError> {
-    let base_s = EditSession::parse(base, format)?;
-    let mut ours_s = EditSession::parse(ours, format)?;
-    let theirs_s = EditSession::parse(theirs, format)?;
-
-    if opts.guard_duplicate_keys {
-        for (s, rev) in [(&base_s, "base"), (&ours_s, "ours"), (&theirs_s, "theirs")] {
-            check_duplicate_keys(s, format, rev, opts.max_depth)?;
-        }
-    }
     if ours == theirs || base == theirs {
         return Ok(MergeResult::Clean(ours.to_vec()));
     }
     if base == ours {
         return Ok(MergeResult::Clean(theirs.to_vec()));
     }
+    let driver = driver_for_format(format)?;
+    let base_s = EditSession::parse_encoded(base, None, format)?;
+    let mut ours_s = EditSession::parse_encoded(ours, None, format)?;
+    let theirs_s = EditSession::parse_encoded(theirs, None, format)?;
 
-    let yaml = format == FormatId::Yaml && opts.guard_yaml_anchors;
+    let check_guards =
+        opts.guard_yaml_anchors && (driver.patch_caps() & patch_caps::MERGE_GUARDS) != 0;
     let mut guards = Vec::new();
-    let base_v = project_with_guards(&base_s, yaml, opts.max_depth, &mut guards)?;
-    let ours_v = project_with_guards(&ours_s, yaml, opts.max_depth, &mut guards)?;
-    let theirs_v = project_with_guards(&theirs_s, yaml, opts.max_depth, &mut guards)?;
+    let base_v = project_checked(driver, &base_s, "base", opts, check_guards, &mut guards)?;
+    let ours_v = project_checked(driver, &ours_s, "ours", opts, check_guards, &mut guards)?;
+    let theirs_v = project_checked(driver, &theirs_s, "theirs", opts, check_guards, &mut guards)?;
 
     let mut plan = MergePlan::new(opts);
     plan.merge_node("", Some(&base_v), Some(&ours_v), Some(&theirs_v), 0)?;
     let (ops, unresolved, touched) = plan.finalize(opts.strategy);
 
-    if yaml {
+    if check_guards {
         let guards: BTreeSet<String> = guards.into_iter().collect();
         if let Some((t, g)) = touched.iter().find_map(|t| {
             guards
@@ -173,118 +171,92 @@ pub fn merge_cst(
     }
 
     ours_s.set_comment_policy(opts.edit_options.comment_policy);
-    ours_s.set_edit_anchors(!yaml && opts.edit_options.edit_anchors);
+    ours_s.set_edit_anchors(!check_guards && opts.edit_options.edit_anchors);
     apply_patch_to_session(&mut ours_s, &ops)?;
 
     let mut commit_opts = opts.edit_options;
-    commit_opts.edit_anchors &= !yaml;
+    commit_opts.edit_anchors &= !check_guards;
     let committed = ours_s.commit(commit_opts)?;
 
-    if opts.guard_duplicate_keys && unresolved.is_empty() {
-        check_duplicate_keys(
-            &EditSession::parse(&committed.bytes, format)?,
-            format,
-            "merged",
-            opts.max_depth,
-        )?;
+    if opts.guard_duplicate_keys && unresolved.is_empty() && !ops.is_empty() {
+        let (tape, _, _) = driver.project_tape_all_keys(ours_s.tree())?;
+        if !tape.nodes().is_empty() {
+            CheckCtx {
+                tape: &tape,
+                max_depth: opts.max_depth,
+                dup_rev: Some("merged"),
+                guard_ctx: None,
+                build_val: false,
+                guards: &mut Vec::new(),
+            }
+            .walk(0, "", 0)?;
+        }
     }
 
+    let reencode = |utf8: Vec<u8>| -> Vec<u8> {
+        if matches!(committed.encoding, SourceEncoding::Utf8 { has_bom: false }) {
+            utf8
+        } else {
+            SourceBuf::encode_from_utf8(&utf8, committed.encoding).unwrap_or(utf8)
+        }
+    };
     Ok(if unresolved.is_empty() {
-        MergeResult::Clean(committed.bytes)
+        MergeResult::Clean(reencode(committed.bytes))
     } else {
         let output = if opts.strategy == ConflictStrategy::Markers {
-            render_conflict_markers(&committed.bytes, format, &unresolved)
+            render_conflict_markers(&mut ours_s, &committed.bytes, &committed.edits, &unresolved)
         } else {
             committed.bytes
         };
         MergeResult::Conflicts {
-            output,
+            output: reencode(output),
             conflicts: unresolved,
         }
     })
 }
 
-// Unified TreeTape Guard Walker (Duplicate-Key & YAML Anchor/Alias/Merge-Key)
+// Single-Pass Fused Tape Projection + Duplicate-Key & Format Guard Checker
 
-fn check_duplicate_keys(
-    session: &EditSession,
-    format: FormatId,
-    rev: &'static str,
+struct CheckCtx<'a> {
+    tape: &'a TreeTape<'a>,
     max_depth: usize,
-) -> Result<(), MergeError> {
-    #[cfg(feature = "fmt-yaml")]
-    if format == FormatId::Yaml {
-        let (tape, _, _) = crate::formats::yaml::cst::project_yaml_tape_with_policy(
-            session.tree(),
-            crate::formats::yaml::cst::DuplicateKeyPolicy::All,
-        )?;
-        return walk_tape_guards(&tape, None, Some(rev), max_depth, &mut Vec::new());
-    }
-    let _ = format;
-    let (tape, _, _) = session.project_tape()?;
-    walk_tape_guards(&tape, None, Some(rev), max_depth, &mut Vec::new())
-}
-
-fn project_with_guards(
-    session: &EditSession,
-    yaml: bool,
-    max_depth: usize,
-    guards: &mut Vec<String>,
-) -> Result<DiffValue, MergeError> {
-    let (tape, _, prov) = session.project_tape()?;
-    if tape.nodes().is_empty() {
-        return Ok(DiffValue::Null);
-    }
-    let val = from_tape_depth(&tape, 0, 0, max_depth).map_err(|()| MergeError::DepthExceeded)?;
-    if yaml {
-        walk_tape_guards(
-            &tape,
-            Some((session.tree(), &prov)),
-            None,
-            max_depth,
-            guards,
-        )?;
-    }
-    Ok(val)
-}
-
-fn walk_tape_guards(
-    tape: &TreeTape<'_>,
-    yaml_ctx: Option<(&CstTree, &[TapeProvenance])>,
     dup_rev: Option<&'static str>,
-    max_depth: usize,
-    guards_out: &mut Vec<String>,
-) -> Result<(), MergeError> {
-    if tape.nodes().is_empty() {
-        return Ok(());
-    }
-    let mut stack = vec![(0usize, String::new())];
-    while let Some((idx, path)) = stack.pop() {
-        let Some(&node) = tape.nodes().get(idx) else {
-            continue;
+    guard_ctx: Option<(&'a dyn CstEditDriver, &'a CstTree, &'a [TapeProvenance])>,
+    build_val: bool,
+    guards: &'a mut Vec<String>,
+}
+
+impl CheckCtx<'_> {
+    fn walk(&mut self, idx: usize, path: &str, depth: usize) -> Result<DiffValue, MergeError> {
+        if depth > self.max_depth {
+            return Err(MergeError::DepthExceeded);
+        }
+        let Some(&node) = self.tape.nodes().get(idx) else {
+            return Ok(DiffValue::Null);
         };
-        if let Some((tree, prov)) = yaml_ctx
+        if let Some((drv, tree, prov)) = self.guard_ctx
             && prov
                 .get(idx)
-                .is_some_and(|&p| prov_is_yaml_guarded(tree, p, false))
+                .is_some_and(|&p| drv.is_merge_guarded(tree, p, false))
         {
-            guards_out.push(path.clone());
+            self.guards.push(String::from(path));
         }
         let end = idx
             .saturating_add(node.n() as usize)
-            .min(tape.nodes().len());
-        let base = stack.len();
+            .min(self.tape.nodes().len());
         match node.kind() {
             Some(NodeKind::Object) => {
+                let (mut entries, mut ki) = (Vec::new(), idx + 1);
                 let (mut seen_keys, mut seen_strs) = (Vec::<DiffValue>::new(), BTreeSet::new());
-                let mut tbl = dup_rev.map(|_| IndexTable::new(((end - idx) / 2).max(8), 0));
-                let mut ki = idx + 1;
+                let mut tbl = self
+                    .dup_rev
+                    .map(|_| IndexTable::new(((end - idx) / 2).max(8), 0));
                 while ki < end {
-                    let kv = from_tape_depth(tape, ki, 0, max_depth)
+                    let kv = from_tape_depth(self.tape, ki, depth + 1, self.max_depth)
                         .map_err(|()| MergeError::DepthExceeded)?;
                     let ks = kv.to_key_string();
-                    let cp = join_pointer(&path, &ks);
-                    if let Some(revision) = dup_rev {
+                    let cp = join_pointer(path, &ks);
+                    if let Some(revision) = self.dup_rev {
                         let h = kv.content_hash(DEFAULT_HASH_SEED);
                         if !seen_strs.insert(ks.clone())
                             || !tbl
@@ -296,86 +268,83 @@ fn walk_tape_guards(
                         {
                             return Err(MergeError::DuplicateKey {
                                 revision,
-                                path,
+                                path: String::from(path),
                                 key: ks,
                             });
                         }
                         seen_keys.push(kv);
                     }
-                    let vi = tape.next_sibling(ki);
-                    if let Some((tree, prov)) = yaml_ctx
+                    if let Some((drv, tree, prov)) = self.guard_ctx
                         && prov
                             .get(ki)
-                            .is_some_and(|&p| prov_is_yaml_guarded(tree, p, true))
+                            .is_some_and(|&p| drv.is_merge_guarded(tree, p, true))
                     {
-                        guards_out.push(cp.clone());
+                        self.guards.push(cp.clone());
                     }
+                    let vi = self.tape.next_sibling(ki);
                     if vi >= end {
                         break;
                     }
-                    stack.push((vi, cp));
-                    ki = tape.next_sibling(vi);
+                    let val = self.walk(vi, &cp, depth + 1)?;
+                    if self.build_val {
+                        entries.push((ks, val));
+                    }
+                    ki = self.tape.next_sibling(vi);
                 }
+                Ok(if self.build_val {
+                    DiffValue::Object(entries)
+                } else {
+                    DiffValue::Null
+                })
             }
             Some(NodeKind::Array) => {
-                let (mut ci, mut i) = (idx + 1, 0usize);
+                let (mut items, mut ci, mut i) = (Vec::new(), idx + 1, 0usize);
                 while ci < end {
-                    stack.push((ci, join_pointer(&path, &format!("{i}"))));
-                    (ci, i) = (tape.next_sibling(ci), i + 1);
+                    let val = self.walk(ci, &join_pointer(path, &format!("{i}")), depth + 1)?;
+                    if self.build_val {
+                        items.push(val);
+                    }
+                    (ci, i) = (self.tape.next_sibling(ci), i + 1);
                 }
-            }
-            _ => continue,
-        }
-        stack[base..].reverse();
-    }
-    Ok(())
-}
-
-fn cst_node_has_yaml_guard(tree: &CstTree, n: NodeId) -> bool {
-    let is_y = |k| matches!(k, Some(SyntaxKind::YAML_ALIAS | SyntaxKind::YAML_MERGE_KEY));
-    is_y(tree.kind_of(n))
-        || tree.children_of(n).iter().any(|&c| {
-            c.as_token().is_some_and(|t| {
-                tree.token(t).is_some_and(|tk| {
-                    matches!(tk.token_kind(), TokenKind::ANCHOR | TokenKind::ALIAS)
+                Ok(if self.build_val {
+                    DiffValue::Array(items)
+                } else {
+                    DiffValue::Null
                 })
-            }) || c.as_node().is_some_and(|cn| is_y(tree.kind_of(cn)))
-        })
+            }
+            _ if !self.build_val => Ok(DiffValue::Null),
+            _ => from_tape_depth(self.tape, idx, depth, self.max_depth)
+                .map_err(|()| MergeError::DepthExceeded),
+        }
+    }
 }
 
-fn prov_is_yaml_guarded(tree: &CstTree, p: TapeProvenance, check_complex_key: bool) -> bool {
-    let TapeProvenance::Direct(cid) = p else {
-        return true;
+fn project_checked(
+    driver: &dyn CstEditDriver,
+    session: &EditSession,
+    rev: &'static str,
+    opts: &MergeOptions<'_>,
+    check_guards: bool,
+    guards: &mut Vec<String>,
+) -> Result<DiffValue, MergeError> {
+    let dup_rev = opts.guard_duplicate_keys.then_some(rev);
+    let (tape, _, prov) = if dup_rev.is_some() {
+        driver.project_tape_all_keys(session.tree())?
+    } else {
+        session.project_tape()?
     };
-    cid.as_node().is_some_and(|nid| {
-        let par = tree.parent_of(nid);
-        if cst_node_has_yaml_guard(tree, nid)
-            || (!par.is_none()
-                && matches!(
-                    tree.kind_of(par),
-                    Some(SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY)
-                )
-                && cst_node_has_yaml_guard(tree, par))
-        {
-            return true;
-        }
-        if !check_complex_key
-            || !matches!(
-                tree.kind_of(nid),
-                Some(SyntaxKind::SEQUENCE | SyntaxKind::MAPPING)
-            )
-        {
-            return false;
-        }
-        let mut st = vec![nid];
-        while let Some(n) = st.pop() {
-            if cst_node_has_yaml_guard(tree, n) {
-                return true;
-            }
-            st.extend(tree.children_of(n).iter().filter_map(|c| c.as_node()));
-        }
-        false
-    })
+    if tape.nodes().is_empty() {
+        return Ok(DiffValue::Null);
+    }
+    CheckCtx {
+        tape: &tape,
+        max_depth: opts.max_depth,
+        dup_rev,
+        guard_ctx: check_guards.then_some((driver, session.tree(), prov.as_slice())),
+        build_val: true,
+        guards,
+    }
+    .walk(0, "", 0)
 }
 
 fn pointer_overlaps(a: &str, b: &str) -> bool {
@@ -704,19 +673,63 @@ fn opt_eq(a: Option<&DiffValue>, b: Option<&DiffValue>) -> bool {
         .map_or(a.is_none() && b.is_none(), |(x, y)| x.semantically_eq(y))
 }
 
-// Git-Style Conflict Marker Rendering
+// Git-Style Conflict Marker Rendering (zero extra CST parse via live ours_s + edit offset map)
 
-fn render_conflict_markers(src: &[u8], format: FormatId, conflicts: &[MergeConflict]) -> Vec<u8> {
-    let (mut repls, mut unplaced) = (Vec::new(), Vec::new());
-    if let Ok(mut session) = EditSession::parse(src, format) {
-        for c in conflicts {
-            match locate_conflict_line_range(&mut session, src, &c.path) {
-                Some((s, e)) => repls.push((s, e, format_marker_block(c, &src[s..e]))),
-                None => unplaced.push(c),
-            }
+fn remap_offset(orig: usize, edits: &[TextEdit]) -> Option<usize> {
+    let mut delta = 0isize;
+    for e in edits {
+        if e.end <= orig {
+            delta += e.replacement.len() as isize - (e.end - e.start) as isize;
+        } else if e.start < orig {
+            return None;
+        } else {
+            break;
         }
-    } else {
-        unplaced.extend(conflicts);
+    }
+    usize::try_from(orig as isize + delta).ok()
+}
+
+fn rendered_node_byte_range(tree: &CstTree, target: NodeId) -> Option<(usize, usize)> {
+    let (ft, lt) = (tree.first_token(target)?, tree.last_token(target)?);
+    let (mut pos, mut start, mut end) = (0usize, None, None);
+    let mut stack = vec![ChildId::node(tree.root()).ok()?];
+    while let Some(cid) = stack.pop() {
+        if let Some(tid) = cid.as_token() {
+            let tlen = |ps: &[crate::model::cst::TriviaPiece]| -> usize {
+                ps.iter().map(|p| p.as_span_ref().len() as usize).sum()
+            };
+            let (lead, body, trail) = (
+                tlen(tree.leading_trivia(tid)),
+                tree.token_bytes(tid).len(),
+                tlen(tree.trailing_trivia(tid)),
+            );
+            if tid == ft {
+                start = Some(pos + lead);
+            }
+            if tid == lt {
+                end = Some(pos + lead + body);
+                break;
+            }
+            pos += lead + body + trail;
+        } else if let Some(nid) = cid.as_node() {
+            stack.extend(tree.children_of(nid).iter().rev().copied());
+        }
+    }
+    start.zip(end)
+}
+
+fn render_conflict_markers(
+    ours_s: &mut EditSession,
+    src: &[u8],
+    edits: &[TextEdit],
+    conflicts: &[MergeConflict],
+) -> Vec<u8> {
+    let (mut repls, mut unplaced) = (Vec::new(), Vec::new());
+    for c in conflicts {
+        match locate_conflict_line_range(ours_s, src, edits, &c.path) {
+            Some((s, e)) => repls.push((s, e, format_marker_block(c, &src[s..e]))),
+            None => unplaced.push(c),
+        }
     }
     repls.sort_by_key(|&(s, e, _)| (s, e));
     let (mut out, mut cursor) = (Vec::with_capacity(src.len() + conflicts.len() * 96), 0usize);
@@ -740,6 +753,7 @@ fn render_conflict_markers(src: &[u8], format: FormatId, conflicts: &[MergeConfl
 fn locate_conflict_line_range(
     session: &mut EditSession,
     src: &[u8],
+    edits: &[TextEdit],
     pointer: &str,
 ) -> Option<(usize, usize)> {
     let (_, cur) = resolve_cst_steps(session, &decode_pointer(pointer).ok()?, pointer).ok()?;
@@ -753,11 +767,15 @@ fn locate_conflict_line_range(
         t.token(t.first_token(target)?)?.span,
         t.token(t.last_token(target)?)?.span,
     );
-    if lo.is_synth() || hi.is_synth() {
-        return None;
-    }
-    let s = (lo.offset() as usize).min(src.len());
-    let e = (hi.offset() as usize + hi.len() as usize).min(src.len());
+    let (s, e) = if !lo.is_synth() && !hi.is_synth() {
+        (
+            remap_offset(lo.offset() as usize, edits)?,
+            remap_offset(hi.end(), edits)?,
+        )
+    } else {
+        rendered_node_byte_range(t, target)?
+    };
+    let (s, e) = (s.min(src.len()), e.min(src.len()));
     let ls = src[..s]
         .iter()
         .rposition(|&b| b == b'\n')
@@ -800,4 +818,50 @@ fn format_marker_block(c: &MergeConflict, ours_slice: &[u8]) -> Vec<u8> {
     }
     b.extend_from_slice(b">>>>>>> theirs\n");
     b
+}
+
+#[cfg(all(test, feature = "fmt-json"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_cst_preserves_utf8_bom_and_utf16le() {
+        let bom = b"\xEF\xBB\xBF";
+        let base = [bom.as_slice(), br#"{"a": 1, "b": 2}"#].concat();
+        let ours = [bom.as_slice(), br#"{"a": 10, "b": 2}"#].concat();
+        let theirs = [bom.as_slice(), br#"{"a": 1, "b": 20}"#].concat();
+        let MergeResult::Clean(out) = merge_cst(
+            &base,
+            &ours,
+            &theirs,
+            FormatId::Json,
+            &MergeOptions::default(),
+        )
+        .unwrap() else {
+            panic!("expected clean BOM merge");
+        };
+        assert!(out.starts_with(bom), "must preserve UTF-8 BOM");
+        assert_eq!(&out[3..], br#"{"a": 10, "b": 20}"#);
+
+        let enc = SourceEncoding::Utf16Le { has_bom: true };
+        let b16 = SourceBuf::encode_from_utf8(br#"{"a": 1, "b": 2}"#, enc).unwrap();
+        let o16 = SourceBuf::encode_from_utf8(br#"{"a": 10, "b": 2}"#, enc).unwrap();
+        let t16 = SourceBuf::encode_from_utf8(br#"{"a": 1, "b": 20}"#, enc).unwrap();
+        let MergeResult::Clean(out16) =
+            merge_cst(&b16, &o16, &t16, FormatId::Json, &MergeOptions::default()).unwrap()
+        else {
+            panic!("expected clean UTF-16LE merge");
+        };
+        let decoded = SourceBuf::from_encoded(&out16, enc).unwrap();
+        assert_eq!(decoded.as_bytes(), br#"{"a": 10, "b": 20}"#);
+    }
+
+    #[test]
+    fn merge_cst_short_circuits_byte_equal_before_parsing() {
+        let raw = b"not valid json at all";
+        assert_eq!(
+            merge_cst(raw, raw, raw, FormatId::Json, &MergeOptions::default()).unwrap(),
+            MergeResult::Clean(raw.to_vec())
+        );
+    }
 }

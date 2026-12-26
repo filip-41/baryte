@@ -6,15 +6,18 @@
 
 use alloc::{string::String, vec, vec::Vec};
 
-use crate::model::cst::driver::{FactEdit, FactSelector, InsertSpec, Position, ValueSpec};
+use crate::model::cst::SyntaxKind;
+use crate::model::cst::driver::{InsertSpec, PatchPlan, PatchReq, PatchStep, Position, patch_caps};
 use crate::model::cst::layout::{DelimitedFlow, EditError};
-use crate::model::cst::tree::{ChildId, CstTree, NodeId};
-use crate::model::cst::{SyntaxKind, TokenKind, TriviaKind};
+use crate::model::cst::source::SourceBuf;
+use crate::model::cst::tree::{ChildId, NodeId};
 use crate::ops::diff::{
-    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, join_pointer,
-    parse_rfc6901_index, tape_read_at,
+    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, from_tape_depth,
+    join_pointer, parse_json_value, parse_rfc6901_index,
 };
-use crate::ops::edit::{CommitResult, EditOptions, EditSession, EditStep, EditTarget, FormatId};
+use crate::ops::edit::{
+    CommitResult, EditOptions, EditSession, EditStep, EditTarget, FormatId, driver_for_format,
+};
 
 /// Default cumulative added/copied node budget enforced during patch application.
 const DEFAULT_MAX_PATCH_NODES: usize = 262_144;
@@ -82,8 +85,27 @@ pub fn apply_patch_to_session_with_options(
     if ops.is_empty() {
         return Ok(());
     }
-    let (snapshot, mut budget) = (session.clone(), opts.max_nodes);
-    for op in ops {
+    let mut budget = opts.max_nodes;
+    let first_mut = ops
+        .iter()
+        .position(|op| !matches!(op, DiffOp::Test { .. }))
+        .unwrap_or(ops.len());
+    for op in &ops[..first_mut] {
+        apply_op_session(session, op, opts, &mut budget)?;
+    }
+    let rest = &ops[first_mut..];
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let caps = driver_for_format(session.format())?.patch_caps();
+    if rest.len() == 1
+        && !matches!(rest[0], DiffOp::Move { .. })
+        && (caps & patch_caps::MULTI_STEP) == 0
+    {
+        return apply_op_session(session, &rest[0], opts, &mut budget);
+    }
+    let snapshot = session.clone();
+    for op in rest {
         if let Err(err) = apply_op_session(session, op, opts, &mut budget) {
             *session = snapshot;
             return Err(err);
@@ -99,7 +121,7 @@ pub fn apply_patch_cst(
     ops: &[DiffOp],
     opts: EditOptions,
 ) -> Result<CommitResult, PatchError> {
-    let mut session = EditSession::parse(src, format)?;
+    let mut session = EditSession::parse_encoded(src, None, format)?;
     session.set_comment_policy(opts.comment_policy);
     session.set_edit_anchors(opts.edit_anchors);
     apply_patch_to_session(&mut session, ops)?;
@@ -124,6 +146,12 @@ fn invalid_target(path: &str, reason: &'static str) -> PatchError {
 #[inline]
 fn parse_arr_idx(seg: &str, path: &str) -> Result<usize, PatchError> {
     parse_rfc6901_index(seg).ok_or_else(|| oob(path))
+}
+#[inline]
+fn node_target(nid: NodeId) -> Result<EditTarget<'static>, PatchError> {
+    Ok(EditTarget::Node(
+        ChildId::node(nid).map_err(EditError::Limit)?,
+    ))
 }
 
 fn charge_subtree(
@@ -298,7 +326,7 @@ fn mutate_value(
     }
 }
 
-// Lossless CST EditSession lowering (O(D) path resolution & XML fidelity)
+// Format-neutral lossless CST EditSession lowering (O(D) path resolution & local subtree decode)
 
 fn resolve_node(
     session: &mut EditSession,
@@ -320,9 +348,10 @@ pub(crate) fn resolve_cst_steps<'a>(
     segs: &'a [String],
     full_path: &str,
 ) -> Result<(Vec<EditStep<'a>>, NodeId), PatchError> {
-    let is_xml = session.format() == FormatId::Xml;
+    let driver = driver_for_format(session.format())?;
+    let special = (driver.patch_caps() & patch_caps::SPECIAL_SEG) != 0;
     let is_ambig =
-        |s: &str| parse_rfc6901_index(s).is_some() || s == "-" || (is_xml && s.starts_with('@'));
+        |s: &str| parse_rfc6901_index(s).is_some() || s == "-" || (special && s.starts_with('@'));
     if !segs.iter().any(|s| is_ambig(s)) {
         let steps: Vec<_> = segs.iter().map(|s| EditStep::Key(s.as_str())).collect();
         let nid = resolve_node(session, &steps, full_path)?;
@@ -339,50 +368,162 @@ pub(crate) fn resolve_cst_steps<'a>(
             continue;
         }
         let nid = cur_nid.map_or_else(|| resolve_node(session, &steps, full_path), Ok)?;
-        match session.tree().kind_of(nid) {
-            Some(SyntaxKind::ARRAY | SyntaxKind::SEQUENCE) => {
-                let idx = parse_arr_idx(seg, full_path)?;
-                steps.push(EditStep::Index(idx));
-                let t = session.tree();
-                let fast = DelimitedFlow::nth_item_index(t, nid, idx)
+        if driver.is_array_container(session.tree(), nid, steps.last().copied(), None) {
+            let idx = parse_arr_idx(seg, full_path)?;
+            steps.push(EditStep::Index(idx));
+            let t = session.tree();
+            let fast = matches!(
+                t.kind_of(nid),
+                Some(SyntaxKind::ARRAY | SyntaxKind::SEQUENCE)
+            )
+            .then(|| {
+                DelimitedFlow::nth_item_index(t, nid, idx)
                     .and_then(|ci| t.child_node(nid, ci))
                     .and_then(|it| t.children_of(it).iter().find_map(|c| c.as_node()))
-                    .filter(|&v| t.kind_of(v) != Some(SyntaxKind::YAML_ALIAS));
-                cur_nid = Some(match fast {
-                    Some(v) => v,
-                    None => resolve_node(session, &steps, full_path).map_err(|e| match e {
-                        PatchError::NotFound { .. } => oob(full_path),
-                        other => other,
-                    })?,
-                });
-                continue;
-            }
-            k if is_toml_aot_array(k, &steps) => {
-                let idx = parse_arr_idx(seg, full_path)?;
+                    .filter(|&v| t.kind_of(v) != Some(SyntaxKind::YAML_ALIAS))
+            })
+            .flatten();
+            cur_nid = Some(match fast {
+                Some(v) => v,
+                None => resolve_node(session, &steps, full_path).map_err(|e| match e {
+                    PatchError::NotFound { .. } => oob(full_path),
+                    other => other,
+                })?,
+            });
+            continue;
+        }
+        match driver.patch_step_override(session.tree(), nid, seg.as_str()) {
+            Some(PatchStep::Exact(st)) => steps.push(st),
+            Some(PatchStep::IndexOrKey(idx)) => {
                 steps.push(EditStep::Index(idx));
-                cur_nid = Some(
-                    resolve_node(session, &steps, full_path).map_err(|e| match e {
-                        PatchError::NotFound { .. } => oob(full_path),
-                        other => other,
-                    })?,
-                );
-                continue;
-            }
-            Some(SyntaxKind::XML_ELEMENT) if seg.starts_with('@') => {
-                steps.push(EditStep::Attr(&seg[1..]));
-            }
-            Some(SyntaxKind::XML_ELEMENT) if parse_rfc6901_index(seg).is_some() => {
-                steps.push(EditStep::Index(parse_rfc6901_index(seg).unwrap()));
                 if session.resolve(EditTarget::Path(&steps)).is_err() {
                     *steps.last_mut().unwrap() = EditStep::Key(seg.as_str());
                 }
             }
-            _ => steps.push(EditStep::Key(seg.as_str())),
+            None => steps.push(EditStep::Key(seg.as_str())),
         }
         cur_nid = Some(resolve_node(session, &steps, full_path)?);
     }
     let final_nid = cur_nid.map_or_else(|| resolve_node(session, &steps, full_path), Ok)?;
     Ok((steps, final_nid))
+}
+
+fn read_session_value_at(
+    session: &mut EditSession,
+    segs: &[String],
+    full_path: &str,
+    max_depth: usize,
+) -> Result<DiffValue, PatchError> {
+    if segs.len() > max_depth {
+        return Err(PatchError::DepthExceeded);
+    }
+    let driver = driver_for_format(session.format())?;
+    if !segs.is_empty() && !segs.iter().any(|s| driver.is_virtual_leaf_seg(s)) {
+        match resolve_cst_steps(session, segs, full_path) {
+            Ok((steps, nid)) => {
+                if session.format() == FormatId::Json
+                    && session.tree().kind_of(nid) == Some(SyntaxKind::SCALAR)
+                    && let Some(tid) = session.tree().first_token(nid)
+                    && let Ok(val) = parse_json_value(session.tree().token_bytes(tid))
+                {
+                    return Ok(val);
+                }
+                if let Some((buf, unwrap_single)) =
+                    driver.extract_subtree_doc(session.tree(), nid, steps.last().copied())
+                    && let Ok(sb) = SourceBuf::from_utf8(buf)
+                    && let Ok(sub_tree) = driver.parse(sb)
+                    && let Ok((sub_tape, _, _)) = driver.project_tape(&sub_tree)
+                    && !sub_tape.nodes().is_empty()
+                {
+                    let base_d = segs.len() - usize::from(unwrap_single);
+                    let mut val = from_tape_depth(&sub_tape, 0, base_d, max_depth)
+                        .map_err(|()| PatchError::DepthExceeded)?;
+                    if !unwrap_single {
+                        return Ok(val);
+                    }
+                    if let DiffValue::Object(ref mut es) = val
+                        && es.len() == 1
+                    {
+                        return Ok(es.pop().unwrap().1);
+                    }
+                }
+            }
+            Err(err) if (driver.patch_caps() & patch_caps::MERGE_GUARDS) == 0 => return Err(err),
+            Err(_) => {}
+        }
+    }
+    let (tape, _, _) = session.project_tape()?;
+    if tape.nodes().is_empty() {
+        return Err(not_found(full_path));
+    }
+    from_tape_depth(&tape, 0, 0, max_depth)
+        .map_err(|()| PatchError::DepthExceeded)?
+        .get_path(segs, full_path)
+        .cloned()
+}
+
+fn delete_nodes_rev(session: &mut EditSession, nodes: &[NodeId]) -> Result<(), PatchError> {
+    for &nid in nodes.iter().rev() {
+        session.delete(node_target(nid)?)?;
+    }
+    Ok(())
+}
+
+fn delete_extra_siblings(
+    session: &mut EditSession,
+    target_nid: NodeId,
+    last: Option<EditStep<'_>>,
+) -> Result<(), PatchError> {
+    if let PatchPlan::DeleteNodes { nodes, .. } = driver_for_format(session.format())?.plan_patch(
+        session.tree(),
+        target_nid,
+        PatchReq::Remove { last },
+    )? {
+        delete_nodes_rev(session, &nodes)?;
+    }
+    Ok(())
+}
+
+fn try_plan_leaf(
+    session: &mut EditSession,
+    segs: &[String],
+    full_path: &str,
+    op_val: Option<(&DiffValue, bool)>,
+) -> Result<bool, PatchError> {
+    let driver = driver_for_format(session.format())?;
+    let Some((last, parent_segs)) = ((driver.patch_caps() & patch_caps::SPECIAL_SEG) != 0)
+        .then(|| segs.split_last())
+        .flatten()
+        .filter(|(l, _)| l.starts_with('@') || driver.is_virtual_leaf_seg(l))
+    else {
+        return Ok(false);
+    };
+    let (parent_steps, parent_nid) = resolve_cst_steps(session, parent_segs, full_path)?;
+    let spec = op_val.map(|(v, _)| v.to_value_spec()).transpose()?;
+    let value = spec.as_ref().zip(op_val).map(|(s, (_, m))| (s, m));
+    let map_nf = |e| match e {
+        EditError::NotFound => not_found(full_path),
+        EditError::InvalidTarget => invalid_target(full_path, "parent is not an object or array"),
+        other => PatchError::CstEdit(other),
+    };
+    let plan = driver
+        .plan_patch(
+            session.tree(),
+            parent_nid,
+            PatchReq::Leaf { seg: last, value },
+        )
+        .map_err(map_nf)?;
+    match plan {
+        PatchPlan::SetFact(f) => session.set_fact(EditTarget::Path(&parent_steps), f)?,
+        PatchPlan::DeleteFact(s) => session
+            .delete_fact(EditTarget::Path(&parent_steps), s)
+            .map_err(map_nf)?,
+        PatchPlan::ReplaceRaw { raw, .. } => {
+            session.replace_raw(EditTarget::Path(&parent_steps), &raw)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn apply_op_session(
@@ -394,27 +535,23 @@ fn apply_op_session(
     match op {
         DiffOp::Add { path, value } => {
             let segs = decode_and_charge(path, value, opts, budget)?;
-            add_to_session(session, &segs, path, value)
+            add_to_session(session, &segs, path, value, opts, budget)
         }
         DiffOp::Remove { path } => remove_from_session(session, &decode_pointer(path)?, path),
         DiffOp::Replace { path, value, .. } => {
             let segs = decode_and_charge(path, value, opts, budget)?;
-            if !try_xml_leaf(session, &segs, path, Some((value, true)))? {
+            if !try_plan_leaf(session, &segs, path, Some((value, true)))? {
                 let (steps, nid) = resolve_cst_steps(session, &segs, path)?;
-                if !try_toml_section_replace(
-                    session, &segs, &steps, nid, path, value, opts, budget,
-                )? {
-                    set_xml_or_value(session, &steps, nid, path, value)?;
-                }
+                replace_target(session, &segs, &steps, nid, path, value, opts, budget)?;
             }
             Ok(())
         }
-        DiffOp::Move { from, path } => move_in_session(session, from, path, opts),
+        DiffOp::Move { from, path } => move_in_session(session, from, path, opts, budget),
         DiffOp::Copy { from, path } => {
             let (from_segs, to_segs) = (decode_pointer(from)?, decode_pointer(path)?);
             let val = read_session_value_at(session, &from_segs, from, opts.max_depth)?;
             charge_subtree(&val, to_segs.len(), opts.max_depth, budget)?;
-            add_to_session(session, &to_segs, path, &val)
+            add_to_session(session, &to_segs, path, &val, opts, budget)
         }
         DiffOp::Test { path, value } => {
             read_session_value_at(session, &decode_pointer(path)?, path, opts.max_depth)?
@@ -425,462 +562,7 @@ fn apply_op_session(
     }
 }
 
-fn read_session_value_at(
-    session: &EditSession,
-    segs: &[String],
-    full_path: &str,
-    max_depth: usize,
-) -> Result<DiffValue, PatchError> {
-    let (tape, _, _) = session.project_tape()?;
-    tape_read_at(&tape, segs, full_path, max_depth)
-}
-
-// XML CST helpers
-
-fn xml_items_slice(val: &DiffValue) -> Result<&[DiffValue], PatchError> {
-    match val {
-        DiffValue::Array(xs) if xs.is_empty() => {
-            Err(PatchError::CstEdit(EditError::EmptyMarkupArray))
-        }
-        DiffValue::Array(xs) => Ok(xs),
-        other => Ok(core::slice::from_ref(other)),
-    }
-}
-
-fn xml_scalar_str(value: &DiffValue) -> Result<String, PatchError> {
-    match value {
-        DiffValue::Null => Ok(String::new()),
-        DiffValue::Float(f) if !f.is_finite() => Err(PatchError::UnspellableValue(
-            "XML attribute or text value must be a finite scalar",
-        )),
-        v if v.is_scalar() && !matches!(v, DiffValue::Bytes(_)) => Ok(v.to_key_string()),
-        _ => Err(PatchError::UnspellableValue(
-            "XML attribute or text value must be a scalar",
-        )),
-    }
-}
-
-fn has_xml_special_keys(val: &DiffValue) -> bool {
-    match val {
-        DiffValue::Object(es) => es
-            .iter()
-            .any(|(k, v)| k.starts_with('@') || k == "#text" || has_xml_special_keys(v)),
-        DiffValue::Array(xs) => xs.iter().any(has_xml_special_keys),
-        _ => false,
-    }
-}
-
-fn write_xml_escaped(s: &str, is_attr: bool, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' if is_attr => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\n' if is_attr => out.push_str("&#10;"),
-            '\t' if is_attr => out.push_str("&#9;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn check_xml_qname(name: &str) -> Result<(), PatchError> {
-    #[cfg(feature = "fmt-xml")]
-    if !crate::formats::xml::cst::is_valid_qname(name) {
-        return Err(PatchError::CstEdit(EditError::BadName));
-    }
-    #[cfg(not(feature = "fmt-xml"))]
-    if name.is_empty() {
-        return Err(PatchError::CstEdit(EditError::BadName));
-    }
-    Ok(())
-}
-
-fn render_xml_element_raw(
-    tag: &str,
-    val: &DiffValue,
-    depth: usize,
-    out: &mut String,
-) -> Result<(), PatchError> {
-    if depth >= DEFAULT_MAX_DEPTH {
-        return Err(PatchError::DepthExceeded);
-    }
-    check_xml_qname(tag)?;
-    out.push('<');
-    out.push_str(tag);
-    match val {
-        DiffValue::Null => {
-            out.push_str("/>");
-            return Ok(());
-        }
-        DiffValue::Array(_) => {
-            return Err(PatchError::UnspellableValue(
-                "nested XML array element cannot be rendered without a tag",
-            ));
-        }
-        DiffValue::Object(entries) => {
-            let (mut text, mut children) = (None, Vec::new());
-            for (k, v) in entries {
-                if let Some(a) = k.strip_prefix('@') {
-                    check_xml_qname(a)?;
-                    out.push(' ');
-                    out.push_str(a);
-                    out.push_str("=\"");
-                    write_xml_escaped(&xml_scalar_str(v)?, true, out);
-                    out.push('"');
-                } else if k == "#text" {
-                    text = Some(xml_scalar_str(v)?);
-                } else {
-                    children.push((k.as_str(), v));
-                }
-            }
-            if text.as_ref().is_none_or(String::is_empty) && children.is_empty() {
-                out.push_str("/>");
-                return Ok(());
-            }
-            out.push('>');
-            if let Some(ref t) = text {
-                write_xml_escaped(t, false, out);
-            }
-            for (ck, cv) in children {
-                for it in xml_items_slice(cv)? {
-                    render_xml_element_raw(ck, it, depth + 1, out)?;
-                }
-            }
-        }
-        _ => {
-            out.push('>');
-            write_xml_escaped(&xml_scalar_str(val)?, false, out);
-        }
-    }
-    out.push_str("</");
-    out.push_str(tag);
-    out.push('>');
-    Ok(())
-}
-
-fn xml_tag_name(tree: &CstTree, elem: NodeId) -> Option<String> {
-    tree.children_of(tree.child_node(elem, 0)?)
-        .iter()
-        .find_map(|c| {
-            let tid = c.as_token()?;
-            (tree.token(tid)?.token_kind() == TokenKind::IDENT)
-                .then(|| core::str::from_utf8(tree.token_bytes(tid)).ok())
-                .flatten()
-                .map(String::from)
-        })
-}
-
-fn xml_has_attrs(tree: &CstTree, elem: NodeId) -> bool {
-    tree.child_node(elem, 0).is_some_and(|tag| {
-        tree.children_of(tag)
-            .iter()
-            .filter_map(|c| c.as_node())
-            .any(|n| tree.kind_of(n) == Some(SyntaxKind::XML_ATTR))
-    })
-}
-
-fn trimmed_node_str<'a>(
-    t: &CstTree,
-    nid: NodeId,
-    lead: bool,
-    trail: bool,
-    tmp: &'a mut Vec<u8>,
-) -> &'a str {
-    tmp.clear();
-    t.render_subtree_into(nid, tmp);
-    let tlen = |ps: &[crate::model::cst::TriviaPiece]| -> usize {
-        ps.iter().map(|p| p.as_span_ref().len() as usize).sum()
-    };
-    let l = lead
-        .then(|| t.first_token(nid).map(|tk| tlen(t.leading_trivia(tk))))
-        .flatten()
-        .unwrap_or(0)
-        .min(tmp.len());
-    let r = trail
-        .then(|| t.last_token(nid).map(|tk| tlen(t.trailing_trivia(tk))))
-        .flatten()
-        .unwrap_or(0)
-        .min(tmp.len() - l);
-    core::str::from_utf8(&tmp[l..tmp.len() - r]).unwrap_or_default()
-}
-
-fn update_xml_text(
-    session: &mut EditSession,
-    parent_steps: &[EditStep<'_>],
-    parent_nid: NodeId,
-    full_path: &str,
-    new_text: Option<&str>,
-    must_exist: bool,
-) -> Result<(), PatchError> {
-    let mut esc = String::new();
-    if let Some(t) = new_text {
-        write_xml_escaped(t, false, &mut esc);
-    }
-    let raw = {
-        let (t, mut tmp) = (session.tree(), Vec::new());
-        let ch = t.children_of(parent_nid);
-        let open = ch
-            .first()
-            .and_then(|c| c.as_node())
-            .ok_or_else(|| not_found(full_path))?;
-        let is_empty = t.kind_of(open) == Some(SyntaxKind::XML_EMPTY_TAG);
-        let body = if is_empty {
-            &[]
-        } else {
-            &ch[1..ch.len().saturating_sub(1)]
-        };
-        if !xml_has_attrs(t, parent_nid)
-            && !body
-                .iter()
-                .filter_map(|c| c.as_node())
-                .any(|n| t.kind_of(n) == Some(SyntaxKind::XML_ELEMENT))
-        {
-            return Err(if new_text.is_some() && !must_exist {
-                invalid_target(full_path, "parent is not an object or array")
-            } else {
-                not_found(full_path)
-            });
-        }
-        if is_empty {
-            if must_exist || new_text.is_none() {
-                return Err(not_found(full_path));
-            }
-            let tag = xml_tag_name(t, parent_nid).ok_or_else(|| not_found(full_path))?;
-            let head = trimmed_node_str(t, open, true, true, &mut tmp).trim_end_matches("/>");
-            alloc::format!("{head}>{esc}</{tag}>")
-        } else {
-            let close = ch
-                .last()
-                .and_then(|c| c.as_node())
-                .ok_or_else(|| not_found(full_path))?;
-            let mut raw = String::from(trimmed_node_str(t, open, true, false, &mut tmp));
-            let (after_open, mut found_text, mut placed) = (raw.len(), false, false);
-            for nid in body.iter().filter_map(|c| c.as_node()) {
-                let (s, k) = (
-                    trimmed_node_str(t, nid, false, false, &mut tmp),
-                    t.kind_of(nid),
-                );
-                if !matches!(k, Some(SyntaxKind::XML_TEXT | SyntaxKind::XML_CDATA))
-                    || (k == Some(SyntaxKind::XML_TEXT)
-                        && s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')))
-                {
-                    raw.push_str(s);
-                    continue;
-                }
-                found_text = true;
-                for p in t
-                    .children_of(nid)
-                    .iter()
-                    .filter_map(|c| c.as_token())
-                    .flat_map(|tid| t.leading_trivia(tid).iter().chain(t.trailing_trivia(tid)))
-                {
-                    if matches!(p.kind(), TriviaKind::LineComment | TriviaKind::BlockComment)
-                        && let Ok(cs) = core::str::from_utf8(t.span_bytes(p.as_span_ref()))
-                    {
-                        raw.push_str(cs);
-                    }
-                }
-                if !placed && new_text.is_some() {
-                    raw.push_str(&esc);
-                    placed = true;
-                }
-            }
-            if (must_exist || new_text.is_none()) && !found_text {
-                return Err(not_found(full_path));
-            }
-            if !placed && !esc.is_empty() {
-                raw.insert_str(after_open, &esc);
-            }
-            raw.push_str(trimmed_node_str(t, close, false, true, &mut tmp));
-            raw
-        }
-    };
-    session.replace_raw(EditTarget::Path(parent_steps), &raw)?;
-    Ok(())
-}
-
-fn try_xml_leaf(
-    session: &mut EditSession,
-    segs: &[String],
-    full_path: &str,
-    op_val: Option<(&DiffValue, bool)>,
-) -> Result<bool, PatchError> {
-    let Some((last, parent_segs)) = (session.format() == FormatId::Xml)
-        .then(|| segs.split_last())
-        .flatten()
-        .filter(|(l, _)| l.starts_with('@') || *l == "#text")
-    else {
-        return Ok(false);
-    };
-    let (parent_steps, parent_nid) = resolve_cst_steps(session, parent_segs, full_path)?;
-    if session.tree().kind_of(parent_nid) != Some(SyntaxKind::XML_ELEMENT) {
-        return Ok(false);
-    }
-    let text = op_val.map(|(v, _)| xml_scalar_str(v)).transpose()?;
-    let must_exist = op_val.is_none_or(|(_, m)| m);
-    if let Some(attr) = last.strip_prefix('@') {
-        if let Some(value) = text {
-            if must_exist {
-                resolve_cst_steps(session, segs, full_path)?;
-            }
-            session.set_fact(
-                EditTarget::Path(&parent_steps),
-                FactEdit::XmlAttr {
-                    name: attr.into(),
-                    value,
-                },
-            )?;
-        } else {
-            session.delete_fact(
-                EditTarget::Path(&parent_steps),
-                FactSelector::XmlAttr(attr.into()),
-            )?;
-        }
-    } else {
-        update_xml_text(
-            session,
-            &parent_steps,
-            parent_nid,
-            full_path,
-            text.as_deref(),
-            must_exist,
-        )?;
-    }
-    Ok(true)
-}
-
-fn delete_trailing_xml_siblings(
-    session: &mut EditSession,
-    steps: &[EditStep<'_>],
-    target_nid: NodeId,
-) -> Result<(), PatchError> {
-    let trailing: Vec<NodeId> = {
-        let (t, parent) = (session.tree(), session.tree().parent_of(target_nid));
-        if !matches!(steps.last(), Some(EditStep::Key(_)))
-            || t.kind_of(target_nid) != Some(SyntaxKind::XML_ELEMENT)
-            || parent.is_none()
-            || t.kind_of(parent) != Some(SyntaxKind::XML_ELEMENT)
-        {
-            return Ok(());
-        }
-        let Some(tag) = xml_tag_name(t, target_nid) else {
-            return Ok(());
-        };
-        t.children_of(parent)
-            .iter()
-            .filter_map(|c| c.as_node())
-            .filter(|&n| {
-                n != target_nid
-                    && t.kind_of(n) == Some(SyntaxKind::XML_ELEMENT)
-                    && xml_tag_name(t, n).as_deref() == Some(tag.as_str())
-            })
-            .collect()
-    };
-    for sib in trailing.into_iter().rev() {
-        session.delete(EditTarget::Node(
-            ChildId::node(sib).map_err(EditError::Limit)?,
-        ))?;
-    }
-    Ok(())
-}
-
-fn replace_xml_raw(
-    session: &mut EditSession,
-    target_nid: NodeId,
-    full_path: &str,
-    value: &DiffValue,
-) -> Result<(), PatchError> {
-    let tag = xml_tag_name(session.tree(), target_nid).ok_or_else(|| not_found(full_path))?;
-    let mut raw = String::new();
-    render_xml_element_raw(&tag, value, 0, &mut raw)?;
-    session.replace_raw(
-        EditTarget::Node(ChildId::node(target_nid).map_err(EditError::Limit)?),
-        &raw,
-    )?;
-    Ok(())
-}
-
-fn set_xml_or_value(
-    session: &mut EditSession,
-    steps: &[EditStep<'_>],
-    target_nid: NodeId,
-    full_path: &str,
-    value: &DiffValue,
-) -> Result<(), PatchError> {
-    let is_xml = session.tree().kind_of(target_nid) == Some(SyntaxKind::XML_ELEMENT);
-    if is_xml && !matches!(value, DiffValue::Array(_)) {
-        delete_trailing_xml_siblings(session, steps, target_nid)?;
-    }
-    if is_xml && (has_xml_special_keys(value) || xml_has_attrs(session.tree(), target_nid)) {
-        let DiffValue::Array(_) = value else {
-            return replace_xml_raw(session, target_nid, full_path, value);
-        };
-        let items = xml_items_slice(value)?;
-        session.set(
-            EditTarget::Path(steps),
-            ValueSpec::Array(vec![ValueSpec::Null; items.len()]),
-        )?;
-        for (i, item) in items.iter().enumerate() {
-            let mut item_steps = steps.to_vec();
-            if items.len() > 1 {
-                item_steps.push(EditStep::Index(i));
-            }
-            let nid = resolve_node(session, &item_steps, full_path)?;
-            replace_xml_raw(session, nid, full_path, item)?;
-        }
-        return Ok(());
-    }
-    session.set(EditTarget::Path(steps), value.to_value_spec()?)?;
-    Ok(())
-}
-
-#[inline]
-fn is_toml_aot_array(kind: Option<SyntaxKind>, steps: &[EditStep<'_>]) -> bool {
-    #[cfg(feature = "fmt-config")]
-    {
-        kind == Some(crate::formats::toml::SK_ARRAY_TABLE_SECTION)
-            && !matches!(steps.last(), Some(EditStep::Index(_)))
-    }
-    #[cfg(not(feature = "fmt-config"))]
-    {
-        let _ = (kind, steps);
-        false
-    }
-}
-
-#[inline]
-fn is_toml_section_obj(kind: Option<SyntaxKind>, steps: &[EditStep<'_>]) -> bool {
-    #[cfg(feature = "fmt-config")]
-    {
-        kind == Some(crate::formats::toml::SK_TABLE_SECTION)
-            || (kind == Some(crate::formats::toml::SK_ARRAY_TABLE_SECTION)
-                && matches!(steps.last(), Some(EditStep::Index(_))))
-    }
-    #[cfg(not(feature = "fmt-config"))]
-    {
-        let _ = (kind, steps);
-        false
-    }
-}
-
-fn delete_toml_aot_sections(
-    session: &mut EditSession,
-    steps: &[EditStep<'_>],
-) -> Result<(), PatchError> {
-    while session
-        .resolve(EditTarget::Path(steps))
-        .ok()
-        .and_then(|c| c.as_node())
-        .is_some_and(|n| is_toml_aot_array(session.tree().kind_of(n), steps))
-    {
-        session.delete(EditTarget::Path(steps))?;
-    }
-    Ok(())
-}
-
-fn reconcile_toml_object_entries(
+fn reconcile_object_entries(
     session: &mut EditSession,
     base_segs: &[String],
     base_path: &str,
@@ -910,14 +592,14 @@ fn reconcile_toml_object_entries(
         } else {
             let mut segs = base_segs.to_vec();
             segs.push(k.clone());
-            add_to_session(session, &segs, &child_path, new_v)?;
+            add_to_session(session, &segs, &child_path, new_v, opts, budget)?;
         }
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_toml_section_replace(
+fn replace_target(
     session: &mut EditSession,
     segs: &[String],
     steps: &[EditStep<'_>],
@@ -926,94 +608,91 @@ fn try_toml_section_replace(
     value: &DiffValue,
     opts: &PatchOptions,
     budget: &mut usize,
-) -> Result<bool, PatchError> {
-    if session.format() != FormatId::Toml {
-        return Ok(false);
-    }
-    let kind = session.tree().kind_of(target_nid);
-    if is_toml_aot_array(kind, steps) {
-        let old_val = read_session_value_at(session, segs, full_path, opts.max_depth)?;
-        if let (DiffValue::Array(old_items), DiffValue::Array(new_items)) = (&old_val, value)
-            && !new_items.is_empty()
-            && new_items.len() <= old_items.len()
-            && new_items.iter().all(|v| matches!(v, DiffValue::Object(_)))
-            && old_items[..new_items.len()]
-                .iter()
-                .all(|v| matches!(v, DiffValue::Object(_)))
-        {
-            for i in (new_items.len()..old_items.len()).rev() {
-                let mut del_steps = steps.to_vec();
-                del_steps.push(EditStep::Index(i));
-                session.delete(EditTarget::Path(&del_steps))?;
-            }
-            for (i, (old_it, new_it)) in old_items.iter().zip(new_items.iter()).enumerate() {
-                let (DiffValue::Object(old_es), DiffValue::Object(new_es)) = (old_it, new_it)
-                else {
-                    unreachable!()
-                };
-                let idx_str = alloc::format!("{i}");
-                let mut item_segs = segs.to_vec();
-                item_segs.push(idx_str.clone());
-                reconcile_toml_object_entries(
-                    session,
-                    &item_segs,
-                    &join_pointer(full_path, &idx_str),
-                    old_es,
-                    new_es,
-                    opts,
-                    budget,
-                )?;
-            }
-            return Ok(true);
-        }
-        delete_toml_aot_sections(session, steps)?;
-        add_to_session(session, segs, full_path, value)?;
-        return Ok(true);
-    }
-    if is_toml_section_obj(kind, steps) {
-        if let DiffValue::Object(new_es) = value {
+) -> Result<(), PatchError> {
+    let driver = driver_for_format(session.format())?;
+    let (spec, last) = (value.to_value_spec()?, steps.last().copied());
+    match driver.plan_patch(
+        session.tree(),
+        target_nid,
+        PatchReq::Replace { last, value: &spec },
+    )? {
+        PatchPlan::ReconcileAot { nodes } => {
             let old_val = read_session_value_at(session, segs, full_path, opts.max_depth)?;
-            if let DiffValue::Object(old_es) = &old_val {
-                reconcile_toml_object_entries(
+            if let (DiffValue::Array(old_items), DiffValue::Array(new_items)) = (&old_val, value)
+                && !new_items.is_empty()
+                && new_items.len() <= old_items.len()
+                && nodes.len() == old_items.len()
+                && new_items.iter().all(|v| matches!(v, DiffValue::Object(_)))
+                && old_items[..new_items.len()]
+                    .iter()
+                    .all(|v| matches!(v, DiffValue::Object(_)))
+            {
+                delete_nodes_rev(session, &nodes[new_items.len()..])?;
+                for (i, (old_it, new_it)) in old_items.iter().zip(new_items.iter()).enumerate() {
+                    let (DiffValue::Object(old_es), DiffValue::Object(new_es)) = (old_it, new_it)
+                    else {
+                        unreachable!()
+                    };
+                    let idx_str = alloc::format!("{i}");
+                    let mut item_segs = segs.to_vec();
+                    item_segs.push(idx_str.clone());
+                    reconcile_object_entries(
+                        session,
+                        &item_segs,
+                        &join_pointer(full_path, &idx_str),
+                        old_es,
+                        new_es,
+                        opts,
+                        budget,
+                    )?;
+                }
+                return Ok(());
+            }
+            delete_nodes_rev(session, &nodes)?;
+            return add_to_session(session, segs, full_path, value, opts, budget);
+        }
+        PatchPlan::ReconcileObject => {
+            if let DiffValue::Object(new_es) = value
+                && let DiffValue::Object(ref old_es) =
+                    read_session_value_at(session, segs, full_path, opts.max_depth)?
+            {
+                return reconcile_object_entries(
                     session, segs, full_path, old_es, new_es, opts, budget,
-                )?;
-                return Ok(true);
+                );
             }
         }
-        if !matches!(steps.last(), Some(EditStep::Index(_))) {
-            session.delete(EditTarget::Path(steps))?;
-            add_to_session(session, segs, full_path, value)?;
-            return Ok(true);
+        PatchPlan::DeleteNodes { nodes, then_add } => {
+            delete_nodes_rev(session, &nodes)?;
+            if then_add {
+                return add_to_session(session, segs, full_path, value, opts, budget);
+            }
         }
-    }
-    Ok(false)
-}
-
-fn is_mutable_map_container(format: FormatId, kind: Option<SyntaxKind>) -> bool {
-    match kind {
-        Some(SyntaxKind::OBJECT | SyntaxKind::MAPPING) => true,
-        Some(SyntaxKind::ROOT) => matches!(format, FormatId::Toml | FormatId::Hcl),
-        #[cfg(feature = "fmt-config")]
-        Some(k)
-            if k == crate::formats::toml::SK_TABLE_SECTION
-                || k == crate::formats::toml::SK_ARRAY_TABLE_SECTION
-                || k == crate::formats::hcl::SK_BLOCK =>
-        {
-            true
+        PatchPlan::ReplaceRaw { target, raw } => {
+            if !matches!(value, DiffValue::Array(_)) {
+                delete_extra_siblings(session, target_nid, last)?;
+            }
+            return session
+                .replace_raw(node_target(target)?, &raw)
+                .map_err(Into::into);
         }
-        _ => false,
+        _ => {}
     }
+    if !matches!(value, DiffValue::Array(_)) {
+        delete_extra_siblings(session, target_nid, last)?;
+    }
+    session.set(EditTarget::Path(steps), spec)?;
+    Ok(())
 }
-
-// CST Add / Remove / Move
 
 fn add_to_session(
     session: &mut EditSession,
     segs: &[String],
     full_path: &str,
     value: &DiffValue,
+    opts: &PatchOptions,
+    budget: &mut usize,
 ) -> Result<(), PatchError> {
-    if try_xml_leaf(session, segs, full_path, Some((value, false)))? {
+    if try_plan_leaf(session, segs, full_path, Some((value, false)))? {
         return Ok(());
     }
     let Some((last, parent_segs)) = segs.split_last() else {
@@ -1022,10 +701,12 @@ fn add_to_session(
             .map_err(Into::into);
     };
     let (parent_steps, parent_nid) = resolve_cst_steps(session, parent_segs, full_path)?;
-    let kind = session.tree().kind_of(parent_nid);
-    if is_toml_aot_array(kind, &parent_steps) {
-        let mut old_val =
-            read_session_value_at(session, parent_segs, full_path, DEFAULT_MAX_DEPTH)?;
+    let driver = driver_for_format(session.format())?;
+    let (spec, p_last) = (value.to_value_spec()?, parent_steps.last().copied());
+    if let PatchPlan::ReconcileAot { nodes } =
+        driver.plan_patch(session.tree(), parent_nid, PatchReq::Add { last: p_last })?
+    {
+        let mut old_val = read_session_value_at(session, parent_segs, full_path, opts.max_depth)?;
         let DiffValue::Array(items) = &mut old_val else {
             return Err(invalid_target(full_path, "parent CST node is not an array"));
         };
@@ -1039,37 +720,24 @@ fn add_to_session(
         }
         items.insert(idx, value.clone());
         let new_arr = DiffValue::Array(core::mem::take(items));
-        delete_toml_aot_sections(session, &parent_steps)?;
-        return add_to_session(session, parent_segs, full_path, &new_arr);
+        delete_nodes_rev(session, &nodes)?;
+        return add_to_session(session, parent_segs, full_path, &new_arr, opts, budget);
     }
-    let is_xml = kind == Some(SyntaxKind::XML_ELEMENT);
-    if matches!(kind, Some(SyntaxKind::ARRAY | SyntaxKind::SEQUENCE))
-        || (is_xml && (last == "-" || parse_rfc6901_index(last).is_some()))
-    {
+    if driver.is_array_container(session.tree(), parent_nid, p_last, Some(last)) {
         let pos = if last == "-" {
             Position::Last
         } else {
             Position::At(parse_arr_idx(last, full_path)?)
         };
-        let xml_raw = is_xml && has_xml_special_keys(value);
-        let spec = if xml_raw {
-            ValueSpec::Null
-        } else {
-            value.to_value_spec()?
-        };
-        let nid = session
+        session
             .insert(EditTarget::Path(&parent_steps), pos, InsertSpec::Item(spec))
             .map_err(|e| match e {
                 EditError::NotFound => oob(full_path),
                 other => PatchError::CstEdit(other),
             })?;
-        return if xml_raw {
-            replace_xml_raw(session, nid, full_path, value)
-        } else {
-            Ok(())
-        };
+        return Ok(());
     }
-    if !is_mutable_map_container(session.format(), kind) && !is_xml {
+    if !driver.is_mutable_map_container(session.tree(), parent_nid) {
         return Err(invalid_target(
             full_path,
             "parent CST node is not a mutable container",
@@ -1080,26 +748,14 @@ fn add_to_session(
     if let Ok(existing) = session.resolve(EditTarget::Path(&full))
         && let Some(nid) = existing.as_node()
     {
-        return set_xml_or_value(session, &full, nid, full_path, value);
-    }
-    if is_xml && has_xml_special_keys(value) {
-        for item in xml_items_slice(value)? {
-            let mut raw = String::new();
-            render_xml_element_raw(last, item, 0, &mut raw)?;
-            session.insert(
-                EditTarget::Path(&parent_steps),
-                Position::Last,
-                InsertSpec::Raw(raw),
-            )?;
-        }
-        return Ok(());
+        return replace_target(session, segs, &full, nid, full_path, value, opts, budget);
     }
     session.insert(
         EditTarget::Path(&parent_steps),
         Position::Last,
         InsertSpec::Member {
             key: last.clone(),
-            value: value.to_value_spec()?,
+            value: spec,
         },
     )?;
     Ok(())
@@ -1113,64 +769,65 @@ fn remove_from_session(
     if segs.is_empty() {
         return Err(invalid_target(full_path, "cannot remove document root"));
     }
-    if !try_xml_leaf(session, segs, full_path, None)? {
+    if !try_plan_leaf(session, segs, full_path, None)? {
         let (full_steps, target_nid) = resolve_cst_steps(session, segs, full_path)?;
-        if is_toml_aot_array(session.tree().kind_of(target_nid), &full_steps) {
-            return delete_toml_aot_sections(session, &full_steps);
-        }
-        delete_trailing_xml_siblings(session, &full_steps, target_nid)?;
+        delete_extra_siblings(session, target_nid, full_steps.last().copied())?;
         session.delete(EditTarget::Path(&full_steps))?;
     }
     Ok(())
 }
 
 fn check_cst_move_depth(
-    session: &EditSession,
+    session: &mut EditSession,
     src_nid: NodeId,
     from_segs: &[String],
     from: &str,
     base_depth: usize,
     max_depth: usize,
 ) -> Result<(), PatchError> {
-    let (t, mut stack, mut fallback) = (session.tree(), vec![(src_nid, base_depth)], false);
-    'walk: while let Some((nid, depth)) = stack.pop() {
-        if depth > max_depth {
-            return Err(PatchError::DepthExceeded);
-        }
-        match t.kind_of(nid) {
-            Some(SyntaxKind::YAML_ALIAS | SyntaxKind::YAML_MERGE_KEY) => {
-                fallback = true;
-                break;
+    let fallback = {
+        let (t, mut stack) = (session.tree(), vec![(src_nid, base_depth)]);
+        let mut fb = false;
+        'walk: while let Some((nid, depth)) = stack.pop() {
+            if depth > max_depth {
+                return Err(PatchError::DepthExceeded);
             }
-            Some(
-                SyntaxKind::OBJECT | SyntaxKind::MAPPING | SyntaxKind::ARRAY | SyntaxKind::SEQUENCE,
-            ) => {
-                for child in t.children_of(nid).iter().filter_map(|c| c.as_node()) {
-                    let vn = match t.kind_of(child) {
-                        Some(SyntaxKind::YAML_MERGE_KEY) => {
-                            fallback = true;
-                            break 'walk;
+            match t.kind_of(nid) {
+                Some(SyntaxKind::YAML_ALIAS | SyntaxKind::YAML_MERGE_KEY) => {
+                    fb = true;
+                    break;
+                }
+                Some(k) if k.is_collection() => {
+                    for child in t.children_of(nid).iter().filter_map(|c| c.as_node()) {
+                        let vn = match t.kind_of(child) {
+                            Some(SyntaxKind::YAML_MERGE_KEY) => {
+                                fb = true;
+                                break 'walk;
+                            }
+                            Some(SyntaxKind::MEMBER | SyntaxKind::ITEM) => {
+                                t.children_of(child).iter().find_map(|c| c.as_node())
+                            }
+                            Some(SyntaxKind::ENTRY) => t
+                                .children_of(child)
+                                .iter()
+                                .filter_map(|c| c.as_node())
+                                .nth(1),
+                            _ => continue,
+                        };
+                        match vn {
+                            Some(vn) => stack.push((vn, depth + 1)),
+                            None if depth + 1 > max_depth => {
+                                return Err(PatchError::DepthExceeded);
+                            }
+                            None => {}
                         }
-                        Some(SyntaxKind::MEMBER | SyntaxKind::ITEM) => {
-                            t.children_of(child).iter().find_map(|c| c.as_node())
-                        }
-                        Some(SyntaxKind::ENTRY) => t
-                            .children_of(child)
-                            .iter()
-                            .filter_map(|c| c.as_node())
-                            .nth(1),
-                        _ => continue,
-                    };
-                    match vn {
-                        Some(vn) => stack.push((vn, depth + 1)),
-                        None if depth + 1 > max_depth => return Err(PatchError::DepthExceeded),
-                        None => {}
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
+        fb
+    };
     if fallback {
         let val = read_session_value_at(session, from_segs, from, max_depth)?;
         return charge_subtree(&val, base_depth, max_depth, &mut { usize::MAX });
@@ -1252,23 +909,78 @@ fn move_in_session(
     from: &str,
     path: &str,
     opts: &PatchOptions,
+    budget: &mut usize,
 ) -> Result<(), PatchError> {
     let (from_segs, to_segs) = (decode_pointer(from)?, decode_pointer(path)?);
     check_move_target(&from_segs, &to_segs, path)?;
-    let xml_text = session.format() == FormatId::Xml
-        && (from_segs.iter().any(|s| s == "#text") || to_segs.iter().any(|s| s == "#text"));
+    let driver = driver_for_format(session.format())?;
+    let virtual_leaf = from_segs
+        .iter()
+        .chain(to_segs.iter())
+        .any(|s| driver.is_virtual_leaf_seg(s));
     if from_segs == to_segs {
-        return if xml_text {
+        return if virtual_leaf {
             read_session_value_at(session, &from_segs, from, opts.max_depth).map(|_| ())
         } else {
             resolve_cst_steps(session, &from_segs, from).map(|_| ())
         };
     }
-    if !xml_text && try_cst_move(session, &from_segs, &to_segs, from, path, opts.max_depth)? {
+    if !virtual_leaf && try_cst_move(session, &from_segs, &to_segs, from, path, opts.max_depth)? {
         return Ok(());
     }
     let val = read_session_value_at(session, &from_segs, from, opts.max_depth)?;
     charge_subtree(&val, to_segs.len(), opts.max_depth, &mut { usize::MAX })?;
     remove_from_session(session, &from_segs, from)?;
-    add_to_session(session, &to_segs, path, &val)
+    add_to_session(session, &to_segs, path, &val, opts, budget)
+}
+
+#[cfg(all(test, feature = "fmt-json"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_session_local_test_copy_and_single_op_atomicity() {
+        let n = if cfg!(miri) { 16 } else { 200 };
+        let mut raw = String::from("{");
+        for i in 0..n {
+            if i > 0 {
+                raw.push(',');
+            }
+            raw.push_str(&alloc::format!("\"k{i}\":{i}"));
+        }
+        raw.push('}');
+        let mut sess = EditSession::parse(raw.as_bytes(), FormatId::Json).unwrap();
+        let mut ops = Vec::with_capacity(n + 2);
+        for i in 0..n {
+            ops.push(DiffOp::Test {
+                path: alloc::format!("/k{i}"),
+                value: DiffValue::Int(i as i64),
+            });
+        }
+        ops.push(DiffOp::Copy {
+            from: String::from("/k0"),
+            path: String::from("/copied"),
+        });
+        apply_patch_to_session(&mut sess, &ops).unwrap();
+        let out = sess.commit(EditOptions::default()).unwrap().bytes;
+        assert!(core::str::from_utf8(&out).unwrap().contains("\"copied\":0"));
+
+        // Single failing op leaves session untouched without snapshot clone.
+        let mut s2 = EditSession::parse(br#"{"a": 1}"#, FormatId::Json).unwrap();
+        assert!(
+            apply_patch_to_session(
+                &mut s2,
+                &[DiffOp::Replace {
+                    path: String::from("/a"),
+                    old_value: None,
+                    value: DiffValue::Float(f64::NAN),
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            s2.commit(EditOptions::default()).unwrap().bytes,
+            br#"{"a": 1}"#
+        );
+    }
 }

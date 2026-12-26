@@ -47,7 +47,13 @@ macro_rules! driver_delegates {
 impl CstEditDriver for JsonCstAdapter {
     driver_delegates!(
         fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_json_cst(src, self.dialect());
-        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = if self.dialect() == JsonDialect::Json { crate::formats::json::validate(bytes).map_err(|_| EE::InvalidResult) } else { Ok(()) };
+        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = match self.dialect() {
+            JsonDialect::Json => crate::formats::json::validate(bytes).map_err(|_| EE::InvalidResult),
+            d => {
+                let tree = parse_json_cst(SourceBuf::from_utf8(bytes.to_vec()).map_err(|_| EE::InvalidResult)?, d).map_err(|_| EE::InvalidResult)?;
+                project_json_tape(&tree).map(|_| ()).map_err(|_| EE::InvalidResult)
+            }
+        };
         fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_json_tape(tree);
         fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> = root_value_node(tree);
         fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EE> = replace_raw_node(tree, *self, resolve_value_node(tree, target, entry_value_node)?, raw);
@@ -56,6 +62,7 @@ impl CstEditDriver for JsonCstAdapter {
         fn flow_to_block(&self, tree: &mut CstTree, target: ChildId, indent: usize, tab: bool) -> Result<(), EE> = { let nid = target.as_node().ok_or(EE::InvalidTarget)?; let step = make_indent_step(indent, tab); BatchEditor::run(tree, |ed| format_flow_to_block(ed, nid, &step)) };
         fn block_to_flow(&self, tree: &mut CstTree, target: ChildId) -> Result<(), EE> = { let nid = target.as_node().ok_or(EE::InvalidTarget)?; BatchEditor::run(tree, |ed| format_block_to_flow(ed, nid)) };
         fn reflow_root(&self, tree: &mut CstTree, indent: usize, tab: bool) -> Result<(), EE> = match root_value_node(tree) { Some(rv) => self.flow_to_block(tree, ChildId::node(rv)?, indent, tab), None => Ok(()) };
+        fn extract_subtree_doc(&self, tree: &CstTree, nid: NodeId, _last: Option<EditStep<'_>>) -> Option<(Vec<u8>, bool)> = matches!(tree.kind_of(nid), Some(SK::SCALAR | SK::OBJECT | SK::ARRAY)).then(|| { let mut buf = Vec::new(); tree.render_subtree_into(nid, &mut buf); (buf, false) });
     );
 
     fn resolve_step(
@@ -613,4 +620,21 @@ fn move_json_entry(
         deleted_first_token,
         hoisted,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_bytes_rejects_invalid_jsonc_and_json5() {
+        let jsonc = JsonCstAdapter::new(JsonDialect::Jsonc);
+        assert!(jsonc.validate_bytes(b"/* ok */ {\"a\": 1,}").is_ok());
+        assert!(jsonc.validate_bytes(b"{ 'a': 1 }").is_err());
+        assert!(jsonc.validate_bytes(b"{\"a\": ").is_err());
+
+        let json5 = JsonCstAdapter::new(JsonDialect::Json5);
+        assert!(json5.validate_bytes(b"{ a: 'hi', b: 0x10, }").is_ok());
+        assert!(json5.validate_bytes(b"{ a: }").is_err());
+    }
 }
