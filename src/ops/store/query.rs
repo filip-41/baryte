@@ -23,11 +23,13 @@ use crate::model::sketches::UltraLogLog;
 use crate::model::{SourceError, SourceErrorKind};
 use crate::ops::query::{
     BatchTableSource, QueryEngine, RowCountMorselSource, RowLookup, ScanHint, TableSource,
+    TextSearchHint,
 };
 
-use super::db::{DbEngine, ReadTx};
+use super::db::{DbEngine, ReadTx, SearchFilterOp};
 use super::manifest::StySegmentMeta;
-use super::{CommitSeq, DbError, IndexDef, IndexKind, TableDef};
+use super::sidx::{CandidateDocs, SearchOptions, TrigramQuery};
+use super::{CommitSeq, DbError, IndexDef, IndexId, IndexKind, TableDef};
 
 fn db_err_to_engine(err: DbError) -> EngineError {
     match err {
@@ -371,6 +373,41 @@ impl DbTableSource {
         rows_to_batches(&rows, schema)
     }
 
+    fn extract_text_filters(&self, hint: Option<&ScanHint>) -> Vec<(IndexId, SearchFilterOp)> {
+        let Some(h) = hint else {
+            return Vec::new();
+        };
+        h.text_hints
+            .iter()
+            .filter_map(|(ci, th)| {
+                let idx = self
+                    .indexes
+                    .iter()
+                    .filter(|i| i.kind == IndexKind::Search && i.cols.contains(ci))
+                    .min_by_key(|i| i.cols.len())?;
+                let op = match th {
+                    TextSearchHint::FullText(q) => SearchFilterOp::FullText {
+                        query: q.clone(),
+                        col_name: (idx.cols.len() > 1).then(|| self.def.columns[*ci].name.clone()),
+                    },
+                    other => {
+                        let q = match other {
+                            TextSearchHint::Like {
+                                pattern,
+                                case_insensitive,
+                            } => TrigramQuery::from_like_mode(pattern, None, *case_insensitive),
+                            TextSearchHint::Contains(lit) => TrigramQuery::from_contains(lit),
+                            TextSearchHint::Regex(pat) => TrigramQuery::from_regex(pat),
+                            TextSearchHint::FullText(_) => unreachable!(),
+                        };
+                        (!matches!(q, TrigramQuery::All)).then_some(SearchFilterOp::Trigram(q))?
+                    }
+                };
+                Some((idx.index_id, op))
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_internal(
         &self,
@@ -389,7 +426,7 @@ impl DbTableSource {
         if proj_cols.is_empty()
             && predicates.is_empty()
             && dynamic_filter.is_none()
-            && hint.is_none_or(|h| h.point_lookup.is_none())
+            && hint.is_none_or(|h| h.point_lookup.is_none() && h.text_hints.is_empty())
         {
             let total = match self.exact_row_count() {
                 Some(rc) => rc,
@@ -410,10 +447,48 @@ impl DbTableSource {
                 self.extract_sec_index_lookup(projection, predicates, hint)
                     .map(|(n, v)| (Some(n), v))
             });
+        let text_filters = if lookup.is_none() {
+            self.extract_text_filters(hint)
+        } else {
+            Vec::new()
+        };
         if matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
             && lookup.is_none()
             && let Some(seg) = self.segments.first()
         {
+            if !text_filters.is_empty() {
+                match self
+                    .tx
+                    .eval_seg_text_filters(seg.meta_entry.seg_id, &text_filters)
+                    .map_err(db_err_to_engine)?
+                {
+                    Some(CandidateDocs::All(0)) => {
+                        return BatchTableSource::new(out_schema, Vec::new()).open_source(
+                            None,
+                            &[],
+                            None,
+                            budget,
+                            exec,
+                            cancel,
+                        );
+                    }
+                    Some(CandidateDocs::Docs(ords)) => {
+                        let batches = self
+                            .tx
+                            .fetch_sty_ordinals(seg.meta_entry.seg_id, &ords, &proj_cols, cancel)
+                            .map_err(db_err_to_engine)?;
+                        return BatchTableSource::new(out_schema, batches).open_source(
+                            None,
+                            predicates,
+                            dynamic_filter,
+                            budget,
+                            exec,
+                            cancel,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             let opts = StyReadOptions {
                 projection: Some(proj_cols),
                 predicates: predicates.to_vec(),
@@ -434,6 +509,12 @@ impl DbTableSource {
                 predicates,
                 dynamic_filter,
             )
+        } else if !text_filters.is_empty() {
+            let b = self
+                .tx
+                .scan_table_text_prefiltered(&self.def.name, &proj_cols, &text_filters, cancel)
+                .map_err(db_err_to_engine)?;
+            (b, predicates, dynamic_filter)
         } else {
             let b = self
                 .tx
@@ -593,6 +674,40 @@ impl ReadTx {
     /// Opens a [`DbTableSource`] for `name` pinned to this read transaction's exact snapshot.
     pub fn table_source(self: &Arc<Self>, name: &str) -> Result<DbTableSource, DbError> {
         DbTableSource::from_read_tx(Arc::clone(self), name)
+    }
+
+    /// Runs a ranked BM25F full-text search against `index_name` on `table` and wraps the hits
+    /// as a [`BatchTableSource`] with schema `[...table_cols, _score: Float64]`.
+    pub fn search_source(
+        &self,
+        table: &str,
+        index_name: &str,
+        query: &str,
+        opts: &SearchOptions,
+    ) -> Result<BatchTableSource, DbError> {
+        let def = self
+            .table_def(table)
+            .ok_or_else(|| DbError::NotFound(String::from(table)))?;
+        let hits = self.search(table, index_name, query, opts)?;
+        let mut cols: Vec<(String, LogicalType)> = def
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.logical_type.clone()))
+            .collect();
+        cols.push((String::from("_score"), LogicalType::Float64));
+        let tys: Vec<_> = cols.iter().map(|(_, t)| t.clone()).collect();
+        let rows: Vec<Vec<ScalarValue>> = hits
+            .into_iter()
+            .map(|mut h| {
+                h.row.push(ScalarValue::Float64(h.score));
+                h.row
+            })
+            .collect();
+        let batches = super::db::rows_to_batches(&rows, &tys)?;
+        Ok(BatchTableSource::new(
+            TableSchema::from_pairs(cols),
+            batches,
+        ))
     }
 }
 

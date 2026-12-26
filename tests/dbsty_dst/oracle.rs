@@ -18,12 +18,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use stury::host::NeverCancel;
-use stury::model::columnar::{OwnedBatch, ScalarValue};
-use stury::ops::query::{QueryEngine, RowLookup, TableSource};
+use stury::host::{InlineExecutor, NeverCancel};
+use stury::lang::sql::TableSchema;
+use stury::model::columnar::{ColumnVector, OwnedBatch, ScalarValue, VectorBatch};
+use stury::ops::query::{
+    BatchTableSource, QueryEngine, RowLookup, ScanHint, TableSource, TextSearchHint,
+};
 use stury::ops::store::{
     ColumnSpec, CommitSeq, DbEngine, DbTableSource, Durability, IndexDef, IndexKind, ReadTx,
-    TableDef,
+    SearchOptions, TableDef,
 };
 
 use crate::sim_vfs::SimVfs;
@@ -227,6 +230,66 @@ fn sql_literal(v: &ScalarValue) -> Option<String> {
         ScalarValue::Utf8(s) => Some(format!("'{}'", s.replace('\'', "''"))),
         _ => None,
     }
+}
+
+fn oracle_tokenize(s: &str) -> Vec<String> {
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            cur.extend(ch.to_lowercase());
+        } else if !cur.is_empty() {
+            if cur.len() <= 128 {
+                out.push(core::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if !cur.is_empty() && cur.len() <= 128 {
+        out.push(cur);
+    }
+    out
+}
+
+fn oracle_row_text(v: &ScalarValue) -> &str {
+    match v {
+        ScalarValue::Utf8(s) => s.as_str(),
+        ScalarValue::Variant(b) => core::str::from_utf8(b).unwrap_or(""),
+        _ => "",
+    }
+}
+
+fn oracle_batch_source(tmodel: &TableModel) -> BatchTableSource {
+    let schema = TableSchema::from_pairs(
+        tmodel
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.logical_type.clone())),
+    );
+    let rows: Vec<&Vec<ScalarValue>> = tmodel.rows.values().map(|(_, r)| r).collect();
+    let batches = if rows.is_empty() {
+        Vec::new()
+    } else {
+        let cols: Vec<_> = tmodel
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(ci, c)| {
+                let vals: Vec<_> = rows.iter().map(|r| r[ci].clone()).collect();
+                ColumnVector::try_from_scalars(c.logical_type.clone(), &vals).unwrap()
+            })
+            .collect();
+        vec![VectorBatch {
+            columns: cols,
+            sel: None,
+            raw_len: rows.len(),
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        }]
+    };
+    BatchTableSource::new(schema, batches)
 }
 
 /// Durability state of a recorded commit in `H`.
@@ -945,6 +1008,197 @@ impl ShadowOracle {
                     }
                 }
             }
+
+            // Access path G: Search index parity (`ReadTx::search`, `search_source`, and SQL
+            // `search()`/`LIKE`/`ILIKE`/`contains()`/`=~` pushdown vs unindexed brute-force oracle).
+            let search_idxs: Vec<_> = expected
+                .indexes
+                .values()
+                .filter(|i| i.table == *tname && i.kind == IndexKind::Search)
+                .collect();
+            if !search_idxs.is_empty() {
+                let ref_qe = QueryEngine::new().with_table(
+                    tname,
+                    Arc::new(oracle_batch_source(tmodel)) as Arc<dyn TableSource>,
+                );
+                let assert_sql_eq = |sql: &str| {
+                    let got = qe
+                        .query_sql_serial(sql)
+                        .unwrap_or_else(|e| panic!("[{ctx}] indexed SQL `{sql}` failed: {e}"))
+                        .rows();
+                    let exp = ref_qe
+                        .query_sql_serial(sql)
+                        .unwrap_or_else(|e| panic!("[{ctx}] oracle SQL `{sql}` failed: {e}"))
+                        .rows();
+                    let to_map = |rs: &[Vec<ScalarValue>]| -> BTreeMap<PkKey, Vec<ScalarValue>> {
+                        rs.iter()
+                            .map(|r| (PkKey::from_scalars(&tmodel.extract_pk(r)), r.clone()))
+                            .collect()
+                    };
+                    let (gm, em) = (to_map(&got), to_map(&exp));
+                    assert_eq!(
+                        gm.len(),
+                        em.len(),
+                        "[{ctx}] INVARIANT 4 VIOLATION: SQL `{sql}` len {} != oracle {} at seq={expected_seq}",
+                        gm.len(),
+                        em.len()
+                    );
+                    for (k, er) in &em {
+                        let gr = gm.get(k).unwrap_or_else(|| {
+                            panic!("[{ctx}] INVARIANT 4 VIOLATION: SQL `{sql}` missed PK {k:?}")
+                        });
+                        assert!(
+                            row_bit_eq(gr, er),
+                            "[{ctx}] INVARIANT 4 VIOLATION: SQL `{sql}` row mismatch for PK {k:?}"
+                        );
+                    }
+                };
+                for idx in search_idxs {
+                    let mut sample_toks = Vec::new();
+                    for (_, row) in tmodel.rows.values() {
+                        for &c in &idx.cols {
+                            for tok in oracle_tokenize(oracle_row_text(&row[c])) {
+                                if !sample_toks.contains(&tok) {
+                                    sample_toks.push(tok);
+                                }
+                                if sample_toks.len() >= 4 {
+                                    break;
+                                }
+                            }
+                        }
+                        if sample_toks.len() >= 4 {
+                            break;
+                        }
+                    }
+                    let mut queries = vec![String::from("__dbsty_absent_tok__")];
+                    if let Some(t0) = sample_toks.first() {
+                        queries.push(t0.clone());
+                    }
+                    if sample_toks.len() >= 2 {
+                        queries.push(format!("{} {}", sample_toks[0], sample_toks[1]));
+                    }
+                    for q in &queries {
+                        let q_toks: BTreeSet<String> = oracle_tokenize(q).into_iter().collect();
+                        for req_all in [false, true] {
+                            let sopts = SearchOptions {
+                                require_all_terms: req_all,
+                                ..SearchOptions::default()
+                            };
+                            let hits =
+                                rtx.search(tname, &idx.name, q, &sopts).unwrap_or_else(|e| {
+                                    panic!("[{ctx}] search({}, `{q}`) failed: {e}", idx.name)
+                                });
+                            let exp_pks: BTreeSet<PkKey> = tmodel
+                                .rows
+                                .iter()
+                                .filter(|(_, (_, r))| {
+                                    let row_toks: BTreeSet<String> = idx
+                                        .cols
+                                        .iter()
+                                        .flat_map(|&c| oracle_tokenize(oracle_row_text(&r[c])))
+                                        .collect();
+                                    !q_toks.is_empty()
+                                        && if req_all {
+                                            q_toks.iter().all(|t| row_toks.contains(t))
+                                        } else {
+                                            q_toks.iter().any(|t| row_toks.contains(t))
+                                        }
+                                })
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            let got_pks: BTreeSet<PkKey> =
+                                hits.iter().map(|h| PkKey::from_scalars(&h.pk)).collect();
+                            assert_eq!(
+                                got_pks, exp_pks,
+                                "[{ctx}] INVARIANT 4 VIOLATION: ReadTx::search({}, `{q}`, all={req_all}) PK set mismatch at seq={expected_seq}",
+                                idx.name
+                            );
+                            for w in hits.windows(2) {
+                                assert!(
+                                    w[0].score > 0.0
+                                        && w[1].score > 0.0
+                                        && w[0].score >= w[1].score,
+                                    "[{ctx}] search score ordering broken"
+                                );
+                            }
+                            for h in &hits {
+                                let k = PkKey::from_scalars(&h.pk);
+                                assert!(row_bit_eq(&h.row, &tmodel.rows[&k].1));
+                            }
+                        }
+                        let ssrc = rtx
+                            .search_source(tname, &idx.name, q, &SearchOptions::default())
+                            .unwrap_or_else(|e| panic!("[{ctx}] search_source failed: {e}"));
+                        let srows = QueryEngine::new()
+                            .with_table("hits", Arc::new(ssrc) as Arc<dyn TableSource>)
+                            .query_sql_serial("SELECT * FROM hits")
+                            .unwrap()
+                            .rows();
+                        let hits = rtx
+                            .search(tname, &idx.name, q, &SearchOptions::default())
+                            .unwrap();
+                        assert_eq!(srows.len(), hits.len());
+                    }
+                    let col0 = &def.columns[idx.cols[0]];
+                    if *col0.logical_type.unwrap_dict() == stury::model::columnar::LogicalType::Utf8
+                    {
+                        let cn = &col0.name;
+                        let probe = sample_toks
+                            .first()
+                            .map_or("xyz", String::as_str)
+                            .replace('\'', "''");
+                        assert_sql_eq(&format!(
+                            "SELECT * FROM {tname} WHERE search({cn}, '{probe}')"
+                        ));
+                        assert_sql_eq(&format!(
+                            "SELECT * FROM {tname} WHERE {cn} LIKE '%{probe}%'"
+                        ));
+                        assert_sql_eq(&format!(
+                            "SELECT * FROM {tname} WHERE {cn} ILIKE '%{}%'",
+                            probe.to_uppercase()
+                        ));
+                        assert_sql_eq(&format!(
+                            "SELECT * FROM {tname} WHERE contains({cn}, '{probe}')"
+                        ));
+                        assert_sql_eq(&format!(
+                            "SELECT * FROM {tname} WHERE search({cn}, '__dbsty_absent_tok__')"
+                        ));
+                        // Verify `TextSearchHint::Regex` pre-filter returns a sound superset of all
+                        // matching rows (zero false negatives) via `open_source_with_hint`.
+                        let mut re_hint = ScanHint::default();
+                        re_hint
+                            .text_hints
+                            .push((idx.cols[0], TextSearchHint::Regex(probe.clone())));
+                        let msrc = src
+                            .open_source_with_hint(
+                                None,
+                                &[],
+                                None,
+                                None,
+                                &re_hint,
+                                &InlineExecutor,
+                                &NeverCancel,
+                            )
+                            .unwrap();
+                        let mut cur = msrc.new_cursor();
+                        let mut re_pks = BTreeSet::new();
+                        let mut b = OwnedBatch::new_with_schema(&[], 0);
+                        while cur.next_batch(&mut b, &NeverCancel).unwrap() {
+                            for r in flatten_owned_batches(core::slice::from_ref(&b)) {
+                                re_pks.insert(PkKey::from_scalars(&tmodel.extract_pk(&r)));
+                            }
+                        }
+                        for (k, (_, r)) in &tmodel.rows {
+                            if oracle_row_text(&r[idx.cols[0]]).contains(&probe) {
+                                assert!(
+                                    re_pks.contains(k),
+                                    "[{ctx}] INVARIANT 4 VIOLATION: TextSearchHint::Regex missed matching PK {k:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -981,6 +1235,10 @@ impl ShadowOracle {
             "[{ctx}] INVARIANT 5 VIOLATION: verified_sty_segments mismatch"
         );
         assert_eq!(
+            rep.verified_sidx_segments, st.live_sidx_segments,
+            "[{ctx}] INVARIANT 5 VIOLATION: verified_sidx_segments mismatch"
+        );
+        assert_eq!(
             rep.verified_vlog_segments, st.live_vlog_segments,
             "[{ctx}] INVARIANT 5 VIOLATION: verified_vlog_segments mismatch"
         );
@@ -991,6 +1249,7 @@ impl ShadowOracle {
             let mut indexes = 0usize;
             let mut wals = 0usize;
             let mut stys = 0usize;
+            let mut sidxs = 0usize;
             let mut vlogs = 0usize;
             for name in &durable {
                 if name == "LOCK" || name == "CURRENT" {
@@ -1003,6 +1262,8 @@ impl ShadowOracle {
                     wals += 1;
                 } else if name.starts_with("SEG-") && name.ends_with(".sty") {
                     stys += 1;
+                } else if name.starts_with("SRCH-") && name.ends_with(".sidx") {
+                    sidxs += 1;
                 } else if name.starts_with("VLOG-") && name.ends_with(".vlg") {
                     vlogs += 1;
                 } else {
@@ -1028,6 +1289,11 @@ impl ShadowOracle {
                 stys, rep.verified_sty_segments,
                 "[{ctx}] INVARIANT 5 VIOLATION: durable SEG file count {stys} != verified {} ({durable:?})",
                 rep.verified_sty_segments
+            );
+            assert_eq!(
+                sidxs, rep.verified_sidx_segments,
+                "[{ctx}] INVARIANT 5 VIOLATION: durable SRCH file count {sidxs} != verified {} ({durable:?})",
+                rep.verified_sidx_segments
             );
             assert_eq!(
                 vlogs, rep.verified_vlog_segments,

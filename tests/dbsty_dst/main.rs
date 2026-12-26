@@ -1023,3 +1023,9 @@ fn vopr_secidx_unique_concurrency_and_mvcc_gc() {
 fn vopr_m42b_audit_p0_p1_p2_regressions() {
     campaigns::run_m42b_audit_p0_p1_p2_regressions();
 }
+
+#[cfg(feature = "dbsty")]
+#[test]
+fn vopr_sidx_search_bm25f_sql_zero_io_and_mvcc() {
+    campaigns::run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign();
+}

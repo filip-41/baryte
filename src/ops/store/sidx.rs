@@ -74,7 +74,7 @@ impl From<SidxError> for DbError {
     fn from(e: SidxError) -> Self {
         match e {
             SidxError::Io(i) => Self::from(i),
-            Corrupt(m) => Self::CorruptIndex(m),
+            Corrupt(m) => Self::CorruptSearch(m),
             ChecksumMismatch(m) => Self::ChecksumMismatch(m),
             InvalidArgument(m) => Self::InvalidArgument(m),
             OutOfMemory => Self::OutOfMemory,
@@ -941,6 +941,40 @@ impl SidxReader {
         Ok(cands.into_iter().map(|c| c.key).collect())
     }
 
+    pub fn eval_col_fulltext_and(&self, query: &str, col: Option<&str>) -> SidxRes<Vec<u32>> {
+        let mut toks = Vec::new();
+        tokenize_utf8(query, &mut toks);
+        toks.sort();
+        toks.dedup();
+        if toks.is_empty() || self.header.doc_count == 0 || self.header.term_cnt == 0 {
+            return Ok(Vec::new());
+        }
+        let mut terms = Vec::with_capacity(toks.len());
+        for tok in &toks {
+            let key = make_term_key(tok, col);
+            let Some(e) = self.lookup_term(key.as_bytes())? else {
+                return Ok(Vec::new());
+            };
+            terms.push(e);
+        }
+        terms.sort_unstable_by_key(|e| e.doc_freq);
+        let p = self.postings()?;
+        let (_, plen, _) = self.norms(&p)?;
+        let dc = self.header.doc_count;
+        let mut acc: Option<Vec<u32>> = None;
+        for e in terms {
+            let off = usize::try_from(e.postings_rel_off).map_err(|_| OutOfMemory)?;
+            chk(off >= plen, "posting in norms")?;
+            let list = decode_postings(&p, off, e.doc_freq, dc, true, acc.as_deref())?;
+            let ids: Vec<u32> = list.into_iter().map(|(d, _)| d).collect();
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            acc = Some(ids);
+        }
+        Ok(acc.unwrap_or_default())
+    }
+
     pub fn collect_bm25f_candidates(
         &self,
         toks: &[String],
@@ -1657,12 +1691,18 @@ impl ReParser {
 // BM25F Multi-Segment Scoring & In-Memory Delta (`MemSearchDelta`)
 // ---------------------------------------------------------------------------
 
+/// Ranking and filtering options for [`super::ReadTx::search`] BM25F queries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchOptions {
+    /// Optional maximum number of top-ranked hits to return.
     pub limit: Option<usize>,
+    /// BM25F term-frequency saturation parameter (`k1`, default `1.2`).
     pub k1: f64,
+    /// BM25F field-length normalization parameter (`b` in `[0, 1]`, default `0.75`).
     pub b: f64,
+    /// Optional per-field BM25F weights overriding the index's configured `col_weights`.
     pub field_weights: Vec<f64>,
+    /// When `true`, every query token must appear in at least one indexed field (AND semantics).
     pub require_all_terms: bool,
 }
 impl Default for SearchOptions {

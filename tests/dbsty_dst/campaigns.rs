@@ -14,9 +14,10 @@ use std::sync::Arc;
 
 use stury::host::{Clock, IoError, StoreVfs};
 use stury::model::columnar::{LogicalType, ScalarValue};
+use stury::ops::query::{QueryEngine, TableSource};
 use stury::ops::store::{
-    ColumnSpec, CommitSeq, DbEngine, DbError, DbOptions, Durability, EngineState, IndexKind,
-    ReadTx, TxError,
+    ColumnSpec, CommitSeq, DbEngine, DbError, DbOptions, DbTableSource, Durability, EngineState,
+    IndexKind, ReadTx, SearchOptions, TxError,
 };
 
 use crate::oracle::{ModelOp, ShadowOracle};
@@ -217,10 +218,22 @@ fn run_crash_prefix_workload(
             kind: IndexKind::Unique,
         },
         ModelOp::CreateIndex {
+            table: String::from("users"),
+            name: String::from("idx_users_name_srch"),
+            cols: vec![1],
+            kind: IndexKind::Search,
+        },
+        ModelOp::CreateIndex {
             table: String::from("blobs"),
             name: String::from("idx_blobs_tag"),
             cols: vec![1],
             kind: IndexKind::Secondary,
+        },
+        ModelOp::CreateIndex {
+            table: String::from("blobs"),
+            name: String::from("idx_blobs_srch"),
+            cols: vec![1, 2],
+            kind: IndexKind::Search,
         },
         ModelOp::Put {
             table: String::from("users"),
@@ -299,6 +312,9 @@ fn run_crash_prefix_workload(
         },
         ModelOp::DropIndex {
             name: String::from("idx_blobs_tag"),
+        },
+        ModelOp::DropIndex {
+            name: String::from("idx_blobs_srch"),
         },
     ];
     if exec_tracked_write(&db, oracle, opts.durability, c3, None).is_err() {
@@ -937,13 +953,23 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
                 columns: blobs_cols(),
                 pk_cols: vec![0],
             },
+            ModelOp::CreateIndex {
+                table: String::from("t"),
+                name: String::from("idx_t_srch"),
+                cols: vec![1, 2],
+                kind: IndexKind::Search,
+            },
             ModelOp::Put {
                 table: String::from("t"),
-                row: blob_row(1, "sty_row", "short_inline_row_in_sty"),
+                row: blob_row(1, "sty_row", "short_inline_row_in_sty alpha beta gamma"),
             },
             ModelOp::Put {
                 table: String::from("t"),
                 row: blob_row(2, "vlog_row", &large_payload("vlog_bitrot_payload", 1200)),
+            },
+            ModelOp::Put {
+                table: String::from("t"),
+                row: blob_row(5, "sty_row_two", "delta epsilon zeta eta theta iota"),
             },
         ],
         None,
@@ -1004,6 +1030,11 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
         .find(|n| n.starts_with("SEG-"))
         .cloned()
         .expect("SEG-.sty file present");
+    let sidx_name = files
+        .iter()
+        .find(|n| n.starts_with("SRCH-"))
+        .cloned()
+        .expect("SRCH-.sidx file present");
 
     let mut cases_checked = 0usize;
 
@@ -1231,6 +1262,113 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
             }
             Err(other) => panic!("SEG-.sty bit-rot at {off} returned unexpected error: {other:?}"),
         }
+        cases_checked += 1;
+    }
+
+    // 9. SRCH-*.sidx bit-rot across header, SBBF, term dict, trigram dict, postings, and trailer
+    //    (1..=8 bit flips) + forged-CRC doc_count/bound_sty_id mismatch -> CorruptSearch / ChecksumMismatch!
+    let sidx_bytes = base_vfs.durable_bytes(&sidx_name).unwrap();
+    let sidx_len = sidx_bytes.len() as u64;
+    let tbase = (sidx_len - 64) as usize;
+    let mut sidx_offs: Vec<u64> = vec![0, 8, 24, 56, 60, sidx_len - 60, sidx_len - 8, sidx_len - 2];
+    for s in 0..4 {
+        let blk64 = u32::from_le_bytes(
+            sidx_bytes[tbase + s * 12..tbase + s * 12 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let blen = u32::from_le_bytes(
+            sidx_bytes[tbase + s * 12 + 4..tbase + s * 12 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        if blen > 0 {
+            sidx_offs.push(u64::from(blk64) * 64 + u64::from(blen / 2));
+        }
+    }
+    for (idx_i, &off) in sidx_offs.iter().enumerate() {
+        let vx = Arc::new(base_vfs.clone_durable_snapshot());
+        let flips = (idx_i % 8) + 1;
+        let mask = ((1u16 << flips) - 1) as u8;
+        vx.corrupt_file_bit(&sidx_name, off, mask).unwrap();
+        let open_res =
+            DbEngine::open_read_only(Arc::clone(&vx) as Arc<dyn StoreVfs>, DbOptions::read_only());
+        match open_res {
+            Err(DbError::CorruptSearch(_) | DbError::ChecksumMismatch(_)) => {}
+            Ok(ro) => {
+                let vres = ro.verify();
+                assert!(
+                    matches!(
+                        vres,
+                        Err(DbError::CorruptSearch(_) | DbError::ChecksumMismatch(_))
+                    ),
+                    "SRCH-.sidx bit-rot at {off} must be rejected by open() or verify(), got {vres:?}"
+                );
+            }
+            Err(other) => panic!("SRCH-.sidx bit-rot at {off} unexpected error: {other:?}"),
+        }
+        cases_checked += 1;
+    }
+    // Forged header CRC with mismatched `doc_count` (offset 40..44) and `bound_sty_id` (offset 16..24):
+    for (label, off, patch) in [
+        ("doc_count", 40usize, 99u32.to_le_bytes().to_vec()),
+        (
+            "bound_sty_id",
+            16usize,
+            0xDEAD_BEEFu64.to_le_bytes().to_vec(),
+        ),
+    ] {
+        let mut tampered = sidx_bytes.clone();
+        tampered[off..off + patch.len()].copy_from_slice(&patch);
+        let crc = stury::io::checksum::mask_crc32c(stury::io::checksum::crc32c(&tampered[..60]));
+        tampered[60..64].copy_from_slice(&crc.to_le_bytes());
+        let vx = Arc::new(base_vfs.clone_durable_snapshot());
+        vx.corrupt_durable_bytes(&sidx_name, 0, &tampered).unwrap();
+        let res =
+            DbEngine::open_read_only(Arc::clone(&vx) as Arc<dyn StoreVfs>, DbOptions::read_only());
+        assert!(
+            matches!(res, Err(DbError::CorruptSearch(_))),
+            "forged-CRC {label} mismatch in SRCH-.sidx must fail with CorruptSearch, got {:?}",
+            res.err()
+        );
+        cases_checked += 1;
+    }
+
+    // 10. Orphan `SRCH-deadbeef00000001.sidx` test: read-only `verify()` rejects, RW reopen P5 sweeps!
+    {
+        let vo = Arc::new(base_vfs.clone_durable_snapshot());
+        let mut o_rw = opts.clone();
+        o_rw.create_if_missing = false;
+        let d = DbEngine::open(Arc::clone(&vo) as Arc<dyn StoreVfs>, o_rw.clone()).unwrap();
+        d.flush_and_checkpoint().unwrap();
+        d.close().unwrap();
+        drop(d);
+
+        let orphan = "SRCH-deadbeef00000001.sidx";
+        let f = vo.create_file(orphan).unwrap();
+        f.write_at(0, b"STYS_ORPHAN_PAYLOAD").unwrap();
+        f.sync_data().unwrap();
+        vo.sync_dir().unwrap();
+        drop(f);
+        assert!(vo.durable_file_names().iter().any(|n| n == orphan));
+
+        let ro =
+            DbEngine::open_read_only(Arc::clone(&vo) as Arc<dyn StoreVfs>, DbOptions::read_only())
+                .unwrap();
+        assert!(
+            matches!(ro.verify(), Err(DbError::CorruptManifest(_))),
+            "read-only verify() must reject orphan SRCH-.sidx file"
+        );
+        drop(ro);
+
+        let rw = DbEngine::open(Arc::clone(&vo) as Arc<dyn StoreVfs>, o_rw).unwrap();
+        assert!(
+            !vo.durable_file_names().iter().any(|n| n == orphan),
+            "RW reopen P5 must sweep orphan SRCH-.sidx file"
+        );
+        let rep = rw.verify().unwrap();
+        assert!(rep.verified_sidx_segments >= 1);
+        rw.close().unwrap();
         cases_checked += 1;
     }
 
@@ -2666,4 +2804,215 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         ShadowOracle::assert_zero_leaks(&db, &vfs, true, "p1_2_enospc_index_atomic");
         db.close().unwrap();
     }
+}
+
+/// End-to-end campaign for `.sidx` BM25F ranking (weights + tie-break), `CreateIndex(Search)`
+/// backfill on populated multi-segment tables, unified `.sidx` + `MemSearchDelta` + VLog fallback
+/// search, pinned MVCC snapshots across `DropIndex`/`DropTable`/compaction, `ReadTx::search_source`,
+/// and ZERO `.sty` I/O on 0-hit segments (verified directly via `SimVfs::op_trace()`).
+pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
+    let vfs = Arc::new(SimVfs::new(0x51D7_2026));
+    let mut opts = compact_opts(0x51D7_2026, Durability::Immediate);
+    opts.vlog_threshold_bytes = 256;
+    let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+
+    let cols = vec![
+        ColumnSpec {
+            name: String::from("id"),
+            logical_type: LogicalType::Int64,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: String::from("title"),
+            logical_type: LogicalType::Utf8,
+            nullable: true,
+        },
+        ColumnSpec {
+            name: String::from("body"),
+            logical_type: LogicalType::Utf8,
+            nullable: true,
+        },
+    ];
+    let doc = |id: i64, title: &str, body: &str| {
+        vec![
+            ScalarValue::Int64(id),
+            ScalarValue::Utf8(String::from(title)),
+            ScalarValue::Utf8(String::from(body)),
+        ]
+    };
+
+    // Segment 1 (pre-populated BEFORE Search index exists -> exercises backfill on CreateIndex!).
+    let mut w = db.begin_write().unwrap();
+    w.create_table("docs", cols, vec![0]).unwrap();
+    w.put("docs", doc(1, "rust storage", "columnar engine fast"))
+        .unwrap();
+    w.put(
+        "docs",
+        doc(2, "python notes", "rust rust mentioned in body"),
+    )
+    .unwrap();
+    w.put("docs", doc(3, "tie doc", "alpha beta")).unwrap();
+    w.put("docs", doc(4, "tie doc", "alpha beta")).unwrap();
+    w.commit().unwrap();
+    db.flush_and_checkpoint().unwrap();
+
+    // Segment 2 (disjoint vocabulary + one VLog row > 256B!).
+    let mut w = db.begin_write().unwrap();
+    w.put("docs", doc(5, "zig compiler", "manual memory safety"))
+        .unwrap();
+    w.put(
+        "docs",
+        doc(
+            6,
+            "vlog giant",
+            &format!("rust columnar {}", "x".repeat(400)),
+        ),
+    )
+    .unwrap();
+    w.commit().unwrap();
+    db.flush_and_checkpoint().unwrap();
+
+    // Create weighted BM25F Search index (title weight 4.0 = 64, body weight 1.0 = 16) on populated table!
+    db.create_index_with_weights(
+        "docs",
+        "idx_docs_srch",
+        vec![1, 2],
+        IndexKind::Search,
+        vec![64, 16],
+    )
+    .unwrap();
+    let st = db.status();
+    assert_eq!(st.live_sty_segments, 2);
+    assert_eq!(st.live_sidx_segments, 2);
+    assert_eq!(db.verify().unwrap().verified_sidx_segments, 2);
+
+    // Add an unflushed MemTable row (in MemSearchDelta) + overwrite row 3 (shadowing seg 1 ord 2!).
+    let mut w = db.begin_write().unwrap();
+    w.put("docs", doc(7, "rust memtable", "unflushed delta row"))
+        .unwrap();
+    w.put("docs", doc(3, "updated doc", "completely replaced"))
+        .unwrap();
+    w.commit().unwrap();
+
+    let rtx = Arc::new(db.begin_read().unwrap());
+    // 1. Weighted BM25F: title-match docs (1, 7) outrank body-only match (2, 6); VLog row 6 included!
+    let hits = rtx
+        .search("docs", "idx_docs_srch", "rust", &SearchOptions::default())
+        .unwrap();
+    let hit_ids: Vec<i64> = hits
+        .iter()
+        .map(|h| match h.pk[0] {
+            ScalarValue::Int64(n) => n,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(hit_ids.len(), 4);
+    assert!(
+        hit_ids.contains(&1)
+            && hit_ids.contains(&2)
+            && hit_ids.contains(&6)
+            && hit_ids.contains(&7)
+    );
+    assert!(
+        hits[0].pk[0] == ScalarValue::Int64(1) || hits[0].pk[0] == ScalarValue::Int64(7),
+        "4x title weight must rank title match above body match: {hits:?}"
+    );
+    // 2. Shadowed row 3 must NOT match "alpha" anymore; row 4 still matches!
+    let alpha_hits = rtx
+        .search("docs", "idx_docs_srch", "alpha", &SearchOptions::default())
+        .unwrap();
+    assert_eq!(alpha_hits.len(), 1);
+    assert_eq!(alpha_hits[0].pk[0], ScalarValue::Int64(4));
+
+    // 3. ReadTx::search_source returns `[id, title, body, _score]` queryable by SQL!
+    let ssrc = rtx
+        .search_source(
+            "docs",
+            "idx_docs_srch",
+            "rust columnar",
+            &SearchOptions {
+                require_all_terms: true,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+    let srows = QueryEngine::new()
+        .with_table("s", Arc::new(ssrc) as Arc<dyn TableSource>)
+        .query_sql_serial("SELECT id, _score FROM s ORDER BY _score DESC, id ASC")
+        .unwrap()
+        .rows();
+    assert_eq!(srows.len(), 2); // rows 1 (.sidx) and 6 (VLog fallback)!
+
+    // 4. Pin snapshot `rtx` BEFORE compact_all() & DropIndex — must stay bit-exact!
+    db.compact_all().unwrap();
+    let st_after = db.status();
+    assert_eq!(st_after.live_sty_segments, 1);
+    assert_eq!(st_after.live_sidx_segments, 1);
+
+    // 5. ZERO `.sty` I/O on 0-hit query (SingleCleanSty after compact + Drop of VLog row 6)!
+    let mut w = db.begin_write().unwrap();
+    w.delete("docs", &[ScalarValue::Int64(6)]).unwrap();
+    w.commit().unwrap();
+    db.flush_and_checkpoint().unwrap();
+    db.compact_all().unwrap();
+    // Pinned `rtx` still sees old snapshot including row 6 and old .sidx!
+    assert_eq!(
+        rtx.search("docs", "idx_docs_srch", "rust", &SearchOptions::default())
+            .unwrap()
+            .len(),
+        4
+    );
+    drop(rtx);
+    // Now gc_horizon advances: compact_all unlinks retired .sidx & .sty!
+    db.compact_all().unwrap();
+    assert_eq!(db.status().live_sidx_segments, 1);
+
+    // Enable SimVfs tracing and verify ZERO Read ops on `SEG-*.sty` for 0-hit SQL queries!
+    let rtx2 = Arc::new(db.begin_read().unwrap());
+    let src2 = Arc::new(DbTableSource::from_read_tx(Arc::clone(&rtx2), "docs").unwrap());
+    let qe2 = QueryEngine::new().with_table("docs", src2 as Arc<dyn TableSource>);
+    vfs.set_tracing(true);
+    let before_trace = vfs.op_trace().len();
+    for sql in [
+        "SELECT * FROM docs WHERE search(body, 'nonexistenttokenxyz')",
+        "SELECT * FROM docs WHERE title LIKE '%zzzzmissing%'",
+        "SELECT * FROM docs WHERE contains(body, 'qqqqabsent')",
+    ] {
+        let rows = qe2.query_sql_serial(sql).unwrap().rows();
+        assert!(rows.is_empty(), "expected 0 rows for `{sql}`");
+    }
+    let sty_reads: usize = vfs.op_trace()[before_trace..]
+        .iter()
+        .filter(|r| r.op == OpKind::Read && r.file.starts_with("SEG-"))
+        .count();
+    assert_eq!(
+        sty_reads, 0,
+        "0-hit .sidx queries must perform ZERO SEG-*.sty reads, got {sty_reads}"
+    );
+    vfs.set_tracing(false);
+
+    // Positive SQL text_hints queries return exact rows.
+    let q_rust = qe2
+        .query_sql_serial("SELECT id FROM docs WHERE search(title, 'rust') ORDER BY id")
+        .unwrap()
+        .rows();
+    assert_eq!(
+        q_rust,
+        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(7)]]
+    );
+    let q_ilike = qe2
+        .query_sql_serial("SELECT id FROM docs WHERE title ILIKE '%ZIG%' ORDER BY id")
+        .unwrap()
+        .rows();
+    assert_eq!(q_ilike, vec![vec![ScalarValue::Int64(5)]]);
+    drop(qe2);
+    drop(rtx2);
+
+    // DropIndex + compact_all unlinks SRCH-*.sidx cleanly with zero leaks!
+    db.drop_index("idx_docs_srch").unwrap();
+    db.flush_and_checkpoint().unwrap();
+    db.compact_all().unwrap();
+    assert_eq!(db.status().live_sidx_segments, 0);
+    ShadowOracle::assert_zero_leaks(&db, &vfs, true, "sidx_campaign_final");
+    db.close().unwrap();
 }
