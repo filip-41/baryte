@@ -788,7 +788,8 @@ fn variant_sum_avg_preserves_i64_precision_minmax_nan_aligns_and_spill_uses_1fd_
         inner: MemSpillIo::new(32 << 20),
         created: AtomicUsize::new(0),
     });
-    let tight = BudgetPool::new(8 * 1024, Some(Arc::clone(&c_spill) as _));
+    let budget_bytes = if cfg!(miri) { 2 * 1024 } else { 8 * 1024 };
+    let tight = BudgetPool::new(budget_bytes, Some(Arc::clone(&c_spill) as _));
     let p_schema = [LogicalType::Int64, LogicalType::Int64];
     let p_spec = AggregateSpec {
         group_by: vec![0],

@@ -1709,7 +1709,7 @@ mod tests {
         let s0 = sys.now_ns();
         let s1 = sys.now_ns();
         assert!(s1 >= s0);
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(any(miri, all(target_arch = "wasm32", target_os = "unknown"))))]
         assert!(sys.wall_ns() > 1_577_836_800_000_000_000); // > 2020-01-01 UTC
     }
 
