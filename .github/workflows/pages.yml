@@ -97,6 +97,7 @@ jobs:
 
   deploy:
     needs: build
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'filip-41/stury'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

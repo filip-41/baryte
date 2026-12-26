@@ -760,12 +760,11 @@ impl CompiledNum {
 #[inline]
 pub(crate) fn key_hash32(bytes: &[u8], seed: u64) -> u32 {
     let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut chunks = bytes.chunks_exact(8);
-    for c in chunks.by_ref() {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_le_bytes(*c);
         h = (h ^ w).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {

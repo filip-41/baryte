@@ -169,18 +169,18 @@ jobs:
           cp "target/${TARGET}/release-cli/stury${EXE}" "build/stury${EXE}"
           cp bindings/c/include/stury.h build/capi/stury.h
           if [ "$RUNNER_OS" = Windows ]; then
-            cp "bindings/c/target/${TARGET}/release/stury_c.dll" build/capi/stury.dll
-            cp "bindings/c/target/${TARGET}/release/stury_c.dll.lib" build/capi/stury.dll.lib || true
-            cp "bindings/c/target/${TARGET}/release/stury_c.lib" build/capi/stury.lib || true
+            cp "target/${TARGET}/release/stury_c.dll" build/capi/stury.dll
+            cp "target/${TARGET}/release/stury_c.dll.lib" build/capi/stury.dll.lib || true
+            cp "target/${TARGET}/release/stury_c.lib" build/capi/stury.lib || true
           elif [ "$RUNNER_OS" = macOS ]; then
             strip -x build/stury
-            cp "bindings/c/target/${TARGET}/release/libstury_c.dylib" build/capi/libstury.dylib
-            cp "bindings/c/target/${TARGET}/release/libstury_c.a" build/capi/libstury.a
+            cp "target/${TARGET}/release/libstury_c.dylib" build/capi/libstury.dylib
+            cp "target/${TARGET}/release/libstury_c.a" build/capi/libstury.a
           else
             strip build/stury
-            cp "bindings/c/target/${TARGET}/release/libstury_c.a" build/capi/libstury.a
-            if [ -f "bindings/c/target/${TARGET}/release/libstury_c.so" ]; then
-              cp "bindings/c/target/${TARGET}/release/libstury_c.so" build/capi/libstury.so
+            cp "target/${TARGET}/release/libstury_c.a" build/capi/libstury.a
+            if [ -f "target/${TARGET}/release/libstury_c.so" ]; then
+              cp "target/${TARGET}/release/libstury_c.so" build/capi/libstury.so
             fi
           fi
       - name: Smoke test release binary and C library
