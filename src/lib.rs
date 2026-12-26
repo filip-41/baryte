@@ -136,7 +136,12 @@ compile_error!("stury requires a little-endian target");
 extern crate alloc;
 
 pub mod api;
-#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+#[cfg(any(
+    feature = "query-core",
+    feature = "query-nav",
+    feature = "query-peg",
+    feature = "__regex"
+))]
 #[doc(hidden)]
 pub mod engine;
 pub mod formats;
@@ -151,7 +156,12 @@ pub mod kern;
 #[doc(hidden)]
 pub mod lang;
 pub mod model;
-#[cfg(any(feature = "cst", feature = "query-core", feature = "dbsty"))]
+#[cfg(any(
+    feature = "cst",
+    feature = "query-core",
+    feature = "dbsty",
+    feature = "schema-validate"
+))]
 pub mod ops;
 
 pub use api::*;
