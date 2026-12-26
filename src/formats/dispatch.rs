@@ -79,8 +79,9 @@ fn se(fmt: F, k: K, msg: &str) -> SourceError {
     SourceError::new(fmt.name(), k, msg)
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
-fn retag_src(fmt: F, mut s: SourceError) -> SourceError {
+#[allow(dead_code)]
+fn retag_src(fmt: F, e: impl Into<SourceError>) -> SourceError {
+    let mut s = e.into();
     s.format = fmt.name();
     s
 }
@@ -97,6 +98,11 @@ fn ed(fmt: F, e: EditError) -> SourceError {
         },
         &format!("{e}"),
     )
+}
+
+#[cfg(feature = "cst")]
+fn source_buf(fmt: F, bytes: &[u8]) -> Result<SourceBuf, SourceError> {
+    SourceBuf::from_utf8(bytes.to_vec()).map_err(|e| ed(fmt, EditError::Limit(e)))
 }
 
 fn chk_w(fmt: F, cap: C, opts: &WriteOptions, msg: &'static str) -> Result<(), WriteError> {
@@ -156,6 +162,19 @@ struct RefuseFactsWriter {
     native_facts: crate::model::facts::FactMask,
 }
 
+impl RefuseFactsWriter {
+    fn check(
+        rep: crate::model::write::WriteReport,
+    ) -> Result<crate::model::write::WriteReport, WriteError> {
+        if !rep.dropped_facts.is_empty() {
+            return Err(WriteError::UnsupportedValue(refuse_facts_msg(
+                rep.dropped_facts,
+            )));
+        }
+        Ok(rep)
+    }
+}
+
 impl FormatWriter for RefuseFactsWriter {
     #[inline]
     fn format(&self) -> F {
@@ -171,13 +190,7 @@ impl FormatWriter for RefuseFactsWriter {
         if !unsupported.is_empty() {
             return Err(WriteError::UnsupportedValue(refuse_facts_msg(unsupported)));
         }
-        let rep = self.inner.write_tree(tape, facts, out)?;
-        if !rep.dropped_facts.is_empty() {
-            return Err(WriteError::UnsupportedValue(refuse_facts_msg(
-                rep.dropped_facts,
-            )));
-        }
-        Ok(rep)
+        Self::check(self.inner.write_tree(tape, facts, out)?)
     }
     #[cfg(feature = "__columnar")]
     fn write_scalar(
@@ -185,25 +198,13 @@ impl FormatWriter for RefuseFactsWriter {
         value: &crate::model::columnar::ScalarValue,
         out: &mut dyn crate::host::ByteWrite,
     ) -> Result<crate::model::write::WriteReport, WriteError> {
-        let rep = self.inner.write_scalar(value, out)?;
-        if !rep.dropped_facts.is_empty() {
-            return Err(WriteError::UnsupportedValue(refuse_facts_msg(
-                rep.dropped_facts,
-            )));
-        }
-        Ok(rep)
+        Self::check(self.inner.write_scalar(value, out)?)
     }
     fn finish(
         &mut self,
         out: &mut dyn crate::host::ByteWrite,
     ) -> Result<crate::model::write::WriteReport, WriteError> {
-        let rep = self.inner.finish(out)?;
-        if !rep.dropped_facts.is_empty() {
-            return Err(WriteError::UnsupportedValue(refuse_facts_msg(
-                rep.dropped_facts,
-            )));
-        }
-        Ok(rep)
+        Self::check(self.inner.finish(out)?)
     }
 }
 
@@ -312,10 +313,7 @@ pub(crate) fn cst_driver(fmt: F) -> Option<&'static dyn CstEditDriver> {
 
 #[cfg(feature = "fmt-sheet")]
 fn open_sheet(bytes: &[u8], fmt: F) -> Result<super::sheet::SheetReader<'_>, SourceError> {
-    let r = super::sheet::SheetReader::open(bytes).map_err(|e| {
-        let s = SourceError::from(e);
-        se(fmt, s.kind, &s.message)
-    })?;
+    let r = super::sheet::SheetReader::open(bytes).map_err(|e| retag_src(fmt, e))?;
     if (fmt == F::Xlsx) != (r.format() == super::sheet::SheetFormat::Xlsx) {
         return Err(se(fmt, K::Corrupt, "spreadsheet container mismatch"));
     }
@@ -482,24 +480,24 @@ fn with_doc_tape_dyn(
         }
         #[cfg(all(feature = "fmt-config", feature = "cst"))]
         F::Toml if opts.toml_spec == Some(0) => {
-            let sb =
-                SourceBuf::from_utf8(bytes.to_vec()).map_err(|e| ed(fmt, EditError::Limit(e)))?;
-            let tree = fmts::toml::parse_toml_cst_with_spec(sb, fmts::toml::TomlSpec::V1_0)
-                .map_err(|e| ed(fmt, e))?;
+            let tree = fmts::toml::parse_toml_cst_with_spec(
+                source_buf(fmt, bytes)?,
+                fmts::toml::TomlSpec::V1_0,
+            )
+            .map_err(|e| ed(fmt, e))?;
             let (t, fa, _) = fmts::toml::project_toml_tape(&tree).map_err(|e| ed(fmt, e))?;
             invoke(&t, fa.as_ref())
         }
         #[cfg(all(feature = "fmt-config", feature = "cst"))]
         F::Dotenv if opts.dotenv_expand => {
-            let sb =
-                SourceBuf::from_utf8(bytes.to_vec()).map_err(|e| ed(fmt, EditError::Limit(e)))?;
             let do_opts = fmts::dotenv::DotenvOptions {
                 expand: true,
                 max_nodes: opts.max_nodes.unwrap_or(0),
                 ..Default::default()
             };
             let tree =
-                fmts::dotenv::parse_dotenv_cst_with_options(sb, do_opts).map_err(|e| ed(fmt, e))?;
+                fmts::dotenv::parse_dotenv_cst_with_options(source_buf(fmt, bytes)?, do_opts)
+                    .map_err(|e| ed(fmt, e))?;
             let (t, fa, _) = fmts::dotenv::project_dotenv_tape_with_options(&tree, do_opts)
                 .map_err(|e| ed(fmt, e))?;
             invoke(&t, fa.as_ref())
@@ -521,10 +519,7 @@ fn with_doc_tape_dyn(
             if let Some(h) = opts.csv_header {
                 so.has_header = h;
             }
-            let t = r.to_tree_tape(&so).map_err(|e| {
-                let s = SourceError::from(e);
-                se(fmt, s.kind, &s.message)
-            })?;
+            let t = r.to_tree_tape(&so).map_err(|e| retag_src(fmt, e))?;
             invoke(&t, None)
         }
         _ => {
@@ -533,19 +528,19 @@ fn with_doc_tape_dyn(
                 && let Some(md) = opts.max_depth
             {
                 let dialect = fmts::json::cst::JsonDialect::from_format_id(fmt).unwrap();
-                let sb = SourceBuf::from_utf8(bytes.to_vec())
-                    .map_err(|e| ed(fmt, EditError::Limit(e)))?;
-                let tree = fmts::json::cst::parse_json_cst_with_depth(sb, dialect, md)
-                    .map_err(|e| ed(fmt, e))?;
+                let tree = fmts::json::cst::parse_json_cst_with_depth(
+                    source_buf(fmt, bytes)?,
+                    dialect,
+                    md,
+                )
+                .map_err(|e| ed(fmt, e))?;
                 let (t, fa, _) =
                     fmts::json::cst::project_json_tape(&tree).map_err(|e| ed(fmt, e))?;
                 return invoke(&t, fa.as_ref());
             }
             #[cfg(feature = "cst")]
             if let Some(drv) = cst_driver(fmt) {
-                let sb = SourceBuf::from_utf8(bytes.to_vec())
-                    .map_err(|e| ed(fmt, EditError::Limit(e)))?;
-                let tree = drv.parse(sb).map_err(|e| ed(fmt, e))?;
+                let tree = drv.parse(source_buf(fmt, bytes)?).map_err(|e| ed(fmt, e))?;
                 let (t, fa, _) = drv.project_tape(&tree).map_err(|e| ed(fmt, e))?;
                 return invoke(&t, fa.as_ref());
             }
@@ -605,29 +600,28 @@ fn for_each_doc_tape_dyn(
     opts: &ReadOptions,
     cb: &mut dyn FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> bool,
 ) -> Result<(), SourceError> {
-    #[cfg(feature = "fmt-binary")]
-    macro_rules! bstream {
-        ($err:ty, $fn:path) => {{
+    #[cfg(any(feature = "fmt-binary", feature = "fmt-yaml"))]
+    macro_rules! stream_tapes {
+        ($err:ty, $map_err:expr, |$emit:ident| $run:expr) => {{
             enum Se {
-                B($err),
+                E($err),
                 Lim(SourceError),
                 Stop,
             }
             impl From<$err> for Se {
                 fn from(e: $err) -> Self {
-                    Self::B(e)
+                    Self::E(e)
                 }
             }
-            let res = $fn(bytes, |t, fa| {
-                if let Err(le) = check_tape_limits(fmt, opts, t) {
-                    return Err(Se::Lim(le));
-                }
+            #[allow(unused_mut)]
+            let mut $emit = |t: &TreeTape<'_>, fa: Option<&TreeFacts>| -> Result<(), Se> {
+                check_tape_limits(fmt, opts, t).map_err(Se::Lim)?;
                 if cb(t, fa) { Ok(()) } else { Err(Se::Stop) }
-            });
-            match res {
+            };
+            match $run {
                 Ok(()) | Err(Se::Stop) => Ok(()),
                 Err(Se::Lim(le)) => Err(le),
-                Err(Se::B(b)) => Err(SourceError::from(b)),
+                Err(Se::E(e)) => Err($map_err(e)),
             }
         }};
     }
@@ -685,7 +679,7 @@ fn for_each_doc_tape_dyn(
                 {
                     let t = fmts::json::build_with_options(rec, po).map_err(|mut err| {
                         err.offset = err.offset.saturating_add((s + base_off) as u64);
-                        retag_src(fmt, SourceError::from(err))
+                        retag_src(fmt, err)
                     })?;
                     check_tape_limits(fmt, opts, &t)?;
                     if !cb(&t, None) {
@@ -697,44 +691,27 @@ fn for_each_doc_tape_dyn(
             Ok(())
         }
         #[cfg(feature = "fmt-binary")]
-        F::Cbor => bstream!(fmts::cbor::CborError, fmts::cbor::parse_stream_each),
+        F::Cbor => stream_tapes!(fmts::cbor::CborError, SourceError::from, |emit| {
+            fmts::cbor::parse_stream_each(bytes, emit)
+        }),
         #[cfg(feature = "fmt-binary")]
-        F::MsgPack => bstream!(
-            fmts::msgpack::MsgPackError,
-            fmts::msgpack::parse_stream_each
-        ),
+        F::MsgPack => stream_tapes!(fmts::msgpack::MsgPackError, SourceError::from, |emit| {
+            fmts::msgpack::parse_stream_each(bytes, emit)
+        }),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !opts.preserve_facts => {
             use fmts::yaml::cst::{self as yc, DuplicateKeyPolicy as D};
-            enum Ye {
-                Edit(EditError),
-                Lim(SourceError),
-                Stop,
-            }
-            impl From<EditError> for Ye {
-                fn from(e: EditError) -> Self {
-                    Self::Edit(e)
-                }
-            }
             let md = opts.max_depth.unwrap_or(128);
-            match yc::for_each_yaml_doc_tape(bytes, md, D::Last, |t| {
-                if let Err(le) = check_tape_limits(fmt, opts, t) {
-                    return Err(Ye::Lim(le));
-                }
-                if cb(t, None) { Ok(()) } else { Err(Ye::Stop) }
-            }) {
-                Ok(()) | Err(Ye::Stop) => Ok(()),
-                Err(Ye::Lim(le)) => Err(le),
-                Err(Ye::Edit(e)) => Err(ed(fmt, e)),
-            }
+            stream_tapes!(EditError, |e| ed(fmt, e), |emit| {
+                yc::for_each_yaml_doc_tape(bytes, md, D::Last, |t| emit(t, None))
+            })
         }
         #[cfg(feature = "fmt-yaml")]
         F::Yaml => {
             use fmts::yaml::cst::{self as yc, DuplicateKeyPolicy as D};
-            let sb =
-                SourceBuf::from_utf8(bytes.to_vec()).map_err(|e| ed(fmt, EditError::Limit(e)))?;
             let md = opts.max_depth.unwrap_or(128);
-            let tree = yc::parse_yaml_cst_with_depth(sb, md).map_err(|e| ed(fmt, e))?;
+            let tree = yc::parse_yaml_cst_with_depth(source_buf(fmt, bytes)?, md)
+                .map_err(|e| ed(fmt, e))?;
             for i in 0..yc::document_nodes(&tree).len() {
                 let (t, fa, _) =
                     yc::project_yaml_document_tape(&tree, i, D::Last).map_err(|e| ed(fmt, e))?;
@@ -798,8 +775,6 @@ pub fn validate_bytes(
             fmts::json::validate_parallel(bytes, po, exec, cancel).map_err(Into::into)
         }
         #[cfg(feature = "fmt-json")]
-        F::Json => with_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| {}),
-        #[cfg(feature = "fmt-json")]
         F::Ndjson | F::Rfc7464 if !has_node_cap => {
             use fmts::json::Framing::{Ndjson, Rfc7464};
             let fr = if fmt == F::Ndjson { Ndjson } else { Rfc7464 };
@@ -812,10 +787,8 @@ pub fn validate_bytes(
             };
             fmts::json::validate_stream(bytes, fr, so, exec, cancel)
                 .map(|_| ())
-                .map_err(|e| retag_src(fmt, SourceError::from(e)))
+                .map_err(|e| retag_src(fmt, e))
         }
-        #[cfg(feature = "fmt-json")]
-        F::Ndjson | F::Rfc7464 => for_each_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-config")]
         F::Toml if opts.max_depth.is_none() && !has_node_cap => {
             if opts.toml_spec == Some(0) {
@@ -839,44 +812,28 @@ pub fn validate_bytes(
             let md = opts.max_depth.unwrap_or(128);
             fmts::yaml::cst::validate_yaml_with_depth(bytes, md).map_err(|e| ed(fmt, e))
         }
-        #[cfg(feature = "fmt-yaml")]
-        F::Yaml => for_each_doc_tape_dyn(bytes, F::Yaml, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-binary")]
         F::Cbor if !has_node_cap => {
             let mut co = fmts::cbor::CborOptions::default();
-            if let Some(md) = opts.max_depth {
-                co.max_depth = md;
-            }
+            co.max_depth = opts.max_depth.unwrap_or(co.max_depth);
             fmts::cbor::validate_stream_with_options(bytes, co).map_err(SourceError::from)
         }
         #[cfg(feature = "fmt-binary")]
-        F::Cbor => for_each_doc_tape_dyn(bytes, F::Cbor, opts, &mut |_, _| true),
-        #[cfg(feature = "fmt-binary")]
         F::MsgPack if !has_node_cap => {
             let mut mo = fmts::msgpack::MsgPackOptions::default();
-            if let Some(md) = opts.max_depth {
-                mo.max_depth = md;
-            }
+            mo.max_depth = opts.max_depth.unwrap_or(mo.max_depth);
             fmts::msgpack::validate_stream_with_options(bytes, mo).map_err(SourceError::from)
         }
-        #[cfg(feature = "fmt-binary")]
-        F::MsgPack => for_each_doc_tape_dyn(bytes, F::MsgPack, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
             let r = open_sheet(bytes, fmt)?;
             let so = sheet_read_options(&r, opts);
             if opts.sheet.is_some() {
-                r.read_sheet(&so).map_err(|e| {
-                    let s = SourceError::from(e);
-                    se(fmt, s.kind, &s.message)
-                })?;
+                r.read_sheet(&so).map(|_| ())
             } else {
-                r.read_workbook(&so).map_err(|e| {
-                    let s = SourceError::from(e);
-                    se(fmt, s.kind, &s.message)
-                })?;
+                r.read_workbook(&so).map(|_| ())
             }
-            Ok(())
+            .map_err(|e| retag_src(fmt, e))
         }
         #[cfg(feature = "fmt-sty")]
         F::Sty => {
@@ -891,7 +848,7 @@ pub fn validate_bytes(
             read_table_batches(bytes, fmt, opts, exec, cancel).map(|_| ())
         }
         f if f.caps().flags.contains(C::READ_TREE) => {
-            with_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| {})
+            for_each_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| true)
         }
         _ => Err(se(fmt, K::Unsupported, "feature not enabled: validator")),
     }
@@ -986,10 +943,7 @@ pub(crate) fn read_table_batches(
         F::Xlsx | F::Ods => {
             let r = open_sheet(bytes, fmt)?;
             let so = sheet_read_options(&r, opts);
-            let (sh, bs) = r.read_batches(&so).map_err(|e| {
-                let s = SourceError::from(e);
-                se(fmt, s.kind, &s.message)
-            })?;
+            let (sh, bs) = r.read_batches(&so).map_err(|e| retag_src(fmt, e))?;
             let (n, s) = sh
                 .columns
                 .into_iter()
@@ -1008,7 +962,10 @@ fn read_ndjson_table_batches(
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<TableBatches, SourceError> {
-    use crate::model::columnar::{ColSpec, DynMorselSource, NumericDriftMode, ProjectionPlan};
+    use crate::model::columnar::{
+        ColSpec, DynMorselSource, NumericDriftMode, ProjectionPlan, col_spec_for_logical_type,
+        widen_logical_type,
+    };
     use crate::model::format::Duplicates;
     use crate::model::{NodeKind as NK, node_flags};
 
@@ -1076,34 +1033,7 @@ fn read_ndjson_table_batches(
                 _ => LogicalType::Variant,
             };
             if let Some(pos) = names.iter().position(|n| n == key) {
-                schema[pos] = match (&schema[pos], &ty) {
-                    (LogicalType::Null, t) | (t, LogicalType::Null) => t.clone(),
-                    (a, b) if a == b => a.clone(),
-                    (LogicalType::Int64, LogicalType::UInt64)
-                    | (LogicalType::UInt64, LogicalType::Int64) => LogicalType::Decimal {
-                        precision: 20,
-                        scale: 0,
-                    },
-                    (
-                        LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Decimal { .. },
-                        LogicalType::Decimal { .. },
-                    )
-                    | (LogicalType::Decimal { .. }, LogicalType::Int64 | LogicalType::UInt64) => {
-                        LogicalType::Decimal {
-                            precision: 38,
-                            scale: 0,
-                        }
-                    }
-                    (
-                        LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Decimal { .. },
-                        LogicalType::Float64,
-                    )
-                    | (
-                        LogicalType::Float64,
-                        LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Decimal { .. },
-                    ) => LogicalType::Float64,
-                    _ => LogicalType::Variant,
-                };
+                schema[pos] = widen_logical_type(&schema[pos], &ty);
             } else {
                 names.push(String::from(key));
                 schema.push(ty);
@@ -1124,24 +1054,7 @@ fn read_ndjson_table_batches(
     let specs: Vec<(&[&str], ColSpec)> = path_slices
         .iter()
         .zip(&schema)
-        .map(|(p, t)| {
-            let cs = match t {
-                LogicalType::Int64 => ColSpec::Int64,
-                LogicalType::UInt64 => ColSpec::Decimal128 {
-                    precision: 20,
-                    scale: 0,
-                },
-                LogicalType::Decimal { precision, scale } => ColSpec::Decimal128 {
-                    precision: *precision,
-                    scale: *scale,
-                },
-                LogicalType::Float64 => ColSpec::Float64,
-                LogicalType::Bool => ColSpec::Bool,
-                LogicalType::Utf8 => ColSpec::Utf8,
-                _ => ColSpec::Dynamic,
-            };
-            (p.as_slice(), cs)
-        })
+        .map(|(p, t)| (p.as_slice(), col_spec_for_logical_type(t, false)))
         .collect();
     let plan = ProjectionPlan::compile(&specs, Duplicates::Last, NumericDriftMode::Sql3vl)?;
     let src = fmts::json::NdjsonSource::new(bytes, plan, fmts::json::NdjsonScanOptions::default())?;

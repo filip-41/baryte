@@ -455,7 +455,7 @@ impl MemoryReservation {
         let Ok(prev) = self
             .used
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
-                (cur > 0).then(|| cur.saturating_sub(bytes))
+                (cur > 0).then_some(cur.saturating_sub(bytes))
             })
         else {
             return;

@@ -1220,7 +1220,7 @@ fn build_dynamic_filter_for_keys(
     DynamicFilter::build_from_hashes(
         probe_col,
         key_hashes,
-        (!has_nan).then(|| min_s.zip(max_s)).flatten(),
+        (!has_nan).then_some(min_s.zip(max_s)).flatten(),
         keep_exact.then_some(exact),
         seed,
         cfg,
@@ -1716,7 +1716,7 @@ impl ScalarDfSummary {
             probe_col,
             self.key0_hashes,
             (!self.has_nan)
-                .then(|| self.min_s.zip(self.max_s))
+                .then_some(self.min_s.zip(self.max_s))
                 .flatten(),
             self.keep_exact.then_some(self.exact),
             seed,

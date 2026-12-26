@@ -17,10 +17,11 @@ use crate::lang::sql::{ColumnDef, TableSchema};
 use crate::model::columnar::{
     BudgetAccount, ColumnData, ColumnPredicate, ColumnStats, ColumnVector, DynamicFilter,
     DynamicFilterSlot, LogicalType, OwnedBatch, ScalarValue, ScanPredicate, SelectivityGate,
-    TableStats, ValidityBitmap, VectorBatch, apply_dynamic_filters_to_batch, eval_column_predicate,
+    TableStats, ValidityBitmap, VectorBatch, apply_dynamic_filters_to_batch, coerce_scalar_to_type,
+    eval_column_predicate, widen_logical_type,
 };
 #[cfg(feature = "fmt-json")]
-use crate::model::columnar::{CmpOp, PredicateOp};
+use crate::model::columnar::{CmpOp, PredicateOp, col_spec_for_logical_type};
 use crate::model::{NodeKind, SourceError, SourceErrorKind, TreeTape};
 
 use super::{col_name, make_batch, rows_to_batch};
@@ -129,12 +130,14 @@ pub trait TableSource: Send + Sync {
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
         let _ = budget;
         let batches = self.scan(projection, predicates, exec, cancel)?;
-        let schema = projected_logical_schema(&self.table_schema(), projection)?;
-        Ok(wrap_filtered(
-            OwnedBatchMorselSource::new(Arc::from(batches), schema, None),
+        open_owned_batches_source(
+            Arc::from(batches),
+            &self.table_schema(),
+            projection,
+            None,
             &[],
             dynamic_filter,
-        ))
+        )
     }
 
     /// Opens a lock-free parallel [`DynMorselSource`] with an optional [`ScanHint`]. Defaults to
@@ -310,14 +313,12 @@ impl DynMorselCursor<'static> for MultiDynFilterCursor<'_> {
             return Ok(false);
         }
         while self.inner.next_batch(out, cancel)? {
-            let mut keep = true;
-            for (slot, st) in self.slots.iter().zip(&mut self.states) {
-                if !apply_preds_and_slot(out, &[], Some(slot.as_ref()), st) {
-                    keep = false;
-                    break;
-                }
-            }
-            if keep {
+            if self
+                .slots
+                .iter()
+                .zip(&mut self.states)
+                .all(|(slot, st)| apply_preds_and_slot(out, &[], Some(slot.as_ref()), st))
+            {
                 return Ok(true);
             }
         }
@@ -377,6 +378,15 @@ impl OwnedBatchMorselSource {
 }
 
 #[inline]
+fn check_cancel(cancel: &dyn CancelToken) -> Result<(), EngineError> {
+    if cancel.is_cancelled() {
+        Err(EngineError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
 fn check_src_cancel(cancel: &dyn CancelToken, tag: &'static str) -> Result<(), SourceError> {
     if cancel.is_cancelled() {
         Err(SourceError::new(
@@ -387,6 +397,50 @@ fn check_src_cancel(cancel: &dyn CancelToken, tag: &'static str) -> Result<(), S
     } else {
         Ok(())
     }
+}
+
+fn open_owned_batches_source(
+    batches: Arc<[OwnedBatch]>,
+    table_schema: &TableSchema,
+    schema_proj: Option<&[usize]>,
+    batch_proj: Option<&[usize]>,
+    predicates: &[ScanPredicate],
+    dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+    let schema = projected_logical_schema(table_schema, schema_proj)?;
+    Ok(wrap_filtered(
+        OwnedBatchMorselSource::new(batches, schema, batch_proj.map(<[usize]>::to_vec)),
+        predicates,
+        dynamic_filter,
+    ))
+}
+
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
+fn try_row_count_source(
+    format: &'static str,
+    row_count: u64,
+    projection: Option<&[usize]>,
+    predicates: &[ScanPredicate],
+    dynamic_filter: &Option<Arc<DynamicFilterSlot>>,
+) -> Option<Box<dyn DynMorselSource<'static>>> {
+    (projection == Some(&[]) && predicates.is_empty() && dynamic_filter.is_none())
+        .then(|| Box::new(RowCountMorselSource::new(format, row_count)) as _)
+}
+
+fn null_constant_col(
+    ty: LogicalType,
+    len: usize,
+    absent: Option<Box<ValidityBitmap>>,
+) -> ColumnVector<'static> {
+    ColumnVector::with_validity_and_absent(
+        ty,
+        ColumnData::Constant {
+            value: ScalarValue::Null,
+            len,
+        },
+        (len > 0).then(|| ValidityBitmap::all_null(len)),
+        absent,
+    )
 }
 
 impl MorselSource<'static> for OwnedBatchMorselSource {
@@ -623,77 +677,6 @@ fn estimate_line_row_count(reader: &dyn crate::host::ReadAt, data_start: usize) 
     Some(usize::try_from(data_bytes.div_ceil(avg).max(1)).unwrap_or(usize::MAX))
 }
 
-fn widen_entry_type(cur: &LogicalType, vty: &LogicalType) -> LogicalType {
-    const DEC20: LogicalType = LogicalType::Decimal {
-        precision: 20,
-        scale: 0,
-    };
-    let cur = cur.unwrap_dict();
-    let vty = vty.unwrap_dict();
-    if *cur == LogicalType::Null {
-        return vty.clone();
-    }
-    if *vty == LogicalType::Null || cur == vty {
-        return cur.clone();
-    }
-    let is_num = |t: &LogicalType| {
-        matches!(
-            t,
-            LogicalType::Int32
-                | LogicalType::Int64
-                | LogicalType::UInt64
-                | LogicalType::Decimal { .. }
-        )
-    };
-    let is_int_or_d20 = |t: &LogicalType| {
-        matches!(
-            t,
-            LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64
-        ) || *t == DEC20
-    };
-    if (*cur == LogicalType::Float64 && is_num(vty))
-        || (*vty == LogicalType::Float64 && is_num(cur))
-    {
-        LogicalType::Float64
-    } else if matches!(
-        (cur, vty),
-        (LogicalType::Int32, LogicalType::Int64) | (LogicalType::Int64, LogicalType::Int32)
-    ) {
-        LogicalType::Int64
-    } else if is_int_or_d20(cur) && is_int_or_d20(vty) {
-        DEC20
-    } else {
-        LogicalType::Variant
-    }
-}
-
-fn coerce_entry_scalar(ty: &LogicalType, val: ScalarValue) -> ScalarValue {
-    let int_val = match val {
-        ScalarValue::Int32(n) => Some(i128::from(n)),
-        ScalarValue::Int64(n) => Some(i128::from(n)),
-        ScalarValue::UInt64(n) => Some(i128::from(n)),
-        _ => None,
-    };
-    match (ty, int_val) {
-        (LogicalType::Int64, Some(_)) if matches!(val, ScalarValue::Int32(_)) => {
-            ScalarValue::Int64(int_val.unwrap() as i64)
-        }
-        (LogicalType::Float64, Some(n)) => ScalarValue::Float64(n as f64),
-        (
-            LogicalType::Decimal {
-                precision: 20,
-                scale: 0,
-            },
-            Some(n),
-        ) => ScalarValue::Decimal128 {
-            value: n,
-            precision: 20,
-            scale: 0,
-        },
-        _ => val,
-    }
-}
-
 fn coerce_column_to_type(
     col: ColumnVector<'static>,
     target: &LogicalType,
@@ -718,62 +701,38 @@ fn coerce_column_to_type(
             col.absent().cloned().map(Box::new),
         ));
     }
+    let abs = col.absent().cloned().map(Box::new);
     if col.logical_type == LogicalType::Null {
-        let abs = col.absent().cloned().map(Box::new);
-        let val = (raw_len > 0).then(|| ValidityBitmap::all_null(raw_len));
-        return Ok(ColumnVector::with_validity_and_absent(
-            target.clone(),
-            ColumnData::Constant {
-                value: ScalarValue::Null,
-                len: raw_len,
-            },
-            val,
-            abs,
-        ));
+        return Ok(null_constant_col(target.clone(), raw_len, abs));
     }
     let val = col.validity().cloned();
-    let abs = col.absent().cloned().map(Box::new);
+    macro_rules! widen_flat {
+        ($lt:expr, $var:ident, $v:expr, $cast:expr) => {
+            return Ok(ColumnVector::with_validity_and_absent(
+                $lt,
+                ColumnData::$var($v.iter().map($cast).collect()),
+                val,
+                abs,
+            ))
+        };
+    }
     match (target, &col.data) {
         (LogicalType::Int64, ColumnData::FlatI32(v)) => {
-            let widened: Vec<i64> = v.iter().map(|&x| i64::from(x)).collect();
-            return Ok(ColumnVector::with_validity_and_absent(
-                LogicalType::Int64,
-                ColumnData::FlatI64(widened),
-                val,
-                abs,
-            ));
+            widen_flat!(LogicalType::Int64, FlatI64, v, |&x| i64::from(x));
         }
         (LogicalType::Float64, ColumnData::FlatI32(v)) => {
-            let widened: Vec<f64> = v.iter().map(|&x| f64::from(x)).collect();
-            return Ok(ColumnVector::with_validity_and_absent(
-                LogicalType::Float64,
-                ColumnData::FlatF64(widened),
-                val,
-                abs,
-            ));
+            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| f64::from(x));
         }
         (LogicalType::Float64, ColumnData::FlatI64(v)) => {
-            let widened: Vec<f64> = v.iter().map(|&x| x as f64).collect();
-            return Ok(ColumnVector::with_validity_and_absent(
-                LogicalType::Float64,
-                ColumnData::FlatF64(widened),
-                val,
-                abs,
-            ));
+            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| x as f64);
         }
         (LogicalType::Float64, ColumnData::FlatU64(v)) => {
-            let widened: Vec<f64> = v.iter().map(|&x| x as f64).collect();
-            return Ok(ColumnVector::with_validity_and_absent(
-                LogicalType::Float64,
-                ColumnData::FlatF64(widened),
-                val,
-                abs,
-            ));
+            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| x as f64);
         }
         _ => {}
     }
     let vals: Vec<ScalarValue> = (0..raw_len)
-        .map(|r| coerce_entry_scalar(target, col.slice_row_typed_scalar(r)))
+        .map(|r| coerce_scalar_to_type(target, col.slice_row_typed_scalar(r)))
         .collect();
     scalars_to_column(target.clone(), &vals).map_err(|e| {
         SourceError::new(
@@ -830,7 +789,7 @@ impl BatchTableSource {
             for (k, val) in fields {
                 let (key, vty) = (k.into(), val.logical_type());
                 let cpos = if let Some(p) = col_names.iter().position(|n| n == &key) {
-                    col_types[p] = widen_entry_type(&col_types[p], &vty);
+                    col_types[p] = widen_logical_type(&col_types[p], &vty);
                     p
                 } else {
                     col_names.push(key);
@@ -846,7 +805,7 @@ impl BatchTableSource {
         for row in &mut rows {
             for (slot, ty) in row.iter_mut().zip(&col_types) {
                 let v = core::mem::replace(slot, ScalarValue::Null);
-                *slot = coerce_entry_scalar(ty, v);
+                *slot = coerce_scalar_to_type(ty, v);
             }
         }
         Self::from_rows(
@@ -938,6 +897,12 @@ macro_rules! impl_table_source_meta {
             $hint(self)
         }
     };
+    ($schema_field:ident, $hint:expr, $exact:expr) => {
+        impl_table_source_meta!($schema_field, $hint);
+        fn exact_row_count(&self) -> Option<u64> {
+            $exact(self)
+        }
+    };
 }
 
 fn compute_batch_col_stats(batches: &[OwnedBatch], col_idx: usize) -> ColumnStats {
@@ -957,57 +922,37 @@ fn compute_batch_col_stats(batches: &[OwnedBatch], col_idx: usize) -> ColumnStat
             }
             match &col.data {
                 ColumnData::FlatI64(v) => {
-                    let x = v[p];
-                    i_mm = Some(i_mm.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+                    i_mm = Some(i_mm.map_or((v[p], v[p]), |(lo, hi)| (lo.min(v[p]), hi.max(v[p]))));
                 }
                 ColumnData::FlatI32(v) => {
                     let x = i64::from(v[p]);
                     i_mm = Some(i_mm.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
                 }
                 ColumnData::FlatU64(v) => {
-                    let x = v[p];
-                    u_mm = Some(u_mm.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+                    u_mm = Some(u_mm.map_or((v[p], v[p]), |(lo, hi)| (lo.min(v[p]), hi.max(v[p]))));
                 }
                 ColumnData::FlatF64(v) if !v[p].is_nan() => {
-                    let x = v[p];
-                    f_mm = Some(f_mm.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+                    f_mm = Some(f_mm.map_or((v[p], v[p]), |(lo, hi)| (lo.min(v[p]), hi.max(v[p]))));
                 }
                 _ => {}
             }
         }
     }
-    let pair =
-        |o: Option<(ScalarValue, ScalarValue)>| o.map_or((None, None), |(a, b)| (Some(a), Some(b)));
+    fn map_pair<T: Copy>(
+        o: Option<(T, T)>,
+        f: impl Fn(T) -> ScalarValue,
+    ) -> (Option<ScalarValue>, Option<ScalarValue>) {
+        o.map_or((None, None), |(a, b)| (Some(f(a)), Some(f(b))))
+    }
     let (min, max) = match col_ty {
-        Some(LogicalType::Int64) => {
-            pair(i_mm.map(|(a, b)| (ScalarValue::Int64(a), ScalarValue::Int64(b))))
-        }
-        Some(LogicalType::Int32) => {
-            pair(i_mm.map(|(a, b)| (ScalarValue::Int32(a as i32), ScalarValue::Int32(b as i32))))
-        }
-        Some(LogicalType::Date32) => {
-            pair(i_mm.map(|(a, b)| (ScalarValue::Date32(a as i32), ScalarValue::Date32(b as i32))))
-        }
-        Some(LogicalType::Timestamp64 { unit, tz_id }) => pair(i_mm.map(|(a, b)| {
-            (
-                ScalarValue::Timestamp64 {
-                    ticks: a,
-                    unit,
-                    tz_id,
-                },
-                ScalarValue::Timestamp64 {
-                    ticks: b,
-                    unit,
-                    tz_id,
-                },
-            )
-        })),
-        Some(LogicalType::UInt64) => {
-            pair(u_mm.map(|(a, b)| (ScalarValue::UInt64(a), ScalarValue::UInt64(b))))
-        }
-        Some(LogicalType::Float64) => {
-            pair(f_mm.map(|(a, b)| (ScalarValue::Float64(a), ScalarValue::Float64(b))))
-        }
+        Some(LogicalType::Int64) => map_pair(i_mm, ScalarValue::Int64),
+        Some(LogicalType::Int32) => map_pair(i_mm, |x| ScalarValue::Int32(x as i32)),
+        Some(LogicalType::Date32) => map_pair(i_mm, |x| ScalarValue::Date32(x as i32)),
+        Some(LogicalType::Timestamp64 { unit, tz_id }) => map_pair(i_mm, |ticks| {
+            ScalarValue::Timestamp64 { ticks, unit, tz_id }
+        }),
+        Some(LogicalType::UInt64) => map_pair(u_mm, ScalarValue::UInt64),
+        Some(LogicalType::Float64) => map_pair(f_mm, ScalarValue::Float64),
         _ => (None, None),
     };
     ColumnStats {
@@ -1019,12 +964,11 @@ fn compute_batch_col_stats(batches: &[OwnedBatch], col_idx: usize) -> ColumnStat
 }
 
 impl TableSource for BatchTableSource {
-    impl_table_source_meta!(schema, |s: &Self| Some(
-        s.batches.iter().map(VectorBatch::len).sum()
-    ));
-    fn exact_row_count(&self) -> Option<u64> {
-        u64::try_from(self.batches.iter().map(VectorBatch::len).sum::<usize>()).ok()
-    }
+    impl_table_source_meta!(
+        schema,
+        |s: &Self| Some(s.batches.iter().map(VectorBatch::len).sum()),
+        |s: &Self| u64::try_from(s.batches.iter().map(VectorBatch::len).sum::<usize>()).ok()
+    );
     fn may_drift_schema(&self) -> bool {
         self.batches.iter().any(|b| b.outlier_mask.is_some())
     }
@@ -1052,19 +996,15 @@ impl TableSource for BatchTableSource {
         _: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let schema = projected_logical_schema(&self.schema, projection)?;
-        Ok(wrap_filtered(
-            OwnedBatchMorselSource::new(
-                Arc::clone(&self.batches),
-                schema,
-                projection.map(<[usize]>::to_vec),
-            ),
+        check_cancel(cancel)?;
+        open_owned_batches_source(
+            Arc::clone(&self.batches),
+            &self.schema,
+            projection,
+            projection,
             predicates,
             dynamic_filter,
-        ))
+        )
     }
 }
 
@@ -1158,7 +1098,7 @@ impl UnionTableSource {
                 for c in &s.columns {
                     let cty = c.logical_type.unwrap_dict();
                     if let Some(pos) = col_names.iter().position(|n| n == &c.name) {
-                        col_types[pos] = widen_entry_type(&col_types[pos], cty);
+                        col_types[pos] = widen_logical_type(&col_types[pos], cty);
                     } else {
                         col_names.push(c.name.clone());
                         col_types.push(cty.clone());
@@ -1311,15 +1251,7 @@ impl DynMorselCursor<'static> for UnionMorselCursor<'_> {
                         out_cols.push(coerce_column_to_type(col, target_ty, raw_len)?);
                     }
                     UnionColPlan::MissingNull(ty) => {
-                        let val = (raw_len > 0).then(|| ValidityBitmap::all_null(raw_len));
-                        out_cols.push(ColumnVector::with_validity(
-                            ty.clone(),
-                            ColumnData::Constant {
-                                value: ScalarValue::Null,
-                                len: raw_len,
-                            },
-                            val,
-                        ));
+                        out_cols.push(null_constant_col(ty.clone(), raw_len, None));
                     }
                     UnionColPlan::Filename(name) => {
                         out_cols.push(ColumnVector::new(
@@ -1392,15 +1324,7 @@ fn constant_pred_matches(col: &ColumnVector<'_>, op: &crate::model::columnar::Pr
 }
 
 impl TableSource for UnionTableSource {
-    fn table_schema(&self) -> TableSchema {
-        self.schema.clone()
-    }
-    fn row_count_hint(&self) -> Option<usize> {
-        self.estimated_rows
-    }
-    fn exact_row_count(&self) -> Option<u64> {
-        self.exact_rows
-    }
+    impl_table_source_meta!(schema, |s: &Self| s.estimated_rows, |s: &Self| s.exact_rows);
     fn may_drift_schema(&self) -> bool {
         self.sources.iter().any(|(_, s)| s.may_drift_schema())
     }
@@ -1413,9 +1337,7 @@ impl TableSource for UnionTableSource {
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
+        check_cancel(cancel)?;
         let out_schema = projected_logical_schema(&self.schema, projection)?;
         let out_cols: Vec<usize> = projection.map_or_else(
             || (0..self.schema.columns.len()).collect(),
@@ -1467,15 +1389,8 @@ impl TableSource for UnionTableSource {
                         }
                     }
                     UnionColPlan::MissingNull(ty) => {
-                        let c = ColumnVector::with_validity(
-                            ty.clone(),
-                            ColumnData::Constant {
-                                value: ScalarValue::Null,
-                                len: 1,
-                            },
-                            Some(ValidityBitmap::all_null(1)),
-                        );
-                        if !constant_pred_matches(&c, &pred.op) {
+                        if !constant_pred_matches(&null_constant_col(ty.clone(), 1, None), &pred.op)
+                        {
                             continue 'file;
                         }
                     }
@@ -1631,10 +1546,11 @@ impl ParquetTableSource {
 
 #[cfg(feature = "fmt-parquet")]
 impl TableSource for ParquetTableSource {
-    impl_table_source_meta!(table_schema, |s: &Self| usize::try_from(s.row_count).ok());
-    fn exact_row_count(&self) -> Option<u64> {
-        Some(self.row_count)
-    }
+    impl_table_source_meta!(
+        table_schema,
+        |s: &Self| usize::try_from(s.row_count).ok(),
+        |s: &Self| Some(s.row_count)
+    );
     fn open_source(
         &self,
         projection: Option<&[usize]>,
@@ -1644,15 +1560,15 @@ impl TableSource for ParquetTableSource {
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        if projection == Some(&[]) && predicates.is_empty() && dynamic_filter.is_none() {
-            return Ok(Box::new(RowCountMorselSource {
-                format: "parquet",
-                row_count: self.row_count,
-                next_chunk: core::sync::atomic::AtomicU64::new(0),
-            }));
+        check_cancel(cancel)?;
+        if let Some(rc) = try_row_count_source(
+            "parquet",
+            self.row_count,
+            projection,
+            predicates,
+            &dynamic_filter,
+        ) {
+            return Ok(rc);
         }
         let opts = crate::formats::parquet::ParquetReadOptions {
             projection: projection.map(<[usize]>::to_vec),
@@ -1841,10 +1757,8 @@ impl TableSource for NdjsonTableSource {
         _: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-        use crate::model::columnar::{ColSpec, Duplicates, NumericDriftMode, ProjectionPlan};
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
+        use crate::model::columnar::{Duplicates, NumericDriftMode, ProjectionPlan};
+        check_cancel(cancel)?;
         let _ = projected_logical_schema(&self.table_schema, projection)?;
         let cols: Vec<usize> = projection.map_or_else(
             || (0..self.table_schema.columns.len()).collect(),
@@ -1858,14 +1772,10 @@ impl TableSource for NdjsonTableSource {
             .iter()
             .zip(&cols)
             .map(|(p, &c)| {
-                let spec = match self.table_schema.columns[c].logical_type {
-                    LogicalType::Bool => ColSpec::Bool,
-                    LogicalType::Int32 | LogicalType::Int64 => ColSpec::AdaptiveNumeric,
-                    LogicalType::Float64 => ColSpec::Float64,
-                    LogicalType::Utf8 => ColSpec::Utf8,
-                    _ => ColSpec::Dynamic,
-                };
-                (p.as_slice(), spec)
+                (
+                    p.as_slice(),
+                    col_spec_for_logical_type(&self.table_schema.columns[c].logical_type, true),
+                )
             })
             .collect();
         let plan = ProjectionPlan::compile(&pairs, Duplicates::Last, NumericDriftMode::Sql3vl)
@@ -1956,9 +1866,7 @@ impl TableSource for ArrowTableSource {
         _: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
+        check_cancel(cancel)?;
         match &self.backing {
             ArrowBacking::File(r) => {
                 let opts = crate::formats::arrow::ArrowReadOptions {
@@ -1973,18 +1881,14 @@ impl TableSource for ArrowTableSource {
                 }
                 Ok(wrap_filtered(src, &[], dynamic_filter))
             }
-            ArrowBacking::Stream(bs) => {
-                let schema = projected_logical_schema(&self.table_schema, projection)?;
-                Ok(wrap_filtered(
-                    OwnedBatchMorselSource::new(
-                        Arc::clone(bs),
-                        schema,
-                        projection.map(<[usize]>::to_vec),
-                    ),
-                    predicates,
-                    dynamic_filter,
-                ))
-            }
+            ArrowBacking::Stream(bs) => open_owned_batches_source(
+                Arc::clone(bs),
+                &self.table_schema,
+                projection,
+                projection,
+                predicates,
+                dynamic_filter,
+            ),
         }
     }
 }
@@ -2026,12 +1930,11 @@ impl StyTableSource {
 
 #[cfg(feature = "fmt-sty")]
 impl TableSource for StyTableSource {
-    impl_table_source_meta!(table_schema, |s: &Self| usize::try_from(s.meta.row_count())
-        .ok());
-
-    fn exact_row_count(&self) -> Option<u64> {
-        Some(self.meta.row_count())
-    }
+    impl_table_source_meta!(
+        table_schema,
+        |s: &Self| usize::try_from(s.meta.row_count()).ok(),
+        |s: &Self| Some(s.meta.row_count())
+    );
 
     fn table_stats(&self) -> Option<TableStats> {
         use crate::engine::sketches::UltraLogLog;
@@ -2089,15 +1992,15 @@ impl TableSource for StyTableSource {
         _: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        if projection == Some(&[]) && predicates.is_empty() && dynamic_filter.is_none() {
-            return Ok(Box::new(RowCountMorselSource {
-                format: "sty",
-                row_count: self.meta.row_count(),
-                next_chunk: core::sync::atomic::AtomicU64::new(0),
-            }));
+        check_cancel(cancel)?;
+        if let Some(rc) = try_row_count_source(
+            "sty",
+            self.meta.row_count(),
+            projection,
+            predicates,
+            &dynamic_filter,
+        ) {
+            return Ok(rc);
         }
         let opts = crate::formats::sty::StyReadOptions {
             projection: projection.map(<[usize]>::to_vec),

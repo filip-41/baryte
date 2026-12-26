@@ -116,7 +116,7 @@ pub(crate) fn decode_stat_scalar(bytes: &[u8], col: &ColumnMeta) -> Option<Scala
         }
         PhysicalType::Float => {
             let v = f32::from_le_bytes(bytes.try_into().ok()?);
-            (!v.is_nan()).then(|| ScalarValue::Float64(f64::from(v)))
+            (!v.is_nan()).then_some(ScalarValue::Float64(f64::from(v)))
         }
         PhysicalType::Double => {
             let v = f64::from_le_bytes(bytes.try_into().ok()?);

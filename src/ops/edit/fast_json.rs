@@ -50,7 +50,7 @@ fn json_scalar_span(
     kind: NodeKind,
     flags: u16,
 ) -> Option<(usize, usize)> {
-    let e = ((flags & node_flags::IN_ARENA) == 0).then(|| s.checked_add(len))??;
+    let e = ((flags & node_flags::IN_ARENA) == 0).then_some(s.checked_add(len))??;
     match kind {
         NodeKind::Null | NodeKind::False | NodeKind::True | NodeKind::Number => {
             (e <= src.len()).then_some((s, e))
