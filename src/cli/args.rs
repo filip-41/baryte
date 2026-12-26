@@ -63,19 +63,26 @@ INPUT, OUTPUT & SUBCOMMAND OPTIONS:
   --stat / --no-moves          Show summary counts / disable move detection (diff)
   --key COLS                   Primary key column(s) for diff/merge/db import
   --budget-bytes N             Incremental maintenance byte budget (db compact)
+  --cols COLS                  Indexed column(s) (db index create)
+  --unique / --secondary / --search
+                               Index kind (db index create; default: --unique)
+  --weights W[,W...]           Per-column BM25F weights (db index create --search)
   --strategy MODE              ours, theirs, strict, conflict-markers (merge)
   --diff                       Preview unified diff without writing changes (fmt/edit/patch)
   --create / --upsert          Create missing keys/paths during edit
   --verify                     Run post-commit CST verifier (edit/patch)
   --edit-anchors               Allow unsharing YAML anchors/aliases during edit/patch
-  --seq / --stream / --stream-errors
+  --seq                        Read and write RFC 7464 JSON text sequences
+  --stream / --stream-errors   Emit jq [path, leaf] stream events (--jq only)
   -n/--null-input, -R/--raw-input, -s/--slurp, -e/--exit-status
   -c/--compact-output, -r/--raw-output, -j/--join-output, --raw-output0
   -S/--sort-keys, -a/--ascii-output, -C/--color-output, -M/--monochrome-output
-  --color auto|always|never, --tab, --indent N, --unbuffered
+  --color auto|always|never, --tab, --unbuffered
+  --indent N                   Indent width -1..7 (-1 = tab)
   -f/--from-file FILE, -L/--library-path DIR, --arg, --argjson, --rawfile, --slurpfile
   --args, --jsonargs, --explain, --explain-analyze, -i/--in-place, --check
-  --threads N, --max-depth N, --max-memory N, --max-steps N, --max-nodes N
+  --threads N, --max-depth N, --max-steps N, --max-nodes N
+  --max-memory N               Memory budget in bytes (plain integer, no suffix)
   -h/--help, -V/--version
 
 EXIT CODES:
@@ -117,7 +124,8 @@ OPTIONS:
   --sheet NAME|IDX    Select worksheet (XLSX/ODS)
   --eval-formulas     Re-evaluate spreadsheet formulas
   --header/--no-header, --delimiter, --quote, --all-strings, --comment, --ragged
-  --max-depth N, --max-nodes N, --max-memory N, --threads N
+  --max-depth N, --max-nodes N, --max-memory BYTES, --threads N
+  --max-steps N       Step budget for 'check --sq' scripts
   -f/--from-file FILE Load sq check script from FILE
   -C/--color-output, -M/--monochrome-output, --color auto|always|never
 "
@@ -140,6 +148,8 @@ EDIT GRAMMAR (default / --jq):
   Pipe multiple operations with '|' (e.g. '.a = 1 | del(.b)')
 
 OPTIONS:
+  --from FORMAT        Force input format
+  -f/--from-file FILE  Load the edit script from FILE
   -i/--in-place        Atomically update file(s) in place (refuses compressed files)
   -o/--output FILE     Write edited output to FILE (atomic on overwrite)
   --check              Exit 1 if any file would change (lists dirty files on stderr)
@@ -161,6 +171,8 @@ USAGE:
   PATCH may be an inline JSON Patch array '[{\"op\":...}]' or a path to a JSON Patch file.
 
 OPTIONS:
+  --from FORMAT        Force input format
+  -f/--from-file FILE  Load the JSON Patch from FILE
   -i/--in-place        Atomically update file(s) in place (refuses compressed files)
   -o/--output FILE     Write patched output to FILE
   --check              Exit 1 if any file would change
@@ -184,11 +196,13 @@ OPTIONS:
   -o/--output FILE     Write output to FILE (atomic on overwrite)
   --check              Exit 1 if any file would be reformatted
   --diff               Print unified diff preview without writing
-  -c/--compact-output, --indent N, --tab, -S/--sort-keys, -a/--ascii-output
+  -c/--compact-output, --indent -1..7, --tab, -S/--sort-keys, -a/--ascii-output
   --facts-policy MODE  preserve, drop, strict, warn
   --binary-format MODE base64, hex
   --show-tags          Surface CBOR/YAML/MsgPack tags in JSON output
   --sheet, --eval-formulas, --expand-env, --delimiter, --header/--no-header, --quote
+  --all-strings, --comment CHAR, --ragged
+  --threads N, --max-depth N, --max-nodes N, --max-memory BYTES
 "
         }
         Some(HelpTopic::Diff) => {
@@ -239,6 +253,8 @@ OPTIONS:
   --from FORMAT        Force input format
   --to FORMAT          Output format: json (default), yaml, toml, csv, table
   --table              Shorthand for --to table
+  --header/--no-header, --delimiter, --quote, --all-strings, --comment (CSV/TSV)
+  --max-memory BYTES   Memory budget for footer/header reads
   -c/--compact-output, -C/--color-output, -M/--monochrome-output
 "
         }
@@ -265,6 +281,12 @@ OPTIONS:
   --search             Create a full-text / trigram search index
   --weights W[,W...]   Per-column BM25F weights for 'db index create --search'
   --from FORMAT        Force input format on import (csv, parquet, arrow, ndjson, json, xlsx, sty, ...)
+  --header/--no-header, --delimiter, --quote, --all-strings, --comment, --ragged
+                       CSV/TSV read options on import
+  --sheet NAME|IDX, --eval-formulas
+                       XLSX/ODS read options on import
+  --threads N          Worker threads for import/export
+  -e/--exit-status     Exit 4 if export emitted no rows
   --to FORMAT          Output format on export/status/verify (json, ndjson, csv, parquet, arrow, sty, xlsx, yaml, toml, table)
   -o/--output FILE     Write output to FILE instead of stdout
   --budget-bytes N     Incremental maintenance byte budget for 'db compact' (default: full compaction)
@@ -711,6 +733,10 @@ fn parse_fmt(raw: &str, flag: &str, caps: CapFlags) -> Result<FormatId, CliError
     Ok(f)
 }
 
+const HELP_TOPICS: &[&str] = &[
+    "validate", "check", "edit", "patch", "fmt", "diff", "merge", "inspect", "db",
+];
+
 fn parse_help_topic(s: &str) -> Option<HelpTopic> {
     match s {
         "validate" | "check" => Some(HelpTopic::Validate),
@@ -1111,15 +1137,19 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     && amode == ArgsMode::None
                 {
                     if s == "help" {
-                        let topic = p
-                            .next()
-                            .ok()
-                            .flatten()
-                            .and_then(|a| match a {
-                                Value(v) => v.into_string().ok(),
-                                _ => None,
-                            })
-                            .and_then(|t| parse_help_topic(&t));
+                        let topic = match p.next().map_err(uerr)? {
+                            Some(Value(v)) => {
+                                let t = os_str(v, "help")?;
+                                let Some(topic) = parse_help_topic(&t) else {
+                                    let hint = did_you_mean(&t, HELP_TOPICS.iter().copied())
+                                        .map(|c| format!(" (did you mean '{c}'?)"))
+                                        .unwrap_or_default();
+                                    return Err(uerr(format!("unknown help topic '{t}'{hint}")));
+                                };
+                                Some(topic)
+                            }
+                            _ => None,
+                        };
                         o.subcommand = Subcommand::Help(topic);
                         return Ok(o);
                     }
@@ -1245,6 +1275,10 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
             if o.output_file.is_some() {
                 return Err(uerr("--output is not supported with 'validate'/'check'"));
             }
+            let sq_check = (o.filter_file.is_some() || o.explicit_lang) && o.lang == QueryLang::Sq;
+            if o.max_steps.is_some() && !sq_check {
+                return Err(uerr("--max-steps is only supported with 'check --sq'"));
+            }
         }
         Subcommand::Diff => {
             if o.in_place {
@@ -1257,6 +1291,9 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
         Subcommand::Merge => {
             if o.check {
                 return Err(uerr("--check is not supported with 'merge'"));
+            }
+            if o.diff_preview {
+                return Err(uerr("--diff is not supported with 'merge'"));
             }
             if o.keys.len() > 1 {
                 return Err(uerr(
@@ -1278,6 +1315,14 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
                     "fmt --to {} does not support multiple input files (use --sql 'SELECT * FROM _' to union files)",
                     f.name()
                 )));
+            }
+        }
+        Subcommand::Inspect => {
+            if o.sheet.is_some() {
+                return Err(uerr("--sheet is not supported with 'inspect'"));
+            }
+            if o.explain || o.explain_analyze {
+                return Err(uerr("--explain is not supported with 'inspect'"));
             }
         }
         Subcommand::Db(None) => {
@@ -1334,4 +1379,72 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
         o.to.get_or_insert(OutputFormat::Format(FormatId::Rfc7464));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::diag::EXIT_USAGE;
+
+    fn parse(args: &[&str]) -> Result<CliOptions, CliError> {
+        parse_args_from(lexopt::Parser::from_args(args.iter().copied()))
+    }
+
+    fn usage_err(args: &[&str]) -> String {
+        let e = parse(args).expect_err("expected usage error");
+        assert_eq!(e.exit_code, EXIT_USAGE, "{}", e.message);
+        e.message
+    }
+
+    #[test]
+    fn help_topics() {
+        assert_eq!(parse(&["help"]).unwrap().subcommand, Subcommand::Help(None));
+        assert_eq!(
+            parse(&["help", "check"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::Validate))
+        );
+        assert_eq!(
+            parse(&["help", "db"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::Db))
+        );
+        for t in HELP_TOPICS {
+            assert!(parse_help_topic(t).is_some(), "{t}");
+        }
+    }
+
+    #[test]
+    fn help_unknown_topic_is_usage_error() {
+        let m = usage_err(&["help", "mege"]);
+        assert!(m.contains("unknown help topic 'mege'"), "{m}");
+        assert!(m.contains("did you mean 'merge'?"), "{m}");
+        let m = usage_err(&["help", "zzzzzzzz"]);
+        assert!(!m.contains("did you mean"), "{m}");
+    }
+
+    #[test]
+    fn rejects_ignored_flag_combinations() {
+        let m = usage_err(&["merge", "--diff", "a", "b", "c"]);
+        assert!(m.contains("--diff is not supported with 'merge'"), "{m}");
+        let m = usage_err(&["inspect", "--sheet", "1", "a.xlsx"]);
+        assert!(m.contains("--sheet is not supported with 'inspect'"), "{m}");
+        let m = usage_err(&["inspect", "--explain", "a.csv"]);
+        assert!(
+            m.contains("--explain is not supported with 'inspect'"),
+            "{m}"
+        );
+        let m = usage_err(&["validate", "--max-steps", "5", "a.json"]);
+        assert!(
+            m.contains("--max-steps is only supported with 'check --sq'"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn accepts_supported_flag_combinations() {
+        parse(&["check", "--sq", "--max-steps", "5", "true", "a.json"]).unwrap();
+        parse(&["check", "-f", "rules.sq", "--max-steps", "5", "a.json"]).unwrap();
+        parse(&["validate", "--sheet", "1", "a.xlsx"]).unwrap();
+        parse(&["fmt", "--diff", "a.json"]).unwrap();
+        parse(&["inspect", "--max-memory", "1024", "a.csv"]).unwrap();
+    }
 }

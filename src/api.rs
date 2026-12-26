@@ -1,6 +1,16 @@
-//! Ergonomic top-level public facade (`stury::*`) for format detection, validation, streaming
-//! cross-format conversion, byte-preserving CST editing, and semantic diffing (`no_std + alloc`,
-//! `#![forbid(unsafe_code)]`).
+//! Ergonomic top-level public facade (`stury::*`) (`no_std + alloc`, `#![forbid(unsafe_code)]`):
+//!
+//! - [`sniff`], [`validate`] / [`validate_with_options`]: format detection and validation.
+//! - [`format()`]: canonical reformatting within one format.
+//! - [`convert`] / [`convert_with_read_options`]: streaming cross-format conversion, including
+//!   native `.sty` columnar container read/write via [`FormatId::Sty`] (`fmt-sty`).
+//! - [`edit`] (`cst`): byte-preserving CST editing through [`EditSession`].
+//! - [`diff`] / [`diff_formats`], [`patch`], [`merge`] (`cst`): semantic diff, RFC 6902 patch
+//!   application, and three-way merge.
+//!
+//! Every facade function returns [`Error`]; module errors (`.sty`, `.dbsty/`, schema, `serde`
+//! bridge, edit, diff, query) convert into it with `?`, keeping the original as
+//! [`core::error::Error::source`].
 
 #![forbid(unsafe_code)]
 
@@ -30,7 +40,8 @@ pub use crate::ops::diff::{
 };
 #[cfg(feature = "cst")]
 pub use crate::ops::edit::{
-    CommitResult, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position, ValueSpec,
+    CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position,
+    ValueSpec,
 };
 #[cfg(feature = "query-core")]
 pub use crate::ops::query::{QueryEngine, TableSource};
@@ -61,6 +72,10 @@ pub enum ErrorKind {
     Edit,
     /// Query compilation or execution failed.
     Query,
+    /// Native `.dbsty/` lock, catalog, read-only, or transaction conflict/constraint failure.
+    Storage,
+    /// Schema document is invalid, unresolvable, or uses an unsupported dialect feature.
+    Schema,
 }
 
 /// Unified error returned by top-level [`crate`] facade functions.
@@ -178,13 +193,51 @@ impl From<SourceError> for Error {
     }
 }
 
-macro_rules! err_from { ($($(#[$m:meta])* $ty:ty => |$e:ident| $k:expr;)*) => {$(
-    $(#[$m])* impl From<$ty> for Error {
-        fn from($e: $ty) -> Self {
-            Self { kind: $k, format: None, offset: None, message: Cow::Owned(alloc::format!("{}", $e)), source: Some(Box::new($e)) }
+macro_rules! err_from {
+    (@opt) => { None };
+    (@opt $x:expr) => { $x };
+    ($($(#[$m:meta])* $ty:ty => |$e:ident| $k:expr $(, format $f:expr)? $(, offset $o:expr)?;)*) => {$(
+        $(#[$m])* impl From<$ty> for Error {
+            fn from($e: $ty) -> Self {
+                Self {
+                    kind: $k,
+                    format: err_from!(@opt $($f)?),
+                    offset: err_from!(@opt $($o)?),
+                    message: Cow::Owned(alloc::format!("{}", $e)),
+                    source: Some(Box::new($e)),
+                }
+            }
         }
+    )*};
+}
+
+#[cfg(feature = "fmt-sty")]
+const fn sty_kind(e: &crate::formats::sty::StyError) -> ErrorKind {
+    use crate::formats::sty::StyError as S;
+    match e {
+        S::Io(_) => ErrorKind::Io,
+        S::UnsupportedCapability(_) => ErrorKind::UnsupportedFormat,
+        S::AddressSpaceOverflow | S::OutOfMemory => ErrorKind::LimitExceeded,
+        S::InvalidArgument(_) => ErrorKind::InvalidOption,
+        S::Cancelled => ErrorKind::Cancelled,
+        _ => ErrorKind::Syntax,
     }
-)*}; }
+}
+
+#[cfg(feature = "dbsty")]
+const fn db_kind(e: &crate::ops::store::DbError) -> ErrorKind {
+    use crate::ops::store::DbError as D;
+    match e {
+        D::Io(_) | D::IoPoisoned => ErrorKind::Io,
+        D::Sty(s) => sty_kind(s),
+        D::Locked | D::ReadOnly | D::NotFound(_) | D::AlreadyExists(_) => ErrorKind::Storage,
+        D::InvalidArgument(_) => ErrorKind::InvalidOption,
+        D::SchemaMismatch(_) => ErrorKind::TypeMismatch,
+        D::OutOfMemory => ErrorKind::LimitExceeded,
+        D::Cancelled => ErrorKind::Cancelled,
+        _ => ErrorKind::Syntax,
+    }
+}
 
 err_from! {
     WriteError => |e| match e {
@@ -238,6 +291,28 @@ err_from! {
     };
     #[cfg(feature = "query-core")]
     crate::ops::query::QueryError => |_e| ErrorKind::Query;
+    #[cfg(feature = "fmt-sty")]
+    crate::formats::sty::StyError => |e| sty_kind(&e), format Some(FormatId::Sty);
+    #[cfg(feature = "dbsty")]
+    crate::ops::store::DbError => |e| db_kind(&e);
+    #[cfg(feature = "dbsty")]
+    crate::ops::store::TxError => |e| match &e {
+        crate::ops::store::TxError::IoPoisoned => ErrorKind::Io,
+        crate::ops::store::TxError::Db(d) => db_kind(d),
+        _ => ErrorKind::Storage,
+    };
+    #[cfg(feature = "schema-validate")]
+    crate::ops::schema::SchemaError => |e| match e {
+        crate::ops::schema::SchemaError::Syntax { .. } => ErrorKind::Syntax,
+        crate::ops::schema::SchemaError::LimitExceeded { .. }
+        | crate::ops::schema::SchemaError::OutOfMemory => ErrorKind::LimitExceeded,
+        _ => ErrorKind::Schema,
+    }, offset match e {
+        crate::ops::schema::SchemaError::Syntax { offset, .. } => Some(offset as u64),
+        _ => None,
+    };
+    #[cfg(feature = "serde")]
+    crate::serde_bridge::BridgeError => |e| if e.offset().is_some() { ErrorKind::Syntax } else { ErrorKind::TypeMismatch }, offset e.offset();
 }
 
 /// Semantic diff result returned by [`diff`].
@@ -1279,5 +1354,106 @@ mod tests {
         let _sv: ScalarValue = ScalarValue::Int64(1);
         fn _assert_table_source<T: TableSource + ?Sized>() {}
         _assert_table_source::<dyn TableSource>();
+    }
+}
+
+#[cfg(test)]
+mod error_conversion_tests {
+    use super::*;
+    use core::error::Error as _;
+
+    fn check<E>(err: E, kind: ErrorKind) -> Error
+    where
+        E: core::error::Error + Send + Sync + 'static,
+        Error: From<E>,
+    {
+        let shown = alloc::format!("{err}");
+        let out = Error::from(err);
+        assert_eq!(out.kind(), kind);
+        assert_eq!(out.message(), shown);
+        let src = out.source().expect("source preserved");
+        assert_eq!(alloc::format!("{src}"), shown);
+        assert!(src.downcast_ref::<E>().is_some());
+        out
+    }
+
+    #[test]
+    fn io_and_write_errors_convert() {
+        check(IoError::OutOfMemory, ErrorKind::LimitExceeded);
+        check(WriteError::BadOption("x"), ErrorKind::InvalidOption);
+    }
+
+    #[cfg(feature = "cst")]
+    #[test]
+    fn edit_error_converts() {
+        check(EditError::SyntaxError, ErrorKind::Syntax);
+        check(EditError::InvalidTarget, ErrorKind::Edit);
+    }
+
+    #[cfg(feature = "fmt-sty")]
+    #[test]
+    fn sty_error_converts() {
+        use crate::formats::sty::StyError;
+        let e = check(StyError::ChecksumMismatch("page"), ErrorKind::Syntax);
+        assert_eq!(e.format(), Some(FormatId::Sty));
+        assert!(alloc::format!("{e}").starts_with("sty error: "));
+        check(StyError::OutOfMemory, ErrorKind::LimitExceeded);
+        check(StyError::InvalidArgument("x"), ErrorKind::InvalidOption);
+        check(
+            StyError::UnsupportedCapability("x"),
+            ErrorKind::UnsupportedFormat,
+        );
+        check(StyError::Cancelled, ErrorKind::Cancelled);
+    }
+
+    #[cfg(feature = "dbsty")]
+    #[test]
+    fn db_and_tx_errors_convert() {
+        use crate::formats::sty::StyError;
+        use crate::ops::store::{DbError, TxError};
+        check(DbError::Locked, ErrorKind::Storage);
+        check(DbError::CorruptManifest("x"), ErrorKind::Syntax);
+        check(
+            DbError::Sty(StyError::OutOfMemory),
+            ErrorKind::LimitExceeded,
+        );
+        check(DbError::InvalidArgument("x"), ErrorKind::InvalidOption);
+        check(TxError::WriteConflict, ErrorKind::Storage);
+        check(TxError::IoPoisoned, ErrorKind::Io);
+        check(
+            TxError::Db(DbError::SchemaMismatch("x".into())),
+            ErrorKind::TypeMismatch,
+        );
+    }
+
+    #[cfg(feature = "schema-validate")]
+    #[test]
+    fn schema_error_converts() {
+        use crate::ops::schema::{SchemaDialect, SchemaError};
+        let syntax = SchemaError::Syntax {
+            dialect: SchemaDialect::JsonDraft202012,
+            offset: 7,
+            message: "bad".into(),
+        };
+        assert_eq!(check(syntax, ErrorKind::Syntax).offset(), Some(7));
+        let unresolved = SchemaError::UnresolvedRef { uri: "#/x".into() };
+        assert_eq!(check(unresolved, ErrorKind::Schema).offset(), None);
+        check(SchemaError::OutOfMemory, ErrorKind::LimitExceeded);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn bridge_error_converts() {
+        use crate::model::{ParseError, ParseErrorKind};
+        use crate::serde_bridge::BridgeError;
+        let parse = BridgeError::from_parse(ParseError {
+            offset: 3,
+            kind: ParseErrorKind::UnexpectedByte,
+        });
+        assert_eq!(check(parse, ErrorKind::Syntax).offset(), Some(3));
+        check(
+            BridgeError::custom_msg("invalid type"),
+            ErrorKind::TypeMismatch,
+        );
     }
 }
