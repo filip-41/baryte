@@ -13,7 +13,6 @@ use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{CancelToken, IoError, ReadAt};
-use crate::io::SlabPool;
 use crate::ir::auto::{
     CharClass, CoerceKind, ConstVal, MAX_MEMO_SLOTS, PegInstr, PegProgram, UNNAMED_FIELD,
 };
@@ -1470,7 +1469,7 @@ impl PegEngine {
         &self,
         src: &[u8],
         backing: BatchBacking<'a, 'out>,
-        file_off: usize,
+        file_off: u64,
         pos: &mut usize,
         end: usize,
         lno: &mut usize,
@@ -1611,7 +1610,14 @@ impl PegEngine {
             };
             if let Some(end_pos) = matched_end {
                 if opts.include_loc {
-                    push_loc_row(out, nf, row, file_off.saturating_add(st), end_pos, cur_lno);
+                    push_loc_row(
+                        out,
+                        nf,
+                        row,
+                        file_off.saturating_add(st as u64),
+                        end_pos,
+                        cur_lno,
+                    );
                 }
                 out.raw_len = row + 1;
             }
@@ -1655,7 +1661,7 @@ fn push_loc_row(
     out: &mut VectorBatch<'_>,
     nf: usize,
     row: usize,
-    st: usize,
+    st: u64,
     end_pos: usize,
     cur_lno: usize,
 ) {
@@ -1892,17 +1898,7 @@ impl<'src> MorselSource<'src> for PegBatchSource<'src> {
         cancel: &dyn CancelToken,
     ) -> Result<bool, crate::model::SourceError> {
         let bsz = self.opts.batch_size.clamp(1, BATCH_SIZE);
-        if out.columns.len() == self.schema.len()
-            && out
-                .columns
-                .iter()
-                .zip(&self.schema)
-                .all(|(c, t)| c.logical_type == *t)
-        {
-            out.clear_for_reuse();
-        } else {
-            *out = VectorBatch::new_with_schema(&self.schema, bsz);
-        }
+        prepare_batch(out, &self.schema, bsz);
         self.engine
             .fill_lines_batch(
                 self.src,
@@ -1927,6 +1923,20 @@ impl<'src> MorselSource<'src> for PegBatchSource<'src> {
     }
 }
 
+fn prepare_batch<'src>(out: &mut VectorBatch<'src>, schema: &[LogicalType], bsz: usize) {
+    if out.columns.len() == schema.len()
+        && out
+            .columns
+            .iter()
+            .zip(schema)
+            .all(|(c, t)| c.logical_type == *t)
+    {
+        out.clear_for_reuse();
+    } else {
+        *out = VectorBatch::new_with_schema(schema, bsz);
+    }
+}
+
 fn map_peg_scan_err(e: ScanErr) -> SourceError {
     match e {
         ScanErr::Cancel => SourceError::new("peg", SourceErrorKind::Cancelled, "scan cancelled"),
@@ -1940,62 +1950,39 @@ const PEG_READ_AT_OVERHANG: usize = 4096;
 /// Maximum buffered bytes for one snapped `~peg` stream chunk (`64 MiB`).
 const PEG_MAX_STREAM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
-struct PegSlabGuard<'a> {
-    pool: &'a SlabPool,
+struct BudgetGuard<'a> {
     budget: Option<&'a Arc<dyn BudgetAccount>>,
-    buf: Vec<u8>,
-    slab_res: usize,
-    extra_res: usize,
+    reserved: usize,
 }
 
-impl<'a> PegSlabGuard<'a> {
-    fn acquire(
-        pool: &'a SlabPool,
-        budget: Option<&'a Arc<dyn BudgetAccount>>,
-        use_pool: bool,
-    ) -> Result<Self, SourceError> {
-        let (buf, slab_res) = if use_pool {
-            pool.acquire_raw().map_err(|_| {
-                SourceError::new("peg", SourceErrorKind::OutOfMemory, "PEG slab OOM")
-            })?
-        } else {
-            (Vec::new(), 0)
-        };
-        Ok(Self {
-            pool,
+impl<'a> BudgetGuard<'a> {
+    const fn new(budget: Option<&'a Arc<dyn BudgetAccount>>) -> Self {
+        Self {
             budget,
-            buf,
-            slab_res,
-            extra_res: 0,
-        })
+            reserved: 0,
+        }
     }
 
     fn ensure(&mut self, target: usize) -> Result<(), SourceError> {
-        let total = self.slab_res.saturating_add(self.extra_res);
-        let Some(a) = self.budget.filter(|_| target > total) else {
-            return Ok(());
-        };
-        let delta = target - total;
-        if !a.try_reserve(delta) {
-            return Err(SourceError::new(
-                "peg",
-                SourceErrorKind::OutOfMemory,
-                "PEG chunk OOM",
-            ));
+        if let Some(a) = self.budget.filter(|_| target > self.reserved) {
+            if !a.try_reserve(target - self.reserved) {
+                return Err(SourceError::new(
+                    "peg",
+                    SourceErrorKind::OutOfMemory,
+                    "PEG chunk OOM",
+                ));
+            }
+            self.reserved = target;
         }
-        self.extra_res = self.extra_res.saturating_add(delta);
         Ok(())
     }
 
-    fn commit(mut self) -> Arc<TrackedBuf> {
-        let buf = core::mem::take(&mut self.buf);
-        let len = buf.len();
-        let total = core::mem::take(&mut self.slab_res)
-            .saturating_add(core::mem::take(&mut self.extra_res));
+    fn commit(mut self, buf: Vec<u8>) -> Arc<TrackedBuf> {
+        let (len, reserved) = (buf.len(), core::mem::take(&mut self.reserved));
         match self.budget {
             Some(a) => {
-                if total > len {
-                    a.release(total - len);
+                if reserved > len {
+                    a.release(reserved - len);
                 }
                 Arc::new(TrackedBuf::with_budget(buf, len, Arc::clone(a)))
             }
@@ -2004,20 +1991,13 @@ impl<'a> PegSlabGuard<'a> {
     }
 }
 
-impl Drop for PegSlabGuard<'_> {
+impl Drop for BudgetGuard<'_> {
     fn drop(&mut self) {
-        let extra = core::mem::take(&mut self.extra_res);
-        if extra > 0
+        let reserved = core::mem::take(&mut self.reserved);
+        if reserved > 0
             && let Some(a) = self.budget
         {
-            a.release(extra);
-        }
-        let (slab_res, buf) = (
-            core::mem::take(&mut self.slab_res),
-            core::mem::take(&mut self.buf),
-        );
-        if buf.capacity() > 0 || slab_res > 0 {
-            self.pool.release_raw(buf, slab_res);
+            a.release(reserved);
         }
     }
 }
@@ -2039,7 +2019,7 @@ pub struct PegReadAtMorsel {
 pub struct PegReadAtWorkerState(PegScratch);
 
 /// Bounded-RAM lock-free parallel [`MorselSource`] scanning line-delimited text over [`ReadAt`]
-/// with a compiled [`PegEngine`] using line-snapped pooled slabs (`64–120 KiB`).
+/// with a compiled [`PegEngine`] using line-snapped budgeted chunks (`64–120 KiB`).
 pub struct PegReadAtSource {
     engine: Arc<PegEngine>,
     reader: Arc<dyn ReadAt>,
@@ -2050,7 +2030,6 @@ pub struct PegReadAtSource {
     num_chunks: usize,
     next_chunk: AtomicUsize,
     chunk_start_newlines: Vec<usize>,
-    slab_pool: SlabPool,
     budget: Option<Arc<dyn BudgetAccount>>,
 }
 
@@ -2099,14 +2078,6 @@ impl PegReadAtSource {
         } else {
             Vec::new()
         };
-        let overhang = usize::from(chunk_bytes >= 64 * 1024) * PEG_READ_AT_OVERHANG;
-        let slab_pool = SlabPool::new(
-            2,
-            (chunk_bytes.min(file_len.max(64)) as usize)
-                .saturating_add(overhang + 1)
-                .max(64),
-            budget.clone(),
-        );
         Ok(Self {
             engine,
             reader,
@@ -2117,7 +2088,6 @@ impl PegReadAtSource {
             num_chunks,
             next_chunk: AtomicUsize::new(0),
             chunk_start_newlines,
-            slab_pool,
             budget,
         })
     }
@@ -2127,148 +2097,77 @@ impl PegReadAtSource {
         m: &PegReadAtMorsel,
         cancel: &dyn CancelToken,
     ) -> Result<Option<LoadedPegChunk>, SourceError> {
-        if m.raw_start >= self.file_len {
-            return Ok(None);
-        }
-        let read_base = m.raw_start.saturating_sub(1);
-        let (lead, want, max_avail) = (
-            (m.raw_start - read_base) as usize,
-            usize::try_from(m.raw_end.saturating_sub(m.raw_start)).unwrap_or(usize::MAX),
-            usize::try_from(self.file_len.saturating_sub(read_base)).unwrap_or(usize::MAX),
-        );
-        let mut step = 8192usize;
-        let mut grow = |g: &mut PegSlabGuard<'_>,
-                        target: Option<usize>|
-         -> Result<bool, SourceError> {
-            if cancel.is_cancelled() {
-                return Err(SourceError::new(
-                    "peg",
-                    SourceErrorKind::Cancelled,
-                    "scan cancelled",
-                ));
-            }
-            let raw_next = target
-                .unwrap_or_else(|| {
-                    let n = g.buf.len().saturating_add(step);
-                    step = step.saturating_mul(2);
-                    n
-                })
-                .min(max_avail);
-            if raw_next <= g.buf.len() {
-                return Ok(false);
-            }
-            if raw_next > PEG_MAX_STREAM_CHUNK_BYTES
-                && (target.is_some() || g.buf.len() >= PEG_MAX_STREAM_CHUNK_BYTES)
-            {
-                return Err(SourceError::new(
-                    "peg",
-                    SourceErrorKind::OutOfMemory,
-                    "PEG line exceeds maximum stream chunk size",
-                ));
-            }
-            let next = raw_next.min(PEG_MAX_STREAM_CHUNK_BYTES);
-            let old = g.buf.len();
-            g.ensure(next)?;
-            g.buf.try_reserve(next - old).map_err(|_| {
+        let map_io = |e: IoError| match e {
+            IoError::OutOfMemory => {
                 SourceError::new("peg", SourceErrorKind::OutOfMemory, "PEG chunk OOM")
-            })?;
-            g.buf.resize(next, 0);
-            self.reader
-                .read_exact_at(read_base + old as u64, &mut g.buf[old..next])
-                .map_err(|e| SourceError::new("peg", SourceErrorKind::Io(e), "ReadAt failed"))?;
-            Ok(true)
+            }
+            other => SourceError::new("peg", SourceErrorKind::Io(other), "ReadAt failed"),
         };
-
-        let (slice_full, mut guard) = if let Some(full) = self.reader.as_slice() {
-            let rb = usize::try_from(read_base).map_err(|_| {
-                SourceError::new("peg", SourceErrorKind::OutOfMemory, "PEG offset overflow")
-            })?;
-            (
-                Some(&full[rb..]),
-                PegSlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), false)?,
-            )
-        } else {
-            let overhang =
-                usize::from(m.raw_end < self.file_len && want >= 64 * 1024) * PEG_READ_AT_OVERHANG;
-            let init_len = lead
-                .saturating_add(want)
-                .saturating_add(overhang)
-                .min(max_avail);
-            let use_pool = self.budget.is_none() || init_len >= self.slab_pool.slab_size();
-            let mut g = PegSlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), use_pool)?;
-            grow(&mut g, Some(init_len))?;
-            (None, g)
+        let lno_of = |skipped_nl: bool| {
+            if !self.opts.include_loc || m.raw_start == 0 {
+                1usize
+            } else {
+                1 + self
+                    .chunk_start_newlines
+                    .get(m.chunk_seq as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    + usize::from(skipped_nl)
+            }
         };
-
-        let (start_in, skipped_nl) = if m.raw_start == 0 {
-            (0usize, false)
-        } else {
-            let buf = slice_full.unwrap_or(&guard.buf);
-            let end = want.min(buf.len());
-            let Some(p) = memchr::memchr(b'\n', &buf[..end]) else {
+        let (mut guard, mut buf) = (BudgetGuard::new(self.budget.as_ref()), Vec::new());
+        if let Some(full) = self.reader.as_slice() {
+            let Some(sp) =
+                crate::io::snap_line_chunk_slice(full, m.raw_start, m.raw_end).map_err(map_io)?
+            else {
                 return Ok(None);
             };
-            (p + 1, p > 0)
-        };
-
-        let mut from = (lead + want).saturating_sub(1);
-        let end_in = if m.raw_end >= self.file_len {
-            slice_full.map_or(guard.buf.len(), <[u8]>::len)
-        } else {
-            loop {
-                let buf = slice_full.unwrap_or(&guard.buf);
-                if let Some(rel) = memchr::memchr(b'\n', &buf[from..]) {
-                    break from + rel + 1;
-                }
-                from = buf.len();
-                if slice_full.is_some() || !grow(&mut guard, None)? {
-                    break from;
-                }
-            }
-        };
-        if end_in <= start_in {
-            return Ok(None);
-        }
-        let first_lno = if !self.opts.include_loc || m.raw_start == 0 {
-            1usize
-        } else {
-            let before = self
-                .chunk_start_newlines
-                .get(m.chunk_seq as usize)
-                .copied()
-                .unwrap_or(0);
-            1 + before + usize::from(skipped_nl)
-        };
-        if let Some(full) = slice_full {
-            let s = &full[start_in..end_in];
+            let s = &full[sp.read_base as usize + sp.start..sp.read_base as usize + sp.end];
             if s.len() > PEG_MAX_STREAM_CHUNK_BYTES {
-                return Err(SourceError::new(
-                    "peg",
-                    SourceErrorKind::OutOfMemory,
-                    "PEG line exceeds maximum stream chunk size",
-                ));
+                return Err(map_io(IoError::OutOfMemory));
             }
             guard.ensure(s.len())?;
-            guard
-                .buf
-                .try_reserve_exact(s.len())
-                .map_err(|_| SourceError::new("peg", SourceErrorKind::OutOfMemory, "PEG OOM"))?;
-            guard.buf.extend_from_slice(s);
-            Ok(Some(LoadedPegChunk {
-                buf: guard.commit(),
-                abs_base: read_base + start_in as u64,
+            buf.try_reserve_exact(s.len())
+                .map_err(|_| map_io(IoError::OutOfMemory))?;
+            buf.extend_from_slice(s);
+            return Ok(Some(LoadedPegChunk {
+                buf: guard.commit(buf),
+                abs_base: sp.read_base + sp.start as u64,
                 start_pos: 0,
-                first_lno,
-            }))
-        } else {
-            guard.buf.truncate(end_in);
-            Ok(Some(LoadedPegChunk {
-                buf: guard.commit(),
-                abs_base: read_base,
-                start_pos: start_in,
-                first_lno,
-            }))
+                first_lno: lno_of(sp.skipped_nl),
+            }));
         }
+        let overhang =
+            usize::from(m.raw_end.saturating_sub(m.raw_start) >= 64 * 1024) * PEG_READ_AT_OVERHANG;
+        let Some(sp) = crate::io::read_line_snapped_chunk(
+            self.reader.as_ref(),
+            m.raw_start,
+            m.raw_end,
+            overhang,
+            PEG_MAX_STREAM_CHUNK_BYTES,
+            &mut buf,
+            |target| {
+                if cancel.is_cancelled() {
+                    return Err(SourceError::new(
+                        "peg",
+                        SourceErrorKind::Cancelled,
+                        "scan cancelled",
+                    ));
+                }
+                guard.ensure(target)
+            },
+            map_io,
+        )?
+        else {
+            return Ok(None);
+        };
+        buf.truncate(sp.end);
+        Ok(Some(LoadedPegChunk {
+            buf: guard.commit(buf),
+            abs_base: sp.read_base,
+            start_pos: sp.start,
+            first_lno: lno_of(sp.skipped_nl),
+        }))
     }
 }
 
@@ -2278,50 +2177,39 @@ fn count_chunk_start_newlines(
     chunk_bytes: u64,
     num_chunks: usize,
 ) -> Result<Vec<usize>, SourceError> {
+    let oom = || SourceError::new("peg", SourceErrorKind::OutOfMemory, "PEG line index OOM");
     let mut out = Vec::new();
-    out.try_reserve_exact(num_chunks)
-        .map_err(|_| SourceError::new("peg", SourceErrorKind::OutOfMemory, "PEG line index OOM"))?;
-    let mut total = 0usize;
-    let mut off = 0u64;
-    let mut next_chunk = 0usize;
-    let mut buf = Vec::new();
-    if let Some(full) = reader.as_slice() {
-        for ci in 0..num_chunks {
-            let target = (ci as u64).saturating_mul(chunk_bytes).min(file_len) as usize;
-            let cur = off as usize;
-            if target > cur {
-                total += memchr::memchr_iter(b'\n', &full[cur..target]).count();
-                off = target as u64;
-            }
-            out.push(total);
-        }
-        return Ok(out);
-    }
+    out.try_reserve_exact(num_chunks).map_err(|_| oom())?;
+    let (mut total, mut off, full) = (0usize, 0u64, reader.as_slice());
     let step = (64 * 1024usize).min(usize::try_from(file_len).unwrap_or(64 * 1024).max(1));
-    buf.try_reserve_exact(step)
-        .map_err(|_| SourceError::new("peg", SourceErrorKind::OutOfMemory, "PEG line index OOM"))?;
-    buf.resize(step, 0);
-    while next_chunk < num_chunks {
-        let target = (next_chunk as u64)
-            .saturating_mul(chunk_bytes)
-            .min(file_len);
-        while off < target {
-            let want = usize::try_from(target - off).unwrap_or(step).min(step);
-            let n = reader
-                .read_at(off, &mut buf[..want])
-                .map_err(|e| SourceError::new("peg", SourceErrorKind::Io(e), "ReadAt failed"))?;
-            if n == 0 {
-                return Err(SourceError::new(
-                    "peg",
-                    SourceErrorKind::Io(IoError::UnexpectedEof),
-                    "unexpected EOF indexing line numbers",
-                ));
+    let mut buf = Vec::new();
+    if full.is_none() {
+        buf.try_reserve_exact(step).map_err(|_| oom())?;
+        buf.resize(step, 0);
+    }
+    for ci in 0..num_chunks {
+        let target = (ci as u64).saturating_mul(chunk_bytes).min(file_len);
+        if let Some(s) = full {
+            total += memchr::memchr_iter(b'\n', &s[off as usize..target as usize]).count();
+            off = target;
+        } else {
+            while off < target {
+                let want = usize::try_from(target - off).unwrap_or(step).min(step);
+                let n = reader.read_at(off, &mut buf[..want]).map_err(|e| {
+                    SourceError::new("peg", SourceErrorKind::Io(e), "ReadAt failed")
+                })?;
+                if n == 0 {
+                    return Err(SourceError::new(
+                        "peg",
+                        SourceErrorKind::Io(IoError::UnexpectedEof),
+                        "unexpected EOF indexing line numbers",
+                    ));
+                }
+                total += memchr::memchr_iter(b'\n', &buf[..n]).count();
+                off += n as u64;
             }
-            total += memchr::memchr_iter(b'\n', &buf[..n]).count();
-            off += n as u64;
         }
         out.push(total);
-        next_chunk += 1;
     }
     Ok(out)
 }
@@ -2397,23 +2285,12 @@ impl MorselSource<'static> for PegReadAtSource {
             return Ok(false);
         }
         let bsz = self.opts.batch_size.clamp(1, BATCH_SIZE);
-        if out.columns.len() == self.schema.len()
-            && out
-                .columns
-                .iter()
-                .zip(&self.schema)
-                .all(|(c, t)| c.logical_type == *t)
-        {
-            out.clear_for_reuse();
-        } else {
-            *out = VectorBatch::new_with_schema(&self.schema, bsz);
-        }
-        let file_off = usize::try_from(m.file_off).unwrap_or(0);
+        prepare_batch(out, &self.schema, bsz);
         self.engine
             .fill_lines_batch(
                 chunk,
                 BatchBacking::Tracked(&tracked),
-                file_off,
+                m.file_off,
                 &mut m.pos,
                 chunk.len(),
                 &mut m.lno,
@@ -3244,5 +3121,22 @@ mod tests {
             .next_batch(&mut mc, &mut stc, &mut batch, &AlwaysCancel)
             .unwrap_err();
         assert_eq!(err.kind, SourceErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn push_loc_row_preserves_64bit_file_offset() {
+        let eng = kv_test_engine();
+        let schema = eng.batch_schema(true);
+        let mut batch = VectorBatch::new_with_schema(&schema, 4);
+        let big_off = (1u64 << 32) + 123;
+        push_loc_row(&mut batch, 2, 0, big_off, 10, 7);
+        let ColumnData::Struct { fields, len } = &batch.columns[2].data else {
+            panic!("expected _loc Struct");
+        };
+        assert_eq!(*len, 1);
+        let ColumnData::FlatI64(offs) = &fields[0].1.data else {
+            panic!("expected FlatI64 offset");
+        };
+        assert_eq!(offs[0], big_off as i64);
     }
 }

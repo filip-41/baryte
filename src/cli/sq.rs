@@ -11,10 +11,10 @@ use std::time::Instant;
 use stury::engine::EngineError;
 use stury::engine::auto::{PegEngine, PegLimits, PegScratch, RegexCache};
 use stury::engine::vm::{
-    JqRunConfig, JqRuntimeHooks, JqSession, SqHostHook, ValueHandle, ValueTag, VmConstWatermark,
+    ArenaSlotKind, JqRunConfig, JqRuntimeHooks, JqSession, SqHostHook, ValueHandle, ValueTag,
     VmStore, handle_to_scalar,
 };
-use stury::host::{IoError, MonotonicClock, NeverCancel};
+use stury::host::{CancelToken, IoError, MonotonicClock, NeverCancel};
 use stury::lang::sq::{CompiledSq, SqProgramMode, SqWrapMode};
 use stury::model::TreeTape;
 use stury::model::columnar::ScalarValue;
@@ -39,6 +39,7 @@ use super::io::{
     FsModuleLoader as SqLoader, LazyExecutor, open_input_bounded, read_text_file,
     resolve_library_paths,
 };
+use super::jq::ReusableVmStore;
 use super::out::{OutWriter, compact_json_scalar};
 use super::render::SqValueSink;
 use super::sql::exec_plan;
@@ -142,33 +143,25 @@ impl SqPrep {
     ) -> Result<Result<Self, RunExit>, E> {
         let exec = LazyExecutor::new(o.threads);
         let eng0 = prepare_engine(o)?;
-        let db_att = if probe {
-            attach_dbsty_files(o, eng0)?
+        let (mut eng, has_db_tables, pt) = if !probe {
+            (eng0, false, None)
         } else {
-            super::input::DbAttachResult {
-                eng: eng0,
-                remaining_files: o.files.clone(),
-                single_primary: None,
-                attached_any: false,
-            }
-        };
-        let mut eng = db_att.eng;
-        let has_db_tables = db_att.attached_any;
-        let pt = if !probe {
-            None
-        } else if db_att.attached_any && db_att.remaining_files.is_empty() {
-            db_att.single_primary.map(|table| PrimaryTable {
-                table,
-                len: None,
-                fmt: F::Sty,
-                from_stdin: false,
-            })
-        } else if db_att.attached_any {
-            let mut o_rem = o.clone();
-            o_rem.files = db_att.remaining_files;
-            probe_primary(&o_rem, true)?
-        } else {
-            probe_primary(o, true)?
+            let db = attach_dbsty_files(o, eng0)?;
+            let pt = if db.attached_any && db.remaining_files.is_empty() {
+                db.single_primary.map(|table| PrimaryTable {
+                    table,
+                    len: None,
+                    fmt: F::Sty,
+                    from_stdin: false,
+                })
+            } else if db.attached_any {
+                let mut o_rem = o.clone();
+                o_rem.files = db.remaining_files;
+                probe_primary(&o_rem, true)?
+            } else {
+                probe_primary(o, true)?
+            };
+            (db.eng, db.attached_any, pt)
         };
         if let Some(ref p) = pt {
             eng = eng.with_primary(Arc::clone(&p.table));
@@ -281,9 +274,9 @@ impl SqHostHook for CliSqHost {
             if self.peg_cache.len() >= 16 {
                 self.peg_cache.clear();
             }
-            let pprog =
+            let p =
                 stury::lang::peg::compile(src).map_err(|e| format!("PEG compile error: {e}"))?;
-            let eng = PegEngine::new(pprog).map_err(|e| format!("PEG engine error: {e}"))?;
+            let eng = PegEngine::new(p).map_err(|e| format!("PEG engine error: {e}"))?;
             self.peg_cache.insert(String::from(src), eng);
         }
         let (eng, lim) = (&self.peg_cache[src], PegLimits::default());
@@ -303,10 +296,93 @@ impl SqHostHook for CliSqHost {
     }
 }
 
+fn check_scalar_bounds(
+    root: ValueHandle,
+    st: &VmStore<'_>,
+    est_bytes: &mut usize,
+    work: &mut usize,
+    max_bytes: usize,
+    max_work: usize,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<(), String> {
+    const NB: usize = core::mem::size_of::<ScalarValue>();
+    let oom = || Err(String::from("scalar output exceeds memory limit"));
+    let mut stack = vec![(0usize, root)];
+    while let Some((depth, mut h)) = stack.pop() {
+        *work = work.saturating_add(1);
+        if *work > max_work {
+            return Err(String::from("scalar conversion work budget exceeded"));
+        }
+        if (*work & 4095) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(String::from("cancelled"));
+        }
+        while h.tag() == ValueTag::Annotated {
+            h = st.unwrap_annotated(h);
+        }
+        *est_bytes = est_bytes.saturating_add(NB);
+        if *est_bytes > max_bytes {
+            return oom();
+        }
+        if depth >= 10_000 {
+            continue;
+        }
+        match h.tag() {
+            ValueTag::StrSpan | ValueTag::BytesSpan | ValueTag::VariantRef => {
+                *est_bytes = est_bytes.saturating_add(st.str_bytes(&h).len());
+            }
+            ValueTag::TreeNode => {
+                if let Some((tid, idx)) = h.as_tree_node()
+                    && let Some(&n) = st.tape(tid).and_then(|t| t.nodes().get(idx as usize))
+                {
+                    let c = if n.is_container() {
+                        n.n().max(1) as usize
+                    } else {
+                        1
+                    };
+                    *est_bytes = est_bytes.saturating_add(c.saturating_mul(NB));
+                }
+            }
+            ValueTag::ArenaArr => {
+                if let Some(ArenaSlotKind::Array(el)) = h
+                    .arena_slot()
+                    .and_then(|id| st.arena.slot(id))
+                    .map(|s| &s.kind)
+                {
+                    if est_bytes.saturating_add(el.len().saturating_mul(NB)) > max_bytes {
+                        return oom();
+                    }
+                    stack.extend(el.iter().map(|&c| (depth + 1, c)));
+                }
+            }
+            ValueTag::ArenaObj => {
+                if let Some(ArenaSlotKind::Object(o)) = h
+                    .arena_slot()
+                    .and_then(|id| st.arena.slot(id))
+                    .map(|s| &s.kind)
+                {
+                    if est_bytes.saturating_add(o.entries.len().saturating_mul(NB + 16)) > max_bytes
+                    {
+                        return oom();
+                    }
+                    for &(k, v) in &o.entries {
+                        *est_bytes =
+                            est_bytes.saturating_add(st.str_bytes(&k).len().saturating_add(16));
+                        stack.push((depth + 1, v));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if *est_bytes > max_bytes {
+            return oom();
+        }
+    }
+    Ok(())
+}
+
 struct SqSessionRunner {
     sess: JqSession<'static>,
-    store: Option<VmStore<'static>>,
-    wm: Option<VmConstWatermark>,
+    vm_store: ReusableVmStore,
     host: CliSqHost,
     cfg: JqRunConfig,
 }
@@ -329,6 +405,8 @@ impl SqSessionRunner {
                             | "__sq_emit_intent"
                             | "__sq_begin_doc_update"
                             | "__sq_finish_doc_update"
+                            | "__sq_finding"
+                            | "__sq_check_tree_for"
                             | "loc"
                             | "raw"
                             | "source_format"
@@ -345,8 +423,7 @@ impl SqSessionRunner {
         };
         Some(Self {
             sess: JqSession::from_owned(Arc::new(prog.clone())),
-            store: Some(VmStore::new(b"")),
-            wm: None,
+            vm_store: ReusableVmStore::new(),
             host: CliSqHost {
                 max_steps: ro.max_steps.max(1),
                 regex_cache: RegexCache::new(32),
@@ -355,16 +432,6 @@ impl SqSessionRunner {
             },
             cfg,
         })
-    }
-
-    fn prepare_store(&mut self) -> &mut VmStore<'static> {
-        let st = self.store.as_mut().expect("SqSessionRunner store missing");
-        let wm = match self.wm {
-            Some(wm) if st.reset_row_keeping_consts(wm) => wm,
-            _ => self.sess.prepare(st),
-        };
-        self.wm = Some(wm);
-        st
     }
 
     fn eval_in_store(
@@ -384,13 +451,36 @@ impl SqSessionRunner {
             sq_host: Some(&mut self.host),
             ..JqRuntimeHooks::default()
         };
-        let mut vals = Vec::new();
+        let (mem_lim, work_lim) = (
+            if ro.max_mem_bytes == 0 {
+                64 * 1024 * 1024
+            } else {
+                ro.max_mem_bytes
+            },
+            ro.max_steps.min(4_000_000) as usize,
+        );
+        let (mut vals, mut est_bytes, mut work, mut mat_err) = (Vec::new(), 0usize, 0usize, None);
         let oc = eng.eval_jq_stream(&mut self.sess, h, st, self.cfg, &mut hooks, 64, |vh, s| {
             if vh.tag() != ValueTag::Absent {
+                if let Err(msg) = check_scalar_bounds(
+                    vh,
+                    s,
+                    &mut est_bytes,
+                    &mut work,
+                    mem_lim,
+                    work_lim,
+                    ro.cancel,
+                ) {
+                    mat_err = Some(msg);
+                    return Err(WriteError::UnsupportedValue("scalar limit"));
+                }
                 vals.push(handle_to_scalar(vh, s));
             }
             Ok::<(), WriteError>(())
         });
+        if let Some(msg) = mat_err {
+            return Err(QueryError::SqRuntime(msg));
+        }
         if let Some(err) = oc.error {
             return Err(QueryError::SqRuntime(err.message));
         }
@@ -403,11 +493,10 @@ impl SqSessionRunner {
         build: impl FnOnce(&mut VmStore<'static>) -> (ValueHandle, Vec<ValueHandle>),
         ro: &SqRunOptions<'_>,
     ) -> Result<Vec<ScalarValue>, QueryError> {
-        let _ = self.prepare_store();
-        let mut st = self.store.take().expect("SqSessionRunner store missing");
+        let mut st = self.vm_store.take_prepared(&mut self.sess);
         let (h, extra) = build(&mut st);
         let res = self.eval_in_store(eng, h, extra, &mut st, ro);
-        self.store = Some(st);
+        self.vm_store.put(st);
         res
     }
 
@@ -418,20 +507,9 @@ impl SqSessionRunner {
         tape: &TreeTape<'_>,
         ro: &SqRunOptions<'_>,
     ) -> Result<Vec<ScalarValue>, QueryError> {
-        let _ = self.prepare_store();
-        let st_owned = self.store.take().expect("SqSessionRunner store missing");
-        let mut st = st_owned.detach_and_rebind_with_visitor(src, |v| {
-            self.sess.visit_cached_roots(v);
-        });
-        let h = ValueHandle::from_tree_node(st.attach_tape(tape), 0);
+        let (mut st, h) = self.vm_store.bind_tape(&mut self.sess, src, tape);
         let res = self.eval_in_store(eng, h, Vec::new(), &mut st, ro);
-        let kept = self.wm.is_some_and(|wm| st.reset_row_keeping_consts(wm));
-        if !kept {
-            self.wm = None;
-        }
-        self.store = Some(st.detach_and_rebind_with_visitor(b"", |v| {
-            self.sess.visit_cached_roots(v);
-        }));
+        self.vm_store.unbind_tape(&mut self.sess, st, src.len());
         res
     }
 }
@@ -906,4 +984,48 @@ fn run_sq_edit_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
         t0,
     );
     Ok(ex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sq_session_runner_rejects_dag_bomb_under_max_memory() {
+        let eng = QueryEngine::new();
+        let ro = SqRunOptions {
+            max_mem_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        // Build a DAG-amplified array: 2^20 = 1,048,576 elements in 20 arena slots.
+        let mut src = String::from("let a = [1, 2];");
+        for _ in 0..20 {
+            src.push_str(" let a = [a, a];");
+        }
+        src.push_str(" a");
+        let c = eng.compile_sq_with_options(&src, &ro.compile).unwrap();
+        let mut runner = SqSessionRunner::try_new(&c, &ro).unwrap();
+        let err = runner
+            .eval_owned(&eng, |_| (ValueHandle::NULL, Vec::new()), &ro)
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("memory limit") || msg.contains("work budget"),
+            "expected materialization limit error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn sq_session_runner_declines_finding_builtins() {
+        let eng = QueryEngine::new();
+        let mut ro = SqRunOptions::default();
+        ro.compile.wrap_mode = SqWrapMode::Check;
+        let c = eng
+            .compile_sq_with_options("shape Ev { d: int } input: Ev; check {}", &ro.compile)
+            .unwrap();
+        assert!(
+            SqSessionRunner::try_new(&c, &ro).is_none(),
+            "__sq_finding queries must decline SqSessionRunner so loc.format/loc.file are preserved"
+        );
+    }
 }

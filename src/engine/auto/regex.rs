@@ -538,6 +538,8 @@ impl CompiledRegex {
     pub const READ_AT_CHUNK_BYTES: usize = 64 * 1024;
     /// Default tail overlap (`4 KiB`) for snapped [`ReadAt`] chunk scans.
     pub const READ_AT_OVERLAP_BYTES: usize = 4 * 1024;
+    /// Maximum buffered bytes for one line-snapped `ReadAt` chunk or streamed line (`64 MiB`).
+    pub const READ_AT_MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
     /// Creates a lazy [`RegexScratch`] whose per-engine caches allocate only on first use.
     #[must_use]
@@ -713,100 +715,38 @@ impl CompiledRegex {
     }
 
     /// Reads and line-snaps the chunk owning every line starting in `[start, end)` from `reader`
-    /// using a `4 KiB` initial overhang and unbounded doubling growth for arbitrarily long lines.
+    /// using a `4 KiB` initial overhang and doubling growth capped at [`Self::READ_AT_MAX_LINE_BYTES`].
     ///
     /// Returns `Ok(None)` when a single line started before `start` spans all of `[start, end)`.
     ///
     /// # Errors
     ///
-    /// Returns [`IoError`] on `ReadAt` failure or allocation OOM.
+    /// Returns [`IoError`] on `ReadAt` failure or allocation/line-cap OOM.
     pub fn read_at_line_chunk<'a>(
         reader: &'a dyn ReadAt,
         start: u64,
         end: u64,
         buf: &'a mut Vec<u8>,
     ) -> Result<Option<&'a [u8]>, IoError> {
-        let file_len = reader.len();
-        if start >= end || start >= file_len {
-            return Ok(None);
-        }
-        let end = end.min(file_len);
         if let Some(full) = reader.as_slice() {
-            let s = usize::try_from(start).map_err(|_| IoError::OutOfMemory)?;
-            let e = usize::try_from(end).map_err(|_| IoError::OutOfMemory)?;
-            let owned_start = if s == 0 || full[s - 1] == b'\n' {
-                s
-            } else {
-                match memchr::memchr(b'\n', &full[s..e]) {
-                    Some(rel) if s + rel + 1 < e => s + rel + 1,
-                    _ => return Ok(None),
-                }
-            };
-            let owned_end = if e >= full.len() {
-                full.len()
-            } else {
-                memchr::memchr(b'\n', &full[e - 1..]).map_or(full.len(), |rel| e + rel)
-            };
-            return Ok((owned_start < owned_end).then_some(&full[owned_start..owned_end]));
+            return Ok(
+                crate::io::snap_line_chunk_slice(full, start, end)?.map(|sp| {
+                    let base = sp.read_base as usize;
+                    &full[base + sp.start..base + sp.end]
+                }),
+            );
         }
-        let read_start = start.saturating_sub(1);
-        let init_end = end
-            .saturating_add(Self::READ_AT_OVERLAP_BYTES as u64)
-            .min(file_len);
-        let need = usize::try_from(init_end - read_start).map_err(|_| IoError::OutOfMemory)?;
-        if buf.len() < need {
-            buf.try_reserve(need - buf.len())
-                .map_err(|_| IoError::OutOfMemory)?;
-            buf.resize(need, 0);
-        }
-        let mut got = read_all_at(reader, read_start, &mut buf[..need])?;
-        let span_end = usize::try_from(end - read_start).unwrap_or(got).min(got);
-        let owned_start = if start == 0 {
-            0usize
-        } else if got > 0 && buf[0] == b'\n' {
-            1usize
-        } else {
-            match memchr::memchr(b'\n', &buf[1..span_end]) {
-                Some(rel) => 1 + rel + 1,
-                None => return Ok(None),
-            }
-        };
-        if read_start.saturating_add(owned_start as u64) >= end {
-            return Ok(None);
-        }
-        let owned_end = if end >= file_len {
-            got
-        } else {
-            let mut search_from = usize::try_from((end - 1) - read_start).unwrap_or(got);
-            let mut step = Self::READ_AT_OVERLAP_BYTES;
-            loop {
-                if search_from < got
-                    && let Some(rel) = memchr::memchr(b'\n', &buf[search_from..got])
-                {
-                    break search_from + rel + 1;
-                }
-                if read_start.saturating_add(got as u64) >= file_len {
-                    break got;
-                }
-                let rem =
-                    usize::try_from(file_len - (read_start + got as u64)).unwrap_or(usize::MAX);
-                let extra = step.min(rem);
-                step = step.saturating_mul(2).min(1024 * 1024);
-                let new_len = got.checked_add(extra).ok_or(IoError::OutOfMemory)?;
-                if buf.len() < new_len {
-                    buf.try_reserve(new_len - buf.len())
-                        .map_err(|_| IoError::OutOfMemory)?;
-                    buf.resize(new_len, 0);
-                }
-                let n = read_all_at(reader, read_start + got as u64, &mut buf[got..new_len])?;
-                if n == 0 {
-                    break got;
-                }
-                search_from = got;
-                got += n;
-            }
-        };
-        Ok((owned_start < owned_end).then_some(&buf[owned_start..owned_end]))
+        Ok(crate::io::read_line_snapped_chunk(
+            reader,
+            start,
+            end,
+            Self::READ_AT_OVERLAP_BYTES,
+            Self::READ_AT_MAX_LINE_BYTES,
+            buf,
+            |_| Ok(()),
+            core::convert::identity,
+        )?
+        .map(|sp| &buf[sp.start..sp.end]))
     }
 
     /// Streams `\n`-delimited lines from `reader` in bounded `64 KiB` chunks (growing only for
@@ -839,8 +779,15 @@ impl CompiledRegex {
         let (mut offset, mut filled) = (0u64, 0usize);
         while offset < file_len {
             if filled == buf.len() {
+                if buf.len() >= Self::READ_AT_MAX_LINE_BYTES {
+                    return Err(IoError::OutOfMemory);
+                }
                 let extra = buf.len().max(Self::READ_AT_OVERLAP_BYTES);
-                let new_len = buf.len().checked_add(extra).ok_or(IoError::OutOfMemory)?;
+                let new_len = buf
+                    .len()
+                    .checked_add(extra)
+                    .ok_or(IoError::OutOfMemory)?
+                    .min(Self::READ_AT_MAX_LINE_BYTES);
                 buf.try_reserve(new_len - buf.len())
                     .map_err(|_| IoError::OutOfMemory)?;
                 buf.resize(new_len, 0);
@@ -917,7 +864,8 @@ impl CompiledRegex {
             let mut sc = self.new_scratch();
             return self.count_matching_lines_read_at(reader, &mut sc);
         }
-        let num_chunks = usize::try_from(file_len.div_ceil(chunk_bytes)).unwrap_or(usize::MAX);
+        let num_chunks =
+            usize::try_from(file_len.div_ceil(chunk_bytes)).map_err(|_| IoError::OutOfMemory)?;
         let workers = exec.parallelism().min(num_chunks.max(1));
         let next_chunk = AtomicUsize::new(0);
         let total = AtomicUsize::new(0);
@@ -1053,20 +1001,6 @@ impl CompiledRegex {
         sc.caps.0 = Some(caps);
         hit
     }
-}
-
-fn read_all_at(reader: &dyn ReadAt, mut offset: u64, mut dst: &mut [u8]) -> Result<usize, IoError> {
-    let mut total = 0usize;
-    while !dst.is_empty() {
-        let n = reader.read_at(offset, dst)?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-        offset += n as u64;
-        dst = &mut dst[n..];
-    }
-    Ok(total)
 }
 
 /// Linear-time anchored full-match (`0..hay.len()`) directly on a compiled Thompson NFA.
@@ -1608,5 +1542,61 @@ mod tests {
                 "count_matching_lines_read_at_parallel mismatch for {pat}"
             );
         }
+    }
+
+    #[test]
+    fn read_at_line_chunk_handles_concurrent_truncation_without_panic() {
+        struct TruncatedReadAt {
+            reported_len: u64,
+            actual: Vec<u8>,
+        }
+        impl ReadAt for TruncatedReadAt {
+            fn len(&self) -> u64 {
+                self.reported_len
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
+                let off = usize::try_from(offset).unwrap_or(self.actual.len());
+                if off >= self.actual.len() || buf.is_empty() {
+                    return Ok(0);
+                }
+                let n = (self.actual.len() - off).min(buf.len());
+                buf[..n].copy_from_slice(&self.actual[off..off + n]);
+                Ok(n)
+            }
+            fn read_exact_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<(), IoError> {
+                Err(IoError::UnexpectedEof)
+            }
+        }
+
+        // Case 1: 0-byte read when start > 0 (previously panicked on &buf[1..0]).
+        let mut buf = Vec::new();
+        let zero = TruncatedReadAt {
+            reported_len: 1000,
+            actual: Vec::new(),
+        };
+        assert_eq!(
+            CompiledRegex::read_at_line_chunk(&zero, 500, 1000, &mut buf).unwrap(),
+            None
+        );
+        // Case 2: 1-byte read at read_base = start - 1.
+        let one_nl = TruncatedReadAt {
+            reported_len: 1000,
+            actual: alloc::vec![b'\n'; 500],
+        };
+        assert_eq!(
+            CompiledRegex::read_at_line_chunk(&one_nl, 500, 1000, &mut buf).unwrap(),
+            None
+        );
+        // Case 3: partial read shorter than chunk window [501, 800) with newline inside.
+        let mut partial_data = alloc::vec![b'a'; 500];
+        partial_data.extend_from_slice(b"\nhello\nrest");
+        let partial = TruncatedReadAt {
+            reported_len: 2000,
+            actual: partial_data,
+        };
+        assert_eq!(
+            CompiledRegex::read_at_line_chunk(&partial, 501, 800, &mut buf).unwrap(),
+            Some(&b"hello\nrest"[..])
+        );
     }
 }
