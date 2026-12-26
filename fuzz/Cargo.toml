@@ -10,11 +10,12 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
+serde = { version = "1", features = ["derive"] }
 
 [dependencies.stury]
 path = ".."
 default-features = false
-features = ["std", "cst", "fmt-json", "fmt-csv", "fmt-parquet", "fmt-arrow", "fmt-sheet", "fmt-yaml", "fmt-xml", "fmt-html", "fmt-config", "fmt-binary", "fmt-sty", "dbsty", "query-nav", "query-peg", "query-core", "io-gzip", "io-zstd"]
+features = ["std", "cst", "fmt-json", "fmt-csv", "fmt-parquet", "fmt-arrow", "fmt-sheet", "fmt-yaml", "fmt-xml", "fmt-html", "fmt-config", "fmt-binary", "fmt-sty", "dbsty", "query-nav", "query-peg", "query-core", "io-gzip", "io-zstd", "derive", "serde"]
 
 [[bin]]
 name = "json_parallel"
@@ -159,6 +160,20 @@ bench = false
 [[bin]]
 name = "fuzz_dbsty"
 path = "fuzz_targets/fuzz_dbsty.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_compress"
+path = "fuzz_targets/fuzz_compress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cursor_serde"
+path = "fuzz_targets/fuzz_cursor_serde.rs"
 test = false
 doc = false
 bench = false
