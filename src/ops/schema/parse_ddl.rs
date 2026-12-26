@@ -12,11 +12,13 @@ use alloc::vec::Vec;
 #[cfg(feature = "fmt-sty")]
 use super::ir::ArraySpec;
 use super::ir::{
-    BinSpec, BinaryEncoding, Decimal128, NodeKind, NodeMeta, NumSpec, ObjectSpec, PropEntry,
-    RegexDialect, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec,
-    StringFormat, WhiteSpaceMode, node_flags, normalize_pattern,
+    BinSpec, BinaryEncoding, Decimal128, NodeKind, NodeMeta, NumSpec, ObjectSpec, POW10_U128,
+    PropEntry, RegexDialect, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType,
+    StrSpec, StringFormat, WhiteSpaceMode, node_flags, normalize_pattern,
 };
-use super::{SchemaDialect, SchemaError};
+use super::{SchemaDialect, SchemaError, SchemaLoadOptions};
+
+const MAX_CHECK_DEPTH: usize = 128;
 
 fn ddl_syn(offset: usize, msg: impl Into<String>) -> SchemaError {
     SchemaError::Syntax {
@@ -24,6 +26,31 @@ fn ddl_syn(offset: usize, msg: impl Into<String>) -> SchemaError {
         offset,
         message: msg.into(),
     }
+}
+fn read_quoted(
+    sql: &str,
+    i: &mut usize,
+    end_b: u8,
+    start: usize,
+    err_msg: &'static str,
+) -> Result<String, SchemaError> {
+    let bytes = sql.as_bytes();
+    *i += 1;
+    let mut out = String::new();
+    while *i < bytes.len() {
+        if bytes[*i] == end_b && bytes.get(*i + 1) == Some(&end_b) {
+            out.push(end_b as char);
+            *i += 2;
+        } else if bytes[*i] == end_b {
+            *i += 1;
+            return Ok(out);
+        } else {
+            let ch = sql[*i..].chars().next().unwrap();
+            out.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    Err(ddl_syn(start, err_msg))
 }
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Tok {
@@ -74,39 +101,22 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SpannedTok>, SchemaError> {
         }
         let start = i;
         let tok = if b == b'\'' {
-            i += 1;
-            let (mut s, mut closed) = (String::new(), false);
-            while i < bytes.len() {
-                if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
-                    s.push('\'');
-                    i += 2;
-                } else if bytes[i] == b'\'' {
-                    i += 1;
-                    closed = true;
-                    break;
-                } else {
-                    let ch = sql[i..].chars().next().unwrap();
-                    s.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            if !closed {
-                return Err(ddl_syn(start, "unterminated SQL string literal"));
-            }
-            Tok::Str(s)
+            Tok::Str(read_quoted(
+                sql,
+                &mut i,
+                b'\'',
+                start,
+                "unterminated SQL string literal",
+            )?)
         } else if matches!(b, b'"' | b'`' | b'[') {
             let end_b = if b == b'[' { b']' } else { b };
-            i += 1;
-            let q0 = i;
-            while i < bytes.len() && bytes[i] != end_b {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                return Err(ddl_syn(start, "unterminated quoted SQL identifier"));
-            }
-            let id = String::from(&sql[q0..i]);
-            i += 1;
-            Tok::Ident(id)
+            Tok::Ident(read_quoted(
+                sql,
+                &mut i,
+                end_b,
+                start,
+                "unterminated quoted SQL identifier",
+            )?)
         } else if b.is_ascii_digit() {
             let skip_digs = |idx: &mut usize| {
                 while bytes.get(*idx).is_some_and(u8::is_ascii_digit) {
@@ -197,29 +207,22 @@ struct TableDef {
     columns: Vec<ColDef>,
     table_checks: Vec<(String, Vec<SpannedTok>)>,
 }
-struct DdlParser<'a> {
-    sql: &'a str,
-    toks: Vec<SpannedTok>,
+struct TokCursor<'a> {
+    toks: &'a [SpannedTok],
     pos: usize,
 }
-
-impl DdlParser<'_> {
-    fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos).map(|t| &t.tok)
+impl<'a> TokCursor<'a> {
+    fn new(toks: &'a [SpannedTok]) -> Self {
+        Self { toks, pos: 0 }
     }
-    fn off(&self) -> usize {
-        self.toks.get(self.pos).map_or(self.sql.len(), |t| t.offset)
+    fn peek(&self) -> Option<&'a Tok> {
+        self.toks.get(self.pos).map(|t| &t.tok)
     }
     fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek(), Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(kw))
     }
     fn eat_kw(&mut self, kw: &str) -> bool {
-        if self.is_kw(kw) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
+        self.eat_kws(&[kw])
     }
     fn eat_kws(&mut self, kws: &[&str]) -> bool {
         let ok = kws.iter().enumerate().all(|(i, kw)| {
@@ -230,13 +233,38 @@ impl DdlParser<'_> {
         }
         ok
     }
+}
+struct DdlParser<'a> {
+    sql: &'a str,
+    cur: TokCursor<'a>,
+}
+
+impl DdlParser<'_> {
+    fn peek(&self) -> Option<&Tok> {
+        self.cur.peek()
+    }
+    fn off(&self) -> usize {
+        self.cur
+            .toks
+            .get(self.cur.pos)
+            .map_or(self.sql.len(), |t| t.offset)
+    }
+    fn is_kw(&self, kw: &str) -> bool {
+        self.cur.is_kw(kw)
+    }
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        self.cur.eat_kw(kw)
+    }
+    fn eat_kws(&mut self, kws: &[&str]) -> bool {
+        self.cur.eat_kws(kws)
+    }
     fn expect_ident(&mut self) -> Result<String, SchemaError> {
-        match self.toks.get(self.pos) {
+        match self.cur.toks.get(self.cur.pos) {
             Some(SpannedTok {
                 tok: Tok::Ident(s), ..
             }) => {
                 let r = s.clone();
-                self.pos += 1;
+                self.cur.pos += 1;
                 Ok(r)
             }
             _ => Err(ddl_syn(self.off(), "expected SQL identifier")),
@@ -245,7 +273,7 @@ impl DdlParser<'_> {
     fn parse_table_name(&mut self) -> Result<String, SchemaError> {
         let mut name = self.expect_ident()?;
         while self.peek() == Some(&Tok::Dot) {
-            self.pos += 1;
+            self.cur.pos += 1;
             name = self.expect_ident()?;
         }
         Ok(name)
@@ -255,17 +283,17 @@ impl DdlParser<'_> {
             return Err(ddl_syn(self.off(), "expected '('"));
         }
         let open_off = self.off();
-        self.pos += 1;
+        self.cur.pos += 1;
         let (mut depth, mut inner) = (1usize, Vec::new());
-        while self.pos < self.toks.len() {
-            let t = &self.toks[self.pos];
+        while self.cur.pos < self.cur.toks.len() {
+            let t = &self.cur.toks[self.cur.pos];
             if t.tok == Tok::LParen {
                 depth += 1;
             } else if t.tok == Tok::RParen {
                 depth -= 1;
                 if depth == 0 {
                     let close_off = t.offset;
-                    self.pos += 1;
+                    self.cur.pos += 1;
                     return Ok((
                         String::from(self.sql.get(open_off + 1..close_off).unwrap_or("").trim()),
                         inner,
@@ -273,29 +301,15 @@ impl DdlParser<'_> {
                 }
             }
             inner.push(t.clone());
-            self.pos += 1;
+            self.cur.pos += 1;
         }
         Err(ddl_syn(open_off, "unclosed '(' in SQL DDL"))
     }
-    fn parse_opt_u32_pair(&mut self) -> Result<(Option<u32>, Option<u32>), SchemaError> {
+    fn parse_opt_type_args(&mut self) -> Result<Option<Vec<SpannedTok>>, SchemaError> {
         if self.peek() != Some(&Tok::LParen) {
-            return Ok((None, None));
+            return Ok(None);
         }
-        let (_, inner) = self.parse_paren_tokens()?;
-        let num = |i: usize| {
-            inner.get(i).and_then(|t| match &t.tok {
-                Tok::Num(n) => n.parse::<u32>().ok(),
-                _ => None,
-            })
-        };
-        Ok((
-            num(0),
-            inner
-                .get(1)
-                .is_some_and(|t| t.tok == Tok::Comma)
-                .then(|| num(2))
-                .flatten(),
-        ))
+        Ok(Some(self.parse_paren_tokens()?.1))
     }
     fn parse_sql_type(&mut self) -> Result<SqlType, SchemaError> {
         let up = self.expect_ident()?.to_ascii_uppercase();
@@ -305,16 +319,28 @@ impl DdlParser<'_> {
         }
         if up == "CHARACTER" {
             let _ = self.eat_kw("VARYING");
-            return Ok(SqlType::Char(self.parse_opt_u32_pair()?.0));
+            let len = self
+                .parse_opt_type_args()?
+                .and_then(|v| parse_u32_tok(v.first()));
+            return Ok(SqlType::Char(len));
         }
-        let (a, b) = self.parse_opt_u32_pair()?;
+        let args = self.parse_opt_type_args()?;
+        let (a, b) = match args.as_deref() {
+            None => (None, None),
+            Some(v) => (
+                parse_u32_tok(v.first()),
+                v.get(1)
+                    .is_some_and(|t| t.tok == Tok::Comma)
+                    .then(|| parse_u32_tok(v.get(2)))
+                    .flatten(),
+            ),
+        };
         if matches!(
             up.as_str(),
             "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" | "DATETIME"
         ) && (self.eat_kw("WITH") || self.eat_kw("WITHOUT"))
         {
-            let _ = self.eat_kw("TIME");
-            let _ = self.eat_kw("ZONE");
+            let _ = self.eat_kws(&["TIME", "ZONE"]);
         }
         Ok(match up.as_str() {
             "BOOL" | "BOOLEAN" => SqlType::Bool,
@@ -324,7 +350,38 @@ impl DdlParser<'_> {
             "BIGINT" | "INT8" | "BIGSERIAL" => SqlType::BigInt,
             "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" => SqlType::Float,
             "NUMERIC" | "DECIMAL" | "DEC" => {
-                SqlType::Numeric(a.map(|v| v.min(38) as u8), b.map(|v| v.min(38) as u8))
+                if let Some(ref raw_args) = args {
+                    let valid_len = raw_args.len() == 1
+                        || (raw_args.len() == 3 && raw_args[1].tok == Tok::Comma);
+                    if !valid_len || a.is_none() || (raw_args.len() == 3 && b.is_none()) {
+                        return Err(SchemaError::InvalidSchema {
+                            path: up,
+                            message: String::from(
+                                "NUMERIC/DECIMAL requires non-negative integer precision and scale",
+                            ),
+                        });
+                    }
+                    let p = a.unwrap();
+                    if p == 0 || p > 38 {
+                        return Err(SchemaError::InvalidSchema {
+                            path: up,
+                            message: format!(
+                                "NUMERIC precision `{p}` out of supported range 1..=38"
+                            ),
+                        });
+                    }
+                    if let Some(s) = b
+                        && s > p
+                    {
+                        return Err(SchemaError::InvalidSchema {
+                            path: up,
+                            message: format!("NUMERIC scale `{s}` exceeds precision `{p}`"),
+                        });
+                    }
+                    SqlType::Numeric(Some(p as u8), b.map(|v| v as u8))
+                } else {
+                    SqlType::Numeric(None, None)
+                }
             }
             "CHAR" | "NCHAR" | "VARCHAR" | "NVARCHAR" => SqlType::Char(a),
             "BYTEA" | "BLOB" | "BINARY" | "VARBINARY" => SqlType::Binary(a),
@@ -375,11 +432,11 @@ impl DdlParser<'_> {
                     let _ = self.expect_ident();
                     let _ = self.expect_ident();
                     if self.is_kw("NULL") || self.is_kw("DEFAULT") || self.is_kw("ACTION") {
-                        self.pos += 1;
+                        self.cur.pos += 1;
                     }
                 }
             } else {
-                self.pos += 1;
+                self.cur.pos += 1;
                 if self.peek() == Some(&Tok::LParen) {
                     let _ = self.parse_paren_tokens()?;
                 }
@@ -393,10 +450,10 @@ impl DdlParser<'_> {
             return Ok(());
         }
         if matches!(self.peek(), Some(Tok::Plus | Tok::Minus)) {
-            self.pos += 1;
+            self.cur.pos += 1;
         }
-        if self.pos < self.toks.len() {
-            self.pos += 1;
+        if self.cur.pos < self.cur.toks.len() {
+            self.cur.pos += 1;
             if self.peek() == Some(&Tok::LParen) {
                 let _ = self.parse_paren_tokens()?;
             }
@@ -406,9 +463,9 @@ impl DdlParser<'_> {
     fn parse_all_tables(&mut self) -> Result<Vec<TableDef>, SchemaError> {
         let (mut tables, mut by_name): (Vec<TableDef>, BTreeMap<String, usize>) =
             (Vec::new(), BTreeMap::new());
-        while self.pos < self.toks.len() {
+        while self.cur.pos < self.cur.toks.len() {
             if self.peek() == Some(&Tok::Semi) {
-                self.pos += 1;
+                self.cur.pos += 1;
                 continue;
             }
             if self.eat_kw("CREATE") {
@@ -417,37 +474,38 @@ impl DdlParser<'_> {
                     self.skip_to_semi();
                     continue;
                 }
-                if self.eat_kw("IF") {
-                    let _ = self.eat_kw("NOT");
-                    let _ = self.eat_kw("EXISTS");
-                }
+                let _ = self.eat_kws(&["IF", "NOT", "EXISTS"]);
                 let name = self.parse_table_name()?;
                 if self.peek() != Some(&Tok::LParen) {
                     return Err(ddl_syn(self.off(), "expected '(' after CREATE TABLE name"));
                 }
-                self.pos += 1;
+                let open_off = self.off();
+                self.cur.pos += 1;
                 let mut table = TableDef {
                     name: name.clone(),
                     columns: Vec::new(),
                     table_checks: Vec::new(),
                 };
+                let mut closed = false;
                 while let Some(tok) = self.peek() {
                     if *tok == Tok::RParen {
-                        self.pos += 1;
+                        self.cur.pos += 1;
+                        closed = true;
                         break;
                     }
                     self.parse_table_item(&mut table)?;
                     if self.peek() == Some(&Tok::Comma) {
-                        self.pos += 1;
+                        self.cur.pos += 1;
                     }
+                }
+                if !closed {
+                    return Err(ddl_syn(open_off, "unclosed '(' in CREATE TABLE"));
                 }
                 self.skip_to_semi();
                 by_name.insert(name.to_ascii_lowercase(), tables.len());
                 tables.push(table);
-            } else if self.eat_kw("ALTER") && self.eat_kw("TABLE") {
-                if self.eat_kw("IF") {
-                    let _ = self.eat_kw("EXISTS");
-                }
+            } else if self.eat_kws(&["ALTER", "TABLE"]) {
+                let _ = self.eat_kws(&["IF", "EXISTS"]);
                 let name = self.parse_table_name()?;
                 let Some(&ti) = by_name.get(&name.to_ascii_lowercase()) else {
                     return Err(SchemaError::UnresolvedRef { uri: name });
@@ -455,7 +513,7 @@ impl DdlParser<'_> {
                 loop {
                     self.parse_alter_action(&mut tables[ti])?;
                     if self.peek() == Some(&Tok::Comma) {
-                        self.pos += 1;
+                        self.cur.pos += 1;
                     } else {
                         break;
                     }
@@ -481,51 +539,62 @@ impl DdlParser<'_> {
         }
         Ok(())
     }
+    fn apply_unique(&mut self, table: &mut TableDef) -> Result<(), SchemaError> {
+        if self.peek() == Some(&Tok::LParen) {
+            let ids: Vec<_> = self
+                .parse_paren_tokens()?
+                .1
+                .into_iter()
+                .filter_map(|t| match t.tok {
+                    Tok::Ident(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            if ids.len() == 1
+                && let Some(c) = table
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(&ids[0]))
+            {
+                c.unique = true;
+            }
+        }
+        Ok(())
+    }
+    fn skip_fk_tail(&mut self, stop_rparen: bool) -> Result<(), SchemaError> {
+        if self.peek() == Some(&Tok::LParen) {
+            let _ = self.parse_paren_tokens()?;
+        }
+        while self.peek().is_some_and(|t| {
+            !(matches!(t, Tok::Comma | Tok::Semi) || stop_rparen && *t == Tok::RParen)
+        }) {
+            if self.peek() == Some(&Tok::LParen) {
+                let _ = self.parse_paren_tokens()?;
+            } else {
+                self.cur.pos += 1;
+            }
+        }
+        Ok(())
+    }
     fn parse_table_item(&mut self, table: &mut TableDef) -> Result<(), SchemaError> {
-        let save = self.pos;
+        let save = self.cur.pos;
         if self.eat_kw("CONSTRAINT") {
             let _ = self.expect_ident()?;
         }
-        if self.eat_kw("PRIMARY") && self.eat_kw("KEY") {
+        if self.eat_kws(&["PRIMARY", "KEY"]) {
             return self.apply_pk(table);
         }
         if self.eat_kw("UNIQUE") {
-            if self.peek() == Some(&Tok::LParen) {
-                let ids: Vec<_> = self
-                    .parse_paren_tokens()?
-                    .1
-                    .into_iter()
-                    .filter_map(|t| match t.tok {
-                        Tok::Ident(s) => Some(s),
-                        _ => None,
-                    })
-                    .collect();
-                if ids.len() == 1
-                    && let Some(c) = table
-                        .columns
-                        .iter_mut()
-                        .find(|c| c.name.eq_ignore_ascii_case(&ids[0]))
-                {
-                    c.unique = true;
-                }
-            }
-            return Ok(());
+            return self.apply_unique(table);
         }
         if self.eat_kw("CHECK") {
             table.table_checks.push(self.parse_paren_tokens()?);
             return Ok(());
         }
-        if self.eat_kw("FOREIGN") && self.eat_kw("KEY") {
-            let _ = self.parse_paren_tokens()?;
-            while self
-                .peek()
-                .is_some_and(|t| !matches!(t, Tok::Comma | Tok::RParen))
-            {
-                self.pos += 1;
-            }
-            return Ok(());
+        if self.eat_kws(&["FOREIGN", "KEY"]) {
+            return self.skip_fk_tail(true);
         }
-        self.pos = save;
+        self.cur.pos = save;
         table.columns.push(self.parse_col_def()?);
         Ok(())
     }
@@ -538,18 +607,33 @@ impl DdlParser<'_> {
                 table.table_checks.push(self.parse_paren_tokens()?);
                 return Ok(());
             }
-            if self.eat_kw("PRIMARY") && self.eat_kw("KEY") {
+            if self.eat_kws(&["PRIMARY", "KEY"]) {
                 return self.apply_pk(table);
             }
+            if self.eat_kw("UNIQUE") {
+                return self.apply_unique(table);
+            }
+            if self.eat_kws(&["FOREIGN", "KEY"]) {
+                return self.skip_fk_tail(false);
+            }
             let _ = self.eat_kw("COLUMN");
-            table.columns.push(self.parse_col_def()?);
+            let if_not_exists = self.eat_kws(&["IF", "NOT", "EXISTS"]);
+            let col = self.parse_col_def()?;
+            if !(if_not_exists
+                && table
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&col.name)))
+            {
+                table.columns.push(col);
+            }
         } else if self.eat_kw("DROP") {
             if self.eat_kw("COLUMN") || !self.is_kw("CONSTRAINT") {
-                let _ = self.eat_kw("IF") && self.eat_kw("EXISTS");
+                let _ = self.eat_kws(&["IF", "EXISTS"]);
                 let cn = self.expect_ident()?;
                 table.columns.retain(|c| !c.name.eq_ignore_ascii_case(&cn));
             } else {
-                self.pos += 1;
+                self.cur.pos += 1;
                 let _ = self.expect_ident();
             }
         } else if self.eat_kw("ALTER") || self.eat_kw("MODIFY") {
@@ -561,16 +645,16 @@ impl DdlParser<'_> {
                 .find(|c| c.name.eq_ignore_ascii_case(&cn))
             {
                 if self.eat_kw("SET") {
-                    if self.eat_kw("NOT") && self.eat_kw("NULL") {
+                    if self.eat_kws(&["NOT", "NULL"]) {
                         col.not_null = true;
                     } else if self.eat_kw("DEFAULT") {
                         col.has_default = true;
                         self.skip_default_expr()?;
-                    } else if self.eat_kw("DATA") && self.eat_kw("TYPE") {
+                    } else if self.eat_kws(&["DATA", "TYPE"]) {
                         col.sql_type = self.parse_sql_type()?;
                     }
                 } else if self.eat_kw("DROP") {
-                    if self.eat_kw("NOT") && self.eat_kw("NULL") {
+                    if self.eat_kws(&["NOT", "NULL"]) {
                         col.not_null = false;
                     } else if self.eat_kw("DEFAULT") {
                         col.has_default = false;
@@ -584,7 +668,7 @@ impl DdlParser<'_> {
                 .peek()
                 .is_some_and(|t| !matches!(t, Tok::Comma | Tok::Semi))
             {
-                self.pos += 1;
+                self.cur.pos += 1;
             }
         }
         Ok(())
@@ -592,16 +676,29 @@ impl DdlParser<'_> {
     fn skip_to_semi(&mut self) {
         while let Some(tok) = self.peek() {
             let semi = *tok == Tok::Semi;
-            self.pos += 1;
+            self.cur.pos += 1;
             if semi {
                 break;
             }
         }
     }
 }
+fn parse_u32_tok(tok: Option<&SpannedTok>) -> Option<u32> {
+    match &tok?.tok {
+        Tok::Num(n) => n.parse::<u32>().ok(),
+        _ => None,
+    }
+}
 /// Parses SQL DDL (`CREATE TABLE` + folded `ALTER TABLE` statements) and returns a compiled [`SchemaDoc`].
 pub fn parse_ddl_schema(sql: &str) -> Result<SchemaDoc, SchemaError> {
-    parse_ddl_tables(sql)?
+    parse_ddl_schema_with_options(sql, &SchemaLoadOptions::default())
+}
+/// Parses SQL DDL with explicit [`SchemaLoadOptions`] (recursion depth & node caps).
+pub fn parse_ddl_schema_with_options(
+    sql: &str,
+    opts: &SchemaLoadOptions,
+) -> Result<SchemaDoc, SchemaError> {
+    parse_ddl_tables_with_options(sql, opts)?
         .into_iter()
         .next()
         .map(|(_, d)| d)
@@ -609,50 +706,77 @@ pub fn parse_ddl_schema(sql: &str) -> Result<SchemaDoc, SchemaError> {
 }
 /// Parses all tables from SQL DDL (folding `ALTER TABLE` statements) into `(table_name, SchemaDoc)` pairs.
 pub fn parse_ddl_tables(sql: &str) -> Result<Vec<(String, SchemaDoc)>, SchemaError> {
+    parse_ddl_tables_with_options(sql, &SchemaLoadOptions::default())
+}
+/// Parses all tables from SQL DDL with explicit [`SchemaLoadOptions`].
+pub fn parse_ddl_tables_with_options(
+    sql: &str,
+    opts: &SchemaLoadOptions,
+) -> Result<Vec<(String, SchemaDoc)>, SchemaError> {
+    let toks = tokenize_sql(sql)?;
     let mut parser = DdlParser {
         sql,
-        toks: tokenize_sql(sql)?,
-        pos: 0,
+        cur: TokCursor::new(&toks),
     };
     parser
         .parse_all_tables()?
         .into_iter()
-        .map(|t| Ok((t.name.clone(), lower_table_to_schema(&t)?)))
+        .map(|t| Ok((t.name.clone(), lower_table_to_schema(&t, opts)?)))
         .collect()
 }
-fn lower_table_to_schema(table: &TableDef) -> Result<SchemaDoc, SchemaError> {
+fn lower_table_to_schema(
+    table: &TableDef,
+    opts: &SchemaLoadOptions,
+) -> Result<SchemaDoc, SchemaError> {
+    let max_depth = opts.max_depth.min(MAX_CHECK_DEPTH);
     let (mut doc, mut obj, mut opaque) = (
         SchemaDoc::new(SchemaDialect::SqlDdl),
         ObjectSpec::default(),
         Vec::new(),
     );
-    let mut col_extra: BTreeMap<String, Vec<SchemaNodeId>> = BTreeMap::new();
+    let mut col_extra: BTreeMap<String, (Vec<SchemaNodeId>, bool)> = BTreeMap::new();
     for (raw, toks) in &table.table_checks {
-        match try_lower_check(&mut doc, toks, None, &table.columns)? {
-            CheckLower::Column(cn, nid) => col_extra
-                .entry(cn.to_ascii_lowercase())
-                .or_default()
-                .push(nid),
+        match try_lower_check(&mut doc, toks, None, &table.columns, max_depth)? {
+            CheckLower::Column(cn, nid, rejects_null) => {
+                let e = col_extra.entry(cn.to_ascii_lowercase()).or_default();
+                e.0.push(nid);
+                e.1 |= rejects_null;
+            }
             CheckLower::Opaque => opaque.push(push_opaque_check(&mut doc, raw)?),
         }
     }
     for col in &table.columns {
+        if doc.nodes.len() >= opts.max_nodes {
+            return Err(SchemaError::LimitExceeded {
+                limit: "max_nodes exceeded",
+            });
+        }
         let mut cs = vec![lower_sql_type(&mut doc, &col.sql_type)?];
+        let mut rejects_null = col.not_null;
         for (raw, toks) in &col.checks {
-            match try_lower_check(&mut doc, toks, Some(&col.name), &table.columns)? {
-                CheckLower::Column(_, nid) => cs.push(nid),
+            match try_lower_check(&mut doc, toks, Some(&col.name), &table.columns, max_depth)? {
+                CheckLower::Column(_, nid, rn) => {
+                    cs.push(nid);
+                    rejects_null |= rn;
+                }
                 CheckLower::Opaque => opaque.push(push_opaque_check(&mut doc, raw)?),
             }
         }
-        if let Some(extra) = col_extra.remove(&col.name.to_ascii_lowercase()) {
+        if let Some((extra, rn)) = col_extra.remove(&col.name.to_ascii_lowercase()) {
             cs.extend(extra);
+            rejects_null |= rn;
         }
+        let core_ty = if rejects_null {
+            SchemaType::ANY_JSON.without(SchemaType::NULL)
+        } else {
+            SchemaType::ANY_JSON
+        };
         let core_id = if cs.len() == 1 {
             cs[0]
         } else {
-            doc.push_list_node(NodeKind::AllOf, SchemaType::ANY_JSON, &cs)?
+            doc.push_list_node(NodeKind::AllOf, core_ty, &cs)?
         };
-        let col_id = if col.not_null {
+        let col_id = if rejects_null {
             core_id
         } else {
             let nl = doc.push_type(SchemaType::NULL)?;
@@ -700,7 +824,7 @@ fn lower_table_to_schema(table: &TableDef) -> Result<SchemaDoc, SchemaError> {
 }
 fn push_opaque_check(doc: &mut SchemaDoc, raw: &str) -> Result<SchemaNodeId, SchemaError> {
     let sym = doc.intern(raw);
-    doc.push_node(SchemaNode::t2(
+    doc.push_node(SchemaNode::new(
         NodeKind::OpaqueCheck,
         SchemaType::OBJECT,
         sym.0,
@@ -746,6 +870,7 @@ fn lower_sql_type(doc: &mut SchemaDoc, ty: &SqlType) -> Result<SchemaNodeId, Sch
         SqlType::Int => push_int_range(doc, i, i128::from(i32::MIN), i128::from(i32::MAX)),
         SqlType::BigInt => push_int_range(doc, i, i128::from(i64::MIN), i128::from(i64::MAX)),
         SqlType::Float => doc.push_type(SchemaType::JSON_NUM),
+        SqlType::Numeric(None, None) => doc.push_type(SchemaType::JSON_NUM),
         SqlType::Numeric(p, sc) => {
             doc.push_num(SchemaType::JSON_NUM, numeric_spec(p, sc.unwrap_or(0)))
         }
@@ -780,44 +905,54 @@ fn numeric_spec(precision: Option<u8>, s: u8) -> NumSpec {
         ..NumSpec::default()
     };
     if let Some(p) = precision
-        && p > 0
-        && p <= 38
+        && (1..=38).contains(&p)
     {
-        let mut mag = 1i128;
-        for _ in 0..p {
-            mag = mag.saturating_mul(10);
-        }
-        let lim = mag.saturating_sub(1);
+        let lim = (POW10_U128[usize::from(p)] - 1) as i128;
         spec.min = Decimal128::new(-lim, s);
         spec.max = Decimal128::new(lim, s);
     }
     spec
 }
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NullEval {
+    True,
+    False,
+    Unknown,
+}
+impl NullEval {
+    const fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+    const fn combine(self, other: Self, is_or: bool) -> Self {
+        let dom = if is_or { Self::True } else { Self::False };
+        let id = if is_or { Self::False } else { Self::True };
+        match (self, other) {
+            (a, b) if a as u8 == dom as u8 || b as u8 == dom as u8 => dom,
+            (a, b) if a as u8 == id as u8 && b as u8 == id as u8 => id,
+            _ => Self::Unknown,
+        }
+    }
+}
 enum CheckLower {
-    Column(String, SchemaNodeId),
+    Column(String, SchemaNodeId, bool),
     Opaque,
 }
 struct CheckExprParser<'a> {
-    toks: &'a [SpannedTok],
-    pos: usize,
+    cur: TokCursor<'a>,
     known_cols: &'a [ColDef],
     target_col: Option<String>,
     opaque: bool,
+    depth: usize,
+    max_depth: usize,
 }
+type CheckExprResult = Result<Option<(SchemaNodeId, NullEval)>, SchemaError>;
 
 impl CheckExprParser<'_> {
-    fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos).map(|t| &t.tok)
-    }
-    fn eat_kw(&mut self, kw: &str) -> bool {
-        if matches!(self.peek(), Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(kw)) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-    fn fail(&mut self) -> Result<Option<SchemaNodeId>, SchemaError> {
+    fn fail(&mut self) -> CheckExprResult {
         self.opaque = true;
         Ok(None)
     }
@@ -847,56 +982,70 @@ impl CheckExprParser<'_> {
         doc: &mut SchemaDoc,
         kw: &str,
         kind: NodeKind,
-        next: fn(&mut Self, &mut SchemaDoc) -> Result<Option<SchemaNodeId>, SchemaError>,
-    ) -> Result<Option<SchemaNodeId>, SchemaError> {
-        let Some(first) = next(self, doc)? else {
+        is_or: bool,
+        next: fn(&mut Self, &mut SchemaDoc) -> CheckExprResult,
+    ) -> CheckExprResult {
+        let Some((first, mut ne)) = next(self, doc)? else {
             return Ok(None);
         };
         let mut items = vec![first];
-        while self.eat_kw(kw) {
-            let Some(n) = next(self, doc)? else {
+        while self.cur.eat_kw(kw) {
+            let Some((n, rne)) = next(self, doc)? else {
                 return Ok(None);
             };
+            ne = ne.combine(rne, is_or);
             items.push(n);
         }
-        Ok(Some(if items.len() == 1 {
+        let nid = if items.len() == 1 {
             items[0]
         } else {
             doc.push_list_node(kind, SchemaType::ANY_JSON, &items)?
-        }))
+        };
+        Ok(Some((nid, ne)))
     }
-    fn parse_or(&mut self, doc: &mut SchemaDoc) -> Result<Option<SchemaNodeId>, SchemaError> {
-        self.parse_binop(doc, "OR", NodeKind::AnyOf, Self::parse_and)
+    fn parse_or(&mut self, doc: &mut SchemaDoc) -> CheckExprResult {
+        self.parse_binop(doc, "OR", NodeKind::AnyOf, true, Self::parse_and)
     }
-    fn parse_and(&mut self, doc: &mut SchemaDoc) -> Result<Option<SchemaNodeId>, SchemaError> {
-        self.parse_binop(doc, "AND", NodeKind::AllOf, Self::parse_not)
+    fn parse_and(&mut self, doc: &mut SchemaDoc) -> CheckExprResult {
+        self.parse_binop(doc, "AND", NodeKind::AllOf, false, Self::parse_not)
     }
-    fn parse_not(&mut self, doc: &mut SchemaDoc) -> Result<Option<SchemaNodeId>, SchemaError> {
-        if self.eat_kw("NOT") {
-            return match self.parse_not(doc)? {
-                Some(i) => wrap_neg(doc, i, true),
+    fn parse_not(&mut self, doc: &mut SchemaDoc) -> CheckExprResult {
+        if self.depth >= self.max_depth {
+            return Err(SchemaError::LimitExceeded {
+                limit: "SQL CHECK expression nesting depth",
+            });
+        }
+        if self.cur.eat_kw("NOT") {
+            self.depth += 1;
+            let res = self.parse_not(doc);
+            self.depth -= 1;
+            return match res? {
+                Some((i, ne)) => Ok(Some((wrap_neg(doc, i, true)?, ne.not()))),
                 None => Ok(None),
             };
         }
-        if self.peek() == Some(&Tok::LParen) {
-            self.pos += 1;
-            let inner = self.parse_or(doc)?;
-            if self.peek() != Some(&Tok::RParen) {
+        if self.cur.peek() == Some(&Tok::LParen) {
+            self.cur.pos += 1;
+            self.depth += 1;
+            let inner = self.parse_or(doc);
+            self.depth -= 1;
+            let inner = inner?;
+            if self.cur.peek() != Some(&Tok::RParen) {
                 return self.fail();
             }
-            self.pos += 1;
+            self.cur.pos += 1;
             return Ok(inner);
         }
         self.parse_atom(doc)
     }
     fn parse_lit(&mut self) -> Option<SchemaLiteral> {
-        let lit = match self.peek()? {
+        let lit = match self.cur.peek()? {
             Tok::Str(s) => SchemaLiteral::String(s.clone()),
             Tok::Num(n) => SchemaLiteral::Number(Decimal128::from_str_exact(n)?),
             Tok::Minus | Tok::Plus => {
-                let neg = self.peek() == Some(&Tok::Minus);
-                self.pos += 1;
-                let Some(Tok::Num(n)) = self.peek() else {
+                let neg = self.cur.peek() == Some(&Tok::Minus);
+                self.cur.pos += 1;
+                let Some(Tok::Num(n)) = self.cur.peek() else {
                     return None;
                 };
                 let s = if neg { format!("-{n}") } else { n.clone() };
@@ -907,29 +1056,30 @@ impl CheckExprParser<'_> {
             Tok::Ident(s) if s.eq_ignore_ascii_case("NULL") => SchemaLiteral::Null,
             _ => return None,
         };
-        self.pos += 1;
+        self.cur.pos += 1;
         Some(lit)
     }
-    fn parse_atom(&mut self, doc: &mut SchemaDoc) -> Result<Option<SchemaNodeId>, SchemaError> {
-        let Some(Tok::Ident(ident)) = self.peek().cloned() else {
+    fn parse_atom(&mut self, doc: &mut SchemaDoc) -> CheckExprResult {
+        let Some(Tok::Ident(ident)) = self.cur.peek().cloned() else {
             return self.fail();
         };
         if (ident.eq_ignore_ascii_case("LENGTH") || ident.eq_ignore_ascii_case("CHAR_LENGTH"))
             && self
+                .cur
                 .toks
-                .get(self.pos + 1)
+                .get(self.cur.pos + 1)
                 .is_some_and(|t| t.tok == Tok::LParen)
         {
-            self.pos += 2;
-            let Some(Tok::Ident(cn)) = self.peek().cloned() else {
+            self.cur.pos += 2;
+            let Some(Tok::Ident(cn)) = self.cur.peek().cloned() else {
                 return self.fail();
             };
-            self.pos += 1;
-            if self.peek() != Some(&Tok::RParen) || !self.bind_col(&cn) {
+            self.cur.pos += 1;
+            if self.cur.peek() != Some(&Tok::RParen) || !self.bind_col(&cn) {
                 return self.fail();
             }
-            let op = self.toks.get(self.pos + 1).map(|t| t.tok.clone());
-            self.pos += 2;
+            let op = self.cur.toks.get(self.cur.pos + 1).map(|t| t.tok.clone());
+            self.cur.pos += 2;
             let Some(SchemaLiteral::Number(d)) = self.parse_lit().map(|l| match l {
                 SchemaLiteral::Number(d) => SchemaLiteral::Number(d.normalize()),
                 o => o,
@@ -949,10 +1099,9 @@ impl CheckExprParser<'_> {
                 Some(Tok::Le) => spec.max_len_chars = Some(n),
                 Some(Tok::Lt) => {
                     if n == 0 {
-                        return Ok(Some(doc.push_false()?));
-                    } else {
-                        spec.max_len_chars = Some(n - 1);
+                        return Ok(Some((doc.push_false()?, NullEval::Unknown)));
                     }
+                    spec.max_len_chars = Some(n - 1);
                 }
                 Some(Tok::Eq) => {
                     spec.min_len_chars = n;
@@ -960,27 +1109,34 @@ impl CheckExprParser<'_> {
                 }
                 _ => return self.fail(),
             }
-            return Ok(Some(doc.push_str(SchemaType::STRING, spec)?));
+            return Ok(Some((
+                doc.push_str(SchemaType::STRING, spec)?,
+                NullEval::Unknown,
+            )));
         }
-        self.pos += 1;
+        self.cur.pos += 1;
         if !self.bind_col(&ident) {
             return Ok(None);
         }
-        if self.eat_kw("IS") {
-            let neg = self.eat_kw("NOT");
-            if !self.eat_kw("NULL") {
+        if self.cur.eat_kw("IS") {
+            let neg = self.cur.eat_kw("NOT");
+            if !self.cur.eat_kw("NULL") {
                 return self.fail();
             }
-            return Ok(Some(doc.push_type(if neg {
-                SchemaType::ANY_JSON.without(SchemaType::NULL)
+            let (ty, ne) = if neg {
+                (
+                    SchemaType::ANY_JSON.without(SchemaType::NULL),
+                    NullEval::False,
+                )
             } else {
-                SchemaType::NULL
-            })?));
+                (SchemaType::NULL, NullEval::True)
+            };
+            return Ok(Some((doc.push_type(ty)?, ne)));
         }
-        let negated = self.eat_kw("NOT");
-        if self.eat_kw("BETWEEN") {
+        let negated = self.cur.eat_kw("NOT");
+        if self.cur.eat_kw("BETWEEN") {
             let (Some(SchemaLiteral::Number(lo)), true, Some(SchemaLiteral::Number(hi))) =
-                (self.parse_lit(), self.eat_kw("AND"), self.parse_lit())
+                (self.parse_lit(), self.cur.eat_kw("AND"), self.parse_lit())
             else {
                 return self.fail();
             };
@@ -992,37 +1148,37 @@ impl CheckExprParser<'_> {
                     ..NumSpec::default()
                 },
             )?;
-            return wrap_neg(doc, inner, negated);
+            return Ok(Some((wrap_neg(doc, inner, negated)?, NullEval::Unknown)));
         }
-        if self.eat_kw("IN") {
-            if self.peek() != Some(&Tok::LParen) {
+        if self.cur.eat_kw("IN") {
+            if self.cur.peek() != Some(&Tok::LParen) {
                 return self.fail();
             }
-            self.pos += 1;
+            self.cur.pos += 1;
             let mut lits = Vec::new();
-            while self.peek() != Some(&Tok::RParen) {
+            while self.cur.peek() != Some(&Tok::RParen) {
                 let Some(lit) = self.parse_lit() else {
                     return self.fail();
                 };
                 lits.push(lit);
-                if self.peek() == Some(&Tok::Comma) {
-                    self.pos += 1;
+                if self.cur.peek() == Some(&Tok::Comma) {
+                    self.cur.pos += 1;
                 } else {
                     break;
                 }
             }
-            if self.peek() != Some(&Tok::RParen) {
+            if self.cur.peek() != Some(&Tok::RParen) {
                 return self.fail();
             }
-            self.pos += 1;
+            self.cur.pos += 1;
             let inner = doc.push_enum(SchemaType::ANY_JSON, lits)?;
-            return wrap_neg(doc, inner, negated);
+            return Ok(Some((wrap_neg(doc, inner, negated)?, NullEval::Unknown)));
         }
-        let like_rd = if self.eat_kw("LIKE") {
+        let like_rd = if self.cur.eat_kw("LIKE") {
             Some(RegexDialect::SqlLike)
-        } else if self.eat_kw("ILIKE") {
+        } else if self.cur.eat_kw("ILIKE") {
             Some(RegexDialect::SqlILike)
-        } else if self.eat_kw("SIMILAR") && self.eat_kw("TO") {
+        } else if self.cur.eat_kws(&["SIMILAR", "TO"]) {
             Some(RegexDialect::SqlSimilarTo)
         } else {
             None
@@ -1031,7 +1187,7 @@ impl CheckExprParser<'_> {
             let Some(SchemaLiteral::String(pat_raw)) = self.parse_lit() else {
                 return self.fail();
             };
-            let esc = if self.eat_kw("ESCAPE") {
+            let esc = if self.cur.eat_kw("ESCAPE") {
                 match self.parse_lit() {
                     Some(SchemaLiteral::String(s)) if s.chars().count() == 1 => s.chars().next(),
                     _ => return self.fail(),
@@ -1047,24 +1203,24 @@ impl CheckExprParser<'_> {
                     ..StrSpec::default()
                 },
             )?;
-            return wrap_neg(doc, inner, negated);
+            return Ok(Some((wrap_neg(doc, inner, negated)?, NullEval::Unknown)));
         }
         if negated {
             return self.fail();
         }
         let Some(op @ (Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge)) =
-            self.peek().cloned()
+            self.cur.peek().cloned()
         else {
             return self.fail();
         };
-        self.pos += 1;
+        self.cur.pos += 1;
         let Some(lit) = self.parse_lit() else {
             return self.fail();
         };
         match (&op, lit) {
             (Tok::Eq | Tok::Ne, lit) => {
                 let c = doc.push_const(SchemaType::ANY_JSON, lit)?;
-                wrap_neg(doc, c, op == Tok::Ne)
+                Ok(Some((wrap_neg(doc, c, op == Tok::Ne)?, NullEval::Unknown)))
             }
             (Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge, SchemaLiteral::Number(d)) => {
                 let mut spec = NumSpec::default();
@@ -1075,7 +1231,10 @@ impl CheckExprParser<'_> {
                     spec.max = Some(d);
                     spec.max_exclusive = op == Tok::Lt;
                 }
-                Ok(Some(doc.push_num(SchemaType::JSON_NUM, spec)?))
+                Ok(Some((
+                    doc.push_num(SchemaType::JSON_NUM, spec)?,
+                    NullEval::Unknown,
+                )))
             }
             _ => self.fail(),
         }
@@ -1085,30 +1244,54 @@ fn wrap_neg(
     doc: &mut SchemaDoc,
     inner: SchemaNodeId,
     negated: bool,
-) -> Result<Option<SchemaNodeId>, SchemaError> {
-    Ok(Some(if negated { doc.push_not(inner)? } else { inner }))
+) -> Result<SchemaNodeId, SchemaError> {
+    if negated {
+        doc.push_not(inner)
+    } else {
+        Ok(inner)
+    }
 }
 fn try_lower_check(
     doc: &mut SchemaDoc,
     toks: &[SpannedTok],
     hint: Option<&str>,
     cols: &[ColDef],
+    max_depth: usize,
 ) -> Result<CheckLower, SchemaError> {
+    let snap = (
+        doc.nodes.len(),
+        doc.node_lists.len(),
+        doc.literals.len(),
+        doc.literal_sets.len(),
+        doc.num_specs.len(),
+        doc.str_specs.len(),
+        doc.bin_specs.len(),
+        doc.regex_specs.len(),
+    );
     let mut p = CheckExprParser {
-        toks,
-        pos: 0,
+        cur: TokCursor::new(toks),
         known_cols: cols,
         target_col: hint.map(String::from),
         opaque: false,
+        depth: 0,
+        max_depth,
     };
     let res = p.parse_or(doc)?;
-    if p.opaque || p.pos != toks.len() {
-        return Ok(CheckLower::Opaque);
+    if !p.opaque
+        && p.cur.pos == toks.len()
+        && let (Some(col), Some((nid, ne))) = (p.target_col, res)
+    {
+        return Ok(CheckLower::Column(col, nid, ne == NullEval::False));
     }
-    Ok(match (p.target_col, res) {
-        (Some(col), Some(nid)) => CheckLower::Column(col, nid),
-        _ => CheckLower::Opaque,
-    })
+    doc.nodes.truncate(snap.0);
+    doc.node_lists.truncate(snap.1);
+    doc.literals.truncate(snap.2);
+    doc.literal_sets.truncate(snap.3);
+    doc.num_specs.truncate(snap.4);
+    doc.str_specs.truncate(snap.5);
+    doc.bin_specs.truncate(snap.6);
+    doc.regex_specs.truncate(snap.7);
+    Ok(CheckLower::Opaque)
 }
 /// Converts a `.sty` container's [`StyFileMeta`](crate::formats::sty::StyFileMeta) schema directly into a compiled [`SchemaDoc`].
 #[cfg(feature = "fmt-sty")]
@@ -1248,6 +1431,98 @@ mod tests {
         assert_eq!(ns.max_total_digits, Some(10));
         assert_eq!(ns.max_fraction_digits, Some(2));
         assert_eq!(ns.multiple_of, Decimal128::new(1, 2));
+    }
+
+    #[test]
+    fn deep_check_expression_hits_depth_limit_without_overflow_p0_2() {
+        let deep_not = format!(
+            "CREATE TABLE t (x INT CHECK ({}x > 0));",
+            "NOT ".repeat(300)
+        );
+        assert!(matches!(
+            parse_ddl_schema(&deep_not),
+            Err(SchemaError::LimitExceeded { .. })
+        ));
+        let deep_paren = format!(
+            "CREATE TABLE t (x INT CHECK ({}x > 0{}));",
+            "(".repeat(300),
+            ")".repeat(300)
+        );
+        assert!(matches!(
+            parse_ddl_schema(&deep_paren),
+            Err(SchemaError::LimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn check_is_not_null_bare_numeric_and_invalid_precision_p1_15_p1_16() {
+        let sql = r#"
+            CREATE TABLE t (
+                a INT CHECK (a IS NOT NULL),
+                b INT CHECK (NOT (b IS NULL)),
+                c INT CHECK (c > 0),
+                d NUMERIC NOT NULL,
+                e DECIMAL NOT NULL
+            );
+        "#;
+        let doc = parse_ddl_schema(sql).unwrap();
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected Object");
+        };
+        let node_for = |k: &str| {
+            let id = obj
+                .find_prop(doc.symbols.lookup(k).unwrap())
+                .unwrap()
+                .schema;
+            doc.node(id).unwrap()
+        };
+        assert!(!node_for("a").types.contains(SchemaType::NULL));
+        assert!(!node_for("b").types.contains(SchemaType::NULL));
+        assert!(node_for("c").types.contains(SchemaType::NULL));
+        assert_eq!(node_for("d").kind, NodeKind::TypeGuard);
+        assert_eq!(node_for("d").types, SchemaType::JSON_NUM);
+        assert_eq!(node_for("e").kind, NodeKind::TypeGuard);
+
+        for bad in [
+            "CREATE TABLE t (x NUMERIC(39, 2));",
+            "CREATE TABLE t (x NUMERIC(5, 6));",
+            "CREATE TABLE t (x NUMERIC(0));",
+            "CREATE TABLE t (x INT",
+        ] {
+            assert!(parse_ddl_schema(bad).is_err(), "expected error for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn quoted_ident_escapes_and_alter_table_add_clauses_p1_17() {
+        let sql = r#"
+            CREATE TABLE "my""tbl" (
+                "col""1" INT,
+                `col``2` TEXT,
+                [col]]3] BOOL
+            );
+            ALTER TABLE "my""tbl" ADD CONSTRAINT uq_1 UNIQUE ("col""1");
+            ALTER TABLE "my""tbl" ADD FOREIGN KEY ("col""1") REFERENCES other(id);
+            ALTER TABLE "my""tbl" ADD COLUMN IF NOT EXISTS extra TEXT;
+            ALTER TABLE "my""tbl" ADD COLUMN IF NOT EXISTS extra TEXT;
+        "#;
+        let doc = parse_ddl_schema(sql).unwrap();
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected Object");
+        };
+        assert_eq!(obj.props.len(), 4);
+        assert!(doc.symbols.lookup("col\"1").is_some());
+        assert!(doc.symbols.lookup("col`2").is_some());
+        assert!(doc.symbols.lookup("col]3").is_some());
+        assert!(doc.symbols.lookup("extra").is_some());
+        assert!(doc.symbols.lookup("UNIQUE").is_none());
+        assert!(doc.symbols.lookup("FOREIGN").is_none());
+        assert!(doc.symbols.lookup("IF").is_none());
+        let c1 = obj
+            .find_prop(doc.symbols.lookup("col\"1").unwrap())
+            .unwrap()
+            .schema;
+        assert_ne!(doc.node(c1).unwrap().flags & node_flags::UNIQUE_COLUMN, 0);
     }
 
     #[cfg(feature = "fmt-sty")]

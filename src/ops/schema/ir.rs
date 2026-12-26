@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::Entry;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -242,18 +243,6 @@ impl SchemaNode {
         self.flags = flags;
         self
     }
-    pub(crate) const fn t2(kind: NodeKind, types: SchemaType, a: u32, b: u32) -> Self {
-        Self {
-            tier: ExecTier::Tier2TapeVec,
-            ..Self::new(kind, types, a, b)
-        }
-    }
-    pub(crate) const fn t3(kind: NodeKind, types: SchemaType, a: u32, b: u32) -> Self {
-        Self {
-            tier: ExecTier::Tier3Dynamic,
-            ..Self::new(kind, types, a, b)
-        }
-    }
 }
 const _: () = assert!(core::mem::size_of::<SchemaNode>() == 16);
 /// Exact base-10 decimal (`mantissa * 10^(-scale)`, `scale <= 38`).
@@ -265,7 +254,7 @@ pub struct Decimal128 {
     /// Base-10 fractional digit count (`0..=38`).
     pub scale: u8,
 }
-const POW10_U128: [u128; 39] = {
+pub(crate) const POW10_U128: [u128; 39] = {
     let mut tbl = [1u128; 39];
     let mut i = 1usize;
     while i < 39 {
@@ -378,12 +367,31 @@ impl Decimal128 {
     #[must_use]
     pub fn from_str_exact(s: &str) -> Option<Self> {
         let s = s.trim();
-        let (mant_str, exp) = match s.find(['e', 'E']) {
-            Some(pos) => (
-                &s[..pos],
-                s[pos + 1..].parse::<i64>().ok()?.clamp(-10_000, 10_000),
-            ),
-            None => (s, 0i64),
+        let (mant_str, exp, exp_overflow) = match s.find(['e', 'E']) {
+            Some(pos) => {
+                let eb = &s.as_bytes()[pos + 1..];
+                let (eneg, es) = match *eb.first()? {
+                    b'-' => (true, 1),
+                    b'+' => (false, 1),
+                    _ => (false, 0),
+                };
+                if es >= eb.len() {
+                    return None;
+                }
+                let (mut ev, mut ovf) = (0i128, false);
+                for &b in &eb[es..] {
+                    if !b.is_ascii_digit() {
+                        return None;
+                    }
+                    if ev > i128::MAX / 20 {
+                        ovf = true;
+                    } else {
+                        ev = ev * 10 + i128::from(b - b'0');
+                    }
+                }
+                (&s[..pos], if eneg { -ev } else { ev }, ovf)
+            }
+            None => (s, 0i128, false),
         };
         let bytes = mant_str.as_bytes();
         let (neg, start) = match *bytes.first()? {
@@ -392,15 +400,15 @@ impl Decimal128 {
             _ => (false, 0),
         };
         let (mut seen_dot, mut seen_dig, mut frac, mut mag, mut tz) =
-            (false, false, 0i64, 0u128, 0i64);
+            (false, false, 0i128, 0u128, 0i128);
         for &b in &bytes[start..] {
             match b {
                 b'0'..=b'9' => {
                     seen_dig = true;
                     let d = u128::from(b - b'0');
-                    frac += i64::from(seen_dot);
+                    frac += i128::from(seen_dot);
                     if d == 0 {
-                        tz += i64::from(mag != 0);
+                        tz += i128::from(mag != 0);
                     } else {
                         if tz > 0 {
                             mag = mag.checked_mul(*POW10_U128.get(usize::try_from(tz).ok()?)?)?;
@@ -418,6 +426,9 @@ impl Decimal128 {
         }
         if mag == 0 {
             return Some(Self::ZERO);
+        }
+        if exp_overflow {
+            return None;
         }
         let eff = exp - frac + tz;
         let scale = if eff >= 0 {
@@ -455,8 +466,9 @@ impl Decimal128 {
             let (hi, lo) = mul_u128_wide(a_mag, mult);
             Some(rem_u256_by_u128(hi, lo, b_mag) == 0)
         } else {
-            let mult = *POW10_U128.get(usize::from(a.scale - b.scale))?;
-            Some(b_mag.checked_mul(mult).is_some_and(|bs| a_mag % bs == 0))
+            // Normalized `a` with `a.scale > b.scale >= 0` has `a_mag % 10 != 0`, so it can never
+            // be divisible by `b_mag * 10^(a.scale - b.scale)`.
+            Some(false)
         }
     }
     /// Computes canonical exact numeric comparison without overflow.
@@ -473,13 +485,14 @@ impl Decimal128 {
         let (am, bm) = (a.mantissa.unsigned_abs(), b.mantissa.unsigned_abs());
         let ord = match a.scale.cmp(&b.scale) {
             Ordering::Equal => am.cmp(&bm),
-            Ordering::Less => {
-                mul_u128_wide(am, POW10_U128[usize::from(b.scale - a.scale)]).cmp(&(0, bm))
-            }
-            Ordering::Greater => (0, am).cmp(&mul_u128_wide(
-                bm,
-                POW10_U128[usize::from(a.scale - b.scale)],
-            )),
+            Ordering::Less => match POW10_U128.get(usize::from(b.scale - a.scale)) {
+                Some(&p) => mul_u128_wide(am, p).cmp(&(0, bm)),
+                None => Ordering::Greater,
+            },
+            Ordering::Greater => match POW10_U128.get(usize::from(a.scale - b.scale)) {
+                Some(&p) => (0, am).cmp(&mul_u128_wide(bm, p)),
+                None => Ordering::Less,
+            },
         };
         if sa < 0 { ord.reverse() } else { ord }
     }
@@ -1223,6 +1236,9 @@ pub struct CountingAutomaton {
     pub nullable: bool,
     /// Accepting leaf positions (subject to counter minimum bounds).
     pub accept_positions: Vec<u16>,
+    /// Per-leaf accepting counter guards `(leaf_pos, counter_ops)` preserving `CheckRange` checks
+    /// required when ending the sequence at `leaf_pos`.
+    pub accept_ops: Vec<(u16, Vec<(u8, CounterOp)>)>,
     /// Counter occurrence bounds indexed by counter id `0..num_counters`.
     pub counters: Vec<CounterBound>,
     /// Guarded Glushkov transitions.
@@ -1316,6 +1332,9 @@ pub struct SchemaDoc {
     pub symbols: SymbolPool,
     /// Interned XML QNames `(namespace_uri, local_name)`.
     pub qnames: Vec<(SymbolId, SymbolId)>,
+    /// Reverse lookup index for [`Self::qnames`] (O(log N) interning).
+    #[doc(hidden)]
+    pub qname_index: BTreeMap<(SymbolId, SymbolId), QNameId>,
     /// Resource scopes indexed by resource ID (`0` is always the root document scope).
     pub resources: Vec<ResourceScope>,
     /// Flat pool of canonical literals for `Const`, `Enum`, and defaults.
@@ -1364,9 +1383,21 @@ macro_rules! push_side {
             types: SchemaType,
             spec: $spec,
         ) -> Result<SchemaNodeId, SchemaError> {
-            let idx = self.$field.len() as u32;
+            let idx = to_u32(self.$field.len(), concat!(stringify!($field), " overflow"))?;
             self.$field.push(spec);
             self.push_node(SchemaNode::new($kind, types, idx, 0))
+        }
+    };
+    ($fn_name:ident, $field:ident, $spec:ty, $kind:path, flags) => {
+        pub(crate) fn $fn_name(
+            &mut self,
+            types: SchemaType,
+            spec: $spec,
+            flags: u32,
+        ) -> Result<SchemaNodeId, SchemaError> {
+            let idx = to_u32(self.$field.len(), concat!(stringify!($field), " overflow"))?;
+            self.$field.push(spec);
+            self.push_node(SchemaNode::new($kind, types, idx, 0).with_flags(flags))
         }
     };
 }
@@ -1393,11 +1424,20 @@ impl SchemaDoc {
     /// Interns an XML QName `(namespace_uri, local_name)` and returns its [`QNameId`].
     pub fn intern_qname(&mut self, ns_uri: &str, local: &str) -> QNameId {
         let (ns, loc) = (self.intern(ns_uri), self.intern(local));
-        if let Some(pos) = self.qnames.iter().position(|&q| q == (ns, loc)) {
-            return QNameId(pos as u32);
+        if self.qname_index.len() != self.qnames.len() {
+            self.qname_index.clear();
+            for (i, &q) in self.qnames.iter().enumerate() {
+                if let Ok(u) = u32::try_from(i) {
+                    self.qname_index.insert(q, QNameId(u));
+                }
+            }
+        }
+        if let Some(&id) = self.qname_index.get(&(ns, loc)) {
+            return id;
         }
         let id = QNameId(u32::try_from(self.qnames.len()).unwrap_or(u32::MAX - 1));
         self.qnames.push((ns, loc));
+        self.qname_index.insert((ns, loc), id);
         id
     }
     /// Resolves a [`QNameId`] into `(namespace_uri, local_name)`.
@@ -1446,6 +1486,23 @@ impl SchemaDoc {
     push_side!(push_num, num_specs, NumSpec, NodeKind::Numeric);
     push_side!(push_bin, bin_specs, BinSpec, NodeKind::Binary);
     push_side!(push_obj, obj_specs, ObjectSpec, NodeKind::Object);
+    push_side!(push_arr, arr_specs, ArraySpec, NodeKind::Array, flags);
+    push_side!(push_cond, cond_specs, CondSpec, NodeKind::IfThenElse);
+    push_side!(push_dyn_ref, dyn_refs, DynRefSpec, NodeKind::DynamicRef);
+    #[cfg(feature = "fmt-xml")]
+    push_side!(
+        push_xsd_simple,
+        xsd_simple,
+        XsdSimpleSpec,
+        NodeKind::XsdSimple
+    );
+    #[cfg(feature = "fmt-xml")]
+    push_side!(
+        push_xsd_complex,
+        xsd_complex,
+        XsdComplexSpec,
+        NodeKind::XsdComplex
+    );
     pub(crate) fn push_str(
         &mut self,
         types: SchemaType,
@@ -1456,7 +1513,7 @@ impl SchemaDoc {
         } else {
             0
         };
-        let idx = self.str_specs.len() as u32;
+        let idx = to_u32(self.str_specs.len(), "str_specs overflow")?;
         self.str_specs.push(spec);
         self.push_node(SchemaNode::new(NodeKind::String, types, idx, 0).with_flags(fl))
     }
@@ -1467,7 +1524,7 @@ impl SchemaDoc {
         items: &[SchemaNodeId],
     ) -> Result<SchemaNodeId, SchemaError> {
         let (s, l) = self.push_node_list(items)?;
-        self.push_node(SchemaNode::t2(kind, types, s, l))
+        self.push_node(SchemaNode::new(kind, types, s, l))
     }
     pub(crate) fn push_const(
         &mut self,
@@ -1485,25 +1542,15 @@ impl SchemaDoc {
     ) -> Result<SchemaNodeId, SchemaError> {
         let (s, l) = (
             to_u32(self.literals.len(), "literals overflow")?,
-            lits.len() as u32,
+            to_u32(lits.len(), "literals overflow")?,
         );
         self.literals.extend(lits);
-        let idx = self.literal_sets.len() as u32;
+        let idx = to_u32(self.literal_sets.len(), "literal_sets overflow")?;
         self.literal_sets.push((s, l));
         self.push_node(SchemaNode::new(NodeKind::Enum, types, idx, 0))
     }
-    pub(crate) fn push_arr(
-        &mut self,
-        types: SchemaType,
-        spec: ArraySpec,
-        flags: u32,
-    ) -> Result<SchemaNodeId, SchemaError> {
-        let idx = self.arr_specs.len() as u32;
-        self.arr_specs.push(spec);
-        self.push_node(SchemaNode::new(NodeKind::Array, types, idx, 0).with_flags(flags))
-    }
     pub(crate) fn push_not(&mut self, inner: SchemaNodeId) -> Result<SchemaNodeId, SchemaError> {
-        self.push_node(SchemaNode::t2(
+        self.push_node(SchemaNode::new(
             NodeKind::Not,
             SchemaType::ANY_JSON,
             inner.0,
@@ -1629,18 +1676,20 @@ impl SchemaDoc {
         }
     }
     /// Finalizes the schema IR: sorts lookup tables, packs required/dependent bitsets, runs
-    /// peephole scalar fusion, classifies execution tiers via Tarjan SCC, and compiles regex DFAs.
+    /// peephole scalar fusion, compiles regex DFAs, and classifies execution tiers via Tarjan SCC.
     pub fn compile(&mut self) -> Result<(), SchemaError> {
-        self.sort_and_pack_tables();
+        self.sort_and_pack_tables()?;
         self.peephole_fuse();
-        self.classify_tiers_tarjan();
         for pat in &mut self.regex_specs {
             pat.compile_automaton()?;
         }
+        self.classify_tiers_tarjan();
         self.compiled = true;
         Ok(())
     }
-    fn sort_and_pack_tables(&mut self) {
+    fn sort_and_pack_tables(&mut self) -> Result<(), SchemaError> {
+        const MAX_U64_POOL_WORDS: usize = 1 << 20;
+        const MAX_BIT_SLOTS: usize = (u16::MAX as usize) - 1;
         self.u64_pool.clear();
         for res in &mut self.resources {
             res.static_anchors.sort_by_key(|&(s, _)| s);
@@ -1655,46 +1704,67 @@ impl SchemaDoc {
             obj.props.sort_by_key(|p| p.name);
             obj.required.sort();
             obj.required.dedup();
+            if obj.props.len() > MAX_BIT_SLOTS {
+                return Err(SchemaError::LimitExceeded {
+                    limit: "max object properties (65534)",
+                });
+            }
             let mut slot_map: BTreeMap<SymbolId, u16> = BTreeMap::new();
             for (idx, prop) in obj.props.iter_mut().enumerate() {
-                prop.bit_slot = u16::try_from(idx).unwrap_or(u16::MAX);
-                if prop.bit_slot < u16::MAX {
-                    slot_map.insert(prop.name, prop.bit_slot);
-                }
+                prop.bit_slot = idx as u16;
+                slot_map.insert(prop.name, prop.bit_slot);
             }
-            let mut next_slot = u16::try_from(obj.props.len()).unwrap_or(u16::MAX);
+            let mut next_slot = obj.props.len();
             for &req in obj
                 .required
                 .iter()
                 .chain(obj.dep_required.iter().flat_map(|d| &d.required))
             {
-                if !slot_map.contains_key(&req) && next_slot < u16::MAX {
-                    slot_map.insert(req, next_slot);
-                    next_slot = next_slot.saturating_add(1);
+                if let Entry::Vacant(e) = slot_map.entry(req) {
+                    if next_slot >= u16::MAX as usize {
+                        return Err(SchemaError::LimitExceeded {
+                            limit: "max object property bitset slots (65534)",
+                        });
+                    }
+                    e.insert(next_slot as u16);
+                    next_slot += 1;
                 }
             }
-            let words = usize::from(next_slot).div_ceil(64);
-            let pack = |pool: &mut Vec<u64>, syms: &[SymbolId]| -> u32 {
-                let start = pool.len() as u32;
-                pool.resize(pool.len() + words, 0u64);
+            let words = next_slot.div_ceil(64);
+            let words_u16 = u16::try_from(words).map_err(|_| SchemaError::LimitExceeded {
+                limit: "object bitset word count",
+            })?;
+            let pack = |pool: &mut Vec<u64>, syms: &[SymbolId]| -> Result<u32, SchemaError> {
+                let new_len = pool
+                    .len()
+                    .checked_add(words)
+                    .filter(|&n| n <= MAX_U64_POOL_WORDS)
+                    .ok_or(SchemaError::LimitExceeded {
+                        limit: "schema bitset pool cap",
+                    })?;
+                let start = to_u32(pool.len(), "u64_pool overflow")?;
+                pool.try_reserve(words)
+                    .map_err(|_| SchemaError::OutOfMemory)?;
+                pool.resize(new_len, 0u64);
                 for &sym in syms {
                     if let Some(&slot) = slot_map.get(&sym) {
                         pool[start as usize + usize::from(slot) / 64] |= 1u64 << (slot % 64);
                     }
                 }
-                start
+                Ok(start)
             };
-            obj.required_bitset_start = pack(&mut self.u64_pool, &obj.required);
-            obj.required_bitset_words = u16::try_from(words).unwrap_or(u16::MAX);
-            obj.required_count = obj.required.len() as u32;
+            obj.required_bitset_start = pack(&mut self.u64_pool, &obj.required)?;
+            obj.required_bitset_words = words_u16;
+            obj.required_count = to_u32(obj.required.len(), "required count overflow")?;
             for dep in &mut obj.dep_required {
                 dep.required.sort();
                 dep.required.dedup();
                 dep.trigger_slot = slot_map.get(&dep.trigger).copied().unwrap_or(u16::MAX);
-                dep.req_mask_offset = pack(&mut self.u64_pool, &dep.required);
-                dep.req_mask_words = u16::try_from(words).unwrap_or(u16::MAX);
+                dep.req_mask_offset = pack(&mut self.u64_pool, &dep.required)?;
+                dep.req_mask_words = words_u16;
             }
         }
+        Ok(())
     }
     fn peephole_fuse(&mut self) {
         for idx in 0..self.nodes.len() {
@@ -1839,27 +1909,70 @@ impl SchemaDoc {
             return;
         }
         let has_dyn = !self.dyn_refs.is_empty();
+        let regex_needs_t2 = |rid: u32| {
+            self.regex_specs.get(rid as usize).is_some_and(|p| {
+                matches!(
+                    p.capability,
+                    RegexCapability::NonRegular | RegexCapability::PikeVmOnly
+                )
+            })
+        };
+        let is_composite =
+            |lit: &SchemaLiteral| matches!(lit, SchemaLiteral::Array(_) | SchemaLiteral::Object(_));
         let mut intrinsic = vec![ExecTier::Tier1Stream; n];
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (i, node) in self.nodes.iter().enumerate() {
             let mut t = match node.kind {
                 NodeKind::DynamicRef => ExecTier::Tier3Dynamic,
+                NodeKind::String
+                    if self.str_specs[node.payload_a as usize]
+                        .regex_id
+                        .is_some_and(regex_needs_t2) =>
+                {
+                    ExecTier::Tier2TapeVec
+                }
+                NodeKind::Const
+                    if self
+                        .literals
+                        .get(node.payload_a as usize)
+                        .is_some_and(is_composite) =>
+                {
+                    ExecTier::Tier2TapeVec
+                }
+                NodeKind::Enum
+                    if self
+                        .literal_sets
+                        .get(node.payload_a as usize)
+                        .is_some_and(|&(s, l)| {
+                            slice_range(&self.literals, s, l as usize)
+                                .iter()
+                                .any(is_composite)
+                        }) =>
+                {
+                    ExecTier::Tier2TapeVec
+                }
                 NodeKind::Object => {
                     let s = &self.obj_specs[node.payload_a as usize];
                     if s.unevaluated_props.is_some() {
                         ExecTier::Tier3Dynamic
-                    } else if !s.dep_required.is_empty() || !s.dep_schemas.is_empty() {
+                    } else if !s.dep_required.is_empty()
+                        || !s.dep_schemas.is_empty()
+                        || s.pattern_props.iter().any(|pp| regex_needs_t2(pp.regex_id))
+                    {
                         ExecTier::Tier2TapeVec
                     } else {
                         ExecTier::Tier1Stream
                     }
                 }
-                NodeKind::Array
-                    if self.arr_specs[node.payload_a as usize]
-                        .unevaluated_items
-                        .is_some() =>
-                {
-                    ExecTier::Tier3Dynamic
+                NodeKind::Array => {
+                    let s = &self.arr_specs[node.payload_a as usize];
+                    if s.unevaluated_items.is_some() {
+                        ExecTier::Tier3Dynamic
+                    } else if s.unique_items {
+                        ExecTier::Tier2TapeVec
+                    } else {
+                        ExecTier::Tier1Stream
+                    }
                 }
                 NodeKind::AllOf
                 | NodeKind::AnyOf
@@ -1905,6 +2018,15 @@ impl SchemaDoc {
                     }
                 }
                 _ => {}
+            }
+        }
+        if has_dyn {
+            for res in &self.resources {
+                if !res.dynamic_anchors.is_empty()
+                    && let Some(ri) = res.root_node.index().filter(|&ri| ri < n)
+                {
+                    intrinsic[ri] = ExecTier::Tier3Dynamic;
+                }
             }
         }
         let (mut idx_of, mut low, mut on_stk) = (vec![u32::MAX; n], vec![0u32; n], vec![false; n]);
@@ -1970,7 +2092,7 @@ impl SchemaDoc {
         }
     }
 }
-fn to_u32(len: usize, limit: &'static str) -> Result<u32, SchemaError> {
+pub(crate) fn to_u32(len: usize, limit: &'static str) -> Result<u32, SchemaError> {
     u32::try_from(len).map_err(|_| SchemaError::LimitExceeded { limit })
 }
 fn merge_num_spec(acc: &mut NumSpec, other: &NumSpec) -> bool {
@@ -2175,9 +2297,9 @@ pub fn normalize_pattern(
         RegexDialect::SqlSimilarTo => Ok(anc(normalize_sql_similar_to(raw, sql_escape)?)),
     }
 }
-const XML10_NAME_START: &str = r":A-Z_a-z\u{C0}-\u{D6}\u{D8}-\u{F6}\u{F8}-\u{2FF}\u{370}-\u{37D}\u{37F}-\u{1FFF}\u{200C}-\u{200D}\u{2070}-\u{218F}\u{2C00}-\u{2FEF}\u{3001}-\u{D7FF}\u{F900}-\u{FDCF}\u{FDF0}-\u{FFFD}";
+const XML10_NAME_START: &str = r":A-Z_a-z\u{C0}-\u{D6}\u{D8}-\u{F6}\u{F8}-\u{2FF}\u{370}-\u{37D}\u{37F}-\u{1FFF}\u{200C}-\u{200D}\u{2070}-\u{218F}\u{2C00}-\u{2FEF}\u{3001}-\u{D7FF}\u{F900}-\u{FDCF}\u{FDF0}-\u{FFFD}\u{10000}-\u{EFFFF}";
 const XML10_NAME_CONT: &str = r"\-.0-9\u{B7}\u{0300}-\u{036F}\u{203F}-\u{2040}";
-const ECMA_WS_CLASS: &str = r" \t\n\r\x0B\x0C\u{00A0}\u{FEFF}\p{Zs}";
+const ECMA_WS_CLASS: &str = r" \t\n\r\x0B\x0C\u{00A0}\u{2028}\u{2029}\u{FEFF}\p{Zs}";
 fn normalize_xsd10_regex(raw: &str) -> Result<String, SchemaError> {
     let mut p = XsdRegexParser {
         src: raw,
@@ -2373,6 +2495,38 @@ fn xsd_unicode_block_range(name: &str) -> Option<&'static str> {
         .find(|&&(k, _)| k == name)
         .map(|&(_, v)| v)
 }
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ClsState {
+    Start,
+    Atom,
+    AfterDash,
+}
+impl ClsState {
+    fn on_atom(self) -> Self {
+        if self == Self::AfterDash {
+            Self::Start
+        } else {
+            Self::Atom
+        }
+    }
+    fn emit_class_char(&mut self, out: &mut String, c: char, next: Option<char>, esc_bs: bool) {
+        if c == '-' {
+            if *self == Self::Atom && next.is_some_and(|nc| nc != ']') {
+                out.push('-');
+                *self = Self::AfterDash;
+            } else {
+                out.push_str(r"\-");
+                *self = self.on_atom();
+            }
+        } else {
+            if matches!(c, '[' | '&' | '~') || (esc_bs && c == '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+            *self = self.on_atom();
+        }
+    }
+}
 fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> {
     let chars: Vec<char> = raw.chars().collect();
     let non_reg = || {
@@ -2437,27 +2591,42 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
         out.push_str(r"\A(?:");
     }
     in_cls = false;
-    let mut k = 0usize;
+    let (mut cls_st, mut k) = (ClsState::Start, 0usize);
     while k < slice.len() {
         let c = slice[k];
         if c == '\\'
             && let Some(&nx) = slice.get(k + 1)
         {
             match nx {
-                'd' => out.push_str(if in_cls { "0-9" } else { "[0-9]" }),
-                'D' => out.push_str("[^0-9]"),
-                'w' => out.push_str(if in_cls { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }),
-                'W' => out.push_str("[^A-Za-z0-9_]"),
-                's' => {
-                    let _ = write!(out, "{}", if in_cls { ECMA_WS_CLASS } else { "" });
-                    if !in_cls {
-                        let _ = write!(out, "[{ECMA_WS_CLASS}]");
+                'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                    match nx {
+                        'd' => out.push_str(if in_cls { "0-9" } else { "[0-9]" }),
+                        'D' => out.push_str("[^0-9]"),
+                        'w' => out.push_str(if in_cls { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }),
+                        'W' => out.push_str("[^A-Za-z0-9_]"),
+                        's' => {
+                            if !in_cls {
+                                out.push('[');
+                            }
+                            out.push_str(ECMA_WS_CLASS);
+                            if !in_cls {
+                                out.push(']');
+                            }
+                        }
+                        _ => {
+                            let _ = write!(out, "[^{ECMA_WS_CLASS}]");
+                        }
                     }
+                    cls_st = ClsState::Start;
                 }
-                'S' => {
-                    let _ = write!(out, "[^{ECMA_WS_CLASS}]");
+                '0' if !slice.get(k + 2).is_some_and(char::is_ascii_digit) => {
+                    out.push_str(r"\x00");
+                    cls_st = cls_st.on_atom();
                 }
-                '/' => out.push('/'),
+                '/' => {
+                    out.push('/');
+                    cls_st = cls_st.on_atom();
+                }
                 'u' if slice.get(k + 2) == Some(&'{') => {
                     out.push_str(r"\u{");
                     k += 3;
@@ -2469,6 +2638,7 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                         out.push('}');
                         k += 1;
                     }
+                    cls_st = cls_st.on_atom();
                     continue;
                 }
                 'u' if k + 5 < slice.len()
@@ -2477,27 +2647,54 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                     out.push_str(r"\u{");
                     out.extend(&slice[k + 2..k + 6]);
                     out.push('}');
+                    cls_st = cls_st.on_atom();
                     k += 6;
                     continue;
                 }
                 _ => {
                     out.push('\\');
                     out.push(nx);
+                    cls_st = cls_st.on_atom();
                 }
             }
             k += 2;
             continue;
         }
-        in_cls = if c == '[' {
-            true
-        } else if c == ']' {
-            false
-        } else {
-            in_cls
-        };
-        match (in_cls, c) {
-            (false, '^') => out.push_str(r"\A"),
-            (false, '$') => out.push_str(r"\z"),
+        if !in_cls && c == '[' {
+            if slice.get(k + 1) == Some(&']') {
+                out.push_str(r"[^\s\S]");
+                k += 2;
+                continue;
+            }
+            if slice.get(k + 1) == Some(&'^') && slice.get(k + 2) == Some(&']') {
+                out.push_str(r"[\s\S]");
+                k += 3;
+                continue;
+            }
+            in_cls = true;
+            cls_st = ClsState::Start;
+            out.push('[');
+            k += 1;
+            if slice.get(k) == Some(&'^') {
+                out.push('^');
+                k += 1;
+            }
+            continue;
+        }
+        if in_cls {
+            if c == ']' {
+                in_cls = false;
+                out.push(']');
+            } else {
+                cls_st.emit_class_char(&mut out, c, slice.get(k + 1).copied(), false);
+            }
+            k += 1;
+            continue;
+        }
+        match c {
+            '^' => out.push_str(r"\A"),
+            '$' => out.push_str(r"\z"),
+            '.' => out.push_str(r"[^\n\r\u{2028}\u{2029}]"),
             _ => out.push(c),
         }
         k += 1;
@@ -2521,7 +2718,23 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
 fn push_escaped_regex_literal(out: &mut String, c: char) {
     if matches!(
         c,
-        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#'
+        '\\' | '.'
+            | '+'
+            | '*'
+            | '?'
+            | '('
+            | ')'
+            | '|'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '^'
+            | '$'
+            | '#'
+            | '-'
+            | '&'
+            | '~'
     ) {
         out.push('\\');
     }
@@ -2548,33 +2761,54 @@ fn normalize_sql_like(raw: &str, escape: Option<char>, ci: bool) -> String {
 }
 fn normalize_sql_similar_to(raw: &str, escape: Option<char>) -> Result<String, SchemaError> {
     let mut out = String::from(r"\A(?:");
-    let (mut chars, mut in_class) = (raw.chars(), false);
-    while let Some(c) = chars.next() {
+    let chars: Vec<char> = raw.chars().collect();
+    let (mut in_class, mut cls_st, mut k) = (false, ClsState::Start, 0usize);
+    while k < chars.len() {
+        let c = chars[k];
         if escape == Some(c) {
-            let lit = chars.next().ok_or_else(|| SchemaError::InvalidRegex {
-                pattern: String::from(raw),
-                message: String::from("trailing escape in SQL SIMILAR TO pattern"),
-            })?;
+            let Some(&lit) = chars.get(k + 1) else {
+                return Err(SchemaError::InvalidRegex {
+                    pattern: String::from(raw),
+                    message: String::from("trailing escape in SQL SIMILAR TO pattern"),
+                });
+            };
             push_escaped_regex_literal(&mut out, lit);
-        } else if in_class {
-            in_class = c != ']';
-            out.push(c);
-        } else {
-            match c {
-                '%' => out.push_str("(?s:.*)"),
-                '_' => out.push_str("(?s:.)"),
-                '[' => {
-                    in_class = true;
-                    out.push('[');
-                }
-                '|' | '*' | '+' | '?' | '(' | ')' | '{' | '}' => out.push(c),
-                '.' | '^' | '$' | '\\' => {
-                    out.push('\\');
-                    out.push(c);
-                }
-                _ => out.push(c),
+            if in_class {
+                cls_st = cls_st.on_atom();
             }
+            k += 2;
+            continue;
         }
+        if in_class {
+            if c == ']' {
+                in_class = false;
+                out.push(']');
+            } else {
+                cls_st.emit_class_char(&mut out, c, chars.get(k + 1).copied(), true);
+            }
+            k += 1;
+            continue;
+        }
+        match c {
+            '%' => out.push_str("(?s:.*)"),
+            '_' => out.push_str("(?s:.)"),
+            '[' => {
+                in_class = true;
+                cls_st = ClsState::Start;
+                out.push('[');
+                if chars.get(k + 1) == Some(&'^') {
+                    out.push('^');
+                    k += 1;
+                }
+            }
+            '|' | '*' | '+' | '?' | '(' | ')' | '{' | '}' => out.push(c),
+            '.' | '^' | '$' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+        k += 1;
     }
     if in_class {
         return Err(SchemaError::InvalidRegex {
@@ -2784,5 +3018,257 @@ mod tests {
         assert_eq!(doc.node_tier(dyn_node), ExecTier::Tier3Dynamic);
         assert_eq!(doc.node_tier(root), ExecTier::Tier1Stream);
         assert_eq!(doc.max_tier(), ExecTier::Tier3Dynamic);
+    }
+
+    #[test]
+    fn decimal128_extreme_exponents_and_zero_folding_p0_9() {
+        let tiny_one = format!("0.{}1e10001", "0".repeat(10_000));
+        assert_eq!(
+            Decimal128::from_str_exact(&tiny_one),
+            Some(Decimal128::from_i64(1))
+        );
+        let big_one = format!("1{}e-10001", "0".repeat(10_001));
+        assert_eq!(
+            Decimal128::from_str_exact(&big_one),
+            Some(Decimal128::from_i64(1))
+        );
+        assert_eq!(
+            Decimal128::from_str_exact("0e99999999999999999999"),
+            Some(Decimal128::ZERO)
+        );
+        assert_eq!(
+            Decimal128::from_str_exact("-0.000e-99999999999999999999"),
+            Some(Decimal128::ZERO)
+        );
+        assert_eq!(Decimal128::from_str_exact("1e99999999999999999999"), None);
+        assert_eq!(Decimal128::from_str_exact("0e"), None);
+        assert_eq!(Decimal128::from_str_exact("0e+"), None);
+        // Normalized `a.scale > b.scale` is never a multiple.
+        assert_eq!(
+            Decimal128::from_str_exact("1.5")
+                .unwrap()
+                .is_multiple_of(Decimal128::from_i64(1)),
+            Some(false)
+        );
+        // Out-of-invariant scale never panics in cmp_exact.
+        let weird = Decimal128 {
+            mantissa: 1,
+            scale: 50,
+        };
+        assert_eq!(weird.cmp_exact(Decimal128::from_i64(1)), Ordering::Less);
+    }
+
+    #[test]
+    fn sort_and_pack_tables_caps_pool_and_property_slots_p0_5() {
+        // Pool cap test: 2048 required keys (32 words) * 35_000 dep_required entries > 1M words cap.
+        let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
+        let mut obj = ObjectSpec::default();
+        let reqs: Vec<SymbolId> = (0..2048).map(|i| doc.intern(&format!("k{i}"))).collect();
+        obj.required = reqs.clone();
+        for i in 0..35_000usize {
+            let trig = reqs[i % reqs.len()];
+            obj.dep_required.push(DepRequiredEntry {
+                trigger: trig,
+                trigger_slot: u16::MAX,
+                required: vec![reqs[0]],
+                req_mask_offset: 0,
+                req_mask_words: 0,
+            });
+        }
+        doc.root = doc.push_obj(SchemaType::OBJECT, obj).unwrap();
+        assert!(matches!(
+            doc.compile(),
+            Err(SchemaError::LimitExceeded { .. })
+        ));
+
+        // > 65_534 properties returns clean LimitExceeded instead of truncating bit_slot.
+        let mut doc2 = SchemaDoc::new(SchemaDialect::JsonDraft202012);
+        let t = doc2.push_true().unwrap();
+        let mut obj2 = ObjectSpec::default();
+        for i in 0..65_535usize {
+            let name = doc2.intern(&format!("p{i}"));
+            obj2.props.push(PropEntry {
+                name,
+                schema: t,
+                bit_slot: 0,
+            });
+        }
+        doc2.root = doc2.push_obj(SchemaType::OBJECT, obj2).unwrap();
+        assert!(matches!(
+            doc2.compile(),
+            Err(SchemaError::LimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn tier_classifier_promotes_res_root_nonreg_unique_and_composite_p1_10() {
+        let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
+        let nr_rid = doc
+            .push_regex(normalize_pattern(r"(?=a)ab", RegexDialect::Ecma262, None).unwrap())
+            .unwrap();
+        let str_nr = doc
+            .push_str(
+                SchemaType::STRING,
+                StrSpec {
+                    regex_id: Some(nr_rid),
+                    ..StrSpec::default()
+                },
+            )
+            .unwrap();
+        let true_id = doc.push_true().unwrap();
+        let pp_obj = doc
+            .push_obj(
+                SchemaType::OBJECT,
+                ObjectSpec {
+                    pattern_props: vec![PatternPropEntry {
+                        regex_id: nr_rid,
+                        schema: true_id,
+                    }],
+                    ..ObjectSpec::default()
+                },
+            )
+            .unwrap();
+        let uniq_arr = doc
+            .push_arr(
+                SchemaType::ARRAY,
+                ArraySpec {
+                    unique_items: true,
+                    ..ArraySpec::default()
+                },
+                0,
+            )
+            .unwrap();
+        let comp_const = doc
+            .push_const(
+                SchemaType::ARRAY,
+                SchemaLiteral::Array(vec![SchemaLiteral::Number(Decimal128::from_i64(1))]),
+            )
+            .unwrap();
+        let scalar_const = doc
+            .push_const(
+                SchemaType::STRING,
+                SchemaLiteral::String(String::from("ok")),
+            )
+            .unwrap();
+        let comp_enum = doc
+            .push_enum(
+                SchemaType::OBJECT,
+                vec![SchemaLiteral::object(vec![(
+                    String::from("a"),
+                    SchemaLiteral::Bool(true),
+                )])],
+            )
+            .unwrap();
+        // Resource root with dynamic_anchors (even if root itself has no HAS_DYNAMIC_ANCHOR)
+        // must be promoted to Tier3Dynamic when doc has dyn_refs.
+        let anc_sym = doc.intern("n");
+        let target = doc.push_type(SchemaType::STRING).unwrap();
+        let dyn_ref = doc
+            .push_dyn_ref(
+                SchemaType::ANY_JSON,
+                DynRefSpec {
+                    init_res: 0,
+                    fallback: target,
+                    anchor: anc_sym,
+                    bookended: true,
+                },
+            )
+            .unwrap();
+        let res_root = doc
+            .push_node(
+                SchemaNode::new(NodeKind::TypeGuard, SchemaType::OBJECT, 0, 0)
+                    .with_flags(node_flags::IS_RESOURCE_ROOT),
+            )
+            .unwrap();
+        let uri_sym = doc.intern("urn:test");
+        doc.resources.push(ResourceScope {
+            base_uri: uri_sym,
+            root_node: res_root,
+            static_anchors: vec![(anc_sym, target)],
+            dynamic_anchors: vec![(anc_sym, target)],
+        });
+        doc.root = res_root;
+        doc.compile().unwrap();
+
+        assert_eq!(doc.node_tier(str_nr), ExecTier::Tier2TapeVec);
+        assert_eq!(doc.node_tier(pp_obj), ExecTier::Tier2TapeVec);
+        assert_eq!(doc.node_tier(uniq_arr), ExecTier::Tier2TapeVec);
+        assert_eq!(doc.node_tier(comp_const), ExecTier::Tier2TapeVec);
+        assert_eq!(doc.node_tier(scalar_const), ExecTier::Tier1Stream);
+        assert_eq!(doc.node_tier(comp_enum), ExecTier::Tier2TapeVec);
+        assert_eq!(doc.node_tier(dyn_ref), ExecTier::Tier3Dynamic);
+        assert_eq!(doc.node_tier(res_root), ExecTier::Tier3Dynamic);
+    }
+
+    #[test]
+    fn ecma262_and_sql_similar_to_normalization_fixes_p1_11_p1_12() {
+        // ECMA-262 dot excludes \n, \r, \u{2028}, \u{2029}
+        let mut dot = normalize_pattern("^.$", RegexDialect::Ecma262, None).unwrap();
+        dot.compile_automaton().unwrap();
+        assert!(dfa_matches(&dot, "a"));
+        for lt in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            assert!(!dfa_matches(&dot, lt), "dot must reject {lt:?}");
+        }
+        // ECMA-262 \s includes \u{2028}, \u{2029}
+        let mut ws = normalize_pattern(r"^\s$", RegexDialect::Ecma262, None).unwrap();
+        ws.compile_automaton().unwrap();
+        assert!(dfa_matches(&ws, "\u{2028}"));
+        assert!(dfa_matches(&ws, "\u{2029}"));
+        // ECMA-262 char class escaping of [, &&, ~~, --, \0, [], [^]
+        let mut lbr = normalize_pattern("^[a[b]$", RegexDialect::Ecma262, None).unwrap();
+        lbr.compile_automaton().unwrap();
+        assert!(dfa_matches(&lbr, "["));
+        let mut amp = normalize_pattern("^[a&&b]$", RegexDialect::Ecma262, None).unwrap();
+        amp.compile_automaton().unwrap();
+        assert!(dfa_matches(&amp, "a"));
+        assert!(dfa_matches(&amp, "&"));
+        assert!(dfa_matches(&amp, "b"));
+        let mut til = normalize_pattern("^[a~~b]$", RegexDialect::Ecma262, None).unwrap();
+        til.compile_automaton().unwrap();
+        assert!(dfa_matches(&til, "~"));
+        let mut nul = normalize_pattern(r"^\0$", RegexDialect::Ecma262, None).unwrap();
+        nul.compile_automaton().unwrap();
+        assert!(dfa_matches(&nul, "\0"));
+        let mut empty_cls = normalize_pattern("^[]$", RegexDialect::Ecma262, None).unwrap();
+        empty_cls.compile_automaton().unwrap();
+        assert!(!dfa_matches(&empty_cls, "a"));
+        assert!(!dfa_matches(&empty_cls, ""));
+        let mut any_cls = normalize_pattern("^[^]$", RegexDialect::Ecma262, None).unwrap();
+        any_cls.compile_automaton().unwrap();
+        assert!(dfa_matches(&any_cls, "\n"));
+        assert!(dfa_matches(&any_cls, "x"));
+        // [a--b] must NOT silently act as set difference (invalid range in ECMA-262)
+        let mut bad_dash = normalize_pattern("^[a--b]$", RegexDialect::Ecma262, None).unwrap();
+        assert!(bad_dash.compile_automaton().is_err());
+
+        // SQL SIMILAR TO char-class escaping (P1-12)
+        let mut sim_dash =
+            normalize_pattern("[a!-z]", RegexDialect::SqlSimilarTo, Some('!')).unwrap();
+        sim_dash.compile_automaton().unwrap();
+        assert!(dfa_matches(&sim_dash, "a"));
+        assert!(dfa_matches(&sim_dash, "-"));
+        assert!(dfa_matches(&sim_dash, "z"));
+        assert!(!dfa_matches(&sim_dash, "m"));
+
+        let mut sim_ops =
+            normalize_pattern(r"[a&&b~~c[d\e]", RegexDialect::SqlSimilarTo, None).unwrap();
+        sim_ops.compile_automaton().unwrap();
+        for ch in ["a", "&", "b", "~", "c", "[", "d", "\\", "e"] {
+            assert!(dfa_matches(&sim_ops, ch), "SIMILAR TO must match {ch:?}");
+        }
+    }
+
+    #[test]
+    fn intern_qname_indexed_dedup_p1_20() {
+        let mut doc = SchemaDoc::new(SchemaDialect::Xsd10);
+        let mut ids = Vec::new();
+        for i in 0..500 {
+            ids.push(doc.intern_qname("urn:ns", &format!("e{i}")));
+        }
+        assert_eq!(doc.qnames.len(), 500);
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(doc.intern_qname("urn:ns", &format!("e{i}")), id);
+        }
+        assert_eq!(doc.qnames.len(), 500);
     }
 }
