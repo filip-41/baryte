@@ -30,46 +30,38 @@ use super::super::unwrap_dict_type;
 
 pub(super) const SKETCH_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
-#[inline(always)]
-pub(super) fn prefetch_write<T>(ptr: *const T) {
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    // SAFETY: `prfm pstl1keep` is a non-faulting write prefetch hint with no side effects.
-    unsafe {
-        core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
-    }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    // SAFETY: `_mm_prefetch` is a non-faulting prefetch hint on baseline x86_64 SSE.
-    unsafe {
-        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", not(miri)),
-        all(target_arch = "x86_64", not(miri))
-    )))]
-    let _ = ptr;
+macro_rules! define_prefetch {
+    ($name:ident, $arm_insn:literal) => {
+        #[inline(always)]
+        pub(super) fn $name<T>(ptr: *const T) {
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            // SAFETY: non-faulting prefetch hint with no observable side effects.
+            unsafe {
+                core::arch::asm!(
+                    concat!("prfm ", $arm_insn, ", [{p}]"),
+                    p = in(reg) ptr,
+                    options(nostack, readonly, preserves_flags)
+                );
+            }
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            // SAFETY: `_mm_prefetch` is a non-faulting prefetch hint on baseline x86_64 SSE.
+            unsafe {
+                core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+            }
+            #[cfg(not(any(
+                all(target_arch = "aarch64", not(miri)),
+                all(target_arch = "x86_64", not(miri))
+            )))]
+            let _ = ptr;
+        }
+    };
 }
 
-#[inline(always)]
-pub(super) fn prefetch_read<T>(ptr: *const T) {
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    // SAFETY: `prfm pldl1keep` is a non-faulting read prefetch hint with no side effects.
-    unsafe {
-        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
-    }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    // SAFETY: `_mm_prefetch` is a non-faulting prefetch hint on baseline x86_64 SSE.
-    unsafe {
-        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", not(miri)),
-        all(target_arch = "x86_64", not(miri))
-    )))]
-    let _ = ptr;
-}
+define_prefetch!(prefetch_write, "pstl1keep");
+define_prefetch!(prefetch_read, "pldl1keep");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AggStateKind {
+pub(crate) enum AggStateKind {
     Count,
     SumAvgI128(bool, i8),
     SumAvgF64(bool),
@@ -84,7 +76,7 @@ pub(super) enum AggStateKind {
     Grouping,
 }
 
-pub(super) fn agg_state_kind(
+pub(crate) fn agg_state_kind(
     op: AggOp,
     input_schema: &[LogicalType],
 ) -> Result<AggStateKind, EngineError> {
@@ -987,7 +979,7 @@ fn update_minmax_bytes(
     }
 }
 
-const CS_HAS_BIT: u64 = 1u64 << 63;
+pub(super) const CS_HAS_BIT: u64 = 1u64 << 63;
 const CS_COUNT_MASK: u64 = !CS_HAS_BIT;
 
 /// Fused 16-byte AoS accumulator for `[CountStar, Sum(Float64)]` (1 cache line per group instead
@@ -1043,21 +1035,29 @@ impl GroupAggStates {
         })
     }
 
+    /// Returns the `Float64` value column index if `ops` matches fused `[CountStar, Sum(Float64)]`.
+    pub(super) fn fused_count_sum_f64_col(
+        ops: &[AggOp],
+        input_schema: &[LogicalType],
+    ) -> Result<Option<usize>, EngineError> {
+        if let [AggOp::CountStar, AggOp::Sum(c_idx)] = *ops
+            && matches!(
+                agg_state_kind(ops[1], input_schema)?,
+                AggStateKind::SumAvgF64(false)
+            )
+        {
+            return Ok(Some(c_idx));
+        }
+        Ok(None)
+    }
+
     /// Creates grouped aggregate states, fusing `[CountStar, Sum(Float64)]` into a single
     /// 16-byte-per-group AoS buffer for 1-cache-line updates and lower peak memory.
     pub(super) fn new_grouped(
         ops: &[AggOp],
         input_schema: &[LogicalType],
     ) -> Result<Self, EngineError> {
-        if ops.len() == 2
-            && matches!(ops[0], AggOp::CountStar)
-            && let AggOp::Sum(c_idx) = ops[1]
-            && matches!(
-                agg_state_kind(ops[1], input_schema)?,
-                AggStateKind::SumAvgF64(false)
-            )
-        {
-            let _ = c_idx;
+        if Self::fused_count_sum_f64_col(ops, input_schema)?.is_some() {
             return Ok(Self {
                 ops: ops.to_vec(),
                 cols: Vec::new(),
@@ -1065,6 +1065,35 @@ impl GroupAggStates {
             });
         }
         Self::new(ops, input_schema)
+    }
+
+    /// Vectorized non-null update of fused `[CountStar, Sum(Float64)]` slots with `PD`-ahead write prefetch.
+    #[inline(always)]
+    pub(super) fn update_fused_cs_slice<const PD: usize>(
+        &mut self,
+        vals: &[f64],
+        group_ids: &[u32],
+    ) {
+        let dst = self
+            .fused_cs
+            .as_mut()
+            .expect("compact path requires fused CountSumF64");
+        let (n, lim) = (vals.len(), dst.len());
+        let main_n = if lim > 4096 { n.saturating_sub(PD) } else { 0 };
+        for i in 0..main_n {
+            let pg = group_ids[i + PD] as usize;
+            if pg < lim {
+                prefetch_write(&dst[pg]);
+            }
+            let e = &mut dst[group_ids[i] as usize];
+            e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+            e.sum += vals[i];
+        }
+        for i in main_n..n {
+            let e = &mut dst[group_ids[i] as usize];
+            e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+            e.sum += vals[i];
+        }
     }
 
     pub(super) fn from_kinds(ops: &[AggOp], kinds: &[AggStateKind]) -> Self {
@@ -1325,7 +1354,7 @@ impl GroupAggStates {
         let sel = batch.sel.as_deref();
         let n = group_ids.len();
 
-        if let Some(dst) = &mut self.fused_cs {
+        if self.fused_cs.is_some() {
             let AggOp::Sum(c_idx) = self.ops[1] else {
                 unreachable!("fused_cs requires [CountStar, Sum(Float64)]");
             };
@@ -1334,33 +1363,10 @@ impl GroupAggStates {
                 && col.is_fast_all_valid()
                 && let ColumnData::FlatF64(vals) = &col.data
             {
-                if dst.len() > 4096 {
-                    const PREFETCH_DIST: usize = 32;
-                    let lim = dst.len();
-                    let main_n = n.saturating_sub(PREFETCH_DIST);
-                    for i in 0..main_n {
-                        let pg = group_ids[i + PREFETCH_DIST] as usize;
-                        if pg < lim {
-                            prefetch_write(&dst[pg]);
-                        }
-                        let e = &mut dst[group_ids[i] as usize];
-                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                        e.sum += vals[i];
-                    }
-                    for i in main_n..n {
-                        let e = &mut dst[group_ids[i] as usize];
-                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                        e.sum += vals[i];
-                    }
-                } else {
-                    for i in 0..n {
-                        let e = &mut dst[group_ids[i] as usize];
-                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
-                        e.sum += vals[i];
-                    }
-                }
+                self.update_fused_cs_slice::<32>(&vals[..n], group_ids);
                 return Ok(());
             }
+            let dst = self.fused_cs.as_mut().unwrap();
             for i in 0..n {
                 let phys = sel.map_or(i, |s| s[i] as usize);
                 let e = &mut dst[group_ids[i] as usize];

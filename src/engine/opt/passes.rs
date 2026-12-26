@@ -201,58 +201,44 @@ fn push_pivot_preagg(
     out_schema: Vec<LogicalType>,
     out_names: Vec<String>,
 ) -> Result<PlanId, EngineError> {
-    let keep_as_is = |plan: &mut PlanArena,
-                      on_col: usize,
-                      in_values: Vec<ScalarValue>,
-                      group_by: Vec<usize>,
-                      aggs: Vec<(AggOp, String)>| {
-        if let Some(n) = plan.node_mut(id) {
-            n.op = PlanOp::Pivot {
-                input: ni,
-                on_col,
-                in_values,
-                group_by,
-                aggs,
-                dynamic: true,
-            };
-        }
-        Ok(id)
-    };
+    macro_rules! keep_as_is {
+        () => {{
+            if let Some(n) = plan.node_mut(id) {
+                n.op = PlanOp::Pivot {
+                    input: ni,
+                    on_col,
+                    in_values,
+                    group_by,
+                    aggs,
+                    dynamic: true,
+                };
+            }
+            return Ok(id);
+        }};
+    }
     let Some(in_n) = plan.node(ni).cloned() else {
-        return keep_as_is(plan, on_col, in_values, group_by, aggs);
+        keep_as_is!();
     };
     if aggs.is_empty() || matches!(in_n.op, PlanOp::HashAggregate { .. }) {
-        return keep_as_is(plan, on_col, in_values, group_by, aggs);
+        keep_as_is!();
     }
 
     let mut stage1_gb = Vec::with_capacity(group_by.len() + 1);
-    let mut new_gb = Vec::with_capacity(group_by.len());
-    for &g in &group_by {
-        let pos = match stage1_gb.iter().position(|&c| c == g) {
-            Some(p) => p,
-            None => {
-                let p = stage1_gb.len();
-                stage1_gb.push(g);
-                p
-            }
-        };
-        new_gb.push(pos);
-    }
-    let new_on_col = match stage1_gb.iter().position(|&c| c == on_col) {
-        Some(p) => p,
-        None => {
-            let p = stage1_gb.len();
-            stage1_gb.push(on_col);
-            p
-        }
+    let mut intern_gb = |c: usize| {
+        stage1_gb.iter().position(|&x| x == c).unwrap_or_else(|| {
+            stage1_gb.push(c);
+            stage1_gb.len() - 1
+        })
     };
+    let new_gb: Vec<usize> = group_by.iter().map(|&g| intern_gb(g)).collect();
+    let new_on_col = intern_gb(on_col);
 
     let stage1_ops: Vec<AggOp> = aggs.iter().map(|(op, _)| *op).collect();
     let stage1_spec = AggregateSpec::new(stage1_gb.clone(), stage1_ops);
     let Ok(stage1_schema) =
         crate::engine::aggregate_output_schema(&in_n.output_schema, &stage1_spec)
     else {
-        return keep_as_is(plan, on_col, in_values, group_by, aggs);
+        keep_as_is!();
     };
 
     let static_vals = !in_values.is_empty();
@@ -267,9 +253,12 @@ fn push_pivot_preagg(
             AggOp::Min(_) => Some((AggOp::Min(c_out), false)),
             AggOp::Max(_) => Some((AggOp::Max(c_out), false)),
             AggOp::ApproxQuantile { .. } | AggOp::ApproxQuantileRel { .. }
-                if stage1_schema
-                    .get(c_out)
-                    .is_some_and(is_minmax_supported_type) =>
+                if c_out < stage1_schema.len()
+                    && crate::engine::hash_agg::agg_state_kind(
+                        AggOp::Min(c_out),
+                        &stage1_schema,
+                    )
+                    .is_ok() =>
             {
                 Some((AggOp::Min(c_out), false))
             }
@@ -279,15 +268,17 @@ fn push_pivot_preagg(
             _ => None,
         };
         let Some((outer_op, zc)) = mapped else {
-            return keep_as_is(plan, on_col, in_values, group_by, aggs);
+            keep_as_is!();
         };
         any_zero_coalesce |= zc;
         needs_zero_coalesce.push(zc);
         outer_aggs.push((outer_op, alias.clone()));
     }
     let expected_out_cols = group_by.len() + in_values.len() * aggs.len();
-    if any_zero_coalesce && out_schema.len() != expected_out_cols {
-        return keep_as_is(plan, on_col, in_values, group_by, aggs);
+    if any_zero_coalesce
+        && (out_schema.len() != expected_out_cols || out_names.len() != expected_out_cols)
+    {
+        keep_as_is!();
     }
 
     let mut stage1_names: Vec<String> = stage1_gb
@@ -352,23 +343,6 @@ fn push_pivot_preagg(
         out_schema,
         out_names,
     ))
-}
-
-fn is_minmax_supported_type(ty: &LogicalType) -> bool {
-    matches!(
-        crate::engine::unwrap_dict_type(ty),
-        LogicalType::Int32
-            | LogicalType::Date32
-            | LogicalType::Int64
-            | LogicalType::Timestamp64 { .. }
-            | LogicalType::Bool
-            | LogicalType::Decimal { .. }
-            | LogicalType::UInt64
-            | LogicalType::Float64
-            | LogicalType::Utf8
-            | LogicalType::Binary
-            | LogicalType::Variant
-    )
 }
 
 fn eliminate_top_n_windows(
@@ -666,9 +640,12 @@ fn eliminate_top_n_windows(
                             let new_win_in = eliminate_top_n_windows(plan, win_in, None, stats)?;
                             let in_n = plan.node(new_win_in).cloned().unwrap();
                             let ord_ok = extra_agg.is_none_or(|(col, _, _)| {
-                                in_n.output_schema
-                                    .get(col)
-                                    .is_some_and(is_minmax_supported_type)
+                                col < in_n.output_schema.len()
+                                    && crate::engine::hash_agg::agg_state_kind(
+                                        AggOp::Min(col),
+                                        &in_n.output_schema,
+                                    )
+                                    .is_ok()
                             });
                             if ord_ok {
                                 let aggs = if let Some((col, descending, nulls_first)) = extra_agg {
@@ -3905,5 +3882,92 @@ mod tests {
             panic!("expected pruned Scan under dynamic COUNT(*) Pivot");
         };
         assert_eq!(proj2, &vec![1, 3]);
+
+        // 3. Programmatic static wide COUNT(*) Pivot with empty out_names skips the Project
+        //    coalesce wrapper so exec_dynamic_pivot derives column names; named Pivot wraps cleanly.
+        let mut p3 = PlanArena::new();
+        let sc3 = p3.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("events")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("cat"), String::from("part")],
+        );
+        let in_vals: Vec<ScalarValue> = (0..3).map(ScalarValue::Int64).collect();
+        let piv3 = p3.add_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Pivot {
+                input: sc3,
+                on_col: 1,
+                in_values: in_vals.clone(),
+                group_by: vec![0],
+                aggs: vec![(AggOp::CountStar, String::from("cnt"))],
+                dynamic: true,
+            },
+            vec![LogicalType::Int64; 4],
+        );
+        p3.set_root(piv3);
+        run_relational_passes(
+            &mut p3,
+            &OptimizerConfig {
+                pivot_static_limit: 1,
+                ..OptimizerConfig::default()
+            },
+            &mut OptStats::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            p3.node(p3.root().unwrap()).unwrap().op,
+            PlanOp::Pivot { .. }
+        ));
+
+        let mut p4 = PlanArena::new();
+        let sc4 = p4.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("events")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("cat"), String::from("part")],
+        );
+        let expected_names = vec![
+            String::from("cat"),
+            String::from("0"),
+            String::from("1"),
+            String::from("2"),
+        ];
+        let piv4 = p4.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Pivot {
+                input: sc4,
+                on_col: 1,
+                in_values: in_vals,
+                group_by: vec![0],
+                aggs: vec![(AggOp::CountStar, String::from("cnt"))],
+                dynamic: true,
+            },
+            vec![LogicalType::Int64; 4],
+            expected_names.clone(),
+        );
+        p4.set_root(piv4);
+        run_relational_passes(
+            &mut p4,
+            &OptimizerConfig {
+                pivot_static_limit: 1,
+                ..OptimizerConfig::default()
+            },
+            &mut OptStats::default(),
+        )
+        .unwrap();
+        let r4 = p4.node(p4.root().unwrap()).unwrap();
+        assert!(matches!(r4.op, PlanOp::Project { .. }));
+        assert_eq!(r4.output_names, expected_names);
     }
 }

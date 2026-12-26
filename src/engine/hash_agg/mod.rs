@@ -44,8 +44,9 @@ use super::{EngineError, check_col, unwrap_dict_type};
 use grouping_sets::eval_grouping_bitmask;
 pub(crate) use grouping_sets::{WorkerGroupingSetsState, merge_grouping_sets_workers_into_sink};
 use spill::{SpillRun, external_sort_merge_runs_into_sink, write_sorted_partial_run};
+pub(crate) use state::agg_state_kind;
 use state::{
-    AggStateKind, VariantNum, agg_state_kind, extract_bytes, extract_f64, extract_i64,
+    AggStateKind, GroupAggStates, VariantNum, extract_bytes, extract_f64, extract_i64,
     partial_batch_schema,
 };
 use table::LocalTable;
@@ -64,98 +65,133 @@ const STR_TAG_NULL: u8 = 127;
 pub(super) const EMPTY_GROUP_U32: u32 = u32::MAX;
 pub(super) const EMPTY_DIR_U64: u64 = u64::MAX;
 
+struct SlabBudget {
+    staged_bytes: usize,
+    reservation: MemoryReservation,
+}
+
+impl SlabBudget {
+    #[cold]
+    #[inline(never)]
+    fn try_alloc<R>(
+        &mut self,
+        bytes: usize,
+        alloc: impl FnOnce() -> Result<R, ()>,
+    ) -> Result<R, EngineError> {
+        let next = self
+            .staged_bytes
+            .checked_add(bytes)
+            .ok_or(EngineError::OutOfMemory)?;
+        self.reservation.set_usage(next)?;
+        match alloc() {
+            Ok(v) => {
+                self.staged_bytes = next;
+                Ok(v)
+            }
+            Err(()) => {
+                let _ = self.reservation.set_usage(self.staged_bytes);
+                Err(EngineError::OutOfMemory)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct IntSlab<K> {
     keys: Vec<K>,
     vals: Vec<f64>,
     null_vals: Vec<u16>,
 }
 
-impl<K> IntSlab<K> {
-    const fn empty() -> Self {
-        Self {
-            keys: Vec::new(),
-            vals: Vec::new(),
-            null_vals: Vec::new(),
-        }
-    }
-    fn with_cap(cap: usize) -> Self {
-        Self {
-            keys: Vec::with_capacity(cap),
-            vals: Vec::with_capacity(cap),
-            null_vals: Vec::new(),
-        }
-    }
-    #[inline]
-    fn cap_bytes(&self) -> usize {
-        self.keys.capacity() * core::mem::size_of::<K>()
-            + self.vals.capacity() * 8
-            + self.null_vals.capacity() * 2
-    }
-}
-
+#[derive(Default)]
 struct IntSlabSeries<K> {
     slabs: Vec<IntSlab<K>>,
     active: IntSlab<K>,
 }
 
 impl<K> IntSlabSeries<K> {
-    const fn new() -> Self {
-        Self {
-            slabs: Vec::new(),
-            active: IntSlab::empty(),
+    #[cold]
+    #[inline(never)]
+    fn roll(&mut self, bytes: &mut usize, budget: &mut SlabBudget) -> Result<(), EngineError> {
+        let has_active = self.active.keys.capacity() != 0;
+        let cap = if has_active { COMPACT_SLAB_ROWS } else { 128 };
+        let need = cap
+            .checked_mul(core::mem::size_of::<K>() + 8)
+            .ok_or(EngineError::OutOfMemory)?;
+        let next = budget.try_alloc(need, || {
+            let (mut keys, mut vals) = (Vec::new(), Vec::new());
+            keys.try_reserve_exact(cap).map_err(|_| ())?;
+            vals.try_reserve_exact(cap).map_err(|_| ())?;
+            if has_active {
+                self.slabs.try_reserve(1).map_err(|_| ())?;
+            }
+            Ok(IntSlab {
+                keys,
+                vals,
+                null_vals: Vec::new(),
+            })
+        })?;
+        if has_active {
+            let full = core::mem::replace(&mut self.active, next);
+            self.slabs.push(full);
+        } else {
+            self.active = next;
         }
+        *bytes += need;
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn roll(&mut self) -> usize {
-        if self.active.keys.capacity() == 0 {
-            self.active = IntSlab::with_cap(128);
-        } else {
-            let full = core::mem::replace(&mut self.active, IntSlab::with_cap(COMPACT_SLAB_ROWS));
-            self.slabs.push(full);
-        }
-        self.active.cap_bytes()
+    fn grow_null_vals(
+        &mut self,
+        bytes: &mut usize,
+        budget: &mut SlabBudget,
+    ) -> Result<(), EngineError> {
+        let add = self
+            .active
+            .null_vals
+            .capacity()
+            .clamp(16, COMPACT_SLAB_ROWS);
+        let need = add * 2;
+        budget.try_alloc(need, || {
+            self.active.null_vals.try_reserve_exact(add).map_err(|_| ())
+        })?;
+        *bytes += need;
+        Ok(())
     }
 
     #[inline(always)]
-    fn push(&mut self, k: K, v: f64, is_null_val: bool) -> usize {
-        let mut delta = if self.active.keys.len() == self.active.keys.capacity() {
-            self.roll()
-        } else {
-            0
-        };
+    fn push(
+        &mut self,
+        k: K,
+        v: f64,
+        is_null_val: bool,
+        bytes: &mut usize,
+        budget: &mut SlabBudget,
+    ) -> Result<(), EngineError> {
+        if self.active.keys.len() == self.active.keys.capacity() {
+            self.roll(bytes, budget)?;
+        }
         if is_null_val {
-            let before = self.active.null_vals.capacity() * 2;
+            if self.active.null_vals.len() == self.active.null_vals.capacity() {
+                self.grow_null_vals(bytes, budget)?;
+            }
             self.active.null_vals.push(self.active.vals.len() as u16);
-            delta += (self.active.null_vals.capacity() * 2).saturating_sub(before);
         }
         self.active.keys.push(k);
         self.active.vals.push(v);
-        delta
+        Ok(())
     }
 }
 
+#[derive(Default)]
 struct StrSlab {
     data: Vec<u8>,
     rows: usize,
 }
 
-impl StrSlab {
-    const fn empty() -> Self {
-        Self {
-            data: Vec::new(),
-            rows: 0,
-        }
-    }
-    fn with_cap(cap: usize) -> Self {
-        Self {
-            data: Vec::with_capacity(cap),
-            rows: 0,
-        }
-    }
-}
-
+#[derive(Default)]
 struct CompactIntBucket {
     i32s: IntSlabSeries<i32>,
     i64s: IntSlabSeries<i64>,
@@ -167,35 +203,33 @@ struct CompactIntBucket {
 }
 
 impl CompactIntBucket {
-    const fn new() -> Self {
-        Self {
-            i32s: IntSlabSeries::new(),
-            i64s: IntSlabSeries::new(),
-            null_key_count: 0,
-            null_key_sum: 0.0,
-            null_key_has_sum: false,
-            rows: 0,
-            bytes: 0,
-        }
-    }
-
     #[inline(always)]
-    fn push_i32(&mut self, k: i32, v: f64, is_null_val: bool) -> usize {
+    fn push_i32(
+        &mut self,
+        k: i32,
+        v: f64,
+        is_null_val: bool,
+        budget: &mut SlabBudget,
+    ) -> Result<(), EngineError> {
+        self.i32s.push(k, v, is_null_val, &mut self.bytes, budget)?;
         self.rows += 1;
-        let d = self.i32s.push(k, v, is_null_val);
-        self.bytes += d;
-        d
+        Ok(())
     }
 
     #[inline(always)]
-    fn push_i64(&mut self, k: i64, v: f64, is_null_val: bool) -> usize {
+    fn push_i64(
+        &mut self,
+        k: i64,
+        v: f64,
+        is_null_val: bool,
+        budget: &mut SlabBudget,
+    ) -> Result<(), EngineError> {
         if let Ok(k32) = i32::try_from(k) {
-            return self.push_i32(k32, v, is_null_val);
+            return self.push_i32(k32, v, is_null_val, budget);
         }
+        self.i64s.push(k, v, is_null_val, &mut self.bytes, budget)?;
         self.rows += 1;
-        let d = self.i64s.push(k, v, is_null_val);
-        self.bytes += d;
-        d
+        Ok(())
     }
 
     #[inline(always)]
@@ -209,6 +243,7 @@ impl CompactIntBucket {
     }
 }
 
+#[derive(Default)]
 struct CompactStrBucket {
     slabs: Vec<StrSlab>,
     active: StrSlab,
@@ -217,59 +252,49 @@ struct CompactStrBucket {
 }
 
 impl CompactStrBucket {
-    const fn new() -> Self {
-        Self {
-            slabs: Vec::new(),
-            active: StrSlab::empty(),
-            rows: 0,
-            bytes: 0,
-        }
-    }
-
     #[cold]
     #[inline(never)]
-    fn roll_slab(&mut self, min_need: usize) -> usize {
-        let cap = if self.active.data.capacity() == 0 {
-            min_need.max(2048)
-        } else {
-            let full = core::mem::replace(
-                &mut self.active,
-                StrSlab::with_cap(min_need.max(STR_SLAB_BYTES)),
-            );
+    fn roll_slab(&mut self, min_need: usize, budget: &mut SlabBudget) -> Result<(), EngineError> {
+        let has_active = self.active.data.capacity() != 0;
+        let cap = min_need.max(if has_active { STR_SLAB_BYTES } else { 2048 });
+        let data = budget.try_alloc(cap, || {
+            let mut data = Vec::new();
+            data.try_reserve_exact(cap).map_err(|_| ())?;
+            if has_active {
+                self.slabs.try_reserve(1).map_err(|_| ())?;
+            }
+            Ok(data)
+        })?;
+        let next = StrSlab { data, rows: 0 };
+        if has_active {
+            let full = core::mem::replace(&mut self.active, next);
             self.slabs.push(full);
-            let added = self.active.data.capacity();
-            self.bytes += added;
-            return added;
-        };
-        self.active = StrSlab::with_cap(cap);
-        let added = self.active.data.capacity();
-        self.bytes += added;
-        added
+        } else {
+            self.active = next;
+        }
+        self.bytes += cap;
+        Ok(())
     }
 
     #[inline(always)]
-    fn push_str(&mut self, key: Option<&[u8]>, v: f64, is_null_val: bool) -> usize {
-        self.rows += 1;
-        let val_bytes = if is_null_val { 0 } else { 8 };
-        let key_bytes = match key {
-            None => 0,
-            Some(b) if b.len() < STR_TAG_LONG as usize => b.len(),
-            Some(b) => 4 + b.len(),
+    fn push_str(
+        &mut self,
+        key: Option<&[u8]>,
+        v: f64,
+        is_null_val: bool,
+        budget: &mut SlabBudget,
+    ) -> Result<(), EngineError> {
+        let (ktag, key_bytes) = match key {
+            None => (STR_TAG_NULL, 0),
+            Some(b) if b.len() < STR_TAG_LONG as usize => (b.len() as u8, b.len()),
+            Some(b) => (STR_TAG_LONG, 4 + b.len()),
         };
-        let need = 1 + val_bytes + key_bytes;
-        let delta = if self.active.data.len() + need > self.active.data.capacity() {
-            self.roll_slab(need)
-        } else {
-            0
-        };
-        let vflag = if is_null_val { 0x80u8 } else { 0u8 };
-        let ktag = match key {
-            None => STR_TAG_NULL,
-            Some(b) if b.len() < STR_TAG_LONG as usize => b.len() as u8,
-            Some(_) => STR_TAG_LONG,
-        };
+        let need = 1 + if is_null_val { 0 } else { 8 } + key_bytes;
+        if self.active.data.len() + need > self.active.data.capacity() {
+            self.roll_slab(need, budget)?;
+        }
         let dst = &mut self.active.data;
-        dst.push(vflag | ktag);
+        dst.push(if is_null_val { 0x80 } else { 0 } | ktag);
         if !is_null_val {
             dst.extend_from_slice(&v.to_le_bytes());
         }
@@ -280,7 +305,8 @@ impl CompactStrBucket {
             dst.extend_from_slice(b);
         }
         self.active.rows += 1;
-        delta
+        self.rows += 1;
+        Ok(())
     }
 }
 
@@ -304,6 +330,16 @@ impl CompactBucket {
             Self::Str(b) => b.bytes,
         }
     }
+    #[inline(always)]
+    fn as_int_mut(&mut self) -> &mut CompactIntBucket {
+        let Self::Int(b) = self else { unreachable!() };
+        b
+    }
+    #[inline(always)]
+    fn as_str_mut(&mut self) -> &mut CompactStrBucket {
+        let Self::Str(b) = self else { unreachable!() };
+        b
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -313,16 +349,10 @@ enum CompactRawKind {
 }
 
 fn compact_raw_kind(spec: &AggregateSpec, input_schema: &[LogicalType]) -> Option<CompactRawKind> {
-    if spec.group_by.len() != 1 || spec.aggs.len() != 2 || !matches!(spec.aggs[0], AggOp::CountStar)
-    {
+    if spec.group_by.len() != 1 {
         return None;
     }
-    let AggOp::Sum(val_col) = spec.aggs[1] else {
-        return None;
-    };
-    if unwrap_dict_type(&input_schema[val_col]) != LogicalType::Float64 {
-        return None;
-    }
+    let val_col = GroupAggStates::fused_count_sum_f64_col(&spec.aggs, input_schema).ok()??;
     let key_col = spec.group_by[0];
     match unwrap_dict_type(&input_schema[key_col]) {
         LogicalType::Int64 | LogicalType::Int32 | LogicalType::Date32 => {
@@ -333,36 +363,44 @@ fn compact_raw_kind(spec: &AggregateSpec, input_schema: &[LogicalType]) -> Optio
     }
 }
 
+#[inline(always)]
+fn extract_f64_opt(vcol: &ColumnVector<'_>, phys: usize) -> (f64, bool) {
+    if col_row_is_null(vcol, phys) {
+        (0.0, true)
+    } else {
+        extract_f64(vcol, phys).map_or((0.0, true), |x| (x, false))
+    }
+}
+
 /// Slab-backed compact radix partition buffer for high-cardinality single-key `[CountStar, Sum(f64)]`
 /// aggregation: stores `(i32, f64)` SoA slabs (12 B/row) or packed `[len|bytes]` + `f64` slabs
 /// (~24 B/row) without `StringView` or stored hash arrays, cutting 18-thread RSS by ~40–50%.
 struct CompactRawPartitions {
     kind: CompactRawKind,
     buckets: Vec<CompactBucket>,
-    staged_bytes: usize,
-    reservation: MemoryReservation,
+    budget: SlabBudget,
 }
 
 impl CompactRawPartitions {
     fn new(kind: CompactRawKind, reservation: MemoryReservation) -> Self {
-        let buckets = match kind {
-            CompactRawKind::Int { .. } => (0..NUM_PARTITIONS)
-                .map(|_| CompactBucket::Int(CompactIntBucket::new()))
-                .collect(),
-            CompactRawKind::Str { .. } => (0..NUM_PARTITIONS)
-                .map(|_| CompactBucket::Str(CompactStrBucket::new()))
-                .collect(),
-        };
+        let buckets = (0..NUM_PARTITIONS)
+            .map(|_| match kind {
+                CompactRawKind::Int { .. } => CompactBucket::Int(CompactIntBucket::default()),
+                CompactRawKind::Str { .. } => CompactBucket::Str(CompactStrBucket::default()),
+            })
+            .collect();
         Self {
             kind,
             buckets,
-            staged_bytes: 0,
-            reservation,
+            budget: SlabBudget {
+                staged_bytes: 0,
+                reservation,
+            },
         }
     }
 
     fn into_parts(self) -> (Vec<CompactBucket>, MemoryReservation) {
-        (self.buckets, self.reservation)
+        (self.buckets, self.budget.reservation)
     }
 
     fn push_batch(&mut self, batch: &VectorBatch<'_>, seed: u64) -> Result<(), EngineError> {
@@ -371,79 +409,68 @@ impl CompactRawPartitions {
             return Ok(());
         }
         let sel = batch.sel.as_deref();
-        let mut added = 0usize;
-        match self.kind {
+        let Self {
+            kind,
+            buckets,
+            budget,
+        } = self;
+        let null_b = (crate::model::columnar::hash::hash_null_key(seed) >> BUCKET_SHIFT) as usize;
+        match *kind {
             CompactRawKind::Int { key_col, val_col } => {
-                let kcol = &batch.columns[key_col];
-                let vcol = &batch.columns[val_col];
-                let buckets = &mut self.buckets;
-                let fast_ok = sel.is_none() && kcol.is_fast_all_valid() && vcol.is_fast_all_valid();
-                if fast_ok && let ColumnData::FlatF64(vals) = &vcol.data {
+                let (kcol, vcol) = (&batch.columns[key_col], &batch.columns[val_col]);
+                if sel.is_none()
+                    && kcol.is_fast_all_valid()
+                    && vcol.is_fast_all_valid()
+                    && let ColumnData::FlatF64(vals) = &vcol.data
+                {
                     match &kcol.data {
                         ColumnData::FlatI64(ks) => {
                             for (&k, &v) in ks[..n].iter().zip(&vals[..n]) {
                                 let b = (hash_i64(k, seed) >> BUCKET_SHIFT) as usize;
-                                let CompactBucket::Int(bk) = &mut buckets[b] else {
-                                    unreachable!()
-                                };
-                                added += bk.push_i64(k, v, false);
+                                buckets[b].as_int_mut().push_i64(k, v, false, budget)?;
                             }
-                            return self.track_bytes(added);
+                            return Ok(());
                         }
                         ColumnData::FlatI32(ks) => {
                             for (&k, &v) in ks[..n].iter().zip(&vals[..n]) {
                                 let b = (hash_i64(i64::from(k), seed) >> BUCKET_SHIFT) as usize;
-                                let CompactBucket::Int(bk) = &mut buckets[b] else {
-                                    unreachable!()
-                                };
-                                added += bk.push_i32(k, v, false);
+                                buckets[b].as_int_mut().push_i32(k, v, false, budget)?;
                             }
-                            return self.track_bytes(added);
+                            return Ok(());
                         }
                         _ => {}
                     }
                 }
-                let null_b =
-                    (crate::model::columnar::hash::hash_null_key(seed) >> BUCKET_SHIFT) as usize;
                 for i in 0..n {
                     let phys = sel.map_or(i, |s| s[i] as usize);
-                    let (v, v_null) = if col_row_is_null(vcol, phys) {
-                        (0.0, true)
-                    } else {
-                        match extract_f64(vcol, phys) {
-                            Some(x) => (x, false),
-                            None => (0.0, true),
-                        }
-                    };
+                    let (v, v_null) = extract_f64_opt(vcol, phys);
                     if col_row_is_null(kcol, phys) {
-                        let CompactBucket::Int(bk) = &mut buckets[null_b] else {
-                            unreachable!()
-                        };
-                        bk.push_null_key(v, v_null);
+                        buckets[null_b].as_int_mut().push_null_key(v, v_null);
                     } else {
                         let k = extract_i64(kcol, phys).unwrap_or(0);
                         let b = (hash_i64(k, seed) >> BUCKET_SHIFT) as usize;
-                        let CompactBucket::Int(bk) = &mut buckets[b] else {
-                            unreachable!()
-                        };
-                        added += bk.push_i64(k, v, v_null);
+                        buckets[b].as_int_mut().push_i64(k, v, v_null, budget)?;
                     }
                 }
             }
             CompactRawKind::Str { key_col, val_col } => {
-                let kcol = &batch.columns[key_col];
-                let vcol = &batch.columns[val_col];
-                let buckets = &mut self.buckets;
-                let fast_ok = sel.is_none() && kcol.is_fast_all_valid() && vcol.is_fast_all_valid();
-                if fast_ok && let ColumnData::FlatF64(vals) = &vcol.data {
+                let (kcol, vcol) = (&batch.columns[key_col], &batch.columns[val_col]);
+                if sel.is_none()
+                    && kcol.is_fast_all_valid()
+                    && vcol.is_fast_all_valid()
+                    && let ColumnData::FlatF64(vals) = &vcol.data
+                {
                     #[inline(always)]
-                    fn sv_hash_and_slice<'a>(
-                        sv: &'a crate::model::columnar::StringView,
-                        bufs: &'a [crate::model::columnar::BufferBacking<'a>],
-                        single: Option<&'a [u8]>,
+                    fn push_sv(
+                        sv: &crate::model::columnar::StringView,
+                        bufs: &[crate::model::columnar::BufferBacking<'_>],
+                        single: Option<&[u8]>,
+                        v: f64,
                         seed: u64,
-                    ) -> (u64, &'a [u8]) {
-                        if let Some(inl) = sv.inline_bytes() {
+                        buckets: &mut [CompactBucket],
+                        budget: &mut SlabBudget,
+                    ) -> Result<(), EngineError> {
+                        let (h, slice) = if let Some(inl) = sv.inline_bytes() {
                             let (lo, hi) = sv.words_u64();
                             (hash_inline_words(lo, hi, seed), inl)
                         } else {
@@ -453,20 +480,21 @@ impl CompactRawPartitions {
                             });
                             let s = &buf[off..off + sv.len()];
                             (hash_bytes_long(s, seed), s)
-                        }
+                        };
+                        buckets[(h >> BUCKET_SHIFT) as usize].as_str_mut().push_str(
+                            Some(slice),
+                            v,
+                            false,
+                            budget,
+                        )
                     }
                     if let ColumnData::StringView { views, buffers } = &kcol.data {
                         let bufs = buffers.as_slice();
                         let single = (bufs.len() == 1).then(|| bufs[0].as_slice());
                         for (sv, &v) in views[..n].iter().zip(&vals[..n]) {
-                            let (h, slice) = sv_hash_and_slice(sv, bufs, single, seed);
-                            let CompactBucket::Str(bk) = &mut buckets[(h >> BUCKET_SHIFT) as usize]
-                            else {
-                                unreachable!()
-                            };
-                            added += bk.push_str(Some(slice), v, false);
+                            push_sv(sv, bufs, single, v, seed, buckets, budget)?;
                         }
-                        return self.track_bytes(added);
+                        return Ok(());
                     }
                     if let ColumnData::Dictionary { keys, values } = &kcol.data
                         && values.is_fast_all_valid()
@@ -475,53 +503,27 @@ impl CompactRawPartitions {
                         let bufs = buffers.as_slice();
                         let single = (bufs.len() == 1).then(|| bufs[0].as_slice());
                         for (i, &v) in vals[..n].iter().enumerate() {
-                            let (h, slice) =
-                                sv_hash_and_slice(&views[keys.get(i)], bufs, single, seed);
-                            let CompactBucket::Str(bk) = &mut buckets[(h >> BUCKET_SHIFT) as usize]
-                            else {
-                                unreachable!()
-                            };
-                            added += bk.push_str(Some(slice), v, false);
+                            push_sv(&views[keys.get(i)], bufs, single, v, seed, buckets, budget)?;
                         }
-                        return self.track_bytes(added);
+                        return Ok(());
                     }
                 }
-                let null_b =
-                    (crate::model::columnar::hash::hash_null_key(seed) >> BUCKET_SHIFT) as usize;
                 for i in 0..n {
                     let phys = sel.map_or(i, |s| s[i] as usize);
-                    let (v, v_null) = if col_row_is_null(vcol, phys) {
-                        (0.0, true)
-                    } else {
-                        match extract_f64(vcol, phys) {
-                            Some(x) => (x, false),
-                            None => (0.0, true),
-                        }
-                    };
+                    let (v, v_null) = extract_f64_opt(vcol, phys);
                     if col_row_is_null(kcol, phys) {
-                        let CompactBucket::Str(bk) = &mut buckets[null_b] else {
-                            unreachable!()
-                        };
-                        added += bk.push_str(None, v, v_null);
+                        buckets[null_b]
+                            .as_str_mut()
+                            .push_str(None, v, v_null, budget)?;
                     } else {
                         let s = extract_bytes(kcol, phys).unwrap_or(&[]);
                         let b = (hash_bytes(s, seed) >> BUCKET_SHIFT) as usize;
-                        let CompactBucket::Str(bk) = &mut buckets[b] else {
-                            unreachable!()
-                        };
-                        added += bk.push_str(Some(s), v, v_null);
+                        buckets[b]
+                            .as_str_mut()
+                            .push_str(Some(s), v, v_null, budget)?;
                     }
                 }
             }
-        }
-        self.track_bytes(added)
-    }
-
-    #[inline]
-    fn track_bytes(&mut self, added: usize) -> Result<(), EngineError> {
-        if added > 0 {
-            self.staged_bytes = self.staged_bytes.saturating_add(added);
-            self.reservation.set_usage(self.staged_bytes)?;
         }
         Ok(())
     }
@@ -971,12 +973,15 @@ pub(crate) fn merge_grouped_workers_into_sink(
     let mut part_partial: Vec<Vec<(usize, RadixBucket)>> =
         (0..NUM_PARTITIONS).map(|_| Vec::new()).collect();
     let mut input_reservations: Vec<MemoryReservation> = Vec::new();
-    let collect_store = |mut store: RadixPartitionStore,
-                         dst: &mut [Vec<(usize, RadixBucket)>],
-                         reservations: &mut Vec<MemoryReservation>,
-                         flush_spill: bool|
+    let mut collect_store = |mut store: RadixPartitionStore,
+                             dst: &mut [Vec<(usize, RadixBucket)>],
+                             reservations: &mut Vec<MemoryReservation>|
      -> Result<(), EngineError> {
-        if flush_spill && has_spill {
+        any_spilled |= store.buckets().iter().any(RadixBucket::has_spilled);
+        if any_spilled
+            && has_spill
+            && (budget.is_spillable_under_pressure() || budget.limit() < 2 * 1024 * 1024)
+        {
             store.flush_in_memory_to_spill(Some(spilled_counter))?;
         }
         let (buckets, res) = store.into_parts();
@@ -1018,18 +1023,10 @@ pub(crate) fn merge_grouped_workers_into_sink(
             }
         }
         if let Some(rstore) = w.raw_partitions.take() {
-            any_spilled |= rstore.buckets().iter().any(RadixBucket::has_spilled);
-            let flush = any_spilled
-                && has_spill
-                && (budget.is_spillable_under_pressure() || budget.limit() < 2 * 1024 * 1024);
-            collect_store(rstore, &mut part_raw, &mut input_reservations, flush)?;
+            collect_store(rstore, &mut part_raw, &mut input_reservations)?;
         }
         if let Some(pstore) = w.partial_partitions.take() {
-            any_spilled |= pstore.buckets().iter().any(RadixBucket::has_spilled);
-            let flush = any_spilled
-                && has_spill
-                && (budget.is_spillable_under_pressure() || budget.limit() < 2 * 1024 * 1024);
-            collect_store(pstore, &mut part_partial, &mut input_reservations, flush)?;
+            collect_store(pstore, &mut part_partial, &mut input_reservations)?;
         }
     }
 
@@ -1174,48 +1171,39 @@ pub(crate) fn merge_grouped_workers_into_sink(
             }
             match bucket {
                 CompactBucket::Int(b) => {
-                    for slab in b
-                        .i32s
-                        .slabs
-                        .into_iter()
-                        .chain(core::iter::once(b.i32s.active))
-                    {
-                        if !slab.keys.is_empty() {
-                            if cancel.is_cancelled() {
-                                return Err(EngineError::Cancelled);
+                    macro_rules! drain_int_series {
+                        ($series:expr, $conv:expr) => {
+                            for slab in $series
+                                .slabs
+                                .into_iter()
+                                .chain(core::iter::once($series.active))
+                            {
+                                if !slab.keys.is_empty() {
+                                    if cancel.is_cancelled() {
+                                        return Err(EngineError::Cancelled);
+                                    }
+                                    let LocalTable::Int64(t) = &mut table else {
+                                        unreachable!("compact int slab requires Int64AggTable");
+                                    };
+                                    t.consume_compact_int_f64(
+                                        &slab.keys,
+                                        &slab.vals,
+                                        &slab.null_vals,
+                                        &mut group_ids,
+                                        $conv,
+                                    );
+                                    check_and_flush!();
+                                }
                             }
-                            table.consume_compact_int_f64(
-                                &slab.keys,
-                                &slab.vals,
-                                &slab.null_vals,
-                                &mut group_ids,
-                                i64::from,
-                            );
-                            check_and_flush!();
-                        }
+                        };
                     }
-                    for slab in b
-                        .i64s
-                        .slabs
-                        .into_iter()
-                        .chain(core::iter::once(b.i64s.active))
-                    {
-                        if !slab.keys.is_empty() {
-                            if cancel.is_cancelled() {
-                                return Err(EngineError::Cancelled);
-                            }
-                            table.consume_compact_int_f64(
-                                &slab.keys,
-                                &slab.vals,
-                                &slab.null_vals,
-                                &mut group_ids,
-                                |x| x,
-                            );
-                            check_and_flush!();
-                        }
-                    }
+                    drain_int_series!(b.i32s, i64::from);
+                    drain_int_series!(b.i64s, |x| x);
                     if b.null_key_count > 0 {
-                        table.consume_compact_null_keys_f64(
+                        let LocalTable::Int64(t) = &mut table else {
+                            unreachable!("compact int slab requires Int64AggTable");
+                        };
+                        t.consume_compact_null_keys_f64(
                             b.null_key_count,
                             b.null_key_sum,
                             b.null_key_has_sum,
@@ -1228,7 +1216,10 @@ pub(crate) fn merge_grouped_workers_into_sink(
                             if cancel.is_cancelled() {
                                 return Err(EngineError::Cancelled);
                             }
-                            table.consume_compact_str_f64(&slab.data, slab.rows)?;
+                            let LocalTable::String(t) = &mut table else {
+                                unreachable!("compact str slab requires StringAggTable");
+                            };
+                            t.consume_compact_str_f64(&slab.data, slab.rows)?;
                             check_and_flush!();
                         }
                     }
@@ -2116,6 +2107,66 @@ mod scaling_tests {
         )
         .unwrap();
         assert_eq!(collect_rows(sink_s.batches()), collect_rows(&ref_str2));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn compact_raw_str_tight_budget_enforces_oom_before_slab_alloc() {
+        use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
+
+        let limit = 1 << 20; // 1 MiB strict budget
+        let budget = BudgetPool::new(limit, None);
+        let n_rows = if cfg!(miri) { 32usize } else { 256usize };
+        let payload_len = 64 * 1024; // 64 KiB per string (~16 MiB total if unbounded)
+        let mut arena = Vec::with_capacity(n_rows * payload_len);
+        let mut views = Vec::with_capacity(n_rows);
+        for i in 0..n_rows {
+            let off = arena.len() as u32;
+            let prefix = alloc::format!("big_key_{i:05}_");
+            arena.extend_from_slice(prefix.as_bytes());
+            arena.resize(arena.len() + payload_len - prefix.len(), b'x');
+            views.push(StringView::new_outline(
+                &arena[off as usize..off as usize + payload_len],
+                0,
+                off,
+            ));
+        }
+        let batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views,
+                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+                    },
+                ),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![1.0; n_rows])),
+            ],
+            n_rows,
+            0,
+        );
+
+        let mut compact = CompactRawPartitions::new(
+            CompactRawKind::Str {
+                key_col: 0,
+                val_col: 1,
+            },
+            budget.register_default_reservation(),
+        );
+        let err = compact.push_batch(&batch, 123).unwrap_err();
+        assert!(matches!(err, EngineError::OutOfMemory));
+        let alloc_bytes: usize = compact
+            .buckets
+            .iter()
+            .map(CompactBucket::in_memory_bytes)
+            .sum();
+        assert_eq!(alloc_bytes, compact.budget.staged_bytes);
+        assert!(
+            alloc_bytes <= limit,
+            "slab allocation ({alloc_bytes}) must stay within 1 MiB budget ({limit})"
+        );
+        assert!(budget.used() <= limit);
+        drop(compact);
         assert_eq!(budget.used(), 0);
     }
 }
