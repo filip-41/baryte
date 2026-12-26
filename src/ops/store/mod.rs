@@ -16,9 +16,10 @@ pub(crate) mod vlog;
 pub(crate) mod wal;
 pub(crate) mod wire;
 
-pub use db::{DbEngine, OptimisticTx, ReadTx, RowIter, WriteTx};
+pub use db::{DbEngine, OptimisticTx, ReadTx, RowIter, SearchHit, WriteTx};
 #[cfg(feature = "query-core")]
 pub use query::{DbTableSource, attach_db_tables};
+pub use sidx::SearchOptions;
 
 use alloc::format;
 use alloc::string::String;
@@ -641,7 +642,6 @@ impl SegmentKind {
     }
 }
 
-#[allow(dead_code)] // Used by M4.2b Wave 2 `.sidx` writer/verify wiring.
 #[must_use]
 pub(crate) fn seg_name_search(id: SegmentId) -> String {
     SegmentKind::Search.file_name(id)

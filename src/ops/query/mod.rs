@@ -35,7 +35,9 @@ pub(crate) use sources::RowCountMorselSource;
 pub use sources::SheetTableSource;
 #[cfg(feature = "fmt-sty")]
 pub use sources::StyTableSource;
-pub use sources::{BatchTableSource, RowLookup, ScanHint, TableSource, UnionTableSource};
+pub use sources::{
+    BatchTableSource, RowLookup, ScanHint, TableSource, TextSearchHint, UnionTableSource,
+};
 pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 
 use alloc::collections::BTreeMap;

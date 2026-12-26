@@ -8,7 +8,9 @@ use libfuzzer_sys::fuzz_target;
 use stury::host::{IoError, NeverCancel, ReadAt, StoreFile, StoreLock, StoreVfs, WriteAt};
 use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::ops::query::{QueryEngine, TableSource};
-use stury::ops::store::{ColumnSpec, DbEngine, DbOptions, DbTableSource, Durability};
+use stury::ops::store::{
+    ColumnSpec, DbEngine, DbOptions, DbTableSource, Durability, IndexKind, SearchOptions,
+};
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 const MAX_VFS_TOTAL_BYTES: usize = 512 * 1024;
@@ -346,7 +348,12 @@ fn baseline_dbsty_files() -> &'static BTreeMap<String, Vec<u8>> {
                 vec![0],
             )
             .unwrap();
-        // Insert 64 rows (inline + VLog) so INDEX builds multi-level branch pages + PendingFree.
+        // Insert 64 rows (inline + VLog) + Unique/Secondary/Search indexes so INDEX builds
+        // multi-level Pk + SecIdx branch pages and flush emits SRCH-*.sidx.
+        w.create_index("t", "idx_val_sec", vec![1], IndexKind::Secondary)
+            .unwrap();
+        w.create_index("t", "idx_val_srch", vec![1], IndexKind::Search)
+            .unwrap();
         for i in 1..=64i64 {
             let val = if i % 16 == 0 {
                 ScalarValue::Utf8("V".repeat(200))
@@ -400,6 +407,7 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool)
         let _ = db.status();
         let _ = db.verify();
         let tables = db.list_tables();
+        let indexes = db.list_indexes();
         if let Ok(rtx) = db.begin_read() {
             let rtx = Arc::new(rtx);
             for t in tables.iter().take(4) {
@@ -409,16 +417,49 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool)
                 let _ = rtx.get(&t.name, &[ScalarValue::Int64(1)]);
                 let _ = rtx.get(&t.name, &[ScalarValue::Int64(16)]);
                 let _ = rtx.get(&t.name, &[ScalarValue::Int64(65)]);
+                for idx in indexes.iter().filter(|i| i.table_id == t.table_id).take(4) {
+                    match idx.kind {
+                        IndexKind::Unique | IndexKind::Secondary => {
+                            let _ = rtx.get_by_index(
+                                &t.name,
+                                &idx.name,
+                                &[ScalarValue::Utf8(String::from("b"))],
+                            );
+                        }
+                        IndexKind::Search => {
+                            let _ = rtx.search(
+                                &t.name,
+                                &idx.name,
+                                "row payload",
+                                &SearchOptions::default(),
+                            );
+                            let _ = rtx.search_source(
+                                &t.name,
+                                &idx.name,
+                                "padding",
+                                &SearchOptions::default(),
+                            );
+                        }
+                    }
+                }
                 if let Ok(src) = DbTableSource::from_read_tx(Arc::clone(&rtx), &t.name) {
                     let qe = QueryEngine::new()
                         .with_table(&t.name, Arc::new(src) as Arc<dyn TableSource>);
                     let _ = qe.query_sql_serial(&format!("SELECT COUNT(*) FROM {}", t.name));
+                    let _ = qe.query_sql_serial(&format!(
+                        "SELECT * FROM {} WHERE search(val, 'payload')",
+                        t.name
+                    ));
+                    let _ = qe.query_sql_serial(&format!(
+                        "SELECT * FROM {} WHERE val LIKE '%payload%'",
+                        t.name
+                    ));
                 }
             }
         }
     }
 
-    // 2. Read-write recovery open + verify + scan_table + compact_all (bounded by MAX_VFS_TOTAL_BYTES).
+    // 2. Read-write recovery open + verify + CreateIndex/DropIndex/Search + compact_all.
     if try_rw {
         let rw_vfs = Arc::new(FuzzStoreVfs::from_files(files));
         let mut opts = DbOptions::read_write();
@@ -427,10 +468,13 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool)
         opts.auto_maintenance_mult = 0;
         if let Ok(db) = DbEngine::open(Arc::clone(&rw_vfs) as Arc<dyn StoreVfs>, opts) {
             let _ = db.verify();
-            if let Ok(rtx) = db.begin_read() {
-                for t in db.list_tables().iter().take(4) {
+            if let Some(t) = db.list_tables().first() {
+                let _ = db.create_index(&t.name, "idx_fuzz_srch", vec![1], IndexKind::Search);
+                if let Ok(rtx) = db.begin_read() {
                     let _ = rtx.scan_table(&t.name, None, &NeverCancel);
+                    let _ = rtx.search(&t.name, "idx_fuzz_srch", "row", &SearchOptions::default());
                 }
+                let _ = db.drop_index("idx_fuzz_srch");
             }
             let _ = db.compact_all();
             let _ = db.close();
@@ -449,6 +493,7 @@ fn fuzz_arbitrary_directory(data: &[u8]) {
         "VLOG-0000000000000004.vlg",
         "SEG-0000000000000005.sty",
         "WAL-0000000000000006.wal",
+        "SRCH-0000000000000007.sidx",
     ];
     let mut files = BTreeMap::new();
     let mut pos = 0usize;
@@ -569,6 +614,27 @@ fn fuzz_mutated_baseline(data: &[u8], reforge_crc: bool) {
                         break;
                     }
                 }
+            } else if name.starts_with("SRCH-") && buf.len() >= 128 {
+                let flen = buf.len();
+                let hcrc = masked_crc32c(&buf[..60]);
+                buf[60..64].copy_from_slice(&hcrc.to_le_bytes());
+                let tbase = flen - 64;
+                for s in 0..4 {
+                    let off = tbase + s * 12;
+                    let blk64 = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                    let blen =
+                        u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+                    if blen > 0
+                        && let Some(start) = blk64.checked_mul(64)
+                        && let Some(end) = start.checked_add(blen)
+                        && end <= tbase
+                    {
+                        let scrc = masked_crc32c(&buf[start..end]);
+                        buf[off + 8..off + 12].copy_from_slice(&scrc.to_le_bytes());
+                    }
+                }
+                let tcrc = masked_crc32c(&buf[tbase..tbase + 56]);
+                buf[tbase + 56..tbase + 60].copy_from_slice(&tcrc.to_le_bytes());
             } else if (name.starts_with("WAL-") || name.starts_with("MANIFEST-")) && buf.len() >= 16
             {
                 let mut off = 0usize;
@@ -595,35 +661,31 @@ fn fuzz_mutated_baseline(data: &[u8], reforge_crc: bool) {
             if g1 > g0 { 4096usize } else { 0usize }
         });
         if let Some(soff) = active_off {
-            let m_crc = files
-                .iter()
-                .find(|(k, _)| k.starts_with("MANIFEST-"))
-                .and_then(|(_, mbuf)| {
-                    let c = files.get("CURRENT")?;
-                    let mlen =
-                        u64::from_le_bytes(c[soff + 0x48..soff + 0x50].try_into().ok()?) as usize;
-                    mbuf.get(..mlen).map(masked_crc32c)
-                });
-            let idx_crcs: Option<[u32; 5]> = files
-                .iter()
-                .find(|(k, _)| k.starts_with("INDEX-"))
-                .and_then(|(_, ibuf)| {
-                    let c = files.get("CURRENT")?;
-                    let mut out = [0u32; 5];
-                    for (i, slot) in out.iter_mut().enumerate() {
-                        let pid = u64::from_le_bytes(
-                            c[soff + 0x70 + i * 8..soff + 0x78 + i * 8]
-                                .try_into()
-                                .ok()?,
-                        ) as usize;
-                        if pid > 0
-                            && let Some(pg) = ibuf.get(pid * 4096..(pid + 1) * 4096)
-                        {
-                            *slot = u32::from_le_bytes(pg[60..64].try_into().ok()?);
-                        }
+            let m_crc = files.get("CURRENT").and_then(|c| {
+                let mid = u64::from_le_bytes(c[soff + 0x40..soff + 0x48].try_into().ok()?);
+                let mlen =
+                    u64::from_le_bytes(c[soff + 0x48..soff + 0x50].try_into().ok()?) as usize;
+                let mname = format!("MANIFEST-{mid:016x}.mnf");
+                files.get(&mname)?.get(..mlen).map(masked_crc32c)
+            });
+            let idx_crcs: Option<[u32; 5]> = files.get("CURRENT").and_then(|c| {
+                let iid = u64::from_le_bytes(c[soff + 0x60..soff + 0x68].try_into().ok()?);
+                let ibuf = files.get(&format!("INDEX-{iid:016x}.idx"))?;
+                let mut out = [0u32; 5];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let pid = u64::from_le_bytes(
+                        c[soff + 0x70 + i * 8..soff + 0x78 + i * 8]
+                            .try_into()
+                            .ok()?,
+                    ) as usize;
+                    if pid > 0
+                        && let Some(pg) = ibuf.get(pid * 4096..(pid + 1) * 4096)
+                    {
+                        *slot = u32::from_le_bytes(pg[60..64].try_into().ok()?);
                     }
-                    Some(out)
-                });
+                }
+                Some(out)
+            });
             if let Some(cur) = files.get_mut("CURRENT") {
                 if let Some(mc) = m_crc {
                     cur[soff + 0x50..soff + 0x54].copy_from_slice(&mc.to_le_bytes());
