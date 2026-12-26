@@ -125,7 +125,7 @@ const PRELUDE_DEFS: &[(&str, u8, &str)] = &[
 
 /// Returns `true` if `(name, arity)` is a known native builtin (not counting lazy prelude defs).
 #[must_use]
-pub fn is_known_builtin(name: &str, arity: usize) -> bool {
+pub(super) fn is_known_builtin(name: &str, arity: usize) -> bool {
     NATIVE_BUILTINS
         .get(arity)
         .is_some_and(|s| s.split(' ').any(|b| b == name))

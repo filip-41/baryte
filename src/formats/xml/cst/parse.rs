@@ -81,7 +81,7 @@ pub(crate) struct ParseCtx<P: XmlModePolicy> {
 }
 
 pub(crate) mod sealed {
-    pub trait Sealed {}
+    pub(crate) trait Sealed {}
 }
 
 /// Sealed ZST policy specializing [`XmlParser`] for either direct `TreeTape` or lossless `CstTree`.

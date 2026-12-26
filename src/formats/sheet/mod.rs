@@ -4,16 +4,18 @@
 #![forbid(unsafe_code)]
 
 /// Proleptic Gregorian calendar, Excel 1900/1904 serial date conversion, and ISO-8601 parsing.
+#[doc(hidden)]
 pub mod dates;
 /// Excel/ODS formula parser, evaluator, dependency DAG, cycle detector, and recalculator.
 pub mod formula;
 mod ods;
 /// Surgical OOXML/ODS writeback and fresh `.xlsx`/`.ods` workbook writers.
-pub mod write;
+mod write;
 mod xlsx;
 mod xml;
 
 /// Streaming ZIP / ZIP64 archive reader and writer backed by [`crate::io::zip`].
+#[doc(hidden)]
 pub mod zip {
     use alloc::vec::Vec;
 
@@ -117,27 +119,26 @@ use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
 
 pub use formula::{BinaryOp, CellRef, Expr, RecalcReport, UnaryOp, eval_expr, parse_formula};
 pub use write::{
-    CellEdit, PatchOptions, SheetBatchWriter, SheetTarget, batches_to_workbook, patch_ods,
-    patch_workbook, patch_xlsx, write_ods_batches, write_ods_workbook, write_xlsx_batches,
-    write_xlsx_workbook,
+    CellEdit, PatchOptions, SheetBatchWriter, SheetTarget, patch_ods, patch_workbook, patch_xlsx,
+    write_ods_batches, write_ods_workbook, write_xlsx_batches, write_xlsx_workbook,
 };
 
 /// Default cumulative decompression budget (`256 MiB`).
-pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_MAX_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 /// Default maximum ZIP archive entries (`4096`).
-pub const DEFAULT_MAX_ENTRIES: usize = 4096;
+const DEFAULT_MAX_ENTRIES: usize = 4096;
 /// Default maximum XML element nesting depth (`256`).
-pub const DEFAULT_MAX_XML_DEPTH: usize = 256;
+const DEFAULT_MAX_XML_DEPTH: usize = 256;
 /// Default maximum worksheet rows (`1_048_576`, matching Excel's limit).
-pub const DEFAULT_MAX_ROWS: usize = 1_048_576;
+const DEFAULT_MAX_ROWS: usize = 1_048_576;
 /// Default maximum worksheet columns (`16_384`, matching Excel's XFD limit).
-pub const DEFAULT_MAX_COLS: usize = 16_384;
+const DEFAULT_MAX_COLS: usize = 16_384;
 /// Default maximum non-empty repeated cell expansions in ODS (`65_536`).
-pub const DEFAULT_MAX_REPEAT_CELLS: usize = 65_536;
+const DEFAULT_MAX_REPEAT_CELLS: usize = 65_536;
 /// Default maximum formula expression nesting depth (`64`).
-pub const DEFAULT_MAX_FORMULA_DEPTH: usize = 64;
+const DEFAULT_MAX_FORMULA_DEPTH: usize = 64;
 /// Default maximum dense cells materialized during batch / tree-tape projection (`16_777_216`).
-pub const DEFAULT_MAX_DENSE_CELLS: usize = 16_777_216;
+const DEFAULT_MAX_DENSE_CELLS: usize = 16_777_216;
 
 /// Error returned while reading, evaluating, patching, or writing `.xlsx`/`.xlsm`/`.ods` files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,7 +367,7 @@ impl CellCoord {
 
 /// Converts a zero-based column index (`0` -> `"A"`, `26` -> `"AA"`) to Excel column letters.
 #[must_use]
-pub fn col_to_letters(mut col: u32) -> String {
+fn col_to_letters(mut col: u32) -> String {
     let (mut buf, mut len) = ([0u8; 8], 0usize);
     loop {
         buf[len] = b'A' + (col % 26) as u8;
@@ -381,6 +382,7 @@ pub fn col_to_letters(mut col: u32) -> String {
 }
 
 /// Parses Excel column letters (`"A"` -> `0`, `"XFD"` -> `16383`).
+#[doc(hidden)]
 #[must_use]
 pub fn letters_to_col(letters: &str) -> Option<u32> {
     if letters.is_empty() || letters.len() > 3 {
@@ -398,12 +400,14 @@ pub fn letters_to_col(letters: &str) -> Option<u32> {
 }
 
 /// Parses an Excel A1 reference (`"A1"`, `"$B$12"`, `"XFD1048576"`) into a [`CellCoord`].
+#[doc(hidden)]
 #[must_use]
 pub fn parse_a1(s: &str) -> Option<CellCoord> {
     formula::parse_cell_ref_token(s, None).map(|c| CellCoord::new(c.row, c.col))
 }
 
 /// Formats a zero-based [`CellCoord`] as an Excel A1 reference (`(0, 0)` -> `"A1"`).
+#[doc(hidden)]
 #[must_use]
 pub fn format_a1(coord: CellCoord) -> String {
     let mut out = col_to_letters(coord.col);
@@ -579,7 +583,7 @@ pub struct SheetSchema {
 }
 
 /// Detects whether a ZIP byte slice is an `.xlsx`/`.xlsm` or `.ods` workbook.
-pub fn detect_format(bytes: &[u8], limits: &SheetLimits) -> Result<SheetFormat, SheetError> {
+fn detect_format(bytes: &[u8], limits: &SheetLimits) -> Result<SheetFormat, SheetError> {
     let archive = IoZipArchive::open(bytes, limits.zip_limits())?;
     if archive.find_entry("xl/workbook.xml").is_some() {
         Ok(SheetFormat::Xlsx)

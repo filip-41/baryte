@@ -1144,12 +1144,22 @@ mod tests {
 
     #[test]
     fn interleaved_morsels_auto_reset_member_gaps() {
-        let n_rows = if cfg!(miri) { 64usize } else { 3_000usize };
+        // Under Miri, keep row count tiny (16) while padding `big` rows so `big.len()` still
+        // crosses `NdjsonReadAtSource`'s 4096-byte minimum chunk clamp and yields 2 morsels.
+        let n_rows = if cfg!(miri) { 16usize } else { 3_000usize };
         let mut big = Vec::new();
         for i in 0..n_rows {
-            big.extend_from_slice(
-                alloc::format!("{{\"a\":{i},\"b\":\"val_{i:05}\",\"c\":true}}\n").as_bytes(),
-            );
+            if cfg!(miri) {
+                let pad = "x".repeat(256);
+                big.extend_from_slice(
+                    alloc::format!("{{\"a\":{i},\"b\":\"val_{i:05}_{pad}\",\"c\":true}}\n")
+                        .as_bytes(),
+                );
+            } else {
+                big.extend_from_slice(
+                    alloc::format!("{{\"a\":{i},\"b\":\"val_{i:05}\",\"c\":true}}\n").as_bytes(),
+                );
+            }
         }
         let mut small = Vec::new();
         for i in 0..n_rows {

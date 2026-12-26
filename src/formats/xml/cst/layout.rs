@@ -13,12 +13,12 @@ use crate::model::cst::trivia::leading_indent_bytes;
 use crate::model::cst::{SyntaxKind, TokenKind};
 
 /// Layout operations for XML elements (`<tag>...</tag>` and `<tag/>`).
-pub struct XmlElement;
+pub(super) struct XmlElement;
 
 impl XmlElement {
     /// Returns the `XML_OPEN_TAG` or `XML_EMPTY_TAG` child of `elem`.
     #[must_use]
-    pub fn tag_node(tree: &CstTree, elem: NodeId) -> Option<NodeId> {
+    pub(super) fn tag_node(tree: &CstTree, elem: NodeId) -> Option<NodeId> {
         tree.children_of(elem).iter().find_map(|c| {
             let nid = c.as_node()?;
             matches!(
@@ -31,13 +31,13 @@ impl XmlElement {
 
     /// Returns `true` if `elem` is self-closing (`<tag .../>`).
     #[must_use]
-    pub fn is_self_closing(tree: &CstTree, elem: NodeId) -> bool {
+    pub(super) fn is_self_closing(tree: &CstTree, elem: NodeId) -> bool {
         Self::tag_node(tree, elem).is_some_and(|t| tree.is_kind(t, SyntaxKind::XML_EMPTY_TAG))
     }
 
     /// Returns `Some(true)` for `xml:space="preserve"`, `Some(false)` for `"default"`, else `None`.
     #[must_use]
-    pub fn explicit_xml_space(tree: &CstTree, elem: NodeId) -> Option<bool> {
+    pub(super) fn explicit_xml_space(tree: &CstTree, elem: NodeId) -> Option<bool> {
         let (_, attr) = XmlAttrList::find_attr(tree, Self::tag_node(tree, elem)?, b"xml:space")?;
         let raw = tree.token_bytes(tree.last_token(attr)?);
         if raw.len() < 2 || raw[0] != raw[raw.len() - 1] || !matches!(raw[0], b'"' | b'\'') {
@@ -52,7 +52,7 @@ impl XmlElement {
 
     /// Returns `true` if the effective `xml:space` state at `elem` is `"preserve"`.
     #[must_use]
-    pub fn has_xml_space_preserve(tree: &CstTree, mut elem: NodeId) -> bool {
+    pub(super) fn has_xml_space_preserve(tree: &CstTree, mut elem: NodeId) -> bool {
         let mut saw_flag = false;
         while !elem.is_none() {
             if let Some(explicit) = Self::explicit_xml_space(tree, elem) {
@@ -65,7 +65,7 @@ impl XmlElement {
     }
 
     /// Iterates direct `XML_ELEMENT` children yielding `(child_idx, NodeId)`.
-    pub fn child_elements(
+    pub(super) fn child_elements(
         tree: &CstTree,
         elem: NodeId,
     ) -> impl Iterator<Item = (usize, NodeId)> + '_ {
@@ -80,7 +80,7 @@ impl XmlElement {
     }
 
     /// Expands `<tag .../>` into `<tag ...></tag>` and returns the new `XML_CLOSE_TAG` [`NodeId`].
-    pub fn expand_self_closing(
+    pub(super) fn expand_self_closing(
         editor: &mut BatchEditor<'_>,
         elem: NodeId,
         tag_name: &[u8],
@@ -126,7 +126,7 @@ impl XmlElement {
 }
 
 /// Layout operations for XML tag attribute lists.
-pub struct XmlAttrList;
+pub(super) struct XmlAttrList;
 
 impl XmlAttrList {
     fn last_attr(tree: &CstTree, tag_node: NodeId) -> Option<NodeId> {
@@ -138,7 +138,7 @@ impl XmlAttrList {
 
     /// Inherits quote style (`'` vs `"`) from the last existing `XML_ATTR` inside `tag_node`.
     #[must_use]
-    pub fn detect_quote_style(tree: &CstTree, tag_node: NodeId) -> QuoteStyle {
+    pub(super) fn detect_quote_style(tree: &CstTree, tag_node: NodeId) -> QuoteStyle {
         let single = Self::last_attr(tree, tag_node)
             .and_then(|nid| tree.last_token(nid))
             .is_some_and(|t| tree.token_has_flag(t, token_flags::SINGLE_QUOTED));
@@ -150,7 +150,7 @@ impl XmlAttrList {
     }
 
     /// Returns inter-attribute separator trivia (from the last `XML_ATTR`, or `" "` if none exist).
-    pub fn detect_separator(
+    pub(super) fn detect_separator(
         editor: &mut BatchEditor<'_>,
         tag_node: NodeId,
     ) -> Result<Vec<TriviaPiece>, EditError> {
@@ -166,7 +166,11 @@ impl XmlAttrList {
 
     /// Finds an attribute by raw name inside `tag_node`.
     #[must_use]
-    pub fn find_attr(tree: &CstTree, tag_node: NodeId, name: &[u8]) -> Option<(usize, NodeId)> {
+    pub(super) fn find_attr(
+        tree: &CstTree,
+        tag_node: NodeId,
+        name: &[u8],
+    ) -> Option<(usize, NodeId)> {
         tree.children_of(tag_node)
             .iter()
             .enumerate()
@@ -179,7 +183,7 @@ impl XmlAttrList {
     }
 
     /// Deletes the attribute at `child_idx` inside `tag_node`.
-    pub fn delete_attr(
+    pub(super) fn delete_attr(
         editor: &mut BatchEditor<'_>,
         tag_node: NodeId,
         child_idx: usize,

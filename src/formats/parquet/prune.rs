@@ -21,25 +21,25 @@ use super::thrift::{
 
 /// Half-open row interval `[start, end)` relative to a single Parquet row group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowRange {
+pub(super) struct RowRange {
     /// Inclusive starting row index within the row group.
-    pub start: u64,
+    pub(super) start: u64,
     /// Exclusive ending row index within the row group.
-    pub end: u64,
+    pub(super) end: u64,
 }
 
 impl RowRange {
     /// Returns the number of rows covered by this range.
     #[inline]
     #[must_use]
-    pub const fn len(self) -> u64 {
+    pub(super) const fn len(self) -> u64 {
         self.end.saturating_sub(self.start)
     }
 
     /// Returns `true` if `self.start >= self.end`.
     #[inline]
     #[must_use]
-    pub const fn is_empty(self) -> bool {
+    pub(super) const fn is_empty(self) -> bool {
         self.start >= self.end
     }
 }

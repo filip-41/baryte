@@ -71,7 +71,7 @@ pub fn excel_serial_to_date32(serial: f64, date_1904: bool) -> Option<i32> {
 /// Converts an Excel serial date-time number into UTC microseconds since `1970-01-01T00:00:00`.
 #[inline]
 #[must_use]
-pub fn excel_serial_to_timestamp_us(serial: f64, date_1904: bool) -> Option<i64> {
+pub(super) fn excel_serial_to_timestamp_us(serial: f64, date_1904: bool) -> Option<i64> {
     if !serial.is_finite() {
         return None;
     }
@@ -84,7 +84,7 @@ pub fn excel_serial_to_timestamp_us(serial: f64, date_1904: bool) -> Option<i64>
 /// Converts Unix epoch days (`Date32`) to an Excel serial number (1900 or 1904 epoch).
 #[inline]
 #[must_use]
-pub fn date32_to_excel_serial(days: i32, date_1904: bool) -> f64 {
+pub(super) fn date32_to_excel_serial(days: i32, date_1904: bool) -> f64 {
     let d = i64::from(days);
     if date_1904 {
         return (d - EXCEL_1904_EPOCH_DAYS) as f64;
@@ -96,7 +96,7 @@ pub fn date32_to_excel_serial(days: i32, date_1904: bool) -> f64 {
 /// Converts UTC microseconds since `1970-01-01` to an Excel serial number (1900 or 1904 epoch).
 #[inline]
 #[must_use]
-pub fn timestamp_us_to_excel_serial(us: i64, date_1904: bool) -> f64 {
+pub(super) fn timestamp_us_to_excel_serial(us: i64, date_1904: bool) -> f64 {
     let (days, rem) = (us.div_euclid(MICROS_PER_DAY), us.rem_euclid(MICROS_PER_DAY));
     date32_to_excel_serial(days as i32, date_1904) + (rem as f64) / (MICROS_PER_DAY as f64)
 }
@@ -113,7 +113,7 @@ fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
 /// Parses an ISO-8601 date (`YYYY-MM-DD`) or timestamp (`YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|±HH:MM]`)
 /// into [`CellValue::Date`] or [`CellValue::Timestamp`].
 #[must_use]
-pub fn parse_iso_date_or_datetime(s: &str) -> Option<CellValue> {
+pub(super) fn parse_iso_date_or_datetime(s: &str) -> Option<CellValue> {
     let b = s.as_bytes();
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
@@ -185,7 +185,7 @@ pub fn parse_iso_date_or_datetime(s: &str) -> Option<CellValue> {
 
 /// Formats Unix epoch days (`Date32`) as `YYYY-MM-DD`.
 #[must_use]
-pub fn format_date32_iso(days: i32) -> String {
+pub(super) fn format_date32_iso(days: i32) -> String {
     let (y, m, d) = civil_from_days(i64::from(days));
     if y < 0 {
         format!("-{:04}-{m:02}-{d:02}", -y)
@@ -196,7 +196,7 @@ pub fn format_date32_iso(days: i32) -> String {
 
 /// Formats UTC microseconds since Unix epoch as `YYYY-MM-DDTHH:MM:SS[.ffffff]`.
 #[must_use]
-pub fn format_timestamp_us_iso(us: i64) -> String {
+pub(super) fn format_timestamp_us_iso(us: i64) -> String {
     let (days, rem_us) = (us.div_euclid(MICROS_PER_DAY), us.rem_euclid(MICROS_PER_DAY));
     let (secs, sub_us) = (rem_us / 1_000_000, rem_us % 1_000_000);
     let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);

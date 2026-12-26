@@ -19,13 +19,15 @@ pub use decode::{
     parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
     parse_stream_with_options, parse_with_options, validate, validate_with_options,
 };
-pub use transcode::{MsgPackEncodeSink, msgpack_to_ndjson_parallel, msgpack_to_ndjson_stream};
+#[doc(hidden)]
+pub use transcode::MsgPackEncodeSink;
+pub use transcode::{msgpack_to_ndjson_parallel, msgpack_to_ndjson_stream};
 pub use write::{MsgPackWriteOptions, MsgPackWriter, to_bytes, to_bytes_with_options};
 
 /// Default maximum container nesting depth for MessagePack decoding.
-pub const DEFAULT_MAX_DEPTH: usize = 256;
+const DEFAULT_MAX_DEPTH: usize = 256;
 /// Default maximum byte allocation limit for MessagePack decoding (`256 MiB`).
-pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Configuration limits for MessagePack decoding and validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +153,7 @@ impl From<MsgPackError> for SourceError {
 /// Decodes a MessagePack Timestamp (`ext -1`) payload (4, 8, or 12 big-endian bytes) into
 /// `(epoch_seconds, nanoseconds)` while validating `nsec <= 999_999_999`.
 #[inline]
-pub fn decode_timestamp(payload: &[u8]) -> Result<(i64, u32), MsgPackError> {
+fn decode_timestamp(payload: &[u8]) -> Result<(i64, u32), MsgPackError> {
     let (sec, nsec) = match payload {
         [a, b, c, d] => (i64::from(u32::from_be_bytes([*a, *b, *c, *d])), 0),
         p if p.len() == 8 => {
@@ -173,7 +175,7 @@ pub fn decode_timestamp(payload: &[u8]) -> Result<(i64, u32), MsgPackError> {
 /// Encodes `(epoch_seconds, nanoseconds)` into its shortest canonical MessagePack Timestamp
 /// (`ext -1`: `fixext4`, `fixext8`, or `ext8(12)`) wire representation.
 #[inline]
-pub fn encode_timestamp(sec: i64, nsec: u32, out: &mut Vec<u8>) {
+fn encode_timestamp(sec: i64, nsec: u32, out: &mut Vec<u8>) {
     let nsec = nsec.min(999_999_999);
     if sec >= 0 && sec <= i64::from(u32::MAX) && nsec == 0 {
         out.extend_from_slice(&[0xD6, 0xFF]);

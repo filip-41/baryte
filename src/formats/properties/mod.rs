@@ -5,8 +5,7 @@
 
 mod edit;
 mod parse;
-/// Streaming Java `.properties` [`crate::model::write::FormatWriter`] implementation.
-pub mod write;
+pub(crate) mod write;
 
 use crate::model::cst::driver::{CstEditDriver, define_kv_format_adapter};
 use crate::model::cst::layout::EditError;
@@ -14,9 +13,11 @@ use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::format::Duplicates;
 
+#[doc(hidden)]
+pub use parse::decode_properties_text;
 pub use parse::{
-    decode_properties_text, parse_properties_cst, parse_properties_cst_with_options,
-    project_properties_tape, project_properties_tape_with_options,
+    parse_properties_cst, parse_properties_cst_with_options, project_properties_tape,
+    project_properties_tape_with_options,
 };
 pub use write::PropertiesWriter;
 

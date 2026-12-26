@@ -128,6 +128,7 @@ impl core::error::Error for CompileError {}
 
 /// Returns `true` when `tag` names a data serialization format rather than an embedded query
 /// language (`~json`, `~yaml`, `~csv`, etc.).
+#[doc(hidden)]
 #[must_use]
 pub fn is_format_tag(tag: &str) -> bool {
     matches!(

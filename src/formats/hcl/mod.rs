@@ -8,27 +8,27 @@ mod fast_edit;
 mod parse;
 mod project;
 mod scalar;
-/// Streaming HCL2 writer implementing [`crate::model::write::FormatWriter`].
-pub mod write;
+pub(crate) mod write;
 
 use crate::model::DEFAULT_MAX_DEPTH;
 use crate::model::cst::SyntaxKind;
 use crate::model::cst::driver::CstEditDriver;
 
 pub use edit::{HclAlignmentPolicy, HclCstAdapter};
+#[doc(hidden)]
 pub use fast_edit::{HclFastEdit, fast_edit};
 pub use parse::{parse_hcl_cst, parse_hcl_cst_with_limits, validate};
 pub use project::project_hcl_tape;
-pub use scalar::{decode_hcl_heredoc, decode_hcl_string, is_hcl_ident};
 pub use write::{HclWriter, write_hcl};
 
 /// HCL2 CST syntax node kind for a body attribute (`name = expr`).
-pub const SK_ATTR: SyntaxKind = SyntaxKind(201);
+pub(crate) const SK_ATTR: SyntaxKind = SyntaxKind(201);
 /// HCL2 CST syntax node kind for a block (`type "lbl1" lbl2 { ... }`).
-pub const SK_BLOCK: SyntaxKind = SyntaxKind(202);
+pub(crate) const SK_BLOCK: SyntaxKind = SyntaxKind(202);
 /// HCL2 CST syntax node kind for a heredoc literal (`<<EOF ... EOF` or `<<-EOF ... EOF`).
-pub const SK_HEREDOC: SyntaxKind = SyntaxKind(204);
+pub(crate) const SK_HEREDOC: SyntaxKind = SyntaxKind(204);
 /// HCL2 CST syntax node kind for a general HCL2 expression (traversal, call, operator, `for`).
+#[doc(hidden)]
 pub const SK_EXPR: SyntaxKind = SyntaxKind(205);
 /// HCL2 CST syntax node kind wrapping a block type or label segment (`meta` = segment index).
 pub(crate) const SK_BLOCK_SEG: SyntaxKind = SyntaxKind(206);

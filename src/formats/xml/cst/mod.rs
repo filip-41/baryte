@@ -25,16 +25,19 @@ use crate::model::cst::{SyntaxKind, TokenKind};
 use crate::model::hex_nibble;
 
 pub use format::convert_xml_to_json;
-pub use layout::{XmlAttrList, XmlElement};
+use layout::XmlElement;
 pub use parse::{parse_xml_cst, parse_xml_cst_with_depth};
-pub use project::{project_xml_tape, xml_tape_to_json_bytes};
+pub use project::project_xml_tape;
+#[doc(hidden)]
+pub use project::xml_tape_to_json_bytes;
 
 /// Maximum XML element nesting depth enforced across parser, projector, builder, and editor.
+#[doc(hidden)]
 pub const MAX_XML_DEPTH: usize = 256;
 
 /// XML 1.0 + Namespaces format adapter for lossless CST parsing, projection, and editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct XmlCstAdapter;
+pub(crate) struct XmlCstAdapter;
 
 const XML_DRIVER: XmlCstAdapter = XmlCstAdapter;
 
@@ -243,7 +246,7 @@ pub(crate) fn escape_xml_attr(
 
 /// Returns the unique root [`SyntaxKind::XML_ELEMENT`] node of an XML CST.
 #[must_use]
-pub fn root_element(tree: &CstTree) -> Option<NodeId> {
+pub(super) fn root_element(tree: &CstTree) -> Option<NodeId> {
     let root = tree.root();
     match tree.kind_of(root)? {
         SyntaxKind::XML_DOCUMENT => tree.children_of(root).iter().find_map(|c| {

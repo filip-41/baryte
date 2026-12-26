@@ -25,7 +25,7 @@ const MIN_FORMAT_SYNTH_CAP: usize = 256 * 1024;
 /// Converts any JSON / JSONC / JSON5 [`CstTree`] to strict RFC 8259 JSON bytes, stripping comments
 /// and trailing commas while preserving multiline layout and reporting dropped fact kinds in
 /// [`crate::model::facts::FactMask`].
-pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FM), EE> {
+pub(crate) fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FM), EE> {
     let dialect = JsonDialect::from_format_id(tree.format()).ok_or(EE::InvalidTarget)?;
     let (mut dropped, mut out, mut skip_commas, mut num_buf) = (
         FM::NONE,

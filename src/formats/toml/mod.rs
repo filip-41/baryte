@@ -8,8 +8,7 @@ mod parse;
 mod project;
 mod scalar;
 mod tape;
-/// Streaming TOML writer implementing [`crate::model::write::FormatWriter`].
-pub mod write;
+pub(crate) mod write;
 
 use crate::model::DEFAULT_MAX_DEPTH;
 use crate::model::cst::driver::CstEditDriver;
@@ -21,21 +20,21 @@ pub use parse::{
     validate_with_spec,
 };
 pub use project::project_toml_tape;
+#[doc(hidden)]
 pub use scalar::{
-    TomlDateTime, TomlDateTimeKind, TomlNumber, decode_toml_key, decode_toml_string,
-    parse_toml_datetime, parse_toml_number,
+    TomlDateTime, TomlDateTimeKind, TomlNumber, parse_toml_datetime, parse_toml_number,
 };
 pub use tape::{parse_toml_tape, parse_toml_tape_with_options, validate_with_options};
 pub use write::{TomlWriter, write_toml};
 
 /// TOML-specific CST syntax node kind for a standard `[table]` header and its owned entries.
-pub const SK_TABLE_SECTION: SyntaxKind = SyntaxKind(100);
+pub(crate) const SK_TABLE_SECTION: SyntaxKind = SyntaxKind(100);
 /// TOML-specific CST syntax node kind for an `[[array.of.tables]]` header and its owned entries.
-pub const SK_ARRAY_TABLE_SECTION: SyntaxKind = SyntaxKind(101);
+pub(crate) const SK_ARRAY_TABLE_SECTION: SyntaxKind = SyntaxKind(101);
 /// TOML-specific CST syntax node kind for a `[a.b]` or `[[a.b]]` header wrapper.
-pub const SK_HEADER: SyntaxKind = SyntaxKind(102);
+pub(crate) const SK_HEADER: SyntaxKind = SyntaxKind(102);
 /// TOML-specific CST syntax node kind for a simple or dotted key path (`a.b."c"`).
-pub const SK_KEY_PATH: SyntaxKind = SyntaxKind(103);
+pub(crate) const SK_KEY_PATH: SyntaxKind = SyntaxKind(103);
 /// TOML-specific CST syntax node kind wrapping one segment inside [`SK_KEY_PATH`] (`meta` = segment index).
 pub(crate) const SK_KEY_SEG: SyntaxKind = SyntaxKind(104);
 

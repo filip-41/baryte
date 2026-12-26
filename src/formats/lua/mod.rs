@@ -5,8 +5,7 @@
 
 mod edit;
 mod parse;
-/// Streaming Lua [`crate::model::write::FormatWriter`] implementation.
-pub mod write;
+pub(crate) mod write;
 
 use crate::model::DEFAULT_MAX_DEPTH;
 use crate::model::cst::SyntaxKind as SK;
@@ -16,9 +15,10 @@ use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::format::Duplicates;
 
+#[doc(hidden)]
+pub use parse::{LuaNumber, decode_lua_string, parse_lua_number};
 pub use parse::{
-    LuaNumber, decode_lua_string, parse_lua_cst, parse_lua_cst_with_options, parse_lua_number,
-    project_lua_tape, project_lua_tape_with_options,
+    parse_lua_cst, parse_lua_cst_with_options, project_lua_tape, project_lua_tape_with_options,
 };
 pub use write::LuaWriter;
 
@@ -45,6 +45,7 @@ impl Default for LuaOptions {
 }
 
 /// Returns the root value [`NodeId`] inside a Lua CST (`SK::OBJECT` or `SK::SCALAR` under `ROOT`).
+#[doc(hidden)]
 #[must_use]
 pub fn root_value_node(tree: &CstTree) -> Option<NodeId> {
     tree.children_of(tree.root()).iter().rev().find_map(|c| {

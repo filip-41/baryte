@@ -6,10 +6,13 @@ mod phase2b;
 
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
+#[cfg(test)]
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::formats::json::common::{ParseOptions, is_ws};
+use crate::formats::json::common::ParseOptions;
+#[cfg(test)]
+use crate::formats::json::common::is_ws;
 use crate::formats::json::parser::{build_with_tier, validate_with_tier};
 use crate::host::parallel::{DisjointBuf, parallel_chunks};
 use crate::host::{CancelToken, Executor};
@@ -501,7 +504,8 @@ pub fn build_parallel_with_tier_and_chunk<'src>(
 /// Splits a top-level JSON array (`[elem_0, elem_1, ...]`) into contiguous element-aligned byte
 /// ranges of approximately `target_chunk_bytes` each using SIMD structural masks.
 #[must_use]
-pub fn split_root_array_ranges(
+#[cfg(test)]
+fn split_root_array_ranges(
     src: &[u8],
     target_chunk_bytes: usize,
     allow_bom: bool,

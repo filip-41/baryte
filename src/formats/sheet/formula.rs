@@ -252,6 +252,7 @@ fn push_utf8(s: &str, i: &mut usize, out: &mut String) {
 
 /// Normalizes an ODS OpenFormula (`of:=...` / `oooc:=...`) or Excel formula string into canonical
 /// Excel formula syntax (without leading `=`).
+#[doc(hidden)]
 #[must_use]
 pub fn normalize_formula(raw: &str) -> String {
     let mut s = raw.trim();

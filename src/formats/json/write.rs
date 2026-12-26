@@ -17,6 +17,7 @@ use crate::model::write::{
 };
 use crate::model::{NodeKind, TreeTape, node_flags};
 
+#[doc(hidden)]
 pub use crate::model::write::write_json_escaped_str;
 
 #[cfg(feature = "__columnar")]

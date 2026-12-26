@@ -15,7 +15,8 @@ use TextEncoding as Te;
 /// Default initial peek buffer size (`16 KiB`).
 pub const DEFAULT_PEEK_BYTES: usize = 16 * 1024;
 /// Maximum peek buffer ceiling (`64 KiB`).
-pub const MAX_PEEK_BYTES: usize = 64 * 1024;
+#[cfg(feature = "std")]
+const MAX_PEEK_BYTES: usize = 64 * 1024;
 
 /// Classification confidence tier returned by [`sniff_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

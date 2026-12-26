@@ -3,15 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-/// `O(N)` primary-key columnar diff over `OwnedBatch` slices.
 #[cfg(feature = "__columnar")]
-pub mod columnar;
-/// Guarded semistructured 3-way CST merge over JSON/JSONC/JSON5, YAML, and XML.
-pub mod merge;
-/// Atomic semantic and byte-preserving lossless CST patch application.
-pub mod patch;
-/// Sub-quadratic semantic and cross-format diff with RFC 6902 JSON Patch serialization.
-pub mod semantic;
+mod columnar;
+mod merge;
+mod patch;
+mod semantic;
 mod tape;
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -41,8 +37,8 @@ pub use merge::{
 #[cfg(feature = "__columnar")]
 pub use patch::apply_patch_scalar;
 pub use patch::{
-    DEFAULT_MAX_PATCH_NODES, PatchOptions, apply_patch_cst, apply_patch_to_session,
-    apply_patch_to_session_with_options, apply_patch_value, apply_patch_value_with_options,
+    PatchOptions, apply_patch_cst, apply_patch_to_session, apply_patch_to_session_with_options,
+    apply_patch_value, apply_patch_value_with_options,
 };
 #[cfg(feature = "__columnar")]
 pub use semantic::diff_scalars;
@@ -51,7 +47,7 @@ pub use semantic::{diff_tapes, diff_to_json_patch, diff_values, parse_json_patch
 /// Default maximum container nesting depth for diff, patch, and merge traversals.
 pub const DEFAULT_MAX_DEPTH: usize = 1024;
 /// Default Myers edit-distance cutoff before switching to Patience/Histogram LCS.
-pub const DEFAULT_MAX_MYERS_EDITS: usize = 128;
+const DEFAULT_MAX_MYERS_EDITS: usize = 128;
 
 /// Format-neutral owned semantic value used across [`DiffOp`], patching, and 3-way merge.
 #[derive(Debug, Clone)]
@@ -585,7 +581,7 @@ impl<K: Copy> KeyedIndex<K> {
 // RFC 6901 JSON Pointer utilities
 
 /// Appends one RFC 6901-escaped segment (`~` -> `~0`, `/` -> `~1`) onto `pointer`.
-pub fn push_pointer_segment(pointer: &mut String, seg: &str) {
+fn push_pointer_segment(pointer: &mut String, seg: &str) {
     pointer.push('/');
     if seg.bytes().any(|b| b == b'~' || b == b'/') {
         for ch in seg.chars() {
@@ -602,7 +598,7 @@ pub fn push_pointer_segment(pointer: &mut String, seg: &str) {
 
 /// Encodes a slice of unescaped segments into an RFC 6901 JSON Pointer string.
 #[must_use]
-pub fn encode_pointer<S: AsRef<str>>(segments: &[S]) -> String {
+fn encode_pointer<S: AsRef<str>>(segments: &[S]) -> String {
     let mut out = String::new();
     for s in segments {
         push_pointer_segment(&mut out, s.as_ref());
@@ -612,14 +608,14 @@ pub fn encode_pointer<S: AsRef<str>>(segments: &[S]) -> String {
 
 /// Joins a parent RFC 6901 pointer with one additional unescaped segment.
 #[must_use]
-pub fn join_pointer(parent: &str, seg: &str) -> String {
+fn join_pointer(parent: &str, seg: &str) -> String {
     let mut out = String::from(parent);
     push_pointer_segment(&mut out, seg);
     out
 }
 
 /// Decodes an RFC 6901 JSON Pointer string into unescaped reference tokens.
-pub fn decode_pointer(pointer: &str) -> Result<Vec<String>, PatchError> {
+fn decode_pointer(pointer: &str) -> Result<Vec<String>, PatchError> {
     let bad = || PatchError::InvalidPointer {
         pointer: pointer.into(),
     };

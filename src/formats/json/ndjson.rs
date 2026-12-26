@@ -12,7 +12,7 @@ use crate::kern::{IsaTier, detect_tier, memchr_delim_with_tier};
 use crate::model::{DemandSink, ParseError, ParseErrorKind, ValidateSink};
 
 /// Default target chunk size (`1 MiB`) for parallel NDJSON / RFC 7464 streams.
-pub const DEFAULT_STREAM_CHUNK_SIZE: usize = 1 << 20;
+pub(super) const DEFAULT_STREAM_CHUNK_SIZE: usize = 1 << 20;
 
 pub(crate) const RFC7464_RS: u8 = 0x1E;
 const WAVE_CHUNKS_PER_WORKER: usize = 4;

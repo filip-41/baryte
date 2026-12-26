@@ -21,10 +21,10 @@ use super::write::{
 use crate::host::{ByteWrite, IoError};
 
 /// Default maximum open-element nesting depth tracked by [`HtmlRewriter`].
-pub const DEFAULT_REWRITER_MAX_DEPTH: usize = 512;
+const DEFAULT_REWRITER_MAX_DEPTH: usize = 512;
 
 /// Default maximum unclosed-token carry buffer size (`1 MiB`) for [`HtmlRewriter`].
-pub const DEFAULT_REWRITER_MAX_BUFFER_BYTES: usize = 1024 * 1024;
+const DEFAULT_REWRITER_MAX_BUFFER_BYTES: usize = 1024 * 1024;
 
 const MAX_SELECTOR_PARTS: usize = 64;
 
@@ -91,9 +91,9 @@ pub type ElementHandler<'h> =
 /// Configuration for [`HtmlRewriter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RewriterConfig {
-    /// Maximum element stack depth (default [`DEFAULT_REWRITER_MAX_DEPTH`]).
+    /// Maximum element stack depth (default `512`).
     pub max_depth: usize,
-    /// Maximum buffered bytes for an incomplete streaming token (default [`DEFAULT_REWRITER_MAX_BUFFER_BYTES`]).
+    /// Maximum buffered bytes for an incomplete streaming token (default `1 MiB`).
     pub max_buffer_bytes: usize,
 }
 

@@ -5,8 +5,7 @@
 
 mod edit;
 mod parse;
-/// Streaming Dotenv [`crate::model::write::FormatWriter`] implementation.
-pub mod write;
+pub(crate) mod write;
 
 use crate::model::cst::driver::{CstEditDriver, define_kv_format_adapter};
 use crate::model::cst::layout::EditError;
@@ -14,9 +13,11 @@ use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::format::Duplicates;
 
+#[doc(hidden)]
+pub use parse::{decode_dotenv_value, expand_dotenv_vars};
 pub use parse::{
-    decode_dotenv_value, expand_dotenv_vars, parse_dotenv_cst, parse_dotenv_cst_with_options,
-    project_dotenv_tape, project_dotenv_tape_with_options,
+    parse_dotenv_cst, parse_dotenv_cst_with_options, project_dotenv_tape,
+    project_dotenv_tape_with_options,
 };
 pub use write::DotenvWriter;
 

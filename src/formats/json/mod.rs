@@ -61,19 +61,18 @@ mod tier;
 pub mod write;
 
 #[cfg(feature = "__columnar")]
-pub use crate::model::columnar::{
-    ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
-};
+#[doc(hidden)]
+pub use crate::model::columnar::{ColSpec, Duplicates, ProjectionPlan};
 pub use common::ParseOptions;
 #[allow(unused_imports)]
 pub(crate) use gaps::MemberGaps;
 pub use ndjson::{
-    DEFAULT_STREAM_CHUNK_SIZE, Framing, JsonChunkCtx, PrefilterMode, StreamOptions, StreamStats,
-    StreamVisitor, process_stream, validate_stream,
+    Framing, JsonChunkCtx, PrefilterMode, StreamOptions, StreamStats, StreamVisitor,
+    process_stream, validate_stream,
 };
 #[doc(hidden)]
 pub use ndjson::{process_stream_with_tier, validate_stream_with_tier};
-pub use parallel::{build_parallel, split_root_array_ranges, validate_parallel};
+pub use parallel::{build_parallel, validate_parallel};
 #[doc(hidden)]
 pub use parallel::{
     build_parallel_with_tier_and_chunk, validate_parallel_with_tier_and_chunk,
@@ -87,10 +86,10 @@ pub use parser::{
 #[doc(hidden)]
 pub use parser::{build_with_tier, parse_with_tier, validate_with_tier};
 #[cfg(feature = "__columnar")]
-pub use source::{
-    NdjsonMorsel, NdjsonReadAtMorsel, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource,
-    NdjsonWorkerState,
-};
+#[doc(hidden)]
+pub use source::{NdjsonMorsel, NdjsonReadAtMorsel, NdjsonWorkerState};
+#[cfg(feature = "__columnar")]
+pub use source::{NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource};
 #[cfg(feature = "__columnar")]
 pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
 

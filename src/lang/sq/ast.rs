@@ -7,33 +7,33 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use crate::ir::{EmbedMode, FrameBound, FrameExclude, FrameKind, JoinKind, WindowFrame};
+pub(crate) use crate::ir::{EmbedMode, FrameBound, FrameExclude, FrameKind, JoinKind, WindowFrame};
 
 /// Byte span `(start, end)` in the source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Span {
-    pub start: usize,
-    pub end: usize,
+pub(crate) struct Span {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 impl Span {
     #[inline]
     #[must_use]
-    pub const fn new(start: usize, end: usize) -> Self {
+    pub(crate) const fn new(start: usize, end: usize) -> Self {
         Self { start, end }
     }
 }
 
 /// Top-level `sq` program parsed from source.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Program {
-    pub decls: Vec<Decl>,
-    pub body: ProgramBody,
+pub(crate) struct Program {
+    pub(crate) decls: Vec<Decl>,
+    pub(crate) body: ProgramBody,
 }
 
 /// Top-level body kind of a `sq` program.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ProgramBody {
+pub(crate) enum ProgramBody {
     Expr(Expr),
     Update(Vec<UpdateItem>),
     Check(Vec<CheckItem>),
@@ -42,7 +42,7 @@ pub enum ProgramBody {
 
 /// Top-level declaration (`import`, `include`, `shape`, `input:`, `source`, `let`, `def`).
 #[derive(Debug, Clone, PartialEq)]
-pub enum Decl {
+pub(crate) enum Decl {
     Import {
         path: String,
         alias: String,
@@ -69,59 +69,59 @@ pub enum Decl {
 
 /// Named structural `shape` declaration.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ShapeDecl {
-    pub name: String,
-    pub fields: Vec<ShapeField>,
-    pub open: bool,
-    pub span: Span,
+pub(crate) struct ShapeDecl {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<ShapeField>,
+    pub(crate) open: bool,
+    pub(crate) span: Span,
 }
 
 /// Single field in a `shape` or inline object type.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ShapeField {
-    pub name: String,
-    pub optional: bool,
-    pub ty: TypeExpr,
-    pub span: Span,
+pub(crate) struct ShapeField {
+    pub(crate) name: String,
+    pub(crate) optional: bool,
+    pub(crate) ty: TypeExpr,
+    pub(crate) span: Span,
 }
 
 /// External `source` declaration.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SourceDecl {
-    pub name: String,
-    pub ty: Option<TypeExpr>,
-    pub init: SourceInit,
-    pub span: Span,
+pub(crate) struct SourceDecl {
+    pub(crate) name: String,
+    pub(crate) ty: Option<TypeExpr>,
+    pub(crate) init: SourceInit,
+    pub(crate) span: Span,
 }
 
 /// Initializer for a `source` declaration.
 #[derive(Debug, Clone, PartialEq)]
-pub enum SourceInit {
+pub(crate) enum SourceInit {
     Path(String),
     Provider { name: String, args: Vec<Expr> },
 }
 
 /// Function definition (`def name(params...)[: ret_ty] = body`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct DefDecl {
-    pub name: String,
-    pub params: Vec<DefParam>,
-    pub ret_ty: Option<TypeExpr>,
-    pub body: Expr,
-    pub span: Span,
+pub(crate) struct DefDecl {
+    pub(crate) name: String,
+    pub(crate) params: Vec<DefParam>,
+    pub(crate) ret_ty: Option<TypeExpr>,
+    pub(crate) body: Expr,
+    pub(crate) span: Span,
 }
 
 /// Parameter of a `def` function.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DefParam {
-    pub name: String,
-    pub ty: Option<TypeExpr>,
-    pub span: Span,
+pub(crate) struct DefParam {
+    pub(crate) name: String,
+    pub(crate) ty: Option<TypeExpr>,
+    pub(crate) span: Span,
 }
 
 /// Type expression for `shape`, `input:`, `source`, `let`, and `def`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TypeExpr {
+pub(crate) enum TypeExpr {
     Prim(PrimType),
     Any,
     Seq,
@@ -135,7 +135,7 @@ pub enum TypeExpr {
 
 /// Primitive scalar type keywords in `sq`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PrimType {
+pub(crate) enum PrimType {
     Bool,
     Int,
     Float,
@@ -149,7 +149,7 @@ pub enum PrimType {
 
 /// Literal scalar value in the AST.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Literal {
+pub(crate) enum Literal {
     Null,
     Absent,
     Bool(bool),
@@ -161,7 +161,7 @@ pub enum Literal {
 
 /// Pattern literal kind (`~r`, `~g`, `~p`, `~peg`).
 #[derive(Debug, Clone, PartialEq)]
-pub enum PatternLit {
+pub(crate) enum PatternLit {
     Regex {
         source: String,
         flags: String,
@@ -177,14 +177,14 @@ pub enum PatternLit {
 
 /// Unified pattern used across `match`, `~p{...}`, `let`, and `for`/`join` destructuring.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Pattern {
-    pub kind: PatternKind,
-    pub span: Span,
+pub(crate) struct Pattern {
+    pub(crate) kind: PatternKind,
+    pub(crate) span: Span,
 }
 
 /// Pattern variants.
 #[derive(Debug, Clone, PartialEq)]
-pub enum PatternKind {
+pub(crate) enum PatternKind {
     Wildcard,
     Absent,
     Bind(String),
@@ -203,21 +203,21 @@ pub enum PatternKind {
 
 /// Part of an interpolated `f"..."` / `f'...'` string literal.
 #[derive(Debug, Clone, PartialEq)]
-pub enum FStrPart {
+pub(crate) enum FStrPart {
     Lit(String),
     Expr(Expr),
 }
 
 /// Unary operator (`-x`, `not x`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UnaryOp {
+pub(crate) enum UnaryOp {
     Neg,
     Not,
 }
 
 /// Binary operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BinOp {
+pub(crate) enum BinOp {
     Add,
     Sub,
     Mul,
@@ -240,14 +240,14 @@ pub enum BinOp {
 
 /// Element inside an array literal `[a, ...seq]`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ArrayItem {
+pub(crate) enum ArrayItem {
     Elem(Expr),
     Spread(Expr),
 }
 
 /// Entry inside an object literal `{ k: v, [dyn]: v, shorthand, ...spread }`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ObjectItem {
+pub(crate) enum ObjectItem {
     KeyVal { key: String, value: Expr },
     Computed { key: Expr, value: Expr },
     Spread(Expr),
@@ -255,24 +255,24 @@ pub enum ObjectItem {
 
 /// Single entry inside `with { @fact: v, &attr: v }`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FactEntry {
-    pub name: String,
-    pub is_attr: bool,
-    pub value: Expr,
-    pub span: Span,
+pub(crate) struct FactEntry {
+    pub(crate) name: String,
+    pub(crate) is_attr: bool,
+    pub(crate) value: Expr,
+    pub(crate) span: Span,
 }
 
 /// Sort key clause in `order by`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct OrderKey {
-    pub expr: Expr,
-    pub desc: bool,
-    pub nulls_first: Option<bool>,
+pub(crate) struct OrderKey {
+    pub(crate) expr: Expr,
+    pub(crate) desc: bool,
+    pub(crate) nulls_first: Option<bool>,
 }
 
 /// Body clause inside a `for` block.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ForClause {
+pub(crate) enum ForClause {
     Let {
         pat: Pattern,
         ty: Option<TypeExpr>,
@@ -294,7 +294,7 @@ pub enum ForClause {
 
 /// Terminal of a `for` block.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ForTerminal {
+pub(crate) enum ForTerminal {
     Yield(Expr),
     For(Box<ForBlock>),
     Group(Box<GroupBlock>),
@@ -302,29 +302,29 @@ pub enum ForTerminal {
 
 /// `for pat in source [where cond] { clauses... [order by ...] [limit ...] [offset ...] terminal }`
 #[derive(Debug, Clone, PartialEq)]
-pub struct ForBlock {
-    pub pat: Pattern,
-    pub source: Expr,
-    pub header_where: Option<Expr>,
-    pub clauses: Vec<ForClause>,
-    pub order_by: Vec<OrderKey>,
-    pub limit: Option<Expr>,
-    pub offset: Option<Expr>,
-    pub terminal: ForTerminal,
-    pub span: Span,
+pub(crate) struct ForBlock {
+    pub(crate) pat: Pattern,
+    pub(crate) source: Expr,
+    pub(crate) header_where: Option<Expr>,
+    pub(crate) clauses: Vec<ForClause>,
+    pub(crate) order_by: Vec<OrderKey>,
+    pub(crate) limit: Option<Expr>,
+    pub(crate) offset: Option<Expr>,
+    pub(crate) terminal: ForTerminal,
+    pub(crate) span: Span,
 }
 
 /// Single key in a `group ... by` clause.
 #[derive(Debug, Clone, PartialEq)]
-pub struct GroupKey {
-    pub alias: Option<String>,
-    pub expr: Expr,
-    pub span: Span,
+pub(crate) struct GroupKey {
+    pub(crate) alias: Option<String>,
+    pub(crate) expr: Expr,
+    pub(crate) span: Span,
 }
 
 /// Grouping specification (`by`, `rollup`, `cube`, `grouping_sets`).
 #[derive(Debug, Clone, PartialEq)]
-pub enum GroupByMode {
+pub(crate) enum GroupByMode {
     Plain(Vec<GroupKey>),
     Rollup(Vec<GroupKey>),
     Cube(Vec<GroupKey>),
@@ -336,78 +336,78 @@ pub enum GroupByMode {
 
 /// `group [pat in source] [by ...] into rows [where cond] { clauses... yield expr }`
 #[derive(Debug, Clone, PartialEq)]
-pub struct GroupBlock {
-    pub source: Option<(Pattern, Expr)>,
-    pub nested_item: Option<Expr>,
-    pub by: GroupByMode,
-    pub into_name: String,
-    pub header_where: Option<Expr>,
-    pub clauses: Vec<ForClause>,
-    pub order_by: Vec<OrderKey>,
-    pub limit: Option<Expr>,
-    pub offset: Option<Expr>,
-    pub yield_expr: Expr,
-    pub span: Span,
+pub(crate) struct GroupBlock {
+    pub(crate) source: Option<(Pattern, Expr)>,
+    pub(crate) nested_item: Option<Expr>,
+    pub(crate) by: GroupByMode,
+    pub(crate) into_name: String,
+    pub(crate) header_where: Option<Expr>,
+    pub(crate) clauses: Vec<ForClause>,
+    pub(crate) order_by: Vec<OrderKey>,
+    pub(crate) limit: Option<Expr>,
+    pub(crate) offset: Option<Expr>,
+    pub(crate) yield_expr: Expr,
+    pub(crate) span: Span,
 }
 
 /// Single arm in a `match` expression.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MatchArm {
-    pub pat: Pattern,
-    pub guard: Option<Expr>,
-    pub body: Expr,
-    pub span: Span,
+pub(crate) struct MatchArm {
+    pub(crate) pat: Pattern,
+    pub(crate) guard: Option<Expr>,
+    pub(crate) body: Expr,
+    pub(crate) span: Span,
 }
 
 /// `match subject { arm, ... }`
 #[derive(Debug, Clone, PartialEq)]
-pub struct MatchExpr {
-    pub subject: Expr,
-    pub arms: Vec<MatchArm>,
-    pub span: Span,
+pub(crate) struct MatchExpr {
+    pub(crate) subject: Expr,
+    pub(crate) arms: Vec<MatchArm>,
+    pub(crate) span: Span,
 }
 
 /// Declarative `over (...)` window expression.
 #[derive(Debug, Clone, PartialEq)]
-pub struct WindowExpr {
-    pub func: String,
-    pub args: Vec<Expr>,
-    pub ignore_nulls: bool,
-    pub partition_by: Vec<Expr>,
-    pub order_by: Vec<OrderKey>,
-    pub frame: Option<WindowFrame>,
-    pub span: Span,
+pub(crate) struct WindowExpr {
+    pub(crate) func: String,
+    pub(crate) args: Vec<Expr>,
+    pub(crate) ignore_nulls: bool,
+    pub(crate) partition_by: Vec<Expr>,
+    pub(crate) order_by: Vec<OrderKey>,
+    pub(crate) frame: Option<WindowFrame>,
+    pub(crate) span: Span,
 }
 
 /// Cross-language embedded query `~lang[(target)][:mode][#...]{...}[#...]`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct EmbedExpr {
-    pub lang: String,
-    pub target: Option<Box<Expr>>,
-    pub mode: EmbedMode,
-    pub raw: bool,
-    pub body: String,
-    pub span: Span,
+pub(crate) struct EmbedExpr {
+    pub(crate) lang: String,
+    pub(crate) target: Option<Box<Expr>>,
+    pub(crate) mode: EmbedMode,
+    pub(crate) raw: bool,
+    pub(crate) body: String,
+    pub(crate) span: Span,
 }
 
 /// Expression AST node.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Expr {
-    pub kind: ExprKind,
-    pub span: Span,
+pub(crate) struct Expr {
+    pub(crate) kind: ExprKind,
+    pub(crate) span: Span,
 }
 
 impl Expr {
     #[inline]
     #[must_use]
-    pub const fn new(kind: ExprKind, span: Span) -> Self {
+    pub(crate) const fn new(kind: ExprKind, span: Span) -> Self {
         Self { kind, span }
     }
 }
 
 /// Expression variants.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ExprKind {
+pub(crate) enum ExprKind {
     Lit(Literal),
     Ident(String),
     FStr(Vec<FStrPart>),
@@ -474,7 +474,7 @@ pub enum ExprKind {
 
 /// Step in an update lvalue path (`input.a[0].@comment`).
 #[derive(Debug, Clone, PartialEq)]
-pub enum LValueStep {
+pub(crate) enum LValueStep {
     Field(String),
     Index(Expr),
     Fact(String),
@@ -483,22 +483,22 @@ pub enum LValueStep {
 
 /// Target lvalue for `update { ... }` verbs.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LValue {
-    pub root: String,
-    pub steps: Vec<LValueStep>,
-    pub span: Span,
+pub(crate) struct LValue {
+    pub(crate) root: String,
+    pub(crate) steps: Vec<LValueStep>,
+    pub(crate) span: Span,
 }
 
 /// Insert/move relative placement (`before` / `after`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RelPos {
+pub(crate) enum RelPos {
     Before,
     After,
 }
 
 /// Statement inside `update { ... }` or `doc update { ... }`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum UpdateItem {
+pub(crate) enum UpdateItem {
     Let {
         pat: Pattern,
         ty: Option<TypeExpr>,
@@ -563,7 +563,7 @@ pub enum UpdateItem {
 
 /// Statement inside a `check { ... }` block.
 #[derive(Debug, Clone, PartialEq)]
-pub enum CheckItem {
+pub(crate) enum CheckItem {
     Let {
         pat: Pattern,
         ty: Option<TypeExpr>,

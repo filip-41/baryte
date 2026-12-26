@@ -19,7 +19,7 @@ use crate::model::write::{write_f64_display_bytes, write_i64_bytes};
 
 /// Decoded HCL2 numeric literal.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum HclNumber {
+pub(super) enum HclNumber {
     /// Signed 64-bit integer.
     Int(i64),
     /// IEEE-754 64-bit floating-point number.
@@ -44,7 +44,7 @@ const fn is_ident_cont_ascii(b: u8) -> bool {
 
 fns!(
     /// Returns `true` if `s` is a valid non-empty HCL2 identifier.
-    #[must_use] pub fn is_hcl_ident(s: &str) -> bool = { let mut cs = s.chars(); let Some(f) = cs.next() else { return false }; (if f.is_ascii() { is_ident_start_ascii(f as u8) } else { f.is_alphabetic() }) && cs.all(|c| if c.is_ascii() { is_ident_cont_ascii(c as u8) } else { c.is_alphabetic() || c.is_numeric() }) };
+    #[must_use] pub(super) fn is_hcl_ident(s: &str) -> bool = { let mut cs = s.chars(); let Some(f) = cs.next() else { return false }; (if f.is_ascii() { is_ident_start_ascii(f as u8) } else { f.is_alphabetic() }) && cs.all(|c| if c.is_ascii() { is_ident_cont_ascii(c as u8) } else { c.is_alphabetic() || c.is_numeric() }) };
     #[inline] pub(crate) fn step_eol_at(src: &[u8], i: usize) -> Option<usize> = if src.get(i) == Some(&b'\n') { Some(i + 1) } else if src.get(i..i + 2) == Some(b"\r\n") { Some(i + 2) } else { None };
     /// Iteratively scans an HCL2 double-quoted string starting at `src[start]`, returning `(end, has_tpl)`.
     #[inline] pub(crate) fn scan_hcl_quoted_budgeted(src: &[u8], start: usize, max_d: usize, budget: &mut usize) -> Result<(usize, bool), EE> = {
@@ -440,7 +440,7 @@ fn run_str_scan_at(
 }
 
 /// Decodes a validated HCL2 double-quoted string token (`"..."`) into UTF-8.
-pub fn decode_hcl_string(raw: &[u8]) -> Result<Cow<'_, str>, EE> {
+pub(super) fn decode_hcl_string(raw: &[u8]) -> Result<Cow<'_, str>, EE> {
     decode_hcl_string_preserving_tpl(raw, false)
 }
 
@@ -507,13 +507,6 @@ pub(crate) fn decode_hcl_string_preserving_tpl(
         }
     }
     Ok(Cow::Owned(out))
-}
-
-/// Decodes a validated HCL2 heredoc token (`<<EOF\n...\nEOF` or `<<-EOF\n...\n  EOF`) into its
-/// evaluated UTF-8 string value, preserving literal backslashes, template scopes, blank-whitespace
-/// lines, and common-whitespace stripping for `<<-` indented heredocs.
-pub fn decode_hcl_heredoc(raw: &[u8]) -> Result<String, EE> {
-    decode_hcl_heredoc_preserving_tpl(raw, false)
 }
 
 /// Decodes a validated HCL2 heredoc token, optionally keeping `$${` / `%%{` escapes intact.

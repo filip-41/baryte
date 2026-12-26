@@ -4,8 +4,7 @@
 
 mod edit;
 mod parse;
-/// Streaming INI [`crate::model::write::FormatWriter`] implementation.
-pub mod write;
+pub(crate) mod write;
 
 use crate::model::cst::driver::{CstEditDriver, define_kv_format_adapter};
 use crate::model::cst::layout::EditError;
@@ -13,9 +12,10 @@ use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::format::Duplicates;
 
+#[doc(hidden)]
+pub use parse::decode_ini_value;
 pub use parse::{
-    decode_ini_value, parse_ini_cst, parse_ini_cst_with_options, project_ini_tape,
-    project_ini_tape_with_options,
+    parse_ini_cst, parse_ini_cst_with_options, project_ini_tape, project_ini_tape_with_options,
 };
 pub use write::IniWriter;
 

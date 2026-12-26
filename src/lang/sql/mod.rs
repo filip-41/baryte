@@ -147,7 +147,7 @@ impl SqlCatalog {
 /// Returns `true` when `name` is one of the primary input placeholders (`_`, `$`, `input`, `self`).
 #[inline]
 #[must_use]
-pub fn is_primary_placeholder(name: &str) -> bool {
+pub(crate) fn is_primary_placeholder(name: &str) -> bool {
     name == "_"
         || name == "$"
         || name.eq_ignore_ascii_case("input")

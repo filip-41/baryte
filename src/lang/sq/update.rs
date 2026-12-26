@@ -14,7 +14,7 @@ use super::ast::RelPos;
 
 /// Logical path step identifying a node relative to the document root.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum UpdatePathStep {
+pub(crate) enum UpdatePathStep {
     /// Object member key.
     Key(String),
     /// Zero-based array element index.
@@ -23,7 +23,7 @@ pub enum UpdatePathStep {
 
 /// Facet modified by an update intent.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum UpdateFacet {
+pub(crate) enum UpdateFacet {
     /// Named semantic fact (`.@name`).
     Fact(String),
     /// Named markup attribute (`.&name`).
@@ -32,7 +32,7 @@ pub enum UpdateFacet {
 
 /// Single collected intent evaluated against an immutable document snapshot.
 #[derive(Debug, Clone, PartialEq)]
-pub enum UpdateIntent {
+pub(crate) enum UpdateIntent {
     /// Replace or insert a value at `path` (optional `node_idx` in snapshot tape).
     SetValue {
         /// Logical path from root (empty = root, rejected).
@@ -165,7 +165,7 @@ struct Sets {
 
 /// Validates snapshot [`UpdateIntent`]s across all 3 conflict passes and returns them in
 /// deterministic phase order for atomic CST commit.
-pub fn validate_and_order_intents(
+pub(crate) fn validate_and_order_intents(
     mut intents: Vec<UpdateIntent>,
     existing_keys: &BTreeMap<Vec<UpdatePathStep>, BTreeSet<String>>,
 ) -> Result<Vec<UpdateIntent>, String> {

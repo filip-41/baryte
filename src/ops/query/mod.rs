@@ -11,21 +11,13 @@ mod exec;
 mod jq_wire;
 mod sq_wire;
 
-/// Re-exported zero-DOM `--stream` and fused `fromstream` APIs for source compatibility.
-pub mod stream {
-    #[cfg(feature = "fmt-json")]
-    pub use crate::formats::json::stream::{fromstream_json_truncated, stream_json_zero_dom};
-    pub use crate::model::stream::{
-        FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep, StreamSink,
-    };
-}
-
-pub use crate::lang::is_format_tag;
-pub use jq_wire::{JqQueryResult, JqStreamOutcome, RegistryEmbedHook, validate_embed_tag};
-pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
-pub use stream::{FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep};
 #[cfg(feature = "fmt-json")]
-pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
+pub use crate::formats::json::stream::{fromstream_json_truncated, stream_json_zero_dom};
+pub use crate::model::stream::{FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep};
+pub use jq_wire::{JqQueryResult, JqStreamOutcome};
+#[doc(hidden)]
+pub use jq_wire::{RegistryEmbedHook, validate_embed_tag};
+pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};

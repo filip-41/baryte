@@ -16,20 +16,20 @@ const MAX_XML_ATTRS_PER_TAG: usize = 4096;
 /// Parsed XML attribute borrowing the raw value slice from the input buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct XmlAttr<'a> {
-    pub name: &'a str,
-    pub raw_value: &'a str,
-    pub val_start: usize,
-    pub val_end: usize,
+    pub(super) name: &'a str,
+    pub(super) raw_value: &'a str,
+    pub(super) val_start: usize,
+    pub(super) val_end: usize,
 }
 
 impl<'a> XmlAttr<'a> {
     #[inline]
     #[must_use]
-    pub fn local_name(&self) -> &'a str {
+    pub(super) fn local_name(&self) -> &'a str {
         xml_local_name(self.name)
     }
 
-    pub fn decode(&self) -> Result<String, SheetError> {
+    pub(super) fn decode(&self) -> Result<String, SheetError> {
         let mut s = String::new();
         unescape_xml_append(self.raw_value, &mut s)?;
         Ok(s)
@@ -67,7 +67,7 @@ pub(crate) struct XmlScanner<'a> {
 }
 
 impl<'a> XmlScanner<'a> {
-    pub fn new(raw: &'a [u8], max_depth: usize) -> Result<Self, SheetError> {
+    pub(super) fn new(raw: &'a [u8], max_depth: usize) -> Result<Self, SheetError> {
         let src = core::str::from_utf8(raw)
             .map_err(|_| SheetError::InvalidXml("XML payload is not valid UTF-8"))?;
         Ok(Self {
@@ -80,11 +80,11 @@ impl<'a> XmlScanner<'a> {
 
     #[inline]
     #[must_use]
-    pub fn depth(&self) -> usize {
+    pub(super) fn depth(&self) -> usize {
         self.open_tags.len()
     }
 
-    pub fn scan(
+    pub(super) fn scan(
         raw: &'a [u8],
         max_depth: usize,
         mut on_ev: impl FnMut(XmlEvent<'a>, usize) -> Result<(), SheetError>,
@@ -98,7 +98,7 @@ impl<'a> XmlScanner<'a> {
         }
     }
 
-    pub fn next_event(&mut self) -> Result<XmlEvent<'a>, SheetError> {
+    pub(super) fn next_event(&mut self) -> Result<XmlEvent<'a>, SheetError> {
         let bytes = self.src.as_bytes();
         loop {
             if self.pos >= bytes.len() {

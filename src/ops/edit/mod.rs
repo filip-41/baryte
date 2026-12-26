@@ -5,8 +5,10 @@
 #[cfg(feature = "fmt-json")]
 pub(crate) mod fast_json;
 /// Unified target resolution for paths, direct CST nodes, and tape provenance handles.
+#[doc(hidden)]
 pub mod path;
 /// Post-commit round-trip, edit-application, and tape-equivalence verifier.
+#[doc(hidden)]
 pub mod verify;
 
 use alloc::collections::BTreeSet;

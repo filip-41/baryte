@@ -19,17 +19,19 @@ pub use decode::{
     parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
     parse_stream_with_options, parse_with_options, validate, validate_with_options,
 };
-pub use transcode::{CborEncodeSink, cbor_to_ndjson_parallel, cbor_to_ndjson_stream};
+#[doc(hidden)]
+pub use transcode::CborEncodeSink;
+pub use transcode::{cbor_to_ndjson_parallel, cbor_to_ndjson_stream};
 pub use write::{CborWriteOptions, CborWriter, to_bytes, to_bytes_with_options};
 
 /// Default maximum container nesting depth for CBOR decoding.
-pub const DEFAULT_MAX_DEPTH: usize = 256;
+const DEFAULT_MAX_DEPTH: usize = 256;
 /// Default maximum consecutive CBOR tags wrapping a single item.
-pub const DEFAULT_MAX_TAG_CHAIN: usize = 16;
+const DEFAULT_MAX_TAG_CHAIN: usize = 16;
 /// Default maximum consecutive empty chunks in an indefinite-length byte or text string.
-pub const DEFAULT_MAX_EMPTY_CHUNKS: usize = 1_024;
+const DEFAULT_MAX_EMPTY_CHUNKS: usize = 1_024;
 /// Default maximum decoded byte allocation limit (`256 MiB`).
-pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Configuration limits for RFC 8949 CBOR decoding and validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +172,7 @@ impl From<CborError> for SourceError {
 }
 
 /// Exact IEEE-754 `binary16` (`u16` bits) to `binary64` (`u64` bits) conversion.
+#[doc(hidden)]
 #[inline]
 #[must_use]
 pub const fn f16_to_f64_bits(h: u16) -> u64 {
@@ -190,6 +193,7 @@ pub const fn f16_to_f64_bits(h: u16) -> u64 {
 }
 
 /// Direct IEEE-754 `binary64` (`u64` bits) to `binary16` (`u16` bits) conversion with exact RNE.
+#[doc(hidden)]
 #[inline]
 #[must_use]
 pub const fn f64_to_f16_rne(d_bits: u64) -> u16 {
@@ -232,6 +236,7 @@ pub const fn f64_to_f16_rne(d_bits: u64) -> u16 {
 }
 
 /// Appends `val` in its shortest bit-preserving RFC 8949 §4.2.1 deterministic CBOR float encoding.
+#[doc(hidden)]
 #[inline]
 pub fn encode_cbor_float_deterministic(val: f64, out: &mut Vec<u8>) {
     let (db, h, f) = (val.to_bits(), f64_to_f16_rne(val.to_bits()), val as f32);

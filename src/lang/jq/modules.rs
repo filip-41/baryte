@@ -12,7 +12,7 @@ use super::{JqCompileOptions, JqError, JqErrorKind};
 /// Maximum transitive module import nesting depth.
 const MAX_MODULE_IMPORT_DEPTH: usize = 64;
 
-pub use crate::lang::ModuleLoader;
+use crate::lang::ModuleLoader;
 
 /// Linked module function definition with optional namespace prefix (`alias::name` or `name`).
 #[derive(Debug, Clone)]
@@ -438,6 +438,7 @@ fn build_search_dirs(
 
 /// Inspects a module by name using `opts` and returns its jq `modulemeta` JSON string
 /// (`{...module_header, "deps": [...], "defs": [...]}`).
+#[doc(hidden)]
 pub fn inspect_module_meta(mod_name: &str, opts: &JqCompileOptions<'_>) -> Result<String, JqError> {
     validate_module_path(mod_name, mod_name, "<modulemeta>", 0)?;
     let search_dirs: Vec<String> = opts

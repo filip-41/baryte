@@ -9,7 +9,7 @@ mod lex;
 mod modules;
 mod parse;
 mod prelude;
-pub mod split;
+mod split;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,9 +17,11 @@ use core::fmt;
 
 use crate::ir::JqProgram;
 
+pub use crate::lang::ModuleLoader;
+#[doc(hidden)]
 pub use crate::lang::is_format_tag as is_format_embed_tag;
-pub use modules::{ModuleLoader, inspect_module_meta};
-pub use prelude::is_known_builtin;
+#[doc(hidden)]
+pub use modules::inspect_module_meta;
 pub use split::{ColumnarPrefix, HybridSplit, PrefixOp};
 
 /// Default maximum parser / AST / compiler recursion depth.

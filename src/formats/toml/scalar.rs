@@ -81,11 +81,11 @@ const_fns!(
 
 fns!(
     /// Returns `true` if `s` is a valid non-empty TOML bare key.
-    #[inline] #[must_use] pub fn is_valid_bare_key(s: &str) -> bool = !s.is_empty() && s.bytes().all(is_bare_key_byte);
+    #[inline] #[must_use] pub(super) fn is_valid_bare_key(s: &str) -> bool = !s.is_empty() && s.bytes().all(is_bare_key_byte);
     /// Validates a TOML comment body (excluding `#`), forbidding bare `\r` and ASCII controls != `\t`.
     pub(crate) fn validate_comment_bytes(b: &[u8]) -> Result<(), EE> = if core::str::from_utf8(b).is_err() || b.iter().any(|&x| x < 0x80 && !is_plain_toml_ascii(x)) { Err(EE::SyntaxError) } else { Ok(()) };
     /// Decodes a TOML key token (bare key, single-quoted key, or double-quoted key).
-    pub fn decode_toml_key(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EE> = match raw.first() { None => Err(EE::SyntaxError), Some(b'"' | b'\'') => decode_toml_string(raw, spec), Some(_) => { let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?; is_valid_bare_key(s).then_some(Cow::Borrowed(s)).ok_or(EE::SyntaxError) } };
+    pub(super) fn decode_toml_key(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EE> = match raw.first() { None => Err(EE::SyntaxError), Some(b'"' | b'\'') => decode_toml_string(raw, spec), Some(_) => { let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?; is_valid_bare_key(s).then_some(Cow::Borrowed(s)).ok_or(EE::SyntaxError) } };
     /// Parses an entire slice as a TOML RFC 3339 date, time, or datetime.
     pub fn parse_toml_datetime(raw: &[u8], spec: TomlSpec) -> Result<TomlDateTime, EE> = { let (end, dt) = scan_toml_datetime(raw, 0, spec)?; (end == raw.len()).then_some(dt).ok_or(EE::SyntaxError) };
     #[inline] pub(crate) fn looks_like_datetime(src: &[u8], s: usize) -> bool = { let r = &src[s..]; (r.len() >= 5 && r[2] == b':' && r[0..2].iter().all(u8::is_ascii_digit) && r[3..5].iter().all(u8::is_ascii_digit)) || (r.len() >= 10 && r[4] == b'-' && r[7] == b'-' && r[0..4].iter().all(u8::is_ascii_digit)) };
@@ -188,7 +188,7 @@ fn decode_esc(body: &[u8], i: usize, spec: TomlSpec) -> Result<(char, usize), EE
 }
 
 /// Decodes a validated TOML string literal token into UTF-8.
-pub fn decode_toml_string(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EE> {
+pub(super) fn decode_toml_string(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EE> {
     fn strip_eol(b: &[u8]) -> &[u8] {
         b.strip_prefix(b"\r\n")
             .or_else(|| b.strip_prefix(b"\n"))

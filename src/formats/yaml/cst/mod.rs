@@ -34,15 +34,17 @@ pub use project::{
     DuplicateKeyPolicy, YamlProjectionLimits, project_yaml_document_tape,
     project_yaml_document_tape_with_limits, project_yaml_tape, project_yaml_tape_with_policy,
 };
+pub use scalar::QuotingPolicy;
+#[doc(hidden)]
 pub use scalar::{
-    DecodedBlockScalar, QuotingPolicy, YamlScalarStyle, decode_block_scalar, decode_double_quoted,
+    DecodedBlockScalar, YamlScalarStyle, decode_block_scalar, decode_double_quoted,
     decode_single_quoted, format_yaml_string, needs_quoting,
 };
 
 /// YAML 1.2 format adapter providing `Yaml11Safe` quoting, style inheritance, and
 /// byte-preserving CST editing support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct YamlCstAdapter {
+pub(crate) struct YamlCstAdapter {
     quoting: QuotingPolicy,
 }
 
@@ -64,14 +66,14 @@ impl YamlCstAdapter {
     /// Creates a YAML CST adapter with the specified string [`QuotingPolicy`].
     #[inline]
     #[must_use]
-    pub const fn new(quoting: QuotingPolicy) -> Self {
+    pub(crate) const fn new(quoting: QuotingPolicy) -> Self {
         Self { quoting }
     }
 
     /// Returns this adapter's string [`QuotingPolicy`].
     #[inline]
     #[must_use]
-    pub const fn quoting_policy(self) -> QuotingPolicy {
+    pub(crate) const fn quoting_policy(self) -> QuotingPolicy {
         self.quoting
     }
 
@@ -320,6 +322,7 @@ pub(crate) fn synth_mapping_entry(
 }
 
 /// Returns all [`SK::YAML_DOCUMENT`] child nodes inside a YAML stream CST.
+#[doc(hidden)]
 #[must_use]
 pub fn document_nodes(tree: &CstTree) -> Vec<NodeId> {
     let root = tree.root();
@@ -344,6 +347,7 @@ pub(crate) fn document_value_node(tree: &CstTree, doc: NodeId) -> Option<NodeId>
 }
 
 /// Returns the root value [`NodeId`] of the first document in a YAML CST.
+#[doc(hidden)]
 #[must_use]
 pub fn root_value_node(tree: &CstTree) -> Option<NodeId> {
     let root = tree.root();

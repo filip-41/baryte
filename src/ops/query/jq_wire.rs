@@ -239,6 +239,7 @@ pub struct JqQueryResult {
 
 /// Checks whether `lang` (stripping optional `:mode` suffix) is a data format tag rather than an
 /// embedded query language.
+#[doc(hidden)]
 pub fn validate_embed_tag(raw_lang: &str) -> Result<(String, Option<EmbedMode>), QueryError> {
     let (base, mode) = match raw_lang.split_once(':') {
         Some((l, m)) => {
@@ -584,6 +585,7 @@ impl EmbedProvider for PegEmbedProvider {
 }
 
 /// Bridges `JqEmbedHook` inside `engine::vm` to [`EmbedRegistry`] with 3-mode materialization.
+#[doc(hidden)]
 pub struct RegistryEmbedHook<'a> {
     registry: &'a EmbedRegistry,
     engine: Option<&'a QueryEngine>,

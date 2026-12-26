@@ -8,10 +8,10 @@
 mod arena;
 mod atoms;
 mod entities;
-pub mod rewriter;
+mod rewriter;
 mod tokenizer;
 mod tree_builder;
-pub mod write;
+pub(crate) mod write;
 
 use core::fmt;
 
@@ -19,21 +19,20 @@ use crate::model::TreeTape;
 use crate::model::facts::TreeFacts;
 use crate::model::write::WriteError;
 
-pub use atoms::{
-    HTML_NS_URI, MATHML_NS_URI, Namespace, SVG_NS_URI, XLINK_NS_URI, XML_NS_URI, XMLNS_NS_URI,
-    is_void_element,
-};
+pub use atoms::Namespace;
+#[doc(hidden)]
+pub use atoms::is_void_element;
 pub use rewriter::{
-    ContentType, DEFAULT_REWRITER_MAX_BUFFER_BYTES, DEFAULT_REWRITER_MAX_DEPTH, ElementHandler,
-    HtmlRewriter, RewriterConfig, RewriterElement, RewriterError, rewrite_html,
+    ContentType, ElementHandler, HtmlRewriter, RewriterConfig, RewriterElement, RewriterError,
+    rewrite_html,
 };
 pub use write::{HtmlWriter, write_html};
 
 /// Default maximum element nesting depth enforced by [`parse_html`].
-pub const DEFAULT_HTML_MAX_DEPTH: usize = 512;
+const DEFAULT_HTML_MAX_DEPTH: usize = 512;
 
 /// Default maximum node count enforced by [`parse_html`].
-pub const DEFAULT_HTML_MAX_NODES: usize = 1_000_000;
+const DEFAULT_HTML_MAX_NODES: usize = 1_000_000;
 
 /// HTML5 specification compatibility mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -61,10 +60,10 @@ pub enum QuirksMode {
 /// Configuration options for WHATWG HTML5 parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HtmlParseOptions {
-    /// Maximum open-element nesting depth (default [`DEFAULT_HTML_MAX_DEPTH`] = `512`).
+    /// Maximum open-element nesting depth (default `512`).
     pub max_depth: usize,
     /// Maximum total staging nodes allocated before returning [`HtmlError::NodeLimitExceeded`]
-    /// (default [`DEFAULT_HTML_MAX_NODES`] = `1_000_000`).
+    /// (default `1_000_000`).
     pub max_nodes: usize,
     /// When `true` (default), exceeding `max_depth` returns [`HtmlError::DepthExceeded`].
     /// When `false`, deeper elements fold as siblings per browser DOM parsers while maintaining

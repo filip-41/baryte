@@ -20,17 +20,18 @@ use crate::model::columnar::{LogicalType, TimeUnit};
 use crate::model::{SourceError, SourceErrorKind};
 
 pub use read::{
-    ArrowFileSource, ArrowMorsel, ArrowReadOptions, ArrowStreamReader, ArrowWorkerState,
-    read_arrow_file, read_arrow_stream,
+    ArrowFileSource, ArrowReadOptions, ArrowStreamReader, read_arrow_file, read_arrow_stream,
 };
+#[doc(hidden)]
+pub use read::{ArrowMorsel, ArrowWorkerState};
 pub use write::{ArrowBatchWriter, ArrowWriteOptions, write_arrow_file, write_arrow_stream};
 
 /// Arrow IPC File leading/trailing magic bytes (`"ARROW1"`).
-pub const ARROW_MAGIC: &[u8; 6] = b"ARROW1";
+pub(crate) const ARROW_MAGIC: &[u8; 6] = b"ARROW1";
 /// Arrow IPC encapsulated message continuation marker (`0xFFFFFFFF`).
-pub const IPC_CONTINUATION: u32 = 0xFFFF_FFFF;
+const IPC_CONTINUATION: u32 = 0xFFFF_FFFF;
 /// Default maximum decompressed Arrow IPC buffer size (`256 MiB`).
-pub const DEFAULT_MAX_BUFFER_BYTES: usize = DEFAULT_MAX_DECOMPRESSED_BYTES;
+const DEFAULT_MAX_BUFFER_BYTES: usize = DEFAULT_MAX_DECOMPRESSED_BYTES;
 
 #[inline]
 pub(crate) fn ensure(cond: bool, msg: &'static str) -> Result<(), ArrowError> {

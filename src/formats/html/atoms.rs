@@ -16,18 +16,12 @@ pub enum Namespace {
     MathMl = 2,
 }
 
-/// Canonical HTML namespace URI.
-pub const HTML_NS_URI: &[u8] = b"http://www.w3.org/1999/xhtml";
 /// Canonical SVG namespace URI.
-pub const SVG_NS_URI: &[u8] = b"http://www.w3.org/2000/svg";
+pub(super) const SVG_NS_URI: &[u8] = b"http://www.w3.org/2000/svg";
 /// Canonical MathML namespace URI.
-pub const MATHML_NS_URI: &[u8] = b"http://www.w3.org/1998/Math/MathML";
-/// Canonical XML namespace URI.
-pub const XML_NS_URI: &[u8] = b"http://www.w3.org/XML/1998/namespace";
-/// Canonical XMLNS namespace URI.
-pub const XMLNS_NS_URI: &[u8] = b"http://www.w3.org/2000/xmlns/";
+pub(super) const MATHML_NS_URI: &[u8] = b"http://www.w3.org/1998/Math/MathML";
 /// Canonical XLink namespace URI.
-pub const XLINK_NS_URI: &[u8] = b"http://www.w3.org/1999/xlink";
+pub(super) const XLINK_NS_URI: &[u8] = b"http://www.w3.org/1999/xlink";
 
 /// Namespace of a foreign adjusted attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

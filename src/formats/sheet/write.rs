@@ -1567,7 +1567,7 @@ fn insert_header_row<'a>(
 
 /// Builds a single-sheet [`WorkbookData`] from columnar [`OwnedBatch`]es and a [`SheetSchema`].
 #[must_use]
-pub fn batches_to_workbook(
+pub(super) fn batches_to_workbook(
     format: SheetFormat,
     sheet_name: &str,
     schema: &SheetSchema,

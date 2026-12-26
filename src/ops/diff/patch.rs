@@ -17,7 +17,7 @@ use crate::ops::diff::{
 use crate::ops::edit::{CommitResult, EditOptions, EditSession, EditStep, EditTarget, FormatId};
 
 /// Default cumulative added/copied node budget enforced during patch application.
-pub const DEFAULT_MAX_PATCH_NODES: usize = 262_144;
+const DEFAULT_MAX_PATCH_NODES: usize = 262_144;
 
 /// Resource limits controlling RFC 6902 / CST patch application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -43,13 +43,13 @@ pub struct ReadOptions {
 /// Columnar tabular scan output returned by [`read_table_batches`].
 #[cfg(feature = "__columnar")]
 #[derive(Debug)]
-pub struct TableBatches {
+pub(crate) struct TableBatches {
     /// Column names in output order.
-    pub names: Vec<String>,
+    pub(crate) names: Vec<String>,
     /// Logical column types matching `names`.
-    pub schema: Vec<LogicalType>,
+    pub(crate) schema: Vec<LogicalType>,
     /// Materialized owned batches in deterministic input order.
-    pub batches: Vec<OwnedBatch>,
+    pub(crate) batches: Vec<OwnedBatch>,
 }
 
 #[allow(unused_macros)]
@@ -405,6 +405,7 @@ fn with_doc_tape_dyn(
 }
 
 /// Parses a single document in `fmt` into a zero-copy [`TreeTape`] (and optional [`TreeFacts`]).
+#[doc(hidden)]
 pub fn with_doc_tape<T, E: From<SourceError>>(
     bytes: &[u8],
     fmt: F,
@@ -559,6 +560,7 @@ fn for_each_doc_tape_dyn(
 
 /// Streams zero or more documents in `fmt` as [`TreeTape`]s into `f` (multi-doc for `Ndjson`,
 /// `Rfc7464`, `Cbor`, `MsgPack`, `Yaml`; single-doc otherwise).
+#[doc(hidden)]
 pub fn for_each_doc_tape<E: From<SourceError>>(
     bytes: &[u8],
     fmt: F,
@@ -580,6 +582,7 @@ pub fn for_each_doc_tape<E: From<SourceError>>(
 }
 
 /// Validates `bytes` as `fmt` (fast native validators -> columnar drain -> [`with_doc_tape`]).
+#[doc(hidden)]
 pub fn validate_bytes(
     bytes: &[u8],
     fmt: F,
@@ -670,7 +673,7 @@ fn mk_tbl(
 
 /// Reads native tabular formats (`Csv`, `Tsv`, `Parquet`, `ArrowIpc`, `Xlsx`, `Ods`) into [`TableBatches`].
 #[cfg(feature = "__columnar")]
-pub fn read_table_batches(
+pub(crate) fn read_table_batches(
     bytes: &[u8],
     fmt: F,
     opts: &ReadOptions,

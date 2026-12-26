@@ -19,12 +19,13 @@ use core::fmt;
 use crate::host::IoError;
 use crate::io::compress::CompressError;
 
-pub use crate::io::compress::DEFAULT_MAX_DECOMPRESSED_BYTES as DEFAULT_MAX_PAGE_BYTES;
-pub use prune::{ColumnMeta, RowGroupColumnStats, RowRange};
+use crate::io::compress::DEFAULT_MAX_DECOMPRESSED_BYTES as DEFAULT_MAX_PAGE_BYTES;
+pub use prune::{ColumnMeta, RowGroupColumnStats};
 pub use reader::{
-    ParquetFileMeta, ParquetMorsel, ParquetReadOptions, ParquetScanStats, ParquetSource,
-    ParquetWorkerState, read_parquet_batches,
+    ParquetFileMeta, ParquetReadOptions, ParquetScanStats, ParquetSource, read_parquet_batches,
 };
+#[doc(hidden)]
+pub use reader::{ParquetMorsel, ParquetWorkerState};
 pub use thrift::{CompressionCodec, Encoding, PhysicalType};
 
 /// Error returned while opening, planning, or decoding an Apache Parquet file.

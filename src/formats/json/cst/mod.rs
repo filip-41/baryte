@@ -22,9 +22,10 @@ use crate::model::cst::trivia::{
 };
 use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 
-pub use format::convert_cst_to_strict_json;
+pub(crate) use format::convert_cst_to_strict_json;
 pub(crate) use parse::decode_json_string_or_ident;
-pub use parse::{parse_json_cst, parse_json_cst_with_depth, project_json_tape};
+pub(crate) use parse::parse_json_cst_with_depth;
+pub use parse::{parse_json_cst, project_json_tape};
 
 /// JSON syntax dialect supported by the lossless CST parser and editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,6 +89,7 @@ pub(crate) enum KeyStyle {
 
 json_helpers!(
     /// Returns the root value [`NodeId`] inside a JSON CST (`SyntaxKind::ROOT`'s value child).
+    #[doc(hidden)]
     #[must_use] pub fn root_value_node(tree: &CstTree) -> Option<NodeId> = { let r = tree.root(); if tree.is_kind(r, SK::ROOT) { tree.children_of(r).iter().find_map(|c| c.as_node()) } else { tree.node(r).map(|_| r) } };
     #[must_use] pub(crate) fn member_key_token(tree: &CstTree, member: NodeId) -> Option<TokenId> = tree.child_tok(member, 0).filter(|&t| matches!(tree.token_kind_of(t), Some(TK::STRING | TK::IDENT)));
     #[must_use] pub(crate) fn entry_value_node(tree: &CstTree, entry: NodeId) -> Option<NodeId> = tree.children_of(entry).iter().find_map(|c| c.as_node());
@@ -99,7 +101,7 @@ json_helpers!(
 /// JSON / JSONC / JSON5 format adapter providing style detection, scalar/key formatting, and
 /// CST editing support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JsonCstAdapter {
+pub(crate) struct JsonCstAdapter {
     dialect: JsonDialect,
 }
 
@@ -111,14 +113,14 @@ impl JsonCstAdapter {
     /// Creates an adapter for `dialect`.
     #[inline]
     #[must_use]
-    pub const fn new(dialect: JsonDialect) -> Self {
+    pub(crate) const fn new(dialect: JsonDialect) -> Self {
         Self { dialect }
     }
 
     /// Returns the adapter's [`JsonDialect`].
     #[inline]
     #[must_use]
-    pub const fn dialect(self) -> JsonDialect {
+    pub(crate) const fn dialect(self) -> JsonDialect {
         self.dialect
     }
 

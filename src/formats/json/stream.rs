@@ -7,9 +7,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::columnar::ScalarValue;
-pub use crate::model::stream::{
-    FusedFromStream, FusedStreamSink, JsonStreamConfig, StreamEvent, StreamPathStep, StreamSink,
-};
+#[cfg(test)]
+use crate::model::stream::FusedFromStream;
+use crate::model::stream::{FusedStreamSink, JsonStreamConfig, StreamEvent, StreamSink};
 
 use super::{ParseOptions, parser::parse_with_options_cold};
 

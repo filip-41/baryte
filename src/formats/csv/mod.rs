@@ -19,13 +19,16 @@ use crate::host::IoError;
 use crate::model::columnar::LogicalType;
 
 pub use decode::CsvRawPrefilter;
+#[doc(hidden)]
+pub use reader::{CsvMorsel, CsvReadAtMorsel, CsvReadAtWorkerState, CsvWorkerState};
 pub use reader::{
-    CsvMorsel, CsvReadAtMorsel, CsvReadAtSource, CsvReadAtWorkerState, CsvSource, CsvWorkerState,
-    read_csv_batches, read_csv_batches_with_schema, read_csv_read_at_batches,
+    CsvReadAtSource, CsvSource, read_csv_batches, read_csv_batches_with_schema,
+    read_csv_read_at_batches,
 };
 pub use sniffer::{sniff_csv, sniff_csv_read_at};
 
 /// Default parallel morsel chunk size (`2 MiB`).
+#[doc(hidden)]
 pub const DEFAULT_CHUNK_SIZE: usize = 2 << 20;
 
 /// Maximum number of columns accepted during CSV sniffing and scanning.
@@ -1327,19 +1330,23 @@ mod tests {
         assert_eq!(normal_plan.new_worker_state().spans.len(), 32 * 2048);
 
         // Max-width 16,384-column schemas scale down to 4 rows/batch (~1 MiB spans).
+        // Under Miri, use 256 columns (256 rows/batch, 65,536 spans) so the scaling formula,
+        // worker-span cap, and batch allocation are verified in <3s instead of ~190s.
+        let wide_cols = if cfg!(miri) { 256 } else { MAX_CSV_COLUMNS };
+        let expected_rows = (65_536 / wide_cols).clamp(1, crate::model::columnar::BATCH_SIZE);
         let wide_plan = decode::CsvScanPlan::new(
-            mk_schema(MAX_CSV_COLUMNS),
+            mk_schema(wide_cols),
             CsvOptions::default(),
             None,
             Vec::new(),
         )
         .unwrap();
-        assert_eq!(wide_plan.batch_rows, 4);
+        assert_eq!(wide_plan.batch_rows, expected_rows);
         assert_eq!(
             wide_plan.new_worker_state().spans.len(),
-            4 * MAX_CSV_COLUMNS
+            expected_rows * wide_cols
         );
         let batch = wide_plan.new_batch();
-        assert_eq!(batch.columns.len(), MAX_CSV_COLUMNS);
+        assert_eq!(batch.columns.len(), wide_cols);
     }
 }

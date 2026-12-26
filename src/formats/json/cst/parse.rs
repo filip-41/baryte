@@ -31,7 +31,7 @@ pub fn parse_json_cst(src: SourceBuf, dialect: JsonDialect) -> Result<CstTree, E
 }
 
 /// Parses `src` into a lossless [`CstTree`] under `dialect` with an explicit nesting limit.
-pub fn parse_json_cst_with_depth(
+pub(crate) fn parse_json_cst_with_depth(
     src: SourceBuf,
     dialect: JsonDialect,
     max_depth: usize,
