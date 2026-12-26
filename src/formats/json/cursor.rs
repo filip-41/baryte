@@ -18,8 +18,8 @@ use super::{
 };
 use crate::kern::IsaTier;
 use crate::model::write::{
-    write_f64_json_bytes, write_i64_bytes, write_i128_bytes, write_json_escaped_str,
-    write_u64_bytes,
+    write_f32_json_bytes, write_f64_json_bytes, write_i64_bytes, write_i128_bytes,
+    write_json_escaped_str, write_u64_bytes,
 };
 use crate::model::{DEFAULT_MAX_DEPTH, NodeKind, ParseError, ParseErrorKind, node_flags};
 
@@ -672,7 +672,7 @@ impl JsonEncoder {
         /// Writes an unsigned 128-bit integer without heap allocation.
         fn write_u128(v: u128) => |s| if let Ok(iv) = i128::try_from(v) { write_i128_bytes(iv, &mut s.buf); } else { let _ = write!(VecFmt(&mut s.buf), "{v}"); };
         /// Writes an IEEE-754 `f32` (`null` if non-finite) without heap allocation.
-        fn write_f32(v: f32) => |s| if v.is_finite() { let _ = write!(VecFmt(&mut s.buf), "{v}"); } else { s.write_null(); };
+        fn write_f32(v: f32) => |s| write_f32_json_bytes(v, &mut s.buf);
         /// Writes an IEEE-754 `f64` (`null` if non-finite).
         fn write_f64(v: f64) => |s| if v.is_finite() { write_f64_json_bytes(v, &mut s.buf); } else { s.write_null(); };
         /// Writes a byte slice as a JSON array of unsigned bytes.

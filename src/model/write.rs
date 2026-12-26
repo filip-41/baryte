@@ -625,7 +625,7 @@ pub(crate) fn write_f64_display_bytes(f: f64, out: &mut Vec<u8>) {
 }
 
 /// Appends an IEEE-754 `f32` in canonical JSON/jq notation, shortest for `f32` (zero heap alloc).
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 #[inline]
 pub(crate) fn write_f32_json_bytes<S: AsciiSink>(f: f32, out: &mut S) {
     super::dtoa::write_f32_json(f, out);
