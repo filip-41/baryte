@@ -84,10 +84,20 @@ impl<'a> XmlScanner<'a> {
         self.open_tags.len()
     }
 
+    #[inline]
     pub(super) fn scan(
         raw: &'a [u8],
         max_depth: usize,
         mut on_ev: impl FnMut(XmlEvent<'a>, usize) -> Result<(), SheetError>,
+    ) -> Result<(), SheetError> {
+        Self::scan_dyn(raw, max_depth, &mut on_ev)
+    }
+
+    #[inline(never)]
+    fn scan_dyn(
+        raw: &'a [u8],
+        max_depth: usize,
+        on_ev: &mut dyn FnMut(XmlEvent<'a>, usize) -> Result<(), SheetError>,
     ) -> Result<(), SheetError> {
         let mut sc = Self::new(raw, max_depth)?;
         loop {

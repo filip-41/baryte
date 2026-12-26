@@ -21,7 +21,7 @@ use super::predicate::{CmpOp, PredicateOp, ScanPredicate};
 use super::{ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef, timestamp_to_nanos};
 
 use fuse::ShardedBinaryFuse;
-pub(crate) use sbbf::Sbbf256;
+pub(crate) use sbbf::{Sbbf256, prefetch_read};
 
 /// Maximum distinct build keys using exact `InList` representation (Tier 1).
 pub(crate) const TIER1_MAX_KEYS: usize = 150;

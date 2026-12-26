@@ -39,6 +39,37 @@ pub(super) struct FastProps {
     pub(super) last_ended_line: bool,
 }
 
+macro_rules! impl_fast_props_policy {
+    () => {
+        type Props = $crate::formats::yaml::cst::parse::FastProps;
+        #[inline(always)]
+        fn empty_props() -> Self::Props {
+            $crate::formats::yaml::cst::parse::FastProps::default()
+        }
+        #[inline(always)]
+        fn props_is_empty(p: &Self::Props) -> bool {
+            p.anchor.is_none() && p.tag.is_none()
+        }
+        #[inline(always)]
+        fn props_last_ended_line(p: &Self::Props) -> bool {
+            p.last_ended_line
+        }
+        #[inline(always)]
+        fn push_prop(
+            p: &mut Self::Props,
+            kind: $crate::model::cst::TokenKind,
+            start: usize,
+            end: usize,
+            _: alloc::vec::Vec<$crate::model::cst::tree::TriviaPiece>,
+            _: alloc::vec::Vec<$crate::model::cst::tree::TriviaPiece>,
+            ended_line: bool,
+        ) -> Result<(), $crate::model::cst::layout::EditError> {
+            $crate::formats::yaml::cst::parse::push_fast_prop(p, kind, start, end, ended_line)
+        }
+    };
+}
+pub(super) use impl_fast_props_policy;
+
 /// ZST mode policy specializing [`YamlParser`] across lossless CST, zero-CST tape, and validation.
 pub(super) trait YamlModePolicy: Sized {
     const COLLECT_TRIVIA: bool;
@@ -580,35 +611,11 @@ impl<'a> YamlModePolicy for ValidatePolicy<'a> {
     const COLLECT_TRIVIA: bool = false;
     type Sink = ValidateState<'a>;
     type NodeRef = ();
-    type Props = FastProps;
+    impl_fast_props_policy!();
 
     #[inline(always)]
     fn src(s: &Self::Sink) -> &[u8] {
         s.src
-    }
-    #[inline(always)]
-    fn empty_props() -> Self::Props {
-        FastProps::default()
-    }
-    #[inline(always)]
-    fn props_is_empty(p: &Self::Props) -> bool {
-        p.anchor.is_none() && p.tag.is_none()
-    }
-    #[inline(always)]
-    fn props_last_ended_line(p: &Self::Props) -> bool {
-        p.last_ended_line
-    }
-    #[inline(always)]
-    fn push_prop(
-        p: &mut Self::Props,
-        kind: TK,
-        start: usize,
-        end: usize,
-        _: Vec<TriviaPiece>,
-        _: Vec<TriviaPiece>,
-        ended_line: bool,
-    ) -> Result<(), EE> {
-        push_fast_prop(p, kind, start, end, ended_line)
     }
     #[inline(always)]
     fn start_doc(s: &mut Self::Sink) -> Result<(), EE> {

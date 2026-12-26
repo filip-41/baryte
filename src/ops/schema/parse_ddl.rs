@@ -221,6 +221,11 @@ impl<'a> TokCursor<'a> {
     fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek(), Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(kw))
     }
+    fn eat_tok(&mut self, t: &Tok) -> bool {
+        let ok = self.peek() == Some(t);
+        self.pos += usize::from(ok);
+        ok
+    }
     fn eat_kw(&mut self, kw: &str) -> bool {
         self.eat_kws(&[kw])
     }
@@ -238,25 +243,21 @@ struct DdlParser<'a> {
     sql: &'a str,
     cur: TokCursor<'a>,
 }
+impl<'a> core::ops::Deref for DdlParser<'a> {
+    type Target = TokCursor<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.cur
+    }
+}
+impl core::ops::DerefMut for DdlParser<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.cur
+    }
+}
 
 impl DdlParser<'_> {
-    fn peek(&self) -> Option<&Tok> {
-        self.cur.peek()
-    }
     fn off(&self) -> usize {
-        self.cur
-            .toks
-            .get(self.cur.pos)
-            .map_or(self.sql.len(), |t| t.offset)
-    }
-    fn is_kw(&self, kw: &str) -> bool {
-        self.cur.is_kw(kw)
-    }
-    fn eat_kw(&mut self, kw: &str) -> bool {
-        self.cur.eat_kw(kw)
-    }
-    fn eat_kws(&mut self, kws: &[&str]) -> bool {
-        self.cur.eat_kws(kws)
+        self.toks.get(self.pos).map_or(self.sql.len(), |t| t.offset)
     }
     fn expect_ident(&mut self) -> Result<String, SchemaError> {
         match self.cur.toks.get(self.cur.pos) {
@@ -576,23 +577,31 @@ impl DdlParser<'_> {
         }
         Ok(())
     }
-    fn parse_table_item(&mut self, table: &mut TableDef) -> Result<(), SchemaError> {
-        let save = self.cur.pos;
+    fn try_parse_table_constraint(
+        &mut self,
+        table: &mut TableDef,
+        stop_rparen: bool,
+    ) -> Result<bool, SchemaError> {
         if self.eat_kw("CONSTRAINT") {
             let _ = self.expect_ident()?;
         }
         if self.eat_kws(&["PRIMARY", "KEY"]) {
-            return self.apply_pk(table);
-        }
-        if self.eat_kw("UNIQUE") {
-            return self.apply_unique(table);
-        }
-        if self.eat_kw("CHECK") {
+            self.apply_pk(table)?;
+        } else if self.eat_kw("UNIQUE") {
+            self.apply_unique(table)?;
+        } else if self.eat_kw("CHECK") {
             table.table_checks.push(self.parse_paren_tokens()?);
-            return Ok(());
+        } else if self.eat_kws(&["FOREIGN", "KEY"]) {
+            self.skip_fk_tail(stop_rparen)?;
+        } else {
+            return Ok(false);
         }
-        if self.eat_kws(&["FOREIGN", "KEY"]) {
-            return self.skip_fk_tail(true);
+        Ok(true)
+    }
+    fn parse_table_item(&mut self, table: &mut TableDef) -> Result<(), SchemaError> {
+        let save = self.cur.pos;
+        if self.try_parse_table_constraint(table, true)? {
+            return Ok(());
         }
         self.cur.pos = save;
         table.columns.push(self.parse_col_def()?);
@@ -600,21 +609,8 @@ impl DdlParser<'_> {
     }
     fn parse_alter_action(&mut self, table: &mut TableDef) -> Result<(), SchemaError> {
         if self.eat_kw("ADD") {
-            if self.eat_kw("CONSTRAINT") {
-                let _ = self.expect_ident()?;
-            }
-            if self.eat_kw("CHECK") {
-                table.table_checks.push(self.parse_paren_tokens()?);
+            if self.try_parse_table_constraint(table, false)? {
                 return Ok(());
-            }
-            if self.eat_kws(&["PRIMARY", "KEY"]) {
-                return self.apply_pk(table);
-            }
-            if self.eat_kw("UNIQUE") {
-                return self.apply_unique(table);
-            }
-            if self.eat_kws(&["FOREIGN", "KEY"]) {
-                return self.skip_fk_tail(false);
             }
             let _ = self.eat_kw("COLUMN");
             let if_not_exists = self.eat_kws(&["IF", "NOT", "EXISTS"]);
@@ -746,11 +742,7 @@ fn lower_table_to_schema(
         }
     }
     for col in &table.columns {
-        if doc.nodes.len() >= opts.max_nodes {
-            return Err(SchemaError::LimitExceeded {
-                limit: "max_nodes exceeded",
-            });
-        }
+        doc.check_node_budget(opts.max_nodes)?;
         let mut cs = vec![lower_sql_type(&mut doc, &col.sql_type)?];
         let mut rejects_null = col.not_null;
         for (raw, toks) in &col.checks {
@@ -796,7 +788,6 @@ fn lower_table_to_schema(
         obj.props.push(PropEntry {
             name: sym,
             schema: col_id,
-            bit_slot: 0,
         });
         if col.not_null && !col.has_default {
             obj.required.push(sym);
@@ -1024,17 +1015,16 @@ impl CheckExprParser<'_> {
                 None => Ok(None),
             };
         }
-        if self.cur.peek() == Some(&Tok::LParen) {
-            self.cur.pos += 1;
+        if self.cur.eat_tok(&Tok::LParen) {
             self.depth += 1;
             let inner = self.parse_or(doc);
             self.depth -= 1;
             let inner = inner?;
-            if self.cur.peek() != Some(&Tok::RParen) {
-                return self.fail();
-            }
-            self.cur.pos += 1;
-            return Ok(inner);
+            return if self.cur.eat_tok(&Tok::RParen) {
+                Ok(inner)
+            } else {
+                self.fail()
+            };
         }
         self.parse_atom(doc)
     }
@@ -1075,38 +1065,29 @@ impl CheckExprParser<'_> {
                 return self.fail();
             };
             self.cur.pos += 1;
-            if self.cur.peek() != Some(&Tok::RParen) || !self.bind_col(&cn) {
+            if !self.cur.eat_tok(&Tok::RParen) || !self.bind_col(&cn) {
                 return self.fail();
             }
-            let op = self.cur.toks.get(self.cur.pos + 1).map(|t| t.tok.clone());
-            self.cur.pos += 2;
-            let Some(SchemaLiteral::Number(d)) = self.parse_lit().map(|l| match l {
-                SchemaLiteral::Number(d) => SchemaLiteral::Number(d.normalize()),
-                o => o,
-            }) else {
+            let op = self.cur.peek().cloned();
+            self.cur.pos += 1;
+            let Some(SchemaLiteral::Number(d)) = self.parse_lit() else {
                 return self.fail();
             };
-            let Ok(n) = u32::try_from(d.mantissa) else {
+            let d = d.normalize();
+            let Some(n) = (d.scale == 0)
+                .then(|| u32::try_from(d.mantissa).ok())
+                .flatten()
+            else {
                 return self.fail();
             };
-            if d.scale != 0 {
-                return self.fail();
-            }
             let mut spec = StrSpec::default();
             match op {
                 Some(Tok::Ge) => spec.min_len_chars = n,
                 Some(Tok::Gt) => spec.min_len_chars = n.saturating_add(1),
                 Some(Tok::Le) => spec.max_len_chars = Some(n),
-                Some(Tok::Lt) => {
-                    if n == 0 {
-                        return Ok(Some((doc.push_false()?, NullEval::Unknown)));
-                    }
-                    spec.max_len_chars = Some(n - 1);
-                }
-                Some(Tok::Eq) => {
-                    spec.min_len_chars = n;
-                    spec.max_len_chars = Some(n);
-                }
+                Some(Tok::Lt) if n == 0 => return Ok(Some((doc.push_false()?, NullEval::Unknown))),
+                Some(Tok::Lt) => spec.max_len_chars = Some(n - 1),
+                Some(Tok::Eq) => (spec.min_len_chars, spec.max_len_chars) = (n, Some(n)),
                 _ => return self.fail(),
             }
             return Ok(Some((
@@ -1151,26 +1132,22 @@ impl CheckExprParser<'_> {
             return Ok(Some((wrap_neg(doc, inner, negated)?, NullEval::Unknown)));
         }
         if self.cur.eat_kw("IN") {
-            if self.cur.peek() != Some(&Tok::LParen) {
+            if !self.cur.eat_tok(&Tok::LParen) {
                 return self.fail();
             }
-            self.cur.pos += 1;
             let mut lits = Vec::new();
             while self.cur.peek() != Some(&Tok::RParen) {
                 let Some(lit) = self.parse_lit() else {
                     return self.fail();
                 };
                 lits.push(lit);
-                if self.cur.peek() == Some(&Tok::Comma) {
-                    self.cur.pos += 1;
-                } else {
+                if !self.cur.eat_tok(&Tok::Comma) {
                     break;
                 }
             }
-            if self.cur.peek() != Some(&Tok::RParen) {
+            if !self.cur.eat_tok(&Tok::RParen) {
                 return self.fail();
             }
-            self.cur.pos += 1;
             let inner = doc.push_enum(SchemaType::ANY_JSON, lits)?;
             return Ok(Some((wrap_neg(doc, inner, negated)?, NullEval::Unknown)));
         }
@@ -1293,9 +1270,10 @@ fn try_lower_check(
     doc.regex_specs.truncate(snap.7);
     Ok(CheckLower::Opaque)
 }
-/// Converts a `.sty` container's [`StyFileMeta`](crate::formats::sty::StyFileMeta) schema directly into a compiled [`SchemaDoc`].
 #[cfg(feature = "fmt-sty")]
-pub fn from_sty_meta(meta: &crate::formats::sty::StyFileMeta) -> Result<SchemaDoc, SchemaError> {
+pub(crate) fn from_sty_meta(
+    meta: &crate::formats::sty::StyFileMeta,
+) -> Result<SchemaDoc, SchemaError> {
     let (names, types) = (meta.column_names(), meta.logical_types());
     let cols: Vec<(&str, crate::model::columnar::LogicalType)> =
         names.iter().map(String::as_str).zip(types).collect();
@@ -1316,7 +1294,6 @@ pub fn from_logical_columns(
         obj.props.push(PropEntry {
             name: sym,
             schema: sid,
-            bit_slot: 0,
         });
     }
     obj.additional_props = Some(doc.push_false()?);
@@ -1365,11 +1342,7 @@ fn lower_logical_type(
             for (fname, fty) in fields.iter() {
                 let schema = lower_logical_type(doc, fty)?;
                 let name = doc.intern(fname);
-                obj.props.push(PropEntry {
-                    name,
-                    schema,
-                    bit_slot: 0,
-                });
+                obj.props.push(PropEntry { name, schema });
             }
             obj.additional_props = Some(doc.push_false()?);
             doc.push_obj(opt(SchemaType::OBJECT), obj)

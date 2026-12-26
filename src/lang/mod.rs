@@ -481,6 +481,51 @@ pub(crate) const fn hex_nib(b: u8) -> Option<u8> {
     }
 }
 
+/// Parses `n` consecutive hexadecimal ASCII digits starting at `b[i..]`.
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+#[inline]
+pub(crate) fn read_hex_n(b: &[u8], i: usize, n: usize) -> Option<u32> {
+    (0..n).try_fold(0u32, |v, k| {
+        Some((v << 4) | u32::from(hex_nib(*b.get(i + k)?)?))
+    })
+}
+
+/// Decodes a JSON `\uXXXX` escape (and paired `\uXXXX\uYYYY` UTF-16 surrogate pair) starting
+/// immediately after `\u`, advancing `*i` past all consumed hex digits.
+///
+/// When `allow_lone_low` is `true` (jq 1.8.2 semantics), an unpaired low surrogate maps to
+/// `'\u{FFFD}'` instead of returning an error.
+#[cfg(any(feature = "query-core", feature = "query-nav"))]
+pub(crate) fn decode_json_unicode_escape(
+    b: &[u8],
+    i: &mut usize,
+    allow_lone_low: bool,
+) -> Result<char, &'static str> {
+    let hi = read_hex_n(b, *i, 4).ok_or("invalid \\uXXXX escape")? as u16;
+    *i += 4;
+    let cp = if (0xD800..=0xDBFF).contains(&hi) {
+        if b.get(*i..*i + 2) != Some(b"\\u") {
+            return Err("unpaired UTF-16 high surrogate in \\uXXXX escape");
+        }
+        *i += 2;
+        let lo = read_hex_n(b, *i, 4).ok_or("invalid \\uXXXX escape")? as u16;
+        *i += 4;
+        if !(0xDC00..=0xDFFF).contains(&lo) {
+            return Err("invalid UTF-16 low surrogate in \\uXXXX escape");
+        }
+        0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00))
+    } else if (0xDC00..=0xDFFF).contains(&hi) {
+        return if allow_lone_low {
+            Ok('\u{FFFD}')
+        } else {
+            Err("unpaired UTF-16 low surrogate in \\uXXXX escape")
+        };
+    } else {
+        u32::from(hi)
+    };
+    char::from_u32(cp).ok_or("invalid unicode escape")
+}
+
 /// Returns `true` for XML / RFC 9535 whitespace (` `, `\t`, `\r`, `\n`).
 #[cfg(feature = "query-nav")]
 #[inline]

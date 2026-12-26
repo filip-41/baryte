@@ -52,7 +52,7 @@ impl TapeBitSet {
     /// Creates an empty bitset covering `num_nodes` tape nodes.
     #[inline]
     #[must_use]
-    pub fn new(num_nodes: usize) -> Self {
+    pub(crate) fn new(num_nodes: usize) -> Self {
         Self {
             words: vec![0u64; num_nodes.div_ceil(64)],
         }
@@ -60,7 +60,7 @@ impl TapeBitSet {
 
     /// Sets bit `idx` and returns `true` if it was previously unset.
     #[inline(always)]
-    pub fn insert(&mut self, idx: usize) -> bool {
+    pub(crate) fn insert(&mut self, idx: usize) -> bool {
         let (w, bit) = (idx >> 6, 1u64 << (idx & 63));
         let prev = self.words[w];
         self.words[w] = prev | bit;
@@ -69,27 +69,27 @@ impl TapeBitSet {
 
     /// Sets bit `idx` unconditionally.
     #[inline(always)]
-    pub fn set(&mut self, idx: usize) {
+    pub(crate) fn set(&mut self, idx: usize) {
         self.words[idx >> 6] |= 1u64 << (idx & 63);
     }
 
     /// Returns `true` if bit `idx` is set.
     #[inline(always)]
     #[must_use]
-    pub fn contains(&self, idx: usize) -> bool {
+    pub(crate) fn contains(&self, idx: usize) -> bool {
         (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0
     }
 
     /// Unions all set bits from `other` into `self`.
     #[inline]
-    pub fn union_with(&mut self, other: &Self) {
+    pub(crate) fn union_with(&mut self, other: &Self) {
         for (dst, &src) in self.words.iter_mut().zip(&other.words) {
             *dst |= src;
         }
     }
 
     /// Appends all set node indices in ascending document order into `out`.
-    pub fn collect_into(&self, out: &mut Vec<u32>) {
+    pub(crate) fn collect_into(&self, out: &mut Vec<u32>) {
         for (wi, &word) in self.words.iter().enumerate() {
             let (mut w, base) = (word, (wi as u32) << 6);
             while w != 0 {

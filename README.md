@@ -7,7 +7,7 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 ## Features
 
 - **Querying:** `sq` (Stury Query, `.sq` scripts, namespaced `import`, bounded recursion, closures, structural/union types, declarative `over (...)` windows, `rollup`/`cube`/`grouping_sets`, `right_join`/`full_join`, auto-streaming `inputs`) as the default language, alongside pure `jq 1.8.2`, `SQL` (with approximate `UltraLogLog`/`KLL` sketches and `SUMMARIZE`), `JSONPath`, `XPath`, `CSS`, and cut-bounded `~peg` grammars, composable via `~lang(expr){...}` embeds and heterogeneous cross-format joins.
-- **Formats (23 format IDs across 20 format families enabled in default builds):** JSON (JSONC, JSON5, NDJSON, JSON-seq with parallel multi-core delimiter slicing), native `.sty` binary container, CSV/TSV/DSV, Parquet (with Page Index, Bloom filters, logical-type pruning, and byte-range reads), Arrow IPC, CBOR, MessagePack, XML, HTML (including streaming rewriter), YAML, TOML, HCL, Excel/ODS workbooks, INI, Dotenv, `.properties`, and Lua tables — exposed via the unified `stury::*` public facade (`sniff`, `validate`, `convert`, `edit`, `diff`) and streaming writers.
+- **Formats (23 format IDs across 20 format families enabled in default builds):** JSON (JSONC, JSON5, NDJSON, JSON-seq with parallel multi-core delimiter slicing), native `.sty` binary container, CSV/TSV/DSV, Parquet (with Page Index, Bloom filters, logical-type pruning, and byte-range reads), Arrow IPC, CBOR, MessagePack, XML, HTML (with streaming serializer), YAML, TOML, HCL, Excel/ODS workbooks, INI, Dotenv, `.properties`, and Lua tables — exposed via the unified `stury::*` public facade (`sniff`, `validate`, `convert`, `edit`, `diff`) and streaming writers.
 - **Streaming I/O:** Pure-Rust chunked UTF-8/16/32 transcoding (`io::stream`), block compression codecs (`io::compress`: `zlib-rs`/`miniz_oxide`, `zstd`/`ruzstd`, LZ4/Snappy), zero-DOM JSON `--stream`, streaming Parquet/Arrow/tree/table output, and non-draining stdin auto-detection.
 - **Editing & diffing:** Byte-preserving surgical edits across text formats via one contiguous CST and Retentive Lenses (including UTF-16/BOM/CRLF round-trips), streaming formula-aware Excel/ODS editing, primary-key columnar & cross-format semantic `diff`, and guarded semistructured 3-way `merge`.
 - **Native storage (`.sty` & `.dbsty/`):** `.sty` (`STYF v1.0`) binary container built on Vortex-compatible encodings (ALP, BitPack, Dictionary, FSST, RunEnd, Frame-of-Reference) and Parquet VARIANT auto-shredding plus optional lossless CST/trivia sections, and `.dbsty/` single-writer VLog/WAL/MVCC indexed filestore (`stury db`) with Copy-on-Write B+Tree primary & secondary indexes, `.sidx` BM25F full-text & trigram search indexes, SQL pushdown, and seeded VOPR Deterministic Simulation Testing.
@@ -51,7 +51,7 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 
 ### Milestone 3 — Formats & Lossless Editing
 - [x] Read, write, and convert core data formats (parallel JSON/JSONC/JSON5/NDJSON, parallel CSV/TSV with multi-offset sniffing and explicit type/quarantine policy, parallel Parquet with Page Index/Bloom/`ReadAt` range-reads, parallel Arrow IPC, CBOR, MessagePack) with non-draining stdin auto-detection and uniform multi-doc framing
-- [x] Read, write, and edit markup and config formats (iterative XML, HTML with streaming rewriter, YAML with cumulative expansion budgets, TOML 1.0/1.1, HCL, INI, Dotenv, `.properties`, Lua) with explicit `--facts-policy` and UTF-16/BOM/CRLF preservation
+- [x] Read, write, and edit markup and config formats (iterative XML, HTML with streaming serializer, YAML with cumulative expansion budgets, TOML 1.0/1.1, HCL, INI, Dotenv, `.properties`, Lua) with explicit `--facts-policy` and UTF-16/BOM/CRLF preservation
 - [x] Stream-read, edit, rewrite formulas, and recalculate cached values in Excel (`.xlsx`/`.xlsm`) and OpenDocument (`.ods`) workbooks with surgical OOXML writeback and `calcChain.xml` sanitization
 - [x] Compare, apply sub-quadratic patches, and perform guarded semistructured 3-way merges across formats (`diff`, `merge`)
 - [x] Expose the unified `stury::*` public facade (`sniff`, `validate`, `convert`, `edit`, `diff`) and ship all 22 format IDs (19 format families), lossless editing, diff/merge, and query engines in the default `stury` CLI binary
@@ -62,12 +62,16 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 - [x] Validate, infer (1-pass & 2-pass MDL), check subsumption (0%-FP witness verification), analyze structural `impact`, plan phased `migrate` steps, and generate models (`Rust`, `TypeScript`, `Python`, `SQL DDL`, `JSON Schema 2020-12`) across JSON Schema (Draft-04/07/2019-09/2020-12), XSD 1.0, SQL DDL, and `.sty` metadata (`stury check --schema`, `stury schema`)
 - [x] Decode and encode typed Rust structs directly via zero-`syn` `#[derive(SturyDecode, SturyEncode)]` (`crates/stury-derive`, feature `derive`) and opt-in zero-DOM `serde` bridge (feature `serde`) with zero runtime reflection
 
-### Milestone 5 — CLI, Bindings & Parity Release
-- [ ] Ship the PGO-built standalone `stury` CLI (query, `edit`, `fmt`, `check`, `diff`, `merge`, `inspect`, `schema`, `db`, quarantine circuit breakers, clean pipe/exit codes, cancellable `--repl`, budget-bound `--follow`, tiered `--help`, completions, optional `--mcp` server mode)
+### Milestone 5 — Full Parity, Bindings, Docs & 1.0 Swap
+- [ ] Ship full CLI parity with `stury` 0.x and 1.0 UX in the PGO-built standalone `stury` binary (`walk`/globs/`.gitignore`, `stury.toml` config & policies, SARIF/JUnit/annotations/`--baseline`, `stury serve`, Windows manifest, XInclude, SIGINT cancellation, `--repl`, budget-bound `--follow`, quarantine circuit breakers, tiered `--help`, shell completions, optional `--mcp` server mode)
 - [ ] Ship the Rust library crate (`crates.io`) and `stury-derive`
 - [ ] Ship the free-threaded Python package (`bindings/python/`) with zero-copy Arrow PyCapsule interop (Polars, PyArrow, DuckDB, Pandas) and Pyodide wheel
-- [ ] Ship the versioned cursor + Arrow C Data/Stream library (`bindings/c/`, `stury.h`) and Wasm SIMD / WASI builds
-- [ ] Pass full parity checks against `stury` 0.x, `jq 1.8.2`, and DuckDB across both small CLI and multi-GB analytical benchmarks
+- [ ] Ship the versioned cursor + Arrow C Data/Stream library (`bindings/c/`, `stury.h`), Wasm SIMD / WASI builds, and the browser WASI `playground/`
+- [ ] Ship complete packaging, workflows (`Dockerfile`, `flake.nix`, `action.yml`, `.pre-commit-hooks.yaml`, release/publish/pages/fuzz/sanitizer CI), rewritten `docs/` (`cli.md`, `stury.1`, `capi.md`, `guide.md`, `docs/sq/`), and full `stury-tests` / `jq 1.8.2` / DuckDB parity for the single 1.0 swap PR on `filip-41/stury`
+
+### Milestone 6 — Reproducible Benchmark Harness & Peer Scorecard
+- [ ] Replace ad-hoc `lab/bench_*` crates with a tracked, reproducible `bench/` harness (`stury-bench` with instruction/cycle/RSS/wall counters, A/B verdicts, and deterministic `fixtures.toml`)
+- [ ] Run and publish full peer scorecards (`docs/benchmarks.md` + `bench-peer.yml`) against `stury` 0.x, `jq 1.8.2`, `jaq`, DuckDB, `simdjson`, `yyjson`, `sonic-rs`, `serde_json`, and Polars/PyArrow across small CLI, multi-GB analytical, `.sty`/`.dbsty/`, schema, and C/Python PyCapsule lanes
 
 ## License
 

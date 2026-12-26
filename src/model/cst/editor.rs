@@ -2,12 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::model::columnar::hash::hash_bytes;
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::OffsetMap;
 use crate::model::cst::tree::{
@@ -34,15 +32,6 @@ pub enum TapeProvenance {
         /// Anchored definition node in the CST.
         anchor_node: NodeId,
     },
-}
-
-/// Stable provenance anchor + content fingerprint identifying a CST region for structural merges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ProvenanceHandle {
-    /// Source CST branch node anchoring the region.
-    pub source_node: NodeId,
-    /// Seeded 64-bit fingerprint of the node's rendered bytes.
-    pub region_fingerprint: u64,
 }
 
 /// Minimal byte-range replacement against the epoch-0 normalized UTF-8 source buffer.
@@ -88,13 +77,13 @@ pub fn apply_edits(base: &[u8], edits: &[TextEdit]) -> Vec<u8> {
 
 /// Summary of mutations applied by [`BatchEditor::commit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CommitStats {
+pub(crate) struct CommitStats {
     /// Queued mutation operations applied.
-    pub applied_ops: usize,
+    pub(crate) applied_ops: usize,
     /// Branch nodes marked dirty.
-    pub dirty_nodes: usize,
+    pub(crate) dirty_nodes: usize,
     /// Leaf tokens marked dirty.
-    pub dirty_tokens: usize,
+    pub(crate) dirty_tokens: usize,
 }
 
 enum QueuedOp {
@@ -107,12 +96,13 @@ enum QueuedOp {
     ),
     Splice(NodeId, Range<usize>, Vec<ChildId>),
     NodeMeta(NodeId, u32),
+    #[allow(dead_code)] // Constructed under fmt-yaml / ops-edit feature slices.
     NodeKindFlags(NodeId, SyntaxKind, u16),
 }
 
 /// Queues CST edits, applies copy-on-write child slices on [`commit`](Self::commit), and
 /// propagates [`super::node_flags::SUBTREE_DIRTY`] bottom-up in a single pass.
-pub struct BatchEditor<'a> {
+pub(crate) struct BatchEditor<'a> {
     tree: &'a mut CstTree,
     ops: Vec<QueuedOp>,
 }
@@ -127,7 +117,7 @@ impl<'a> BatchEditor<'a> {
     /// Creates a [`BatchEditor`] borrowing `tree`.
     #[inline]
     #[must_use]
-    pub fn new(tree: &'a mut CstTree) -> Self {
+    pub(crate) fn new(tree: &'a mut CstTree) -> Self {
         Self {
             tree,
             ops: Vec::new(),
@@ -136,7 +126,7 @@ impl<'a> BatchEditor<'a> {
     /// Shared reference to the underlying [`CstTree`].
     #[inline]
     #[must_use]
-    pub fn tree(&self) -> &CstTree {
+    pub(crate) fn tree(&self) -> &CstTree {
         self.tree
     }
     #[inline]
@@ -152,11 +142,11 @@ impl<'a> BatchEditor<'a> {
 
     editor_methods!(
         /// Allocates a detached synthetic branch node in the underlying tree.
-        #[inline] pub fn alloc_synth_node(&mut self, kind: SyntaxKind, flags: u16, meta: u32, children: &[ChildId]) -> Result<NodeId, CstLimitError> = self.tree.alloc_synth_node(kind, flags, meta, children);
+        #[inline] pub(crate) fn alloc_synth_node(&mut self, kind: SyntaxKind, flags: u16, meta: u32, children: &[ChildId]) -> Result<NodeId, CstLimitError> = self.tree.alloc_synth_node(kind, flags, meta, children);
         /// Allocates a detached synthetic leaf token in the underlying tree.
-        #[inline] pub fn alloc_synth_token(&mut self, kind: TokenKind, flags: u8, bytes: &[u8], leading: &[TriviaPiece], trailing: &[TriviaPiece]) -> Result<TokenId, CstLimitError> = self.tree.alloc_synth_token(kind, flags, bytes, leading, trailing);
+        #[inline] pub(crate) fn alloc_synth_token(&mut self, kind: TokenKind, flags: u8, bytes: &[u8], leading: &[TriviaPiece], trailing: &[TriviaPiece]) -> Result<TokenId, CstLimitError> = self.tree.alloc_synth_token(kind, flags, bytes, leading, trailing);
         /// Interns synthetic trivia bytes into the underlying tree's arena.
-        #[inline] pub fn make_synth_trivia(&mut self, kind: TriviaKind, bytes: &[u8]) -> Result<TriviaPiece, CstLimitError> = self.tree.make_synth_trivia(kind, bytes);
+        #[inline] pub(crate) fn make_synth_trivia(&mut self, kind: TriviaKind, bytes: &[u8]) -> Result<TriviaPiece, CstLimitError> = self.tree.make_synth_trivia(kind, bytes);
         pub(crate) fn nl(&mut self, nl: &[u8]) -> Result<TriviaPiece, CstLimitError> = self.make_synth_trivia(TriviaKind::Newline, nl);
         pub(crate) fn sp(&mut self) -> Result<TriviaPiece, CstLimitError> = self.make_synth_trivia(TriviaKind::Space, b" ");
         #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -171,22 +161,23 @@ impl<'a> BatchEditor<'a> {
         pub(crate) fn insert_child(&mut self, p: NodeId, i: usize, c: ChildId) = self.splice_children(p, i..i, vec![c]);
         pub(crate) fn push_child(&mut self, p: NodeId, c: ChildId) = { let end = self.tree.children_of(p).len(); self.splice_children(p, end..end, vec![c]); };
         /// Queues replacing `token`'s lexeme with an explicit owning branch hint.
-        pub fn replace_token_bytes_in(&mut self, owner: NodeId, token: TokenId, bytes: impl Into<Vec<u8>>) = self.ops.push(QueuedOp::TokenBytes(owner, token, bytes.into()));
-        /// Queues replacing leading and/or trailing trivia on `token` with an owning branch hint.
-        pub fn replace_trivia_in(&mut self, owner: NodeId, token: TokenId, leading: Option<Vec<TriviaPiece>>, trailing: Option<Vec<TriviaPiece>>) = self.ops.push(QueuedOp::Trivia(owner, token, leading, trailing));
+        pub(crate) fn replace_token_bytes_in(&mut self, owner: NodeId, token: TokenId, bytes: impl Into<Vec<u8>>) = self.ops.push(QueuedOp::TokenBytes(owner, token, bytes.into()));
+        /// Queues replacing leading and/or trailing trivia on `token` with an explicit owning branch hint.
+        pub(crate) fn replace_trivia_in(&mut self, owner: NodeId, token: TokenId, leading: Option<Vec<TriviaPiece>>, trailing: Option<Vec<TriviaPiece>>) = self.ops.push(QueuedOp::Trivia(owner, token, leading, trailing));
         /// Queues a copy-on-write child slice splice on `parent`.
-        pub fn splice_children(&mut self, parent: NodeId, range: Range<usize>, replacement: Vec<ChildId>) = self.ops.push(QueuedOp::Splice(parent, range, replacement));
+        pub(crate) fn splice_children(&mut self, parent: NodeId, range: Range<usize>, replacement: Vec<ChildId>) = self.ops.push(QueuedOp::Splice(parent, range, replacement));
         /// Queues replacing a single child at `child_index` under `parent`.
-        pub fn replace_subtree(&mut self, parent: NodeId, child_index: usize, new_child: ChildId) = self.splice_children(parent, child_index..child_index + 1, vec![new_child]);
+        pub(crate) fn replace_subtree(&mut self, parent: NodeId, child_index: usize, new_child: ChildId) = self.splice_children(parent, child_index..child_index + 1, vec![new_child]);
         /// Queues updating [`CstNode::meta`](crate::model::cst::CstNode::meta) on `node`.
-        pub fn set_node_meta(&mut self, node: NodeId, meta: u32) = self.ops.push(QueuedOp::NodeMeta(node, meta));
+        pub(crate) fn set_node_meta(&mut self, node: NodeId, meta: u32) = self.ops.push(QueuedOp::NodeMeta(node, meta));
         /// Queues updating kind and flags on `node`.
-        pub fn set_node_kind_flags(&mut self, node: NodeId, kind: SyntaxKind, flags: u16) = self.ops.push(QueuedOp::NodeKindFlags(node, kind, flags));
+        #[allow(dead_code)] // Used under fmt-yaml / ops-edit feature slices.
+        pub(crate) fn set_node_kind_flags(&mut self, node: NodeId, kind: SyntaxKind, flags: u16) = self.ops.push(QueuedOp::NodeKindFlags(node, kind, flags));
     );
 
     /// Applies all queued edits and propagates [`super::node_flags::SUBTREE_DIRTY`] bottom-up in one pass.
     #[inline(never)]
-    pub fn commit(&mut self) -> Result<CommitStats, CstLimitError> {
+    pub(crate) fn commit(&mut self) -> Result<CommitStats, CstLimitError> {
         let ops = core::mem::take(&mut self.ops);
         if ops.is_empty() {
             return Ok(CommitStats::default());
@@ -370,32 +361,6 @@ impl CstTree {
         const DIRTY_MASK: u16 = NF::DIRTY | NF::SUBTREE_DIRTY | NF::SYNTHETIC;
         self.node(self.root)
             .is_some_and(|r| (r.flags & DIRTY_MASK) == 0)
-    }
-
-    /// Tier 1 / Tier 3 renderer: borrows epoch-0 bytes in O(1) when clean, or bulk-span renders when dirty.
-    #[must_use]
-    pub fn render_cow(&self) -> Cow<'_, [u8]> {
-        if self.is_clean() {
-            Cow::Borrowed(self.source.as_bytes())
-        } else {
-            Cow::Owned(self.render())
-        }
-    }
-
-    /// Computes a [`ProvenanceHandle`] fingerprinting `node`'s rendered bytes with `seed`.
-    #[must_use]
-    pub fn provenance_handle(&self, node: NodeId, seed: u64) -> ProvenanceHandle {
-        let region_fingerprint = if let Some(r) = self.clean_subtree_origin_range(node) {
-            hash_bytes(&self.source.as_bytes()[r], seed)
-        } else {
-            let mut buf = Vec::new();
-            self.render_subtree_into(node, &mut buf);
-            hash_bytes(&buf, seed)
-        };
-        ProvenanceHandle {
-            source_node: node,
-            region_fingerprint,
-        }
     }
 
     /// Tier 1 / Tier 2 minimal-diff renderer: empty `Vec` in O(1) when clean, otherwise emits minimal [`TextEdit`]s.
@@ -660,11 +625,9 @@ mod tests {
 
     #[test]
     fn three_tier_renderer_and_minimal_edits() {
-        let (mut tree, obj, val_b) = build_two_member_json();
+        let (mut tree, _obj, val_b) = build_two_member_json();
         assert!(tree.is_clean());
-        assert!(matches!(tree.render_cow(), Cow::Borrowed(_)));
         assert!(tree.render_edits().is_empty());
-        let h_before = tree.provenance_handle(obj, 0x55);
 
         let val_owner = tree.find_token_parent(val_b).unwrap();
         let mut ed = BatchEditor::new(&mut tree);
@@ -685,7 +648,6 @@ mod tests {
         let rendered = tree.render();
         assert_eq!(rendered, b"{\"a\": 1, \"b\": 999}");
         assert_eq!(apply_edits(tree.source().as_bytes(), &edits), rendered);
-        assert_ne!(tree.provenance_handle(obj, 0x55), h_before);
     }
 
     #[test]

@@ -17,6 +17,9 @@ pub(crate) const METADATA_V5: i16 = 4;
 pub(crate) const HDR_SCHEMA: u8 = 1;
 pub(crate) const HDR_DICTIONARY_BATCH: u8 = 2;
 pub(crate) const HDR_RECORD_BATCH: u8 = 3;
+const EXT_NAME_KEY: &str = "ARROW:extension:name";
+const EXT_META_KEY: &str = "ARROW:extension:metadata";
+const VARIANT_EXT_NAME: &str = "arrow.parquet.variant";
 
 #[inline]
 fn bad(m: &'static str) -> ArrowError {
@@ -156,6 +159,12 @@ fn decode_field_inner<'b>(
         .into_iter()
         .map(|ct| decode_field(v, ct))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut is_variant_ext = false;
+    for kv in tbl.get_vector_tables(v, 16)? {
+        if kv.get_str(v, 4)? == Some(EXT_NAME_KEY) && kv.get_str(v, 6)? == Some(VARIANT_EXT_NAME) {
+            is_variant_ext = true;
+        }
+    }
     let req = || ttbl.ok_or(bad("missing type table"));
     let data_type = match tag {
         1 => ArrowType::Null,
@@ -217,7 +226,25 @@ fn decode_field_inner<'b>(
         12 => ArrowType::List(Box::new(
             children.into_iter().next().ok_or(bad("List child"))?,
         )),
-        13 => ArrowType::Struct(children),
+        13 => {
+            let is_bin_child = |c: &ArrowField| {
+                c.dictionary.is_none()
+                    && matches!(
+                        c.data_type,
+                        ArrowType::Binary | ArrowType::LargeBinary | ArrowType::BinaryView
+                    )
+            };
+            let has_variant_pair = is_variant_ext
+                && children.len() == 2
+                && children.iter().all(is_bin_child)
+                && children.iter().any(|c| c.name == "metadata")
+                && children.iter().any(|c| c.name == "value");
+            if has_variant_pair {
+                ArrowType::Variant(children)
+            } else {
+                ArrowType::Struct(children)
+            }
+        }
         _ => return Err(unsup("Field Type")),
     };
     Ok(ArrowField {
@@ -324,6 +351,15 @@ pub(crate) fn build_schema_table(fb: &mut FbBuilder, sch: &ArrowSchema, feats: &
     fb.end_table()
 }
 
+fn build_kv(fb: &mut FbBuilder, k: &str, v: &str) -> u32 {
+    let ko = fb.create_string(k);
+    let vo = fb.create_string(v);
+    fb.start_table(2);
+    fb.add_uoffset(0, ko);
+    fb.add_uoffset(1, vo);
+    fb.end_table()
+}
+
 fn build_field(fb: &mut FbBuilder, f: &ArrowField) -> u32 {
     let name_off = fb.create_string(&f.name);
     let (tag, type_off, child_offs) = build_type(fb, &f.data_type);
@@ -336,6 +372,11 @@ fn build_field(fb: &mut FbBuilder, f: &ArrowField) -> u32 {
         fb.slot_bool(2, d.is_ordered);
         fb.end_table()
     });
+    let custom_meta = matches!(f.data_type, ArrowType::Variant(_)).then(|| {
+        let kv_name = build_kv(fb, EXT_NAME_KEY, VARIANT_EXT_NAME);
+        let kv_meta = build_kv(fb, EXT_META_KEY, "");
+        fb.create_uoffset_vector(&[kv_name, kv_meta])
+    });
     fb.start_table(7);
     fb.add_uoffset(0, name_off);
     fb.slot_bool(1, f.nullable);
@@ -343,6 +384,7 @@ fn build_field(fb: &mut FbBuilder, f: &ArrowField) -> u32 {
     fb.add_uoffset(3, type_off);
     fb.opt_uoffset(4, dict);
     fb.add_uoffset(5, cvec);
+    fb.opt_uoffset(6, custom_meta);
     fb.end_table()
 }
 
@@ -394,7 +436,9 @@ fn build_type(fb: &mut FbBuilder, ty: &ArrowType) -> (u8, u32, Vec<u32>) {
             (7, fb.end_table(), Vec::new())
         }
         ArrowType::List(c) => empty(12, alloc::vec![build_field(fb, c)], fb),
-        ArrowType::Struct(cs) => empty(13, cs.iter().map(|c| build_field(fb, c)).collect(), fb),
+        ArrowType::Struct(cs) | ArrowType::Variant(cs) => {
+            empty(13, cs.iter().map(|c| build_field(fb, c)).collect(), fb)
+        }
     }
 }
 

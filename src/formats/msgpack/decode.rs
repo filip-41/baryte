@@ -79,7 +79,8 @@ impl<'src, S: DemandSink, const TRACK_FACTS: bool> Decoder<'src, S, TRACK_FACTS>
         self.node_count = 0;
         self.regs = self.sink.init_regs();
     }
-    fn with_sink(src: &'src [u8], opts: MsgPackOptions, mut sink: S) -> Self {
+    fn with_sink(src: &'src [u8], mut opts: MsgPackOptions, mut sink: S) -> Self {
+        opts.max_bytes = opts.max_bytes.min(u32::MAX as usize);
         let regs = sink.init_regs();
         Self {
             src,

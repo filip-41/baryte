@@ -1879,113 +1879,365 @@ pub fn decompress_block(
     }
 }
 
-fn compress_snappy_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
-    let len_u32 = u32::try_from(src.len()).map_err(|_| CompressError::OutOfMemory)?;
-    dst.clear();
-    let reserve = src
-        .len()
-        .checked_add(src.len() >> 10)
-        .and_then(|n| n.checked_add(64))
-        .ok_or(CompressError::OutOfMemory)?;
-    dst.try_reserve(reserve)
-        .map_err(|_| CompressError::OutOfMemory)?;
-    let mut v = len_u32;
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        dst.push(if v != 0 { b | 0x80 } else { b });
-        if v == 0 {
-            break;
-        }
+const SNAPPY_HM: u32 = 0x1e35_a7bd;
+const SNAPPY_SHIFT: u32 = 20;
+
+#[inline(always)]
+fn snappy_ld32(b: &[u8], p: usize) -> u32 {
+    u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
+}
+
+#[inline(always)]
+fn snappy_ld64(b: &[u8], p: usize) -> u64 {
+    u64::from_le_bytes(b[p..p + 8].try_into().unwrap())
+}
+
+#[inline(always)]
+fn snappy_prep(total: usize, out: &mut Vec<u8>) -> (&mut [u8], usize) {
+    let max_len = 96 + total + total / 6;
+    if out.len() < max_len {
+        out.resize(max_len, 0);
     }
-    #[inline(always)]
-    fn emit_lit(lit: &[u8], out: &mut Vec<u8>) {
-        let Some(n) = lit.len().checked_sub(1) else {
-            return;
-        };
-        if n < 60 {
-            out.push((n as u8) << 2);
-        } else {
-            let k = (32 - (n as u32).leading_zeros()).div_ceil(8) as usize;
-            out.push((59 + k as u8) << 2);
-            out.extend_from_slice(&(n as u32).to_le_bytes()[..k]);
-        }
-        out.extend_from_slice(lit);
+    let (dst, mut op, mut rem) = (&mut out[..max_len], 0usize, total as u64);
+    while rem >= 0x80 {
+        (dst[op], rem, op) = ((rem as u8) | 0x80, rem >> 7, op + 1);
     }
-    #[inline(always)]
-    fn emit_copy(off: usize, mut len: usize, out: &mut Vec<u8>) {
+    (dst[op], op) = (rem as u8, op + 1);
+    (dst, op)
+}
+
+#[inline(always)]
+fn emit_snappy_lit(blk: &[u8], start: usize, len: usize, dst: &mut [u8], op: &mut usize) {
+    let p = *op;
+    if len <= 16 && start + 16 <= blk.len() && p + 17 <= dst.len() {
+        dst[p] = ((len - 1) as u8) << 2;
+        dst[p + 1..p + 17].copy_from_slice(&blk[start..start + 16]);
+        *op = p + 1 + len;
+        return;
+    }
+    let n = len - 1;
+    let hdr = if n < 60 {
+        dst[p] = (n as u8) << 2;
+        1
+    } else {
+        let k = (32 - (n as u32).leading_zeros()).div_ceil(8) as usize;
+        dst[p] = (59 + k as u8) << 2;
+        dst[p + 1..p + 1 + k].copy_from_slice(&(n as u32).to_le_bytes()[..k]);
+        1 + k
+    };
+    dst[p + hdr..p + hdr + len].copy_from_slice(&blk[start..start + len]);
+    *op = p + hdr + len;
+}
+
+#[inline(always)]
+fn emit_snappy_copy(off: usize, mut len: usize, dst: &mut [u8], op: &mut usize) {
+    let mut p = *op;
+    if len > 64 {
         let o16 = (off as u16).to_le_bytes();
-        while len > 0 {
-            let step = if len >= 68 {
-                64
-            } else if len > 64 {
-                60
-            } else {
-                0
-            };
-            if step != 0 {
-                out.push((((step - 1) as u8) << 2) | 2);
-                out.extend_from_slice(&o16);
-                len -= step;
-            } else if (4..=11).contains(&len) && off < 2048 {
-                out.push((((off >> 8) as u8) << 5) | (((len - 4) as u8) << 2) | 1);
-                out.push(off as u8);
-                break;
-            } else {
-                out.push((((len - 1) as u8) << 2) | 2);
-                out.extend_from_slice(&o16);
+        while len > 64 {
+            let s = if len >= 68 { 64 } else { 60 };
+            dst[p..p + 3].copy_from_slice(&[(((s - 1) as u8) << 2) | 2, o16[0], o16[1]]);
+            (p, len) = (p + 3, len - s);
+        }
+    }
+    let short = len <= 11 && off < 2048;
+    if p + 4 <= dst.len() {
+        let t1 = ((((off >> 8) as u32) << 5) | (((len - 4) as u32) << 2) | 1)
+            | (((off & 0xFF) as u32) << 8);
+        let t2 = ((((len - 1) as u32) << 2) | 2) | ((off as u32) << 8);
+        dst[p..p + 4].copy_from_slice(&(if short { t1 } else { t2 }).to_le_bytes());
+        *op = p + 2 + usize::from(!short);
+    } else if short {
+        dst[p] = (((off >> 8) as u8) << 5) | (((len - 4) as u8) << 2) | 1;
+        dst[p + 1] = off as u8;
+        *op = p + 2;
+    } else {
+        let o16 = (off as u16).to_le_bytes();
+        dst[p..p + 3].copy_from_slice(&[(((len - 1) as u8) << 2) | 2, o16[0], o16[1]]);
+        *op = p + 3;
+    }
+}
+
+#[inline(always)]
+fn snappy_extend_match(blk: &[u8], cand: usize, ip: usize, end: usize, mut m: usize) -> usize {
+    if ip + m + 8 <= end && cand + m + 8 <= end {
+        let d0 = snappy_ld64(blk, cand + m) ^ snappy_ld64(blk, ip + m);
+        if d0 != 0 {
+            return m + (d0.trailing_zeros() >> 3) as usize;
+        }
+        m += 8;
+        while ip + m + 8 <= end && cand + m + 8 <= end {
+            let diff = snappy_ld64(blk, cand + m) ^ snappy_ld64(blk, ip + m);
+            if diff != 0 {
+                return m + (diff.trailing_zeros() >> 3) as usize;
+            }
+            m += 8;
+        }
+    }
+    while ip + m < end && cand + m < end && blk[cand + m] == blk[ip + m] {
+        m += 1;
+    }
+    m
+}
+
+fn compress_snappy_chunk<const STRIDE: usize>(
+    blk: &[u8],
+    table: &mut [u16; 1 << (32 - SNAPPY_SHIFT)],
+    table_dirty: &mut bool,
+    dst: &mut [u8],
+    op: &mut usize,
+) {
+    let blk = &blk[..blk.len().min(65536)];
+    let len = blk.len();
+    if len < 20 {
+        if len > 0 {
+            emit_snappy_lit(blk, 0, len, dst, op);
+        }
+        return;
+    }
+    if *table_dirty {
+        table.fill(0);
+    }
+    *table_dirty = true;
+    let limit = len - 16;
+    let (mut next_emit, mut ip) = (0usize, STRIDE);
+    if ip > limit {
+        emit_snappy_lit(blk, 0, len, dst, op);
+        return;
+    }
+    let mut next_v = snappy_ld32(blk, ip);
+    let mut next_hash = (next_v.wrapping_mul(SNAPPY_HM) >> SNAPPY_SHIFT) as usize;
+    'outer: loop {
+        let (mut skip, mut next_ip) = (32usize, ip);
+        let mut cand;
+        loop {
+            let (v, h) = (next_v, next_hash);
+            let step = if STRIDE == 1 { skip >> 5 } else { STRIDE };
+            (ip, next_ip, skip) = (
+                next_ip,
+                next_ip + step,
+                skip + if STRIDE == 1 { 2 } else { 0 },
+            );
+            if next_ip > limit {
+                break 'outer;
+            }
+            next_v = snappy_ld32(blk, next_ip);
+            next_hash = (next_v.wrapping_mul(SNAPPY_HM) >> SNAPPY_SHIFT) as usize;
+            cand = usize::from(table[h]);
+            table[h] = ip as u16;
+            if v == snappy_ld32(blk, cand) {
                 break;
             }
         }
+        if ip > next_emit {
+            emit_snappy_lit(blk, next_emit, ip - next_emit, dst, op);
+        }
+        let m = snappy_extend_match(blk, cand, ip, len, 4);
+        emit_snappy_copy(ip - cand, m, dst, op);
+        next_emit = ip + m;
+        ip = if STRIDE == 1 {
+            next_emit
+        } else {
+            (next_emit + (STRIDE - 1)) & !(STRIDE - 1)
+        };
+        if ip >= limit {
+            break 'outer;
+        }
+        next_v = snappy_ld32(blk, ip);
+        next_hash = (next_v.wrapping_mul(SNAPPY_HM) >> SNAPPY_SHIFT) as usize;
     }
-    #[inline(always)]
-    fn ld32(b: &[u8], p: usize) -> u32 {
-        u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
+    if len > next_emit {
+        emit_snappy_lit(blk, next_emit, len - next_emit, dst, op);
     }
-    let mut table = [0u16; 1 << 12];
-    for blk in src.chunks(32 * 1024) {
-        let len = blk.len();
-        if len < 15 {
-            emit_lit(blk, dst);
+}
+
+/// Compresses `hdr || body` into `out` as a single raw Snappy stream, returning written byte count.
+pub(crate) fn compress_snappy_parts<const BODY_STRIDE: usize>(
+    hdr: &[u8],
+    body: &[u8],
+    out: &mut Vec<u8>,
+) -> usize {
+    let (dst, mut op) = snappy_prep(hdr.len() + body.len(), out);
+    let mut table = [0u16; 1 << (32 - SNAPPY_SHIFT)];
+    let mut table_dirty = false;
+    for blk in hdr.chunks(64 * 1024) {
+        compress_snappy_chunk::<1>(blk, &mut table, &mut table_dirty, dst, &mut op);
+    }
+    for blk in body.chunks(64 * 1024) {
+        compress_snappy_chunk::<BODY_STRIDE>(blk, &mut table, &mut table_dirty, dst, &mut op);
+    }
+    op
+}
+
+/// Fast-path Snappy compressor for 8-byte integer slices whose values share the high 32 bits.
+#[cfg(feature = "fmt-parquet")]
+pub(crate) fn compress_snappy_fixed8(hdr: &[u8], body: &[u8], out: &mut Vec<u8>) -> usize {
+    debug_assert!(body.len().is_multiple_of(8));
+    let (dst, mut op) = snappy_prep(hdr.len() + body.len(), out);
+    if !hdr.is_empty() {
+        emit_snappy_lit(hdr, 0, hdr.len(), dst, &mut op);
+    }
+    let chunks = body.as_chunks::<8>().0;
+    if chunks.is_empty() {
+        return op;
+    }
+    dst[op] = 7 << 2;
+    dst[op + 1..op + 9].copy_from_slice(&chunks[0]);
+    op += 9;
+    let mut prev = u64::from_le_bytes(chunks[0]);
+    for &ch in &chunks[1..] {
+        let cur = u64::from_le_bytes(ch);
+        let diff = cur ^ prev;
+        prev = cur;
+        if diff == 0 {
+            dst[op] = 0x11;
+            dst[op + 1] = 0x08;
+            op += 2;
+        } else {
+            let m = (diff.leading_zeros() >> 3) as usize;
+            if m >= 4 {
+                let l = 8 - m;
+                let mask = (1u64 << (l * 8)) - 1;
+                let lit = ((l as u64 - 1) << 2) | ((cur & mask) << 8);
+                let cp = ((((m as u64 - 4) << 2) | 1) | (8u64 << 8)) << ((1 + l) * 8);
+                dst[op..op + 8].copy_from_slice(&(lit | cp).to_le_bytes());
+                op += 3 + l;
+            } else {
+                dst[op] = 7 << 2;
+                dst[op + 1..op + 9].copy_from_slice(&ch);
+                op += 9;
+            }
+        }
+    }
+    op
+}
+
+/// Record-boundary Snappy compressor for prefix-sharing short `VarBytes` pages.
+/// Returns `None` if the first 32 records do not share 4-byte prefixes (caller falls back).
+#[cfg(feature = "fmt-parquet")]
+pub(crate) fn compress_snappy_varbytes(
+    hdr: &[u8],
+    data: &[u8],
+    offsets: &[u32],
+    out: &mut Vec<u8>,
+) -> Option<usize> {
+    let nv = offsets.len().saturating_sub(1);
+    if nv < 64 {
+        return None;
+    }
+    let (base, end) = (offsets[0] as usize, offsets[nv] as usize);
+    if end - base > nv.saturating_mul(52) {
+        return None;
+    }
+    let mut table = [0u16; 1 << (32 - SNAPPY_SHIFT)];
+    let (mut hits, mut base_pref) = (0usize, usize::MAX);
+    for w in offsets[..33].windows(2) {
+        let (s, e) = (w[0] as usize, w[1] as usize);
+        if e - s < 8 {
             continue;
         }
-        table.fill(0);
-        let (limit, mut next_emit, mut ip, mut skip) = (len - 4, 0usize, 1usize, 32usize);
-        while ip <= limit {
-            let w = ld32(blk, ip);
-            let h = (w.wrapping_mul(0x1E35_A7BD) >> 20) as usize;
-            let cand = usize::from(table[h]);
-            table[h] = ip as u16;
-            if cand < ip && ld32(blk, cand) == w {
-                emit_lit(&blk[next_emit..ip], dst);
-                let mut m = 4usize;
-                while ip + m + 8 <= len {
-                    let a = u64::from_le_bytes(blk[cand + m..cand + m + 8].try_into().unwrap());
-                    let b = u64::from_le_bytes(blk[ip + m..ip + m + 8].try_into().unwrap());
-                    if a != b {
-                        m += ((a ^ b).trailing_zeros() >> 3) as usize;
-                        break;
-                    }
-                    m += 8;
-                }
-                while ip + m < len && blk[cand + m] == blk[ip + m] {
-                    m += 1;
-                }
-                emit_copy(ip - cand, m, dst);
-                ip += m;
-                next_emit = ip;
-                skip = 32;
-                if ip <= limit {
-                    let ph = (ld32(blk, ip - 1).wrapping_mul(0x1E35_A7BD) >> 20) as usize;
-                    table[ph] = (ip - 1) as u16;
-                }
-            } else {
-                ip += skip >> 5;
-                skip += 2;
-            }
+        let p4 = s + 4;
+        if p4 - base >= 65_536 {
+            return None;
         }
-        emit_lit(&blk[next_emit..], dst);
+        let v = snappy_ld32(data, p4);
+        let h = (v.wrapping_mul(SNAPPY_HM) >> SNAPPY_SHIFT) as usize;
+        let prev = usize::from(table[h]);
+        table[h] = (p4 - base) as u16;
+        if prev != 0 && base + prev < p4 && snappy_ld32(data, base + prev) == v {
+            hits += 1;
+            let m = snappy_extend_match(data, base + prev, p4, e, 4);
+            base_pref = base_pref.min(m);
+        }
     }
+    if hits < 8 {
+        return None;
+    }
+    let ext_off = base_pref.saturating_sub(1);
+    let (dst, mut op) = snappy_prep(hdr.len() + (end - base), out);
+    let mut table_dirty = true;
+    for blk in hdr.chunks(64 * 1024) {
+        compress_snappy_chunk::<1>(blk, &mut table, &mut table_dirty, dst, &mut op);
+    }
+    let mut r = 0usize;
+    while r < nv {
+        let c_start = offsets[r] as usize;
+        if (offsets[r + 1] as usize) - c_start > 65_536 {
+            let rec = &data[c_start..offsets[r + 1] as usize];
+            for blk in rec.chunks(64 * 1024) {
+                compress_snappy_chunk::<1>(blk, &mut table, &mut table_dirty, dst, &mut op);
+            }
+            r += 1;
+            continue;
+        }
+        let r0 = r;
+        while r < nv && (offsets[r + 1] as usize) - c_start <= 65_536 {
+            r += 1;
+        }
+        let blk = &data[c_start..offsets[r] as usize];
+        if table_dirty {
+            table.fill(0);
+        }
+        table_dirty = true;
+        let mut next_emit = 0usize;
+        for w in offsets[r0..=r].windows(2) {
+            let (rec_pos, rec_end) = ((w[0] as usize) - c_start, (w[1] as usize) - c_start);
+            if rec_end - rec_pos < 8 {
+                continue;
+            }
+            let p4 = rec_pos + 4;
+            let v = snappy_ld32(blk, p4);
+            let mut cand = 0usize;
+            if ext_off >= 3 && p4 + ext_off + 4 <= rec_end {
+                let h2 = (snappy_ld32(blk, p4 + ext_off).wrapping_mul(SNAPPY_HM) >> SNAPPY_SHIFT)
+                    as usize;
+                let c2 = usize::from(table[h2]);
+                table[h2] = p4 as u16;
+                if c2 != 0 && c2 < p4 && v == snappy_ld32(blk, c2) {
+                    cand = c2;
+                }
+            }
+            let h1 = (v.wrapping_mul(SNAPPY_HM) >> SNAPPY_SHIFT) as usize;
+            let c1 = usize::from(table[h1]);
+            table[h1] = p4 as u16;
+            if cand == 0 {
+                if c1 == 0 || c1 >= p4 || v != snappy_ld32(blk, c1) {
+                    continue;
+                }
+                cand = c1;
+            }
+            let (mut ip, mut init_m) = (p4, 4usize);
+            if ip >= next_emit + 4 && snappy_ld32(blk, cand - 4) == snappy_ld32(blk, ip - 4) {
+                ip -= 4;
+                cand -= 4;
+                init_m = 8;
+            }
+            if ip > next_emit {
+                emit_snappy_lit(blk, next_emit, ip - next_emit, dst, &mut op);
+            }
+            let m = snappy_extend_match(blk, cand, ip, rec_end, init_m);
+            emit_snappy_copy(ip - cand, m, dst, &mut op);
+            next_emit = ip + m;
+        }
+        if blk.len() > next_emit {
+            emit_snappy_lit(blk, next_emit, blk.len() - next_emit, dst, &mut op);
+        }
+    }
+    Some(op)
+}
+
+fn compress_snappy_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
+    let _ = u32::try_from(src.len()).map_err(|_| CompressError::OutOfMemory)?;
+    let max_len = src
+        .len()
+        .checked_add(src.len() / 6)
+        .and_then(|n| n.checked_add(96))
+        .ok_or(CompressError::OutOfMemory)?;
+    dst.clear();
+    dst.try_reserve(max_len)
+        .map_err(|_| CompressError::OutOfMemory)?;
+    let n = compress_snappy_parts::<1>(&[], src, dst);
+    dst.truncate(n);
     Ok(())
 }
 

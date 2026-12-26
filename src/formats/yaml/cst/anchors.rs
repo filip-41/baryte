@@ -49,18 +49,9 @@ impl CloneBudget {
         while let Some(cid) = stack.pop() {
             if let Some(tid) = cid.as_token() {
                 self.nodes = self.nodes.saturating_add(1);
-                let add = tree.token_bytes(tid).len()
-                    + tree
-                        .leading_trivia(tid)
-                        .iter()
-                        .map(|p| tree.trivia_bytes(*p).len())
-                        .sum::<usize>()
-                    + tree
-                        .trailing_trivia(tid)
-                        .iter()
-                        .map(|p| tree.trivia_bytes(*p).len())
-                        .sum::<usize>();
-                self.bytes = self.bytes.saturating_add(add);
+                self.bytes = self
+                    .bytes
+                    .saturating_add(super::token_total_bytes(tree, tid));
             } else if let Some(nid) = cid.as_node() {
                 self.nodes = self.nodes.saturating_add(1);
                 stack.extend(tree.children_of(nid).iter().rev().copied());

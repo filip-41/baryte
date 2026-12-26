@@ -11,8 +11,6 @@ pub mod auto;
 #[cfg(feature = "query-core")]
 mod budget;
 #[cfg(feature = "query-core")]
-mod coalesce;
-#[cfg(feature = "query-core")]
 mod eval_ops;
 #[cfg(feature = "query-core")]
 mod filter;
@@ -71,8 +69,6 @@ pub(crate) use budget::{
 };
 #[cfg(feature = "query-core")]
 pub use budget::{BudgetPool, StageCancel};
-#[cfg(feature = "query-core")]
-pub use coalesce::CoalesceBatches;
 #[cfg(feature = "query-core")]
 pub(crate) use eval_ops::{OrdScalar, hash_batch_key_cols};
 #[cfg(feature = "query-core")]

@@ -336,6 +336,7 @@ fn decode_node_scalar(
     }
 }
 
+#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 enum FusedFrame {
     Arr {
         elems: Vec<ScalarValue>,
@@ -351,6 +352,7 @@ enum FusedFrame {
     },
 }
 
+#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 impl FusedFrame {
     #[inline]
     fn empty(kind: NodeKind, parent_slot: usize) -> Self {
@@ -395,7 +397,8 @@ impl FusedFrame {
 /// allocating intermediate [`StreamEvent`]s, path vectors, or cloned values.
 ///
 /// Exact semantic equivalent of piping [`StreamSink`] into [`FusedFromStream::new`].
-pub struct FusedStreamSink<'a, F> {
+#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
+pub(crate) struct FusedStreamSink<'a, F> {
     src: &'a [u8],
     truncate_depth: usize,
     max_depth: usize,
@@ -409,10 +412,11 @@ pub struct FusedStreamSink<'a, F> {
     on_value: F,
 }
 
+#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 impl<'a, F: FnMut(ScalarValue) -> bool> FusedStreamSink<'a, F> {
     /// Creates a direct fused stream sink over `src` stripping `truncate_depth` outer containers.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         src: &'a [u8],
         truncate_depth: usize,
         max_depth: usize,
@@ -437,13 +441,13 @@ impl<'a, F: FnMut(ScalarValue) -> bool> FusedStreamSink<'a, F> {
     /// Returns `true` if `on_value` returned `false` to stop traversal early.
     #[inline]
     #[must_use]
-    pub const fn stopped_by_cb(&self) -> bool {
+    pub(crate) const fn stopped_by_cb(&self) -> bool {
         self.stopped_by_cb
     }
 
     /// Consumes and returns any reconstruction limit error raised during streaming.
     #[inline]
-    pub fn take_error(&mut self) -> Option<String> {
+    pub(crate) fn take_error(&mut self) -> Option<String> {
         self.error.take()
     }
 

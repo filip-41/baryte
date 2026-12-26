@@ -8,6 +8,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
+use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::vm::{
@@ -17,7 +18,7 @@ use crate::engine::vm::{
 };
 use crate::engine::{
     BatchSink, DynMorselCursor, DynMorselSource, EngineConfig, EngineError, MemoryReservation,
-    PipelineGraph, PipelineStage, Sink,
+    PipelineGraph, PipelineSink, PipelineStage, Sink, SinkContext, StageArtifact, WorkerSink,
 };
 use crate::host::{ByteWrite, CancelToken, Clock, Executor, IoError, SyncLock};
 use crate::ir::{
@@ -26,11 +27,12 @@ use crate::ir::{
 };
 use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
 use crate::model::columnar::{
-    BudgetAccount, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ScanPredicate,
-    VectorBatch,
+    BatchSeq, BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch,
+    ScalarValue, ScanPredicate, StringView, VectorBatch,
 };
 use crate::model::write::{
-    JsonSink, WriteError, WriteOptions, write_col_row_json, write_json_escaped_str,
+    JsonSink, WriteError, write_col_row_json, write_f64_json_bytes, write_i64_bytes,
+    write_json_escaped_str, write_u64_bytes,
 };
 use crate::model::{SourceError, SourceErrorKind};
 
@@ -538,11 +540,13 @@ fn split_jq_pushable_predicates(
     (pushed, rem)
 }
 
-fn build_json_key_tokens(names: &[String]) -> Vec<Vec<u8>> {
+fn build_json_prefixes(names: &[String]) -> Vec<Vec<u8>> {
     names
         .iter()
-        .map(|name| {
-            let mut p = Vec::with_capacity(name.len() + 3);
+        .enumerate()
+        .map(|(i, name)| {
+            let mut p = Vec::with_capacity(name.len() + 4);
+            p.push(if i == 0 { b'{' } else { b',' });
             write_json_escaped_str(name.as_bytes(), false, &mut p);
             p.push(b':');
             p
@@ -550,150 +554,273 @@ fn build_json_key_tokens(names: &[String]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Streaming columnar-to-JSON [`BatchSink`] fed in deterministic [`BatchSeq`] order by
-/// [`PipelineGraph`]'s internal `OrderedStream`. Reuses `model::write::JsonSink` +
-/// `write_col_row_json` (no duplicate column readers), stops immediately on `BrokenPipe`, and
-/// buffers only when `drift_risk` is `true` (NDJSON / Variant) so late drift can fall back cleanly.
+enum DirectColReader<'a> {
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+    U64(&'a [u64]),
+    F64(&'a [f64]),
+    Str(&'a [StringView], &'a [BufferBacking<'a>]),
+    Bool(&'a [u8]),
+    Generic(&'a ColumnVector<'a>),
+}
+
+impl<'a> DirectColReader<'a> {
+    fn from_col(col: &'a ColumnVector<'a>) -> Self {
+        if col.validity().is_none_or(|bm| bm.count_nulls() == 0)
+            && col.absent().is_none_or(|bm| bm.count_valid() == 0)
+        {
+            match (&col.logical_type, &col.data) {
+                (LogicalType::Int32, ColumnData::FlatI32(v)) => return Self::I32(v),
+                (LogicalType::Int64, ColumnData::FlatI64(v)) => return Self::I64(v),
+                (LogicalType::UInt64, ColumnData::FlatU64(v)) => return Self::U64(v),
+                (LogicalType::Float64, ColumnData::FlatF64(v)) => return Self::F64(v),
+                (LogicalType::Utf8, ColumnData::StringView { views, buffers }) => {
+                    return Self::Str(views, buffers.as_slice());
+                }
+                (LogicalType::Bool, ColumnData::FlatBool(v)) => return Self::Bool(v),
+                _ => {}
+            }
+        }
+        Self::Generic(col)
+    }
+
+    #[inline(always)]
+    fn write_row(&self, phys: usize, out: &mut Vec<u8>) -> Result<(), WriteError> {
+        match self {
+            Self::I32(v) => write_i64_bytes(i64::from(v[phys]), out),
+            Self::I64(v) => write_i64_bytes(v[phys], out),
+            Self::U64(v) => write_u64_bytes(v[phys], out),
+            Self::F64(v) => {
+                let f = v[phys];
+                if f.is_finite() {
+                    write_f64_json_bytes(f, out);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
+            Self::Str(views, bufs) => {
+                write_json_escaped_str(views[phys].as_bytes(bufs), false, out);
+            }
+            Self::Bool(v) => out.extend_from_slice(if v[phys] != 0 { b"true" } else { b"false" }),
+            Self::Generic(col) => {
+                if !col.is_valid(phys) || col.is_absent(phys) {
+                    out.extend_from_slice(b"null");
+                } else {
+                    let mut sink = JsonSink::compact_direct(out);
+                    write_col_row_json(col, phys, 0, &mut sink)?;
+                    sink.flush_buf()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn is_truthy(&self, phys: usize) -> bool {
+        match self {
+            Self::Bool(v) => v[phys] != 0,
+            Self::Generic(col) => col_row_is_truthy(col, phys),
+            _ => true,
+        }
+    }
+}
+
+/// Formats every row of `batch` as compact NDJSON directly into `buf`, hoisting column dispatch
+/// out of the row loop; returns `Ok(None)` if there are no rows to emit, else the last row's
+/// truthiness.
+fn format_batch_json_into(
+    batch: &VectorBatch<'_>,
+    prefixes: &[Vec<u8>],
+    is_obj_out: bool,
+    buf: &mut Vec<u8>,
+) -> Result<Option<bool>, WriteError> {
+    let n = batch.len();
+    if n == 0 || (!is_obj_out && batch.columns.is_empty()) {
+        return Ok(None);
+    }
+    let readers: Vec<_> = batch
+        .columns
+        .iter()
+        .map(DirectColReader::from_col)
+        .collect();
+    let sel = batch.sel.as_deref();
+    let has_absent = is_obj_out
+        && batch
+            .columns
+            .iter()
+            .any(|c| c.absent().is_some_and(|bm| bm.count_valid() > 0));
+    let per_row = if !is_obj_out {
+        20
+    } else if readers.is_empty() {
+        3
+    } else {
+        prefixes.iter().map(Vec::len).sum::<usize>() + readers.len().saturating_mul(16) + 2
+    };
+    buf.reserve(n.saturating_mul(per_row));
+    for r in 0..n {
+        let phys = sel.map_or(r, |s| s[r] as usize);
+        if !is_obj_out {
+            readers[0].write_row(phys, buf)?;
+            buf.push(b'\n');
+        } else if readers.is_empty() {
+            buf.extend_from_slice(b"{}\n");
+        } else if !has_absent {
+            for (ci, reader) in readers.iter().enumerate() {
+                if let Some(p) = prefixes.get(ci) {
+                    buf.extend_from_slice(p);
+                } else {
+                    buf.push(if ci == 0 { b'{' } else { b',' });
+                    write_json_escaped_str(alloc::format!("col_{ci}").as_bytes(), false, buf);
+                    buf.push(b':');
+                }
+                reader.write_row(phys, buf)?;
+            }
+            buf.extend_from_slice(b"}\n");
+        } else {
+            buf.push(b'{');
+            let mut first = true;
+            for (ci, (col, reader)) in batch.columns.iter().zip(&readers).enumerate() {
+                if col.is_absent(phys) {
+                    continue;
+                }
+                if !first {
+                    buf.push(b',');
+                }
+                first = false;
+                if let Some(p) = prefixes.get(ci) {
+                    buf.extend_from_slice(&p[1..]);
+                } else {
+                    write_json_escaped_str(alloc::format!("col_{ci}").as_bytes(), false, buf);
+                    buf.push(b':');
+                }
+                reader.write_row(phys, buf)?;
+            }
+            buf.extend_from_slice(b"}\n");
+        }
+    }
+    let last_phys = sel.map_or(n - 1, |s| s[n - 1] as usize);
+    Ok(Some(is_obj_out || readers[0].is_truthy(last_phys)))
+}
+
+/// Streaming columnar-to-JSON [`BatchSink`] for fixed-schema hybrid runs, fed in [`BatchSeq`]
+/// order by [`PipelineGraph`]'s reorder window; stops on the first `BrokenPipe`.
 struct JqJsonBatchSink<'a> {
     out: &'a mut dyn ByteWrite,
-    key_tokens: Vec<Vec<u8>>,
+    prefixes: Vec<Vec<u8>>,
     is_obj_out: bool,
-    drift_buf: Option<Vec<u8>>,
     res: MemoryReservation,
     buf: Vec<u8>,
-    tmp: String,
     emitted: u64,
     last_truthy: Option<bool>,
     broken_pipe: bool,
 }
 
-impl<'a> JqJsonBatchSink<'a> {
-    fn new(
-        out: &'a mut dyn ByteWrite,
-        out_names: &[String],
-        is_obj_out: bool,
-        drift_risk: bool,
-        budget: &crate::engine::BudgetPool,
-    ) -> Self {
-        let key_tokens = if is_obj_out {
-            build_json_key_tokens(out_names)
-        } else {
-            Vec::new()
+impl BatchSink for JqJsonBatchSink<'_> {
+    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        self.buf.clear();
+        let Some(truthy) =
+            format_batch_json_into(&batch, &self.prefixes, self.is_obj_out, &mut self.buf)?
+        else {
+            return Ok(());
         };
-        Self {
-            out,
-            key_tokens,
-            is_obj_out,
-            drift_buf: drift_risk.then(Vec::new),
-            res: budget.register_reservation(0),
-            buf: Vec::new(),
-            tmp: String::new(),
-            emitted: 0,
-            last_truthy: None,
-            broken_pipe: false,
+        if let Err(err) = self.out.write_all(&self.buf) {
+            self.broken_pipe = matches!(err, IoError::BrokenPipe);
+            return Err(EngineError::Io(err));
         }
-    }
-
-    fn flush_drift_buffer(&mut self) -> Result<(), WriteError> {
-        if let Some(buf) = self.drift_buf.take()
-            && !buf.is_empty()
-        {
-            self.out.write_all(&buf)?;
-        }
+        self.res.set_usage(self.buf.len())?;
+        let _ = self.res.set_usage(0);
+        self.emitted += batch.len() as u64;
+        self.last_truthy = Some(truthy);
         Ok(())
     }
 }
 
-impl BatchSink for JqJsonBatchSink<'_> {
-    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
-        let n = batch.len();
-        if n == 0 || (!self.is_obj_out && batch.columns.is_empty()) {
-            return Ok(());
-        }
-        let compact = WriteOptions {
-            compact: true,
-            ..WriteOptions::default()
-        };
-        let buf = core::mem::take(&mut self.buf);
-        let tmp = core::mem::take(&mut self.tmp);
-        let sel = batch.sel.as_deref();
-        let has_absent = self.is_obj_out && batch.columns.iter().any(|c| c.absent().is_some());
-        let ncols = batch.columns.len();
+/// Parallel NDJSON formatter for drift-risk hybrid runs: each worker formats its own batches and
+/// the caller writes their spans in [`BatchSeq`] order once the run finishes drift-free. The
+/// output is held whole until then, charged to the query budget.
+struct JqJsonParallelSink {
+    prefixes: Arc<[Vec<u8>]>,
+    is_obj_out: bool,
+    done: SyncLock<Vec<JqJsonWorker>>,
+}
 
-        let batch_written;
-        let write_res = {
-            let target: &mut dyn ByteWrite = match self.drift_buf.as_mut() {
-                Some(db) => db,
-                None => self.out,
-            };
-            let mut sink = JsonSink::with_buffers(target, &compact, None, false, buf, tmp);
-            let res: Result<(), WriteError> = (|| {
-                for r in 0..n {
-                    let phys = sel.map_or(r, |s| s[r] as usize);
-                    if !self.is_obj_out {
-                        write_col_row_json(&batch.columns[0], phys, 0, &mut sink)?;
-                        sink.push_byte(b'\n')?;
-                    } else if ncols == 0 {
-                        sink.push_bytes(b"{}\n")?;
-                    } else if !has_absent {
-                        for (ci, col) in batch.columns.iter().enumerate() {
-                            sink.push_byte(if ci == 0 { b'{' } else { b',' })?;
-                            if let Some(kt) = self.key_tokens.get(ci) {
-                                sink.push_bytes(kt)?;
-                            } else {
-                                let fallback = alloc::format!("col_{ci}");
-                                sink.push_json_str(fallback.as_bytes(), 0)?;
-                                sink.push_byte(b':')?;
-                            }
-                            write_col_row_json(col, phys, 0, &mut sink)?;
-                        }
-                        sink.push_bytes(b"}\n")?;
-                    } else {
-                        sink.push_byte(b'{')?;
-                        let mut first = true;
-                        for (ci, col) in batch.columns.iter().enumerate() {
-                            if col.is_absent(phys) {
-                                continue;
-                            }
-                            if !first {
-                                sink.push_byte(b',')?;
-                            }
-                            first = false;
-                            if let Some(kt) = self.key_tokens.get(ci) {
-                                sink.push_bytes(kt)?;
-                            } else {
-                                let fallback = alloc::format!("col_{ci}");
-                                sink.push_json_str(fallback.as_bytes(), 0)?;
-                                sink.push_byte(b':')?;
-                            }
-                            write_col_row_json(col, phys, 0, &mut sink)?;
-                        }
-                        sink.push_bytes(b"}\n")?;
-                    }
-                }
-                sink.flush_buf()
-            })();
-            batch_written = sink.written as usize;
-            (self.buf, self.tmp) = sink.into_buffers();
-            res
-        };
+struct JqJsonWorker {
+    prefixes: Arc<[Vec<u8>]>,
+    is_obj_out: bool,
+    bytes: Vec<u8>,
+    /// `(seq, start, end, last row truthy)` per formatted batch.
+    spans: Vec<(BatchSeq, usize, usize, bool)>,
+    rows: u64,
+    res: MemoryReservation,
+}
 
-        if let Err(err) = write_res {
-            if matches!(err, WriteError::Io(IoError::BrokenPipe)) {
-                self.broken_pipe = true;
-            }
-            return Err(EngineError::from(err));
+impl WorkerSink for JqJsonWorker {
+    fn consume_borrowed(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        ctx: &SinkContext<'_>,
+    ) -> Result<bool, EngineError> {
+        if ctx.stage_cancel.is_cancelled() {
+            return Ok(true);
         }
+        let start = self.bytes.len();
+        if let Some(truthy) =
+            format_batch_json_into(batch, &self.prefixes, self.is_obj_out, &mut self.bytes)?
+        {
+            self.res.set_usage(self.bytes.len())?;
+            self.spans
+                .push((batch.seq(), start, self.bytes.len(), truthy));
+            self.rows += batch.len() as u64;
+        }
+        Ok(false)
+    }
 
-        if let Some(db) = &self.drift_buf {
-            self.res.set_usage(db.len())?;
-        } else {
-            self.res.set_usage(batch_written)?;
-            let _ = self.res.set_usage(0);
-        }
-        let last_phys = sel.map_or(n - 1, |s| s[n - 1] as usize);
-        self.emitted += n as u64;
-        self.last_truthy = Some(self.is_obj_out || col_row_is_truthy(&batch.columns[0], last_phys));
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+impl PipelineSink for JqJsonParallelSink {
+    fn name(&self) -> &'static str {
+        "JqJsonEmit"
+    }
+
+    fn new_worker(
+        &self,
+        _: &[LogicalType],
+        ctx: &SinkContext<'_>,
+    ) -> Result<Box<dyn WorkerSink>, EngineError> {
+        Ok(Box::new(JqJsonWorker {
+            prefixes: Arc::clone(&self.prefixes),
+            is_obj_out: self.is_obj_out,
+            bytes: Vec::new(),
+            spans: Vec::new(),
+            rows: 0,
+            res: ctx.budget.register_reservation(0),
+        }))
+    }
+
+    fn finalize(
+        &self,
+        workers: Vec<Box<dyn WorkerSink>>,
+        _: &[LogicalType],
+        _: &SinkContext<'_>,
+        _: &dyn Executor,
+        _: &dyn CancelToken,
+        _: &mut dyn BatchSink,
+    ) -> Result<Option<StageArtifact>, EngineError> {
+        let ws = workers
+            .into_iter()
+            .filter_map(|w| w.into_any().downcast::<JqJsonWorker>().ok());
+        self.done.with(|d| d.extend(ws.map(|w| *w)));
+        Ok(None)
+    }
+}
+
+struct NoBatches;
+
+impl BatchSink for NoBatches {
+    fn push_batch(&mut self, _: OwnedBatch) -> Result<(), EngineError> {
         Ok(())
     }
 }
@@ -1302,6 +1429,7 @@ impl QueryEngine {
                 src,
                 &plan,
                 &hybrid.prefix.non_null_guarded_cols,
+                Sink::Collect,
                 exec,
                 cancel,
                 |graph, guard, _| {
@@ -1443,14 +1571,80 @@ impl QueryEngine {
         else {
             return Ok(None);
         };
-        let budget = super::exec::resolve_budget(self);
-        let drift_risk =
-            hybrid_plan_has_drift_risk(src, &plan, &hybrid.prefix.non_null_guarded_cols);
-        let mut sink = JqJsonBatchSink::new(out, &out_names, is_obj_out, drift_risk, &budget);
-        let ran = match self.run_hybrid_stage(
+        let non_null = &hybrid.prefix.non_null_guarded_cols;
+        let prefixes = if is_obj_out {
+            build_json_prefixes(&out_names)
+        } else {
+            Vec::new()
+        };
+        if hybrid_plan_has_drift_risk(src, &plan, non_null) {
+            // Late drift must leave `out` untouched, so nothing streams: workers format in
+            // parallel and the spans are written only after a drift-free run.
+            let sink = Arc::new(JqJsonParallelSink {
+                prefixes: prefixes.into(),
+                is_obj_out,
+                done: SyncLock::new(Vec::new()),
+            });
+            let ran = self.run_hybrid_stage(
+                src,
+                &plan,
+                non_null,
+                Sink::Custom(Arc::clone(&sink) as Arc<dyn PipelineSink>),
+                exec,
+                cancel,
+                |graph, guard, _| {
+                    graph.execute_dag_into_sink(&[guard], exec, cancel, clock, &mut NoBatches)
+                },
+            );
+            match ran {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(QueryError::Engine(EngineError::OutOfMemory)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            let workers = sink.done.with(core::mem::take);
+            let mut spans: Vec<_> = workers
+                .iter()
+                .flat_map(|w| {
+                    w.spans
+                        .iter()
+                        .map(|&(seq, s, e, t)| (seq, &w.bytes[s..e], t))
+                })
+                .collect();
+            spans.sort_unstable_by_key(|s| s.0);
+            let emitted = workers.iter().map(|w| w.rows).sum();
+            let last_truthy = spans.last().map(|s| s.2);
+            for (_, bytes, _) in &spans {
+                if let Err(err) = out.write_all(bytes) {
+                    return Ok(Some(JqStreamOutcome::from_write_err(
+                        WriteError::Io(err),
+                        emitted,
+                        last_truthy,
+                        true,
+                    )));
+                }
+            }
+            return Ok(Some(JqStreamOutcome::ok(
+                emitted,
+                last_truthy,
+                cfg.exit_status,
+                true,
+            )));
+        }
+        let mut sink = JqJsonBatchSink {
+            out,
+            prefixes,
+            is_obj_out,
+            res: super::exec::resolve_budget(self).register_reservation(0),
+            buf: Vec::new(),
+            emitted: 0,
+            last_truthy: None,
+            broken_pipe: false,
+        };
+        let ran = self.run_hybrid_stage(
             src,
             &plan,
-            &hybrid.prefix.non_null_guarded_cols,
+            non_null,
+            Sink::Collect,
             exec,
             cancel,
             |graph, guard, _| match graph.execute_dag_into_sink(
@@ -1464,42 +1658,23 @@ impl QueryEngine {
                 Err(EngineError::Io(IoError::BrokenPipe)) if sink.broken_pipe => Ok(true),
                 Err(e) => Err(e),
             },
-        ) {
-            Ok(v) => v,
-            Err(QueryError::Engine(EngineError::OutOfMemory)) if drift_risk => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        )?;
         let Some(hit_broken_pipe) = ran else {
-            if !drift_risk && sink.emitted > 0 {
+            if sink.emitted > 0 {
                 return Err(QueryError::Engine(EngineError::Overflow));
             }
             return Ok(None);
         };
-        if hit_broken_pipe {
-            return Ok(Some(JqStreamOutcome {
-                emitted: sink.emitted,
-                last_truthy: sink.last_truthy,
-                exit_code: 0,
-                halted: true,
-                broken_pipe: true,
-                used_hybrid_prefix: true,
-                error: None,
-            }));
-        }
-        if let Err(err) = sink.flush_drift_buffer() {
-            return Ok(Some(JqStreamOutcome::from_write_err(
-                err,
+        Ok(Some(if hit_broken_pipe {
+            JqStreamOutcome::from_write_err(
+                WriteError::Io(IoError::BrokenPipe),
                 sink.emitted,
                 sink.last_truthy,
                 true,
-            )));
-        }
-        Ok(Some(JqStreamOutcome::ok(
-            sink.emitted,
-            sink.last_truthy,
-            cfg.exit_status,
-            true,
-        )))
+            )
+        } else {
+            JqStreamOutcome::ok(sink.emitted, sink.last_truthy, cfg.exit_status, true)
+        }))
     }
 
     /// Executes a compiled jq query over this engine's primary [`TableSource`] and streams
@@ -1543,6 +1718,7 @@ impl QueryEngine {
                     src,
                     &plan,
                     &hybrid.prefix.non_null_guarded_cols,
+                    Sink::Collect,
                     exec,
                     cancel,
                     |graph, guard, _| match graph.execute_dag_into_sink(
@@ -1681,6 +1857,7 @@ impl QueryEngine {
         src: &dyn TableSource,
         plan: &PlanArena,
         non_null_guarded_cols: &[String],
+        sink: Sink,
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
         run: impl FnOnce(PipelineGraph, &JqDriftGuardSource, &[LogicalType]) -> Result<T, EngineError>,
@@ -1736,7 +1913,7 @@ impl QueryEngine {
         let exprs = Arc::new(exprs_owned);
         let mut stage = PipelineStage::new()
             .with_dialect(EvalDialect::Jq2vl)
-            .with_sink(Sink::Collect);
+            .with_sink(sink);
         if let Some(fid) = residual_filter {
             stage = stage.with_filter_arena(Arc::clone(&exprs), fid);
         }
@@ -2456,5 +2633,95 @@ mod tests {
             .map(|i| alloc::format!("{}", i * 10 + 1))
             .collect();
         assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn hybrid_parallel_json_sink_active_lt_workers_preserves_order_and_absent() {
+        use crate::host::{Executor, NeverCancel, NoopClock};
+        use crate::lang::sql::TableSchema;
+        use crate::ops::query::BatchTableSource;
+
+        struct ActiveOneExec;
+        impl Executor for ActiveOneExec {
+            fn parallelism(&self) -> usize {
+                4
+            }
+            fn run_parallel(&self, _workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+                task(0, 1);
+            }
+        }
+        struct DriftWrap(BatchTableSource);
+        impl TableSource for DriftWrap {
+            fn table_schema(&self) -> TableSchema {
+                self.0.table_schema()
+            }
+            fn may_drift_schema(&self) -> bool {
+                true
+            }
+            fn open_source(
+                &self,
+                projection: Option<&[usize]>,
+                predicates: &[ScanPredicate],
+                dynamic_filter: Option<Arc<crate::model::columnar::DynamicFilterSlot>>,
+                budget: Option<Arc<dyn BudgetAccount>>,
+                exec: &dyn Executor,
+                cancel: &dyn CancelToken,
+            ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+                self.0
+                    .open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
+            }
+        }
+
+        let schema =
+            TableSchema::from_pairs([("id", LogicalType::Int64), ("opt", LogicalType::Int64)]);
+        let mut batches = Vec::new();
+        for seq in [2u64, 0, 1] {
+            let mut opt = ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vec![seq as i64 * 10, seq as i64 * 10 + 1]),
+            );
+            // Row 1 has `opt` absent.
+            opt.set_absent(1);
+            batches.push(VectorBatch::dense(
+                vec![
+                    ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(vec![seq as i64 * 2, seq as i64 * 2 + 1]),
+                    ),
+                    opt,
+                ],
+                2,
+                seq,
+            ));
+        }
+        let eng = QueryEngine::new()
+            .with_primary(Arc::new(DriftWrap(BatchTableSource::new(schema, batches))));
+        let compiled = eng.compile_jq("{id: .id, opt: .opt}").unwrap();
+        let mut out = Vec::new();
+        let oc = eng
+            .try_query_jq_table_hybrid_into_json(
+                &compiled,
+                JqRunConfig::default(),
+                &ActiveOneExec,
+                &NeverCancel,
+                &NoopClock,
+                &mut out,
+            )
+            .unwrap()
+            .expect("hybrid path should run");
+        assert!(oc.used_hybrid_prefix);
+        assert_eq!(oc.emitted, 6);
+        let lines: Vec<&str> = core::str::from_utf8(&out).unwrap().lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                r#"{"id":0,"opt":0}"#,
+                r#"{"id":1}"#,
+                r#"{"id":2,"opt":10}"#,
+                r#"{"id":3}"#,
+                r#"{"id":4,"opt":20}"#,
+                r#"{"id":5}"#,
+            ]
+        );
     }
 }

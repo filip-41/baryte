@@ -195,6 +195,17 @@ impl StyWriteOptions {
     }
 }
 
+/// Pushdown predicate targeting a shredded field inside a `LogicalType::Variant` column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyVariantPredicate {
+    /// Zero-based projected column index referencing a `LogicalType::Variant` column.
+    pub col: usize,
+    /// Object field path inside the VARIANT value (e.g. `vec!["price".into()]`).
+    pub field_path: Vec<String>,
+    /// Predicate evaluated against the shredded field's zone-map statistics.
+    pub op: PredicateOp,
+}
+
 /// Configuration controlling `.sty` reading, projection, predicate pushdown, and memory caps.
 #[derive(Clone)]
 pub struct StyReadOptions {
@@ -202,6 +213,8 @@ pub struct StyReadOptions {
     pub projection: Option<Vec<usize>>,
     /// Pushdown predicates indexed by projected column index (`0..projected_cols`).
     pub predicates: Vec<ScanPredicate>,
+    /// Shredded VARIANT sub-field pushdown predicates indexed by projected column index.
+    pub variant_predicates: Vec<StyVariantPredicate>,
     /// Optional memory-budget account for owned decoded buffers.
     pub budget: Option<Arc<dyn BudgetAccount>>,
     /// Optional runtime dynamic filter slot published by hash joins / top-N operators.
@@ -219,6 +232,7 @@ impl core::fmt::Debug for StyReadOptions {
         f.debug_struct("StyReadOptions")
             .field("projection", &self.projection)
             .field("predicates", &self.predicates)
+            .field("variant_predicates", &self.variant_predicates)
             .field("has_budget", &self.budget.is_some())
             .field("has_dynamic_filter", &self.dynamic_filter.is_some())
             .field("max_page_bytes", &self.max_page_bytes)
@@ -234,6 +248,7 @@ impl Default for StyReadOptions {
         Self {
             projection: None,
             predicates: Vec::new(),
+            variant_predicates: Vec::new(),
             budget: None,
             dynamic_filter: None,
             max_page_bytes: MAX_PAGE_UNCOMPRESSED_BYTES,
@@ -1843,63 +1858,15 @@ impl StyReader {
         field_path: &[&str],
         pred: &PredicateOp,
     ) -> Result<bool, StyError> {
-        let f = &self.meta.footer;
-        let &rid = self
-            .meta
-            .schema
-            .top_col_ids
-            .get(col_idx)
-            .ok_or(StyError::InvalidArgument("col_idx OOB"))?;
-        let stripe = f
-            .stripes
-            .get(stripe_idx)
-            .ok_or(StyError::InvalidArgument("stripe_idx OOB"))?;
-        let joined = encode_shred_path(field_path);
-        let Some(node) = f.variant_shred.iter().find(|n| {
-            n.root_variant_col_id == rid
-                && f.string_pool.get_str(n.field_path_str_id).ok() == Some(joined.as_str())
-        }) else {
-            return Ok(true);
-        };
-        if !node.is_residual_all_null() {
-            return Ok(true);
-        }
-        let ch = &f.col_chunks[(stripe.chunk_start_idx as usize) + col_idx];
-        let ps = ch.first_data_page_idx as usize;
-        let (mut dec, mut io_b, mut dec_b) = (BlockDecompressor::new(), Vec::new(), Vec::new());
-        for pd in &f.pages[ps..ps + ch.data_page_count as usize] {
-            let (hdr, pay) = read_page_frame_borrowed(
-                &self.reader,
-                pd,
-                stripe_idx,
-                ch.physical_col_id,
-                self.meta.header.max_cascade,
-                self.max_page_bytes,
-                &mut io_b,
-            )?;
-            let Some((sh, onulls, orows)) = decode_shredded_variant_page(
-                &hdr,
-                pay,
-                &mut dec,
-                &mut dec_b,
-                self.max_page_bytes,
-                true,
-            )?
-            else {
-                return Ok(true);
-            };
-            if variant_shred_may_match(
-                node,
-                &sh,
-                u64::from(onulls),
-                u64::from(orows),
-                field_path,
-                pred,
-            ) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        variant_field_may_match_raw(
+            &self.reader,
+            &self.meta,
+            self.max_page_bytes,
+            col_idx,
+            stripe_idx,
+            field_path,
+            pred,
+        )
     }
 
     /// Reads one complete stripe with an optional column projection (M4.2 `.dbsty/` seam).
@@ -2223,7 +2190,12 @@ impl StyFileSource {
         cancel: &dyn CancelToken,
     ) -> Result<Self, StyError> {
         let projection = resolve_projection(&meta, opts.projection.as_deref())?;
-        if opts.predicates.iter().any(|p| p.col >= projection.len()) {
+        if opts.predicates.iter().any(|p| p.col >= projection.len())
+            || opts
+                .variant_predicates
+                .iter()
+                .any(|p| p.col >= projection.len())
+        {
             return Err(StyError::InvalidArgument("predicate col OOB"));
         }
         let projected_types = projection
@@ -2233,13 +2205,22 @@ impl StyFileSource {
         let mut pred_proj_cols: Vec<usize> = opts.predicates.iter().map(|p| p.col).collect();
         pred_proj_cols.sort_unstable();
         pred_proj_cols.dedup();
+        let max_page_bytes = opts.max_page_bytes.min(MAX_PAGE_UNCOMPRESSED_BYTES);
         let total_stripes = meta.footer.stripes.len();
         let mut surviving_stripes = Vec::new();
         for s in 0..total_stripes {
             if cancel.is_cancelled() {
                 return Err(StyError::Cancelled);
             }
-            if stripe_may_match(&reader, &meta, s, &projection, &opts.predicates)? {
+            if stripe_may_match(
+                &reader,
+                &meta,
+                s,
+                &projection,
+                &opts.predicates,
+                &opts.variant_predicates,
+                max_page_bytes,
+            )? {
                 surviving_stripes.push(s);
             }
         }
@@ -2253,7 +2234,7 @@ impl StyFileSource {
             pred_proj_cols,
             budget: opts.budget,
             dynamic_filter: opts.dynamic_filter,
-            max_page_bytes: opts.max_page_bytes.min(MAX_PAGE_UNCOMPRESSED_BYTES),
+            max_page_bytes,
             verify_crc: opts.verify_crc,
             surviving_stripes,
             next_morsel: AtomicUsize::new(0),
@@ -2331,6 +2312,8 @@ impl StyFileSource {
                 morsel.stripe_idx,
                 &self.projection,
                 dp.predicates(),
+                &[],
+                self.max_page_bytes,
             )?
         {
             self.stats.stripes_pruned.fetch_add(1, Ordering::Relaxed);
@@ -2728,12 +2711,75 @@ fn read_column_chunk_pages(
     Ok(concat_column_vectors(decoded, ty, budget))
 }
 
+fn variant_field_may_match_raw(
+    reader: &Arc<dyn ReadAt>,
+    meta: &StyFileMeta,
+    max_page_bytes: usize,
+    col_idx: usize,
+    stripe_idx: usize,
+    field_path: &[&str],
+    pred: &PredicateOp,
+) -> Result<bool, StyError> {
+    let f = &meta.footer;
+    let &rid = meta
+        .schema
+        .top_col_ids
+        .get(col_idx)
+        .ok_or(StyError::InvalidArgument("col_idx OOB"))?;
+    let stripe = f
+        .stripes
+        .get(stripe_idx)
+        .ok_or(StyError::InvalidArgument("stripe_idx OOB"))?;
+    let joined = encode_shred_path(field_path);
+    let Some(node) = f.variant_shred.iter().find(|n| {
+        n.root_variant_col_id == rid
+            && f.string_pool.get_str(n.field_path_str_id).ok() == Some(joined.as_str())
+    }) else {
+        return Ok(true);
+    };
+    if !node.is_residual_all_null() {
+        return Ok(true);
+    }
+    let ch = &f.col_chunks[(stripe.chunk_start_idx as usize) + col_idx];
+    let ps = ch.first_data_page_idx as usize;
+    let (mut dec, mut io_b, mut dec_b) = (BlockDecompressor::new(), Vec::new(), Vec::new());
+    for pd in &f.pages[ps..ps + ch.data_page_count as usize] {
+        let (hdr, pay) = read_page_frame_borrowed(
+            reader,
+            pd,
+            stripe_idx,
+            ch.physical_col_id,
+            meta.header.max_cascade,
+            max_page_bytes,
+            &mut io_b,
+        )?;
+        let Some((sh, onulls, orows)) =
+            decode_shredded_variant_page(&hdr, pay, &mut dec, &mut dec_b, max_page_bytes, true)?
+        else {
+            return Ok(true);
+        };
+        if variant_shred_may_match(
+            node,
+            &sh,
+            u64::from(onulls),
+            u64::from(orows),
+            field_path,
+            pred,
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn stripe_may_match(
     reader: &Arc<dyn ReadAt>,
     meta: &StyFileMeta,
     stripe_idx: usize,
     projection: &[usize],
     predicates: &[ScanPredicate],
+    variant_predicates: &[StyVariantPredicate],
+    max_page_bytes: usize,
 ) -> Result<bool, StyError> {
     let cs = meta.footer.stripes[stripe_idx].chunk_start_idx as usize;
     for pred in predicates {
@@ -2764,6 +2810,23 @@ fn stripe_may_match(
             if !sbbf_may_match(&decode_sbbf_parquet(&raw, sb)?, ty, pred) {
                 return Ok(false);
             }
+        }
+    }
+    for vp in variant_predicates {
+        let Some(&tc) = projection.get(vp.col) else {
+            continue;
+        };
+        let path_refs: Vec<&str> = vp.field_path.iter().map(String::as_str).collect();
+        if !variant_field_may_match_raw(
+            reader,
+            meta,
+            max_page_bytes,
+            tc,
+            stripe_idx,
+            &path_refs,
+            &vp.op,
+        )? {
+            return Ok(false);
         }
     }
     Ok(true)

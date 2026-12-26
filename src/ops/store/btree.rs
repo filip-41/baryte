@@ -13,18 +13,18 @@ use crate::io::checksum::{Crc32c, mask_crc32c};
 
 use super::wire::{
     LeCursor, MAX_PAGE_SIZE_EXP, MIN_PAGE_SIZE_EXP, copy_vec, mvcc_key, split_mvcc_key,
-    try_reserve_exact_checked, wire_usize,
+    try_reserve_exact_checked, vec_zeroed, wire_usize,
 };
 use super::{CommitSeq, DbError, PageId};
 
-pub(crate) type KvEntry = (Vec<u8>, Vec<u8>);
+type KvEntry = (Vec<u8>, Vec<u8>);
 type PagePtr = (PageId, u32);
 type BranchSep = (PageId, u32, Vec<u8>);
 type BranchContents = (Vec<BranchSep>, PagePtr);
 type PendingFreeScan = (Vec<PageId>, Vec<(CommitSeq, PageId)>);
 pub(crate) type KvOp = (Vec<u8>, Option<Vec<u8>>);
-pub(crate) const PAGE_HEADER_LEN: usize = 64;
-pub(crate) const PAGE_MAGIC: [u8; 4] = *b"DBPG";
+const PAGE_HEADER_LEN: usize = 64;
+const PAGE_MAGIC: [u8; 4] = *b"DBPG";
 const SLOT_LEN: usize = 8;
 const BRANCH_PTR_LEN: usize = 16;
 const MAX_TREE_LEVEL: u8 = 32;
@@ -79,7 +79,7 @@ type WriteCtx = (PageDomain, CommitSeq);
 type SlotEntry = (u16, u16, u32);
 
 #[derive(Clone, Copy)]
-pub(crate) struct PageHeader {
+struct PageHeader {
     kind: u8,
     domain: u8,
     level: u8,
@@ -322,20 +322,6 @@ fn lower_bound_slot(hdr: &PageHeader, page: &[u8], target: &[u8]) -> Result<usiz
     Ok(lo)
 }
 
-fn read_verified_page_into(
-    reader: &dyn ReadAt,
-    ps: usize,
-    pid: PageId,
-    exp_crc: Option<u32>,
-    buf: &mut [u8],
-) -> Result<PageHeader, DbError> {
-    let off = pid
-        .checked_mul(ps as u64)
-        .ok_or(DbError::CorruptIndex("page offset"))?;
-    reader.read_exact_at(off, buf)?;
-    PageHeader::decode_verified(buf, pid, exp_crc)
-}
-
 fn read_verified_page(
     reader: &dyn ReadAt,
     ps: usize,
@@ -348,7 +334,11 @@ fn read_verified_page(
         try_reserve_exact_checked(buf, ps)?;
         buf.resize(ps, 0);
     }
-    read_verified_page_into(reader, ps, pid, exp_crc, buf)
+    let off = pid
+        .checked_mul(ps as u64)
+        .ok_or(DbError::CorruptIndex("page offset"))?;
+    reader.read_exact_at(off, buf)?;
+    PageHeader::decode_verified(buf, pid, exp_crc)
 }
 
 fn check_tree_node(
@@ -376,9 +366,7 @@ fn encode_slotted(
 ) -> Result<(Vec<u8>, u32), DbError> {
     let (kind, level, pid, rm) = meta;
     let (first, last) = fences;
-    let mut pg = Vec::new();
-    try_reserve_exact_checked(&mut pg, ps)?;
-    pg.resize(ps, 0);
+    let mut pg = vec_zeroed(ps)?;
     let sc = u16::try_from(count).map_err(|_| DbError::InvalidArgument("slot ovf"))?;
     let pl = if count >= 2 {
         common_prefix_len(first, last)
@@ -588,35 +576,8 @@ fn seek_step(
     }
 }
 
-fn seek_first_ge(
-    reader: &dyn ReadAt,
-    exp: u8,
-    domain: PageDomain,
-    mut cur: PagePtr,
-    probe: &[u8],
-) -> Result<Option<KvEntry>, DbError> {
-    if cur.0 == 0 {
-        return Ok(None);
-    }
-    let ps = page_size_from_exp(exp)?;
-    let max_pages = reader.len() / (ps as u64);
-    let mut stack = [0u8; 1 << MAX_PAGE_SIZE_EXP];
-    let buf = &mut stack[..ps];
-    let mut exp_lvl = None::<u8>;
-    for _ in 0..=MAX_TREE_LEVEL {
-        ensure_idx(cur.0 > 0 && cur.0 < max_pages, "B+Tree page_id OOB")?;
-        let hdr = read_verified_page_into(reader, ps, cur.0, Some(cur.1), buf)?;
-        match seek_step(&hdr, buf, domain, exp_lvl, probe)? {
-            SeekStep::Found(res) => return Ok(res),
-            SeekStep::Next(next, lvl) => (cur, exp_lvl) = (next, Some(lvl)),
-        }
-    }
-    Err(DbError::CorruptIndex("B+Tree depth exceeded"))
-}
-
 /// Seeks the newest MVCC version of `user_key` with `commit_seq <= read_seq` using `cache`,
 /// skipping both `pread` and CRC recomputation on verified page-cache hits.
-#[allow(dead_code)] // Ready for `db.rs` wiring once concurrent Wave 2b lands.
 pub(crate) fn seek_mvcc_cached(
     cache: &IdxPageCache,
     domain: PageDomain,
@@ -643,26 +604,6 @@ pub(crate) fn seek_mvcc_cached(
         }
     }
     Err(DbError::CorruptIndex("B+Tree depth exceeded"))
-}
-
-/// Seeks the newest MVCC version of `user_key` with `commit_seq <= read_seq` in `domain`.
-pub(crate) fn seek_mvcc_in(
-    reader: &dyn ReadAt,
-    exp: u8,
-    domain: PageDomain,
-    root: (PageId, u32),
-    user_key: &[u8],
-    read_seq: CommitSeq,
-) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
-    if root.0 == 0 {
-        return Ok(None);
-    }
-    let probe = mvcc_key(user_key, read_seq)?;
-    let Some((fk, val)) = seek_first_ge(reader, exp, domain, root, &probe)? else {
-        return Ok(None);
-    };
-    let (fuk, fseq) = split_mvcc_key(&fk)?;
-    Ok((fuk == user_key && fseq <= read_seq).then_some((fseq, val)))
 }
 
 pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -843,13 +784,6 @@ impl PageAllocator<'_> {
         self.cache.invalidate(pid);
         Ok(res?)
     }
-
-    fn read_page(&self, pid: PageId, crc: u32, buf: &mut Vec<u8>) -> Result<PageHeader, DbError> {
-        let (hdr, page) = read_verified_page_cached(self.cache, pid, crc)?;
-        buf.clear();
-        buf.extend_from_slice(&page);
-        Ok(hdr)
-    }
 }
 
 fn load_free_bitmap(
@@ -908,11 +842,10 @@ fn write_free_bitmap_chain(
     }
     let total_b = wire_usize(alloc.allocated_pages.div_ceil(8), DbError::OutOfMemory)?;
     alloc.ensure_bits(alloc.allocated_pages)?;
-    let (mut next_ptr, mut page) = ((0u64, 0u32), Vec::new());
-    try_reserve_exact_checked(&mut page, alloc.ps)?;
+    let mut page = vec_zeroed(alloc.ps)?;
+    let mut next_ptr = (0u64, 0u32);
     for (idx, &pid) in fb_pages.iter().enumerate().rev() {
-        page.clear();
-        page.resize(alloc.ps, 0);
+        page.fill(0);
         let (s, e) = (idx * pay_b, ((idx + 1) * pay_b).min(total_b));
         if s < e {
             page[PAGE_HEADER_LEN..PAGE_HEADER_LEN + (e - s)]
@@ -1110,16 +1043,15 @@ fn apply_ops_rec(
         depth <= MAX_TREE_LEVEL && alloc.retired.insert(node.0),
         "B+Tree depth or DAG violation",
     )?;
-    let mut buf = Vec::new();
-    let hdr = alloc.read_page(node.0, node.1, &mut buf)?;
+    let (hdr, page) = read_verified_page_cached(alloc.cache, node.0, node.1)?;
     check_tree_node(&hdr, ctx.0, exp_lvl)?;
     match hdr.kind {
         KIND_LEAF => {
-            let merged = merge_leaf_ops(decode_leaf_all(&hdr, &buf)?, ops)?;
+            let merged = merge_leaf_ops(decode_leaf_all(&hdr, &page)?, ops)?;
             emit_leaf_nodes(alloc, ctx, merged)
         }
         KIND_BRANCH => {
-            let (level, (seps, right)) = (hdr.level, decode_branch_all(&hdr, &buf)?);
+            let (level, (seps, right)) = (hdr.level, decode_branch_all(&hdr, &page)?);
             let (mut new_ch, mut pos) = (Vec::new(), 0usize);
             for ci in 0..=seps.len() {
                 let s = pos;
@@ -1168,17 +1100,12 @@ fn coalesce_leaves(
     children: Vec<BuiltNode>,
 ) -> Result<Vec<BuiltNode>, DbError> {
     let quarter = alloc.ps / 4;
-    let (mut out, mut ba, mut bb, mut i) = (
-        Vec::with_capacity(children.len()),
-        Vec::new(),
-        Vec::new(),
-        0,
-    );
+    let (mut out, mut i) = (Vec::with_capacity(children.len()), 0);
     while i < children.len() {
         if i + 1 < children.len() {
             let ((pa, ca, _), (pb, cb, _)) = (&children[i], &children[i + 1]);
-            let ha = alloc.read_page(*pa, *ca, &mut ba)?;
-            let hb = alloc.read_page(*pb, *cb, &mut bb)?;
+            let (ha, ba) = read_verified_page_cached(alloc.cache, *pa, *ca)?;
+            let (hb, bb) = read_verified_page_cached(alloc.cache, *pb, *cb)?;
             let ua = alloc.ps - usize::from(ha.heap_free_end - ha.heap_free_start);
             let ub = alloc.ps - usize::from(hb.heap_free_end - hb.heap_free_start);
             if ha.kind == KIND_LEAF && hb.kind == KIND_LEAF && (ua < quarter || ub < quarter) {
@@ -1246,6 +1173,8 @@ pub(crate) struct IdxPageCache {
     slots: SyncLock<(u64, Vec<Option<CachedSlot>>)>,
 }
 
+type CacheHit = (Arc<[u8]>, Option<(u32, PageHeader)>);
+
 impl IdxPageCache {
     fn new(inner: Arc<dyn ReadAt>, ps: usize) -> Self {
         let n = (PAGE_CACHE_BYTES / ps).max(1);
@@ -1262,22 +1191,43 @@ impl IdxPageCache {
             s[(pid % n as u64) as usize] = None;
         });
     }
+    fn lookup(&self, pid: PageId) -> (u64, Option<CacheHit>) {
+        self.slots.with(|(g, s)| {
+            let slot = s[(pid % s.len() as u64) as usize]
+                .as_ref()
+                .filter(|e| e.pid == pid)
+                .map(|e| (Arc::clone(&e.bytes), e.verified));
+            (*g, slot)
+        })
+    }
+    fn insert_if_gen(
+        &self,
+        g0: u64,
+        pid: PageId,
+        bytes: Arc<[u8]>,
+        verified: Option<(u32, PageHeader)>,
+    ) {
+        self.slots.with(|(g, s)| {
+            if *g == g0 {
+                let n = s.len();
+                s[(pid % n as u64) as usize] = Some(CachedSlot {
+                    pid,
+                    bytes,
+                    verified,
+                });
+            }
+        });
+    }
 }
 
 /// Reads and verifies index page `pid` against `exp_crc` via `cache`, skipping both I/O and CRC
 /// recomputation when the cached page was already verified for the same `(pid, exp_crc)`.
-pub(crate) fn read_verified_page_cached(
+fn read_verified_page_cached(
     cache: &IdxPageCache,
     pid: PageId,
     exp_crc: u32,
 ) -> Result<(PageHeader, Arc<[u8]>), DbError> {
-    let (g0, hit) = cache.slots.with(|(g, s)| {
-        let slot = s[(pid % s.len() as u64) as usize]
-            .as_ref()
-            .filter(|e| e.pid == pid)
-            .map(|e| (Arc::clone(&e.bytes), e.verified));
-        (*g, slot)
-    });
+    let (g0, hit) = cache.lookup(pid);
     if let Some((bytes, verified)) = hit {
         if let Some((crc, hdr)) = verified
             && crc == exp_crc
@@ -1285,37 +1235,17 @@ pub(crate) fn read_verified_page_cached(
             return Ok((hdr, bytes));
         }
         let hdr = PageHeader::decode_verified(&bytes, pid, Some(exp_crc))?;
-        cache.slots.with(|(g, s)| {
-            if *g == g0 {
-                let n = s.len();
-                s[(pid % n as u64) as usize] = Some(CachedSlot {
-                    pid,
-                    bytes: Arc::clone(&bytes),
-                    verified: Some((exp_crc, hdr)),
-                });
-            }
-        });
+        cache.insert_if_gen(g0, pid, Arc::clone(&bytes), Some((exp_crc, hdr)));
         return Ok((hdr, bytes));
     }
     let off = pid
         .checked_mul(cache.ps as u64)
         .ok_or(DbError::CorruptIndex("page offset"))?;
-    let mut buf = Vec::new();
-    try_reserve_exact_checked(&mut buf, cache.ps)?;
-    buf.resize(cache.ps, 0);
+    let mut buf = vec_zeroed(cache.ps)?;
     cache.inner.read_exact_at(off, &mut buf)?;
     let hdr = PageHeader::decode_verified(&buf, pid, Some(exp_crc))?;
     let bytes = Arc::<[u8]>::from(buf);
-    cache.slots.with(|(g, s)| {
-        if *g == g0 {
-            let n = s.len();
-            s[(pid % n as u64) as usize] = Some(CachedSlot {
-                pid,
-                bytes: Arc::clone(&bytes),
-                verified: Some((exp_crc, hdr)),
-            });
-        }
-    });
+    cache.insert_if_gen(g0, pid, Arc::clone(&bytes), Some((exp_crc, hdr)));
     Ok((hdr, bytes))
 }
 
@@ -1328,29 +1258,13 @@ impl ReadAt for IdxPageCache {
             return self.inner.read_exact_at(off, buf);
         }
         let pid = off / self.ps as u64;
-        let (g0, hit) = self.slots.with(|(g, s)| {
-            let e = s[(pid % s.len() as u64) as usize]
-                .as_ref()
-                .filter(|c| c.pid == pid)
-                .map(|c| Arc::clone(&c.bytes));
-            (*g, e)
-        });
-        if let Some(b) = hit {
+        let (g0, hit) = self.lookup(pid);
+        if let Some((b, _)) = hit {
             buf.copy_from_slice(&b);
             return Ok(());
         }
         self.inner.read_exact_at(off, buf)?;
-        let bytes = Arc::<[u8]>::from(&*buf);
-        self.slots.with(|(g, s)| {
-            if *g == g0 {
-                let n = s.len();
-                s[(pid % n as u64) as usize] = Some(CachedSlot {
-                    pid,
-                    bytes,
-                    verified: None,
-                });
-            }
-        });
+        self.insert_if_gen(g0, pid, Arc::<[u8]>::from(&*buf), None);
         Ok(())
     }
 }
@@ -1371,26 +1285,21 @@ impl CowBTreeStore {
         page_size_exp: u8,
     ) -> Result<(Self, CowRoots, u64), DbError> {
         let ps = page_size_from_exp(page_size_exp)?;
-        let mut pg = Vec::new();
-        try_reserve_exact_checked(&mut pg, ps)?;
-        pg.resize(ps, 0);
-        let _ = PageHeader::blank(KIND_HEADER, DOMAIN_META, 0, ps).encode_into(
-            &mut pg,
-            0,
-            0,
-            (0, 0),
-            (0, 0),
-        );
-        file.write_all_at(0, &pg)?;
-        pg.fill(0);
-        let crc1 = PageHeader::blank(KIND_FREE_BITMAP, DOMAIN_META, 0, ps).encode_into(
-            &mut pg,
-            1,
-            0,
-            (0, 0),
-            (0, 0),
-        );
-        file.write_all_at(ps as u64, &pg)?;
+        let mut pg = vec_zeroed(ps)?;
+        let mut init_page = |kind: u8, pid: PageId| -> Result<u32, DbError> {
+            pg.fill(0);
+            let crc = PageHeader::blank(kind, DOMAIN_META, 0, ps).encode_into(
+                &mut pg,
+                pid,
+                0,
+                (0, 0),
+                (0, 0),
+            );
+            file.write_all_at(pid * (ps as u64), &pg)?;
+            Ok(crc)
+        };
+        init_page(KIND_HEADER, 0)?;
+        let crc1 = init_page(KIND_FREE_BITMAP, 1)?;
         file.sync_data()?;
         let mut roots = CowRoots::default();
         roots.set_root(3, (1, crc1));
@@ -1435,7 +1344,6 @@ impl CowBTreeStore {
     pub(crate) fn reader_arc(&self) -> Arc<dyn ReadAt> {
         Arc::clone(&self.reader) as Arc<dyn ReadAt>
     }
-    #[allow(dead_code)] // Ready for `db.rs` wiring once concurrent Wave 2b lands.
     pub(crate) fn page_cache(&self) -> Arc<IdxPageCache> {
         Arc::clone(&self.reader)
     }
@@ -1517,9 +1425,8 @@ impl CowBTreeStore {
                 build_tree(&mut alloc, ctx, ins)?
             } else {
                 let nodes = apply_ops_rec(&mut alloc, cur, ctx, &sorted_ops, 0, None)?;
-                let mut b = Vec::new();
-                let lvl = alloc
-                    .read_page(cur.0, cur.1, &mut b)?
+                let lvl = read_verified_page_cached(alloc.cache, cur.0, cur.1)?
+                    .0
                     .level
                     .saturating_add(1);
                 finish_root(&mut alloc, ctx, nodes, lvl)?
@@ -1702,6 +1609,49 @@ mod tests {
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::wire::{encode_pk_key, encode_pk_scalar};
     use crate::ops::store::{SegmentKind, TableId};
+
+    fn seek_first_ge(
+        reader: &dyn ReadAt,
+        exp: u8,
+        domain: PageDomain,
+        mut cur: PagePtr,
+        probe: &[u8],
+    ) -> Result<Option<KvEntry>, DbError> {
+        if cur.0 == 0 {
+            return Ok(None);
+        }
+        let ps = page_size_from_exp(exp)?;
+        let max_pages = reader.len() / (ps as u64);
+        let mut buf = Vec::new();
+        let mut exp_lvl = None::<u8>;
+        for _ in 0..=MAX_TREE_LEVEL {
+            ensure_idx(cur.0 > 0 && cur.0 < max_pages, "B+Tree page_id OOB")?;
+            let hdr = read_verified_page(reader, ps, cur.0, Some(cur.1), &mut buf)?;
+            match seek_step(&hdr, &buf, domain, exp_lvl, probe)? {
+                SeekStep::Found(res) => return Ok(res),
+                SeekStep::Next(next, lvl) => (cur, exp_lvl) = (next, Some(lvl)),
+            }
+        }
+        Err(DbError::CorruptIndex("B+Tree depth exceeded"))
+    }
+    fn seek_mvcc_in(
+        reader: &dyn ReadAt,
+        exp: u8,
+        domain: PageDomain,
+        root: (PageId, u32),
+        user_key: &[u8],
+        read_seq: CommitSeq,
+    ) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
+        if root.0 == 0 {
+            return Ok(None);
+        }
+        let probe = mvcc_key(user_key, read_seq)?;
+        let Some((fk, val)) = seek_first_ge(reader, exp, domain, root, &probe)? else {
+            return Ok(None);
+        };
+        let (fuk, fseq) = split_mvcc_key(&fk)?;
+        Ok((fuk == user_key && fseq <= read_seq).then_some((fseq, val)))
+    }
 
     impl CowBTreeStore {
         fn apply_batch(

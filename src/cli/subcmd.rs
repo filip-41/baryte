@@ -493,6 +493,66 @@ fn lookup_dv_pointer<'a>(root: &'a DiffValue, ptr: &str) -> Option<&'a DiffValue
     Some(cur)
 }
 
+fn lookup_tape_pointer(tape: &stury::model::TreeTape<'_>, ptr: &str) -> Option<DiffValue> {
+    use stury::model::NodeKind;
+    let ns = tape.nodes();
+    if ns.is_empty() {
+        return None;
+    }
+    if ptr.is_empty() {
+        return Some(DiffValue::from_tape(tape, 0));
+    }
+    let rest = ptr.strip_prefix('/')?;
+    let mut cur = 0usize;
+    let mut tmp = Vec::new();
+    for raw in rest.split('/') {
+        let seg = raw.replace("~1", "/").replace("~0", "~");
+        let end = tape.next_sibling(cur).min(ns.len());
+        match ns[cur].kind() {
+            Some(NodeKind::Object) => {
+                let (mut ki, mut found) = (cur + 1, None);
+                while ki < end {
+                    let vi = tape.next_sibling(ki);
+                    if vi < end && tape.decode_string_lossy(ns[ki], &mut tmp) == seg {
+                        found = Some(vi);
+                    }
+                    ki = tape.next_sibling(vi);
+                }
+                cur = found?;
+            }
+            Some(NodeKind::Array) => {
+                let target = seg.parse::<usize>().ok()?;
+                let (mut ci, mut idx, mut found) = (cur + 1, 0usize, None);
+                while ci < end {
+                    if idx == target {
+                        found = Some(ci);
+                        break;
+                    }
+                    ci = tape.next_sibling(ci);
+                    idx += 1;
+                }
+                cur = found?;
+            }
+            _ => return None,
+        }
+    }
+    Some(DiffValue::from_tape(tape, cur))
+}
+
+enum LeftLookup {
+    Doc(DiffValue),
+    Removed(Vec<Option<DiffValue>>),
+}
+
+impl LeftLookup {
+    fn get(&self, op_idx: usize, path: &str) -> Option<&DiffValue> {
+        match self {
+            Self::Doc(d) => lookup_dv_pointer(d, path),
+            Self::Removed(vs) => vs.get(op_idx).and_then(Option::as_ref),
+        }
+    }
+}
+
 fn parse_dv(b: &[u8], fmt: F, nm: &str, ro: &ReadOptions) -> Result<DiffValue, E> {
     with_doc_tape::<_, stury::model::SourceError>(b, fmt, ro, |t, _| Ok(DiffValue::from_tape(t, 0)))
         .map_err(|e| source_err_to_cli(nm, e))
@@ -508,10 +568,11 @@ fn parse_multi_dv(b: &[u8], fmt: F, nm: &str, ro: &ReadOptions) -> Result<Vec<Di
     Ok(docs)
 }
 
-fn diff_ops_to_json(ops: &[DiffOp], left_doc: Option<&DiffValue>) -> String {
+fn diff_ops_to_json(ops: &[DiffOp], left: &LeftLookup) -> String {
     let items: Vec<ScalarValue> = ops
         .iter()
-        .map(|op| match op {
+        .enumerate()
+        .map(|(i, op)| match op {
             DiffOp::Add { path, value } => ScalarValue::Struct(vec![
                 (Box::from("op"), ScalarValue::Utf8("add".into())),
                 (Box::from("path"), ScalarValue::Utf8(path.clone())),
@@ -522,7 +583,7 @@ fn diff_ops_to_json(ops: &[DiffOp], left_doc: Option<&DiffValue>) -> String {
                     (Box::from("op"), ScalarValue::Utf8("remove".into())),
                     (Box::from("path"), ScalarValue::Utf8(path.clone())),
                 ];
-                if let Some(old) = left_doc.and_then(|d| lookup_dv_pointer(d, path)) {
+                if let Some(old) = left.get(i, path) {
                     fs.push((Box::from("old_value"), old.to_scalar()));
                 }
                 ScalarValue::Struct(fs)
@@ -601,7 +662,7 @@ fn push_colored_ln(buf: &mut String, color: bool, ansi: &str, line: &str) {
 
 pub(crate) fn run_diff(o: &CliOptions) -> Res {
     use stury::ops::diff::{
-        DEFAULT_MAX_DEPTH, DiffOp as DO, DiffOptions, DiffValue as DV, diff_batches,
+        DEFAULT_MAX_DEPTH, DiffOp as DO, DiffOptions, DiffValue as DV, diff_batches, diff_tapes,
         diff_to_json_patch, diff_values,
     };
     if o.files.len() != 2 {
@@ -776,21 +837,65 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         scan_table_to_scalar_rows(tbl.as_ref(), pool.select(None), p, &mut rows)?;
         Ok(DV::from_scalar(&ScalarValue::List(rows)))
     };
-    let (left_dv, right_dv) = (load_dv(so, fo, po)?, load_dv(sn, fn_, pn)?);
-    let ops = diff_values(&left_dv, &right_dv, &dopts).map_err(E::rt)?;
+    let single_tree = |fl: C| fl.contains(C::READ_TREE) && !fl.contains(C::MULTI_DOC);
+    // Two single trees diff straight off their tapes; removed old values are resolved directly on
+    // the left tape (falling back to full materialization only for non-object/array roots like XML).
+    let (ops, left) = if single_tree(fo.caps().flags) && single_tree(fn_.caps().flags) {
+        let (bo, bn) = (
+            so.read_all_bounded(o.max_memory)?,
+            sn.read_all_bounded(o.max_memory)?,
+        );
+        with_doc_tape::<_, stury::model::SourceError>(&bo, fo, &ro, |to, _| {
+            Ok(
+                with_doc_tape::<_, stury::model::SourceError>(&bn, fn_, &ro, |tn, _| {
+                    Ok(diff_tapes(to, tn, &dopts))
+                })
+                .map_err(|e| source_err_to_cli(pn, e))
+                .and_then(|r| r.map_err(E::rt))
+                .map(|ops| {
+                    let has_rem =
+                        !o.emit_patch && ops.iter().any(|op| matches!(op, DO::Remove { .. }));
+                    let left = if !has_rem {
+                        LeftLookup::Removed(Vec::new())
+                    } else if matches!(
+                        to.nodes().first().and_then(|n| n.kind()),
+                        Some(stury::model::NodeKind::Object | stury::model::NodeKind::Array)
+                    ) {
+                        let vals: Vec<Option<DV>> = ops
+                            .iter()
+                            .map(|op| match op {
+                                DO::Remove { path } => lookup_tape_pointer(to, path),
+                                _ => None,
+                            })
+                            .collect();
+                        LeftLookup::Removed(vals)
+                    } else {
+                        LeftLookup::Doc(DV::from_tape(to, 0))
+                    };
+                    (ops, left)
+                }),
+            )
+        })
+        .map_err(|e| source_err_to_cli(po, e))??
+    } else {
+        let (l, r) = (load_dv(so, fo, po)?, load_dv(sn, fn_, pn)?);
+        (
+            diff_values(&l, &r, &dopts).map_err(E::rt)?,
+            LeftLookup::Doc(l),
+        )
+    };
     let sc = |v: &DV| compact_json_scalar(&v.to_scalar());
     if !o.emit_patch && is_table_output(o) {
         let rows: Vec<ScalarValue> = ops
             .iter()
-            .map(|op| {
+            .enumerate()
+            .map(|(i, op)| {
                 let (kind, path, old_s, new_s) = match op {
                     DO::Add { path, value } => ("add", path.as_str(), String::new(), sc(value)),
                     DO::Remove { path } => (
                         "remove",
                         path.as_str(),
-                        lookup_dv_pointer(&left_dv, path)
-                            .map(sc)
-                            .unwrap_or_default(),
+                        left.get(i, path).map(sc).unwrap_or_default(),
                         String::new(),
                     ),
                     DO::Replace {
@@ -820,11 +925,11 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
     let text = if o.emit_patch {
         format!("{}\n", diff_to_json_patch(&ops).map_err(E::rt)?)
     } else if matches!(o.to, Some(OutputFormat::Format(F::Json))) {
-        diff_ops_to_json(&ops, Some(&left_dv))
+        diff_ops_to_json(&ops, &left)
     } else {
         let (mut added, mut removed, mut modified) = (0usize, 0usize, 0usize);
         let mut out_s = String::new();
-        for op in &ops {
+        for (i, op) in ops.iter().enumerate() {
             let (ansi, line) = match op {
                 DO::Add { path, value } => {
                     added += 1;
@@ -832,7 +937,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                 }
                 DO::Remove { path } => {
                     removed += 1;
-                    let line = match lookup_dv_pointer(&left_dv, path) {
+                    let line = match left.get(i, path) {
                         Some(old) => format!("- {path}: {}", sc(old)),
                         None => format!("- {path}"),
                     };

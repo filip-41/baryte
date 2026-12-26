@@ -14,7 +14,7 @@ use crate::ir::{JoinKind, JoinSpec};
 use crate::model::columnar::hash::{hash_numeric_i64, hash_string_view, mix64};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilter, DynamicFilterSlot,
-    LogicalType, OwnedBatch, SelectivityGate, ValidityBitmap, VectorBatch,
+    LogicalType, OwnedBatch, SelectivityGate, ValidityBitmap, VectorBatch, prefetch_read,
 };
 
 use super::super::EngineError;
@@ -77,8 +77,6 @@ impl JoinBuildArtifact {
         fn build_rows -> usize = |s| s.table.total_build_rows;
         /// Returns the 4-tier [`DynamicFilter`] built from this build side, if enabled.
         fn dynamic_filter -> Option<&Arc<DynamicFilter>> = |s| s.dynamic_filter.as_ref();
-        /// Returns the build side's logical schema.
-        fn build_schema -> &[LogicalType] = |s| &s.build_schema;
     }
 
     /// Returns which hash table strategy (`PerfectArray` or `Unchained`) was selected.
@@ -86,13 +84,6 @@ impl JoinBuildArtifact {
     #[must_use]
     pub const fn table_kind(&self) -> JoinTableKind {
         self.table.kind()
-    }
-
-    /// Returns the [`JoinSpec`] used to build this artifact.
-    #[inline]
-    #[must_use]
-    pub const fn spec(&self) -> &JoinSpec {
-        &self.spec
     }
 
     /// Shared builder used by both [`Self::build_from_batches`] and [`HashJoinBuildSink::finalize`].
@@ -520,23 +511,31 @@ fn flush_semi_anti_rows(
     out_l.clear();
 }
 
+/// Evaluates directory bloom-tag filters over a `PROBE_CHUNK` and collects matching lane indices.
 #[inline(always)]
-fn prefetch_read<T>(ptr: *const T) {
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    // SAFETY: `prfm pldl1keep` is a non-faulting read prefetch hint with no side effects.
-    unsafe {
-        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+fn bloom_filter_chunk(
+    clen: usize,
+    valid_key_mask: u64,
+    dir: &[u64],
+    chunk_slot: &[usize; PROBE_CHUNK],
+    chunk_tag: &[u16; PROBE_CHUNK],
+    chunk_entry: &mut [u64; PROBE_CHUNK],
+    cand_idx: &mut [u8; PROBE_CHUNK + 1],
+) -> (u64, usize) {
+    let mut bloom_mask = 0u64;
+    let mut n_cand = 0usize;
+    for j in 0..clen {
+        if ((valid_key_mask >> j) & 1) == 0 {
+            continue;
+        }
+        let entry = dir[chunk_slot[j] + 1];
+        chunk_entry[j] = entry;
+        let hit = (!entry & u64::from(chunk_tag[j])) == 0;
+        bloom_mask |= u64::from(hit) << j;
+        cand_idx[n_cand] = j as u8;
+        n_cand += usize::from(hit);
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    // SAFETY: `_mm_prefetch` is a non-faulting read prefetch hint on baseline x86_64 SSE.
-    unsafe {
-        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", not(miri)),
-        all(target_arch = "x86_64", not(miri))
-    )))]
-    let _ = ptr;
+    (bloom_mask, n_cand)
 }
 
 /// Tiny chunk loader widening `FlatI32` -> `i64` (or loading `FlatI64`) into stack registers so
@@ -1687,19 +1686,15 @@ fn probe_batch_str_mlp(
             }
         }
 
-        let mut bloom_mask = 0u64;
-        let mut n_cand = 0usize;
-        for j in 0..clen {
-            if ((valid_key_mask >> j) & 1) == 0 {
-                continue;
-            }
-            let entry = dir[chunk_slot[j] + 1];
-            chunk_entry[j] = entry;
-            let hit = (!entry & u64::from(chunk_tag[j])) == 0;
-            bloom_mask |= u64::from(hit) << j;
-            cand_idx[n_cand] = j as u8;
-            n_cand += usize::from(hit);
-        }
+        let (bloom_mask, n_cand) = bloom_filter_chunk(
+            clen,
+            valid_key_mask,
+            dir,
+            &chunk_slot,
+            &chunk_tag,
+            &mut chunk_entry,
+            &mut cand_idx,
+        );
         for &j_u8 in &cand_idx[..n_cand] {
             let j = j_u8 as usize;
             let s = (dir[chunk_slot[j]] >> 16) as usize;
@@ -2010,19 +2005,15 @@ fn probe_batch_multikey_mlp(
             }
         }
 
-        let mut bloom_mask = 0u64;
-        let mut n_cand = 0usize;
-        for j in 0..clen {
-            if ((valid_key_mask >> j) & 1) == 0 {
-                continue;
-            }
-            let entry = dir[chunk_slot[j] + 1];
-            chunk_entry[j] = entry;
-            let hit = (!entry & u64::from(chunk_tag[j])) == 0;
-            bloom_mask |= u64::from(hit) << j;
-            cand_idx[n_cand] = j as u8;
-            n_cand += usize::from(hit);
-        }
+        let (bloom_mask, n_cand) = bloom_filter_chunk(
+            clen,
+            valid_key_mask,
+            dir,
+            &chunk_slot,
+            &chunk_tag,
+            &mut chunk_entry,
+            &mut cand_idx,
+        );
         for &j_u8 in &cand_idx[..n_cand] {
             let j = j_u8 as usize;
             let s = (dir[chunk_slot[j]] >> 16) as usize;

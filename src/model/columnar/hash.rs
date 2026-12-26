@@ -386,9 +386,10 @@ mod columnar {
     }
 
     /// Inverse of [`f64_to_sortable_u64`].
+    #[allow(dead_code)] // Used under query-core feature slice.
     #[inline]
     #[must_use]
-    pub const fn sortable_u64_to_f64(u: u64) -> f64 {
+    pub(crate) const fn sortable_u64_to_f64(u: u64) -> f64 {
         if u == 0 {
             return f64::NAN;
         }
@@ -400,16 +401,18 @@ mod columnar {
     }
 
     /// Maps a signed `i64` to an unsigned order-preserving `u64` key.
+    #[allow(dead_code)] // Used under query-core feature slice.
     #[inline]
     #[must_use]
-    pub const fn i64_to_sortable_u64(v: i64) -> u64 {
+    pub(crate) const fn i64_to_sortable_u64(v: i64) -> u64 {
         (v as u64) ^ (1u64 << 63)
     }
 
     /// Maps a signed `i32` to an unsigned order-preserving `u32` key.
+    #[allow(dead_code)] // Used under query-core feature slice.
     #[inline]
     #[must_use]
-    pub const fn i32_to_sortable_u32(v: i32) -> u32 {
+    pub(crate) const fn i32_to_sortable_u32(v: i32) -> u32 {
         (v as u32) ^ (1u32 << 31)
     }
 
@@ -423,7 +426,7 @@ mod columnar {
     /// Seeded 64-bit hash of a `NULL` key value.
     #[inline]
     #[must_use]
-    pub const fn hash_null_key(seed: u64) -> u64 {
+    pub(crate) const fn hash_null_key(seed: u64) -> u64 {
         mix64(seed ^ 0x9e37_79b9_7f4a_7c15)
     }
 
@@ -431,21 +434,12 @@ mod columnar {
     /// (`-inf < finite < +inf < NaN`, with `-0.0 == +0.0`).
     #[inline(always)]
     #[must_use]
-    pub const fn f64_to_minmax_u64(v: f64) -> u64 {
+    pub(crate) const fn f64_to_minmax_u64(v: f64) -> u64 {
         if v.is_nan() {
             u64::MAX
         } else {
             f64_to_sortable_u64(v)
         }
-    }
-
-    /// Seeded 64-bit hash of a [`crate::model::value_view::ValueView`] in the unified
-    /// Mersenne `P = 2^61 - 1` cross-type hash space.
-    #[inline]
-    #[must_use]
-    #[allow(dead_code)]
-    pub(crate) fn hash_value_view(val: crate::model::value_view::ValueView<'_>, seed: u64) -> u64 {
-        hash_value_view_depth(val, seed, 0)
     }
 
     fn hash_value_view_depth(

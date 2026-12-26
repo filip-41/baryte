@@ -30,7 +30,6 @@ use crate::model::columnar::{
 };
 use crate::model::value_view::ValueView;
 
-pub use exec::ForkFrame;
 #[allow(unused_imports)]
 pub(crate) use exec::{DEFAULT_MAX_STEPS, STACK_EMPTY};
 #[allow(unused_imports)]

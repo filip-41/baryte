@@ -73,14 +73,6 @@ impl<'src> OutlierRows<'src> {
         Some(self.entries[pos].1.as_bytes(self.buffers.as_slice()))
     }
 
-    /// Appends another [`OutlierRows`] shifted by `row_offset`.
-    pub fn append_shifted(&mut self, other: Self, row_offset: u32) {
-        let base = StringView::merge_buffer_lists(&mut self.buffers, &other.buffers);
-        for (r, sv) in other.entries {
-            self.push_row(row_offset + r, sv.shift_buf_idx(base));
-        }
-    }
-
     /// Compacts `entries` against selection vector `sel`, returning `None` if empty.
     #[must_use]
     pub fn compact_by_sel(&self, sel: &[u32]) -> Option<Self> {
@@ -101,7 +93,7 @@ impl<'src> OutlierRows<'src> {
     }
 
     /// Rewrites live outlier buffers when `< 25%` of backing bytes are referenced.
-    pub fn compact_dead_buffers_with_budget(
+    pub(crate) fn compact_dead_buffers_with_budget(
         &mut self,
         sel: Option<&[u32]>,
         raw_len: usize,
@@ -149,7 +141,7 @@ impl<'src> OutlierRows<'src> {
 
     /// Converts all borrowed outlier buffers into owned `'static` buffers.
     #[must_use]
-    pub fn into_owned_with_budget(
+    pub(crate) fn into_owned_with_budget(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<OutlierRows<'static>> {
@@ -231,13 +223,6 @@ impl<'src> VectorBatch<'src> {
         BatchSeq(self.batch_seq, self.batch_sub_seq)
     }
 
-    /// Updates this batch's composite [`BatchSeq`].
-    #[inline]
-    pub const fn set_seq(&mut self, seq: BatchSeq) {
-        self.batch_seq = seq.0;
-        self.batch_sub_seq = seq.1;
-    }
-
     /// Resets row data, selection vector, and outlier mask/rows while preserving `Vec` capacities.
     pub fn clear_for_reuse(&mut self) {
         for col in &mut self.columns {
@@ -291,7 +276,7 @@ impl<'src> VectorBatch<'src> {
     /// Records a sparse raw record [`StringView`] for outlier `row` (already referencing
     /// `self.outlier_rows.buffers` or inline).
     #[inline]
-    pub fn record_outlier_row(&mut self, row: u32, raw_view: StringView) {
+    pub(crate) fn record_outlier_row(&mut self, row: u32, raw_view: StringView) {
         self.outlier_rows
             .get_or_insert_with(OutlierRows::default)
             .push_row(row, raw_view);
@@ -299,7 +284,12 @@ impl<'src> VectorBatch<'src> {
 
     /// Records a raw outlier byte slice together with a backing buffer when out-of-line.
     #[inline]
-    pub fn record_outlier_bytes(&mut self, row: u32, bytes: &[u8], buf: BufferBacking<'src>) {
+    pub(crate) fn record_outlier_bytes(
+        &mut self,
+        row: u32,
+        bytes: &[u8],
+        buf: BufferBacking<'src>,
+    ) {
         let sv = StringView::try_new_inline(bytes).unwrap_or_else(|| {
             let orows = self.outlier_rows.get_or_insert_with(OutlierRows::default);
             let bidx = orows.buffers.push(buf);
@@ -344,7 +334,8 @@ impl<'src> VectorBatch<'src> {
     }
 
     /// Compacts the batch when `active * threshold_den < raw_len * threshold_num`.
-    pub fn compact_if_sparse(&mut self, threshold_num: usize, threshold_den: usize) -> bool {
+    #[allow(dead_code)] // Used under query-core feature slice.
+    pub(crate) fn compact_if_sparse(&mut self, threshold_num: usize, threshold_den: usize) -> bool {
         if self.sel.is_some()
             && threshold_den != 0
             && self.len().saturating_mul(threshold_den) < self.raw_len.saturating_mul(threshold_num)
@@ -364,7 +355,7 @@ impl<'src> VectorBatch<'src> {
 
     /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads per column when
     /// `live_bytes * 4 < backing_bytes`, reserving against `budget` if provided or inherited.
-    pub fn compact_dead_buffers_with_budget(
+    pub(crate) fn compact_dead_buffers_with_budget(
         &mut self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> bool {
@@ -399,7 +390,7 @@ impl<'src> VectorBatch<'src> {
     /// Converts all borrowed per-column and outlier backing buffers into owned `'static` buffers,
     /// reserving against `budget` when provided.
     #[must_use]
-    pub fn into_owned_with_budget(
+    pub(crate) fn into_owned_with_budget(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<OwnedBatch> {

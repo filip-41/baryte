@@ -338,7 +338,6 @@ macro_rules! dispatch_parser_tier {
 
 /// Dispatches cold/allocating JSON sinks, capping x86-64 monomorphizations at `X86V2Tier`
 /// (SSE4.2 + POPCNT) instead of instantiating separate AVX2/AVX-512 parser copies.
-#[cfg(feature = "__columnar")]
 macro_rules! dispatch_parser_tier_cold {
     ($tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {{
         #[cfg(all(
@@ -388,5 +387,4 @@ macro_rules! dispatch_parser_tier_cold {
 }
 
 pub(super) use dispatch_parser_tier;
-#[cfg(feature = "__columnar")]
 pub(super) use dispatch_parser_tier_cold;

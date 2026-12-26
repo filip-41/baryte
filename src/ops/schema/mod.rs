@@ -16,14 +16,14 @@ use core::fmt;
 /// Multi-target type and schema code generator (Rust, TypeScript, Python, SQL DDL, JSON Schema 2020-12).
 #[cfg(feature = "schema-tools")]
 pub mod codegen;
-/// Schema evolution impact analyzer and phased SQL migration planner.
+// Schema evolution impact analyzer and phased SQL migration planner.
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
-pub mod impact;
-/// Streaming MDL schema inferrer over JSON bytes, `TreeTape`, and columnar `VectorBatch`.
+mod impact;
+// Streaming MDL schema inferrer over JSON bytes, `TreeTape`, and columnar `VectorBatch`.
 #[cfg(feature = "schema-tools")]
-pub mod infer;
-/// Frozen arena-indexed schema IR, Tarjan SCC tier classifier, peephole fusion, and regex normalizer.
-pub mod ir;
+mod infer;
+// Frozen arena-indexed schema IR, Tarjan SCC tier classifier, peephole fusion, and regex normalizer.
+mod ir;
 // SQL DDL (`CREATE TABLE` / `ALTER TABLE`) and `.sty` columnar schema loaders.
 pub(crate) mod parse_ddl;
 // JSON Schema Draft-04, Draft-07, Draft 2019-09, and Draft 2020-12 loader.
@@ -31,11 +31,11 @@ pub(crate) mod parse_json;
 // W3C XML Schema (XSD) 1.0 loader with Counting Glushkov automata and compile-time UPA checking.
 #[cfg(feature = "fmt-xml")]
 pub(crate) mod parse_xsd;
-/// 0%-FP refutational bounded-DNF schema subsumption engine.
+// 0%-FP refutational bounded-DNF schema subsumption engine.
 #[cfg(feature = "schema-tools")]
-pub mod subsumption;
-/// 3-tier schema validator (Tier 1 streaming JSON, Tier 2 `TreeTape`/XSD/`VectorBatch`, Tier 3 dynamic/annotations).
-pub mod validate;
+mod subsumption;
+// 3-tier schema validator (Tier 1 streaming JSON, Tier 2 `TreeTape`/XSD/`VectorBatch`, Tier 3 dynamic/annotations).
+mod validate;
 #[cfg(feature = "schema-tools")]
 pub use codegen::{
     CodegenDecl, CodegenField, CodegenIr, CodegenOptions, CodegenTarget, CodegenType,
@@ -53,15 +53,11 @@ pub use infer::{
     DEFAULT_INFER_SEED, DEFAULT_MAX_ACTIVE_PATHS, DEFAULT_MAX_BYTES, InferOptions, PathStats,
     SchemaInferrer, infer_json, infer_json_two_pass, infer_ndjson_two_pass, infer_tape,
 };
+#[cfg(any(test, feature = "fmt-xml"))]
+pub(crate) use ir::Constraint;
 pub use ir::{
-    ArrSpec, ArraySpec, BinSpec, BinaryEncoding, CondSpec, Constraint, CounterBound, CounterOp,
-    CountingAutomaton, Decimal128, DepRequiredEntry, DepSchemaEntry, DynRefSpec, ExecTier,
-    GlushkovMatch, GlushkovTransition, NodeKind, NodeMeta, NormalizedPattern, NumSpec, ObjSpec,
-    ObjectSpec, PatternPropEntry, PropEntry, QNameId, RegexCapability, RegexDialect, ResourceScope,
-    SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat,
-    SymbolId, SymbolPool, ValidationTier, WhiteSpaceMode, XsdAttrUse, XsdAttrUseKind,
-    XsdComplexSpec, XsdContentModel, XsdElemSpec, XsdProcessContents, XsdSimpleSpec,
-    XsdSimpleVariety, XsdWildcard, XsdWildcardNs, node_flags, normalize_pattern,
+    Decimal128, ExecTier, NodeMeta, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId,
+    StringFormat, SymbolId, SymbolPool,
 };
 #[cfg(feature = "fmt-sty")]
 pub use parse_ddl::from_logical_columns;
@@ -71,7 +67,7 @@ pub use parse_ddl::{
 };
 pub use parse_json::parse_json_schema;
 #[cfg(feature = "fmt-xml")]
-pub use parse_xsd::{XSD_NS, parse_xsd_schema};
+pub use parse_xsd::parse_xsd_schema;
 #[cfg(feature = "schema-tools")]
 pub use subsumption::{
     Counterexample, SubsumptionOptions, SubsumptionVerdict, UnknownReason, is_subschema,
@@ -132,23 +128,19 @@ impl SchemaDialect {
     /// Identifies a JSON Schema draft from a `$schema` meta-schema URI.
     #[must_use]
     pub fn from_json_schema_uri(uri: &str) -> Option<Self> {
-        let rest = uri
-            .trim()
-            .trim_end_matches('#')
+        let u = uri.trim().trim_end_matches('#');
+        let rest = u
             .strip_prefix("https://")
-            .or_else(|| uri.trim().trim_end_matches('#').strip_prefix("http://"))?
+            .or_else(|| u.strip_prefix("http://"))?
             .strip_prefix("json-schema.org/")?;
-        if rest.starts_with("draft-04/schema") {
-            Some(Self::JsonDraft04)
-        } else if rest.starts_with("draft-07/schema") {
-            Some(Self::JsonDraft07)
-        } else if rest.starts_with("draft/2019-09/schema") {
-            Some(Self::JsonDraft201909)
-        } else if rest.starts_with("draft/2020-12/schema") {
-            Some(Self::JsonDraft202012)
-        } else {
-            None
-        }
+        [
+            ("draft-04/schema", Self::JsonDraft04),
+            ("draft-07/schema", Self::JsonDraft07),
+            ("draft/2019-09/schema", Self::JsonDraft201909),
+            ("draft/2020-12/schema", Self::JsonDraft202012),
+        ]
+        .into_iter()
+        .find_map(|(p, d)| rest.starts_with(p).then_some(d))
     }
 }
 
@@ -217,6 +209,15 @@ pub enum SchemaError {
     },
     /// Memory allocation failure while constructing the schema arena.
     OutOfMemory,
+}
+
+impl SchemaError {
+    pub(crate) fn invalid(path: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self::InvalidSchema {
+            path: path.into(),
+            message: msg.into(),
+        }
+    }
 }
 
 impl fmt::Display for SchemaError {

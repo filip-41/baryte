@@ -12,17 +12,17 @@ use super::vlog::{VLOG_PTR_LEN, VLogPtr};
 use super::wire::{
     LeCursor, copy_vec, decode_index_def, decode_table_def, decompress_lz4_checked,
     encode_index_def, encode_table_def, push_le, try_compress_lz4, try_reserve_exact_checked,
-    verify_masked_crc, wire_usize,
+    vec_zeroed, verify_masked_crc, wire_usize,
 };
 use super::{CommitSeq, DbError, IndexDef, IndexId, SegmentId, TableDef, TableId, TxId, ensure};
 
 pub(crate) const WAL_BLOCK_SIZE: usize = 32_768;
-pub(crate) const WAL_HEADER_LEN: usize = 16;
-pub(crate) const WAL_MAX_FRAGMENT_PAYLOAD: usize = WAL_BLOCK_SIZE - WAL_HEADER_LEN;
-pub(crate) const WAL_MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+const WAL_HEADER_LEN: usize = 16;
+const WAL_MAX_FRAGMENT_PAYLOAD: usize = WAL_BLOCK_SIZE - WAL_HEADER_LEN;
+const WAL_MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const WAL_MAX_SCAN_BYTES: usize = 256 * 1024 * 1024;
-pub(crate) const WAL_FLAG_BATCH_LZ4_RAW: u8 = 1 << 0;
-pub(crate) const WAL_FLAG_HAS_VLOG_PTRS: u8 = 1 << 1;
+const WAL_FLAG_BATCH_LZ4_RAW: u8 = 1 << 0;
+const WAL_FLAG_HAS_VLOG_PTRS: u8 = 1 << 1;
 const WAL_BATCH_MAGIC: [u8; 4] = *b"WBTX";
 const WAL_OP_PUT_INLINE: u8 = 1;
 const WAL_OP_PUT_VLOG_PTR: u8 = 2;
@@ -36,7 +36,7 @@ const WAL_DDL_DROP_INDEX: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub(crate) enum RecType {
+enum RecType {
     ZeroPad = 0,
     Full = 1,
     First = 2,
@@ -332,9 +332,7 @@ fn has_later_valid_record(
             return Ok(true);
         }
     }
-    let mut blk_buf = Vec::new();
-    try_reserve_exact_checked(&mut blk_buf, WAL_BLOCK_SIZE)?;
-    blk_buf.resize(WAL_BLOCK_SIZE, 0);
+    let mut blk_buf = vec_zeroed(WAL_BLOCK_SIZE)?;
     let mut next_block = cur_block_start.saturating_add(WAL_BLOCK_SIZE as u64);
     while next_block < file_len {
         let to_read = ((file_len - next_block).min(WAL_BLOCK_SIZE as u64)) as usize;
@@ -552,13 +550,6 @@ pub(crate) fn scan_block_log_with_mode(
     })
 }
 
-fn vec_zeroed(n: usize) -> Result<Vec<u8>, DbError> {
-    let mut v = Vec::new();
-    try_reserve_exact_checked(&mut v, n)?;
-    v.resize(n, 0);
-    Ok(v)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WalOp {
     PutInline(TableId, Vec<u8>, Vec<u8>),
@@ -585,7 +576,7 @@ pub(crate) struct WalCommitBatch {
 impl WalCommitBatch {
     #[inline]
     #[must_use]
-    pub(crate) fn has_vlog_ptrs(&self) -> bool {
+    fn has_vlog_ptrs(&self) -> bool {
         self.ops
             .iter()
             .any(|op| matches!(op, WalOp::PutVLogPtr(..)))
@@ -607,6 +598,16 @@ impl WalCommitBatch {
             self.prev_commit_seq_low32
         );
         let mut ddl = Vec::new();
+        let mut emit_ddl = |out: &mut Vec<u8>,
+                            sub: u8,
+                            tid: TableId,
+                            f: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), DbError>|
+         -> Result<(), DbError> {
+            ddl.clear();
+            ddl.push(sub);
+            f(&mut ddl)?;
+            write_wal_op_envelope(out, WAL_OP_DDL, tid, &[], &ddl)
+        };
         for op in &self.ops {
             match op {
                 WalOp::PutInline(tid, uk, rb) => {
@@ -619,28 +620,24 @@ impl WalCommitBatch {
                     write_wal_op_envelope(out, WAL_OP_DELETE_KEY, *tid, uk, &[])?
                 }
                 WalOp::CreateTable(def) => {
-                    ddl.clear();
-                    ddl.push(WAL_DDL_CREATE_TABLE);
-                    encode_table_def(def, &mut ddl)?;
-                    write_wal_op_envelope(out, WAL_OP_DDL, def.table_id, &[], &ddl)?;
+                    emit_ddl(out, WAL_DDL_CREATE_TABLE, def.table_id, &mut |b| {
+                        encode_table_def(def, b)
+                    })?
                 }
-                WalOp::DropTable(tid) => {
-                    ddl.clear();
-                    ddl.push(WAL_DDL_DROP_TABLE);
-                    push_le!(ddl, *tid);
-                    write_wal_op_envelope(out, WAL_OP_DDL, *tid, &[], &ddl)?;
-                }
+                WalOp::DropTable(tid) => emit_ddl(out, WAL_DDL_DROP_TABLE, *tid, &mut |b| {
+                    push_le!(b, *tid);
+                    Ok(())
+                })?,
                 WalOp::CreateIndex(def) => {
-                    ddl.clear();
-                    ddl.push(WAL_DDL_CREATE_INDEX);
-                    encode_index_def(def, &mut ddl)?;
-                    write_wal_op_envelope(out, WAL_OP_DDL, def.table_id, &[], &ddl)?;
+                    emit_ddl(out, WAL_DDL_CREATE_INDEX, def.table_id, &mut |b| {
+                        encode_index_def(def, b)
+                    })?
                 }
                 WalOp::DropIndex { table_id, index_id } => {
-                    ddl.clear();
-                    ddl.push(WAL_DDL_DROP_INDEX);
-                    push_le!(ddl, *index_id);
-                    write_wal_op_envelope(out, WAL_OP_DDL, *table_id, &[], &ddl)?;
+                    emit_ddl(out, WAL_DDL_DROP_INDEX, *table_id, &mut |b| {
+                        push_le!(b, *index_id);
+                        Ok(())
+                    })?
                 }
             }
         }
@@ -687,40 +684,38 @@ impl WalCommitBatch {
                 WAL_OP_DDL => {
                     ensure!(pk.is_empty(), DbError::CorruptWalInterior("DDL pk"));
                     let mut dc = LeCursor::new(val, DbError::CorruptWalInterior);
-                    match dc.u8("ddl")? {
+                    let ddl_op = match dc.u8("ddl")? {
                         WAL_DDL_CREATE_TABLE => {
                             let d = decode_table_def(&mut dc)?;
                             ensure!(
-                                dc.is_empty() && d.table_id == tid,
+                                d.table_id == tid,
                                 DbError::CorruptWalInterior("CreateTable")
                             );
-                            ops.push(WalOp::CreateTable(d));
+                            WalOp::CreateTable(d)
                         }
                         WAL_DDL_DROP_TABLE => {
                             ensure!(
-                                dc.u32("tid")? == tid && dc.is_empty(),
+                                dc.u32("tid")? == tid,
                                 DbError::CorruptWalInterior("DropTable")
                             );
-                            ops.push(WalOp::DropTable(tid));
+                            WalOp::DropTable(tid)
                         }
                         WAL_DDL_CREATE_INDEX => {
                             let d = decode_index_def(&mut dc)?;
                             ensure!(
-                                dc.is_empty() && d.table_id == tid,
+                                d.table_id == tid,
                                 DbError::CorruptWalInterior("CreateIndex")
                             );
-                            ops.push(WalOp::CreateIndex(d));
+                            WalOp::CreateIndex(d)
                         }
-                        WAL_DDL_DROP_INDEX => {
-                            let index_id = dc.u32("iid")?;
-                            ensure!(dc.is_empty(), DbError::CorruptWalInterior("DropIndex"));
-                            ops.push(WalOp::DropIndex {
-                                table_id: tid,
-                                index_id,
-                            });
-                        }
+                        WAL_DDL_DROP_INDEX => WalOp::DropIndex {
+                            table_id: tid,
+                            index_id: dc.u32("iid")?,
+                        },
                         _ => return Err(DbError::CorruptWalInterior("unknown WAL DDL subtag")),
-                    }
+                    };
+                    ensure!(dc.is_empty(), DbError::CorruptWalInterior("trailing DDL"));
+                    ops.push(ddl_op);
                 }
                 t if t & WAL_OP_IGNORABLE_BIT != 0 => {}
                 _ => return Err(DbError::CorruptWalInterior("unknown WAL op_tag")),

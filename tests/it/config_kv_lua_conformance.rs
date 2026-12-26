@@ -2591,7 +2591,7 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
             .any(|e| matches!(e.kind, FactKind::Comment(_)))),
         "leading comment before `return` must be recorded in TreeFacts"
     );
-    let refused = stury::api::convert(
+    let refused = stury::convert(
         commented_lua,
         FormatId::Lua,
         FormatId::Json,
@@ -2649,13 +2649,13 @@ fn hcl_template_expr_uses_dedicated_fact_mask_and_refuses_lossy_writes() {
     };
     for dst in [FormatId::Toml, FormatId::Ini, FormatId::Lua] {
         assert!(
-            stury::api::convert(hcl_src, FormatId::Hcl, dst, &refuse).is_err(),
+            stury::convert(hcl_src, FormatId::Hcl, dst, &refuse).is_err(),
             "expected FactsPolicy::Refuse error converting HCL template/expr to {dst}"
         );
     }
     #[cfg(feature = "fmt-yaml")]
     assert!(
-        stury::api::convert(hcl_src, FormatId::Hcl, FormatId::Yaml, &refuse).is_err(),
+        stury::convert(hcl_src, FormatId::Hcl, FormatId::Yaml, &refuse).is_err(),
         "expected FactsPolicy::Refuse error converting HCL template/expr to YAML"
     );
 }

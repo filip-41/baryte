@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "crates/stury-derive"]
+exclude = ["lab", "fuzz"]
 
 [package]
 name = "stury"

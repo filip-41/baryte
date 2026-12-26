@@ -412,7 +412,7 @@ impl<'a> MergePlan<'a> {
                 ConflictStrategy::Fail | ConflictStrategy::Markers => unresolved.push(conflict),
             }
         }
-        rems.sort_by(|a, b| {
+        rems.sort_unstable_by(|a, b| {
             Reverse(a.0.len())
                 .cmp(&Reverse(b.0.len()))
                 .then_with(|| a.0.cmp(&b.0))
@@ -731,7 +731,7 @@ fn render_conflict_markers(
             None => unplaced.push(c),
         }
     }
-    repls.sort_by_key(|&(s, e, _)| (s, e));
+    repls.sort_unstable_by_key(|&(s, e, _)| (s, e));
     let (mut out, mut cursor) = (Vec::with_capacity(src.len() + conflicts.len() * 96), 0usize);
     for (s, e, block) in repls {
         if s >= cursor {

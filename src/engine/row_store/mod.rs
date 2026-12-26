@@ -465,6 +465,7 @@ impl RowBlockStore {
         self.len == 0
     }
     crate::model::ref_getters! {
+        pub(crate);
         /// Returns the logical column schema of stored rows.
         fn schema -> &[LogicalType] = |s| &s.layout.types;
         /// Returns estimated heap bytes currently owned by fixed blocks, variable heap blocks, and scratch.

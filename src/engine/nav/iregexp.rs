@@ -13,6 +13,16 @@ mod impl_mod {
         CompiledRegex, RegexOptions, RegexScratch, validate_and_translate_iregexp,
     };
 
+    /// Reusable scratch state for [`IRegexp`] matching.
+    pub(crate) struct IRegexpScratch(RegexScratch);
+
+    impl IRegexpScratch {
+        #[inline]
+        pub(crate) fn new() -> Self {
+            Self(RegexScratch::new())
+        }
+    }
+
     /// Compiled linear-time RFC 9485 I-Regexp matcher backed by [`CompiledRegex`].
     #[derive(Debug, Clone)]
     pub struct IRegexp {
@@ -35,20 +45,34 @@ mod impl_mod {
             Some(Self { re: Arc::new(re) })
         }
 
+        /// Evaluates full-string matching (RFC 9535 `match()`), reusing `sc`.
+        #[inline]
+        #[must_use]
+        pub(crate) fn is_full_match_with(&self, input: &str, sc: &mut IRegexpScratch) -> bool {
+            self.re.is_full_match(input.as_bytes(), &mut sc.0)
+        }
+
+        /// Evaluates unanchored substring matching (RFC 9535 `search()`), reusing `sc`.
+        #[inline]
+        #[must_use]
+        pub(crate) fn is_search_match_with(&self, input: &str, sc: &mut IRegexpScratch) -> bool {
+            self.re.is_match(input.as_bytes(), &mut sc.0)
+        }
+
         /// Evaluates full-string matching (RFC 9535 `match()`).
         #[inline]
         #[must_use]
         pub fn is_full_match(&self, input: &str) -> bool {
-            let mut sc = RegexScratch::new();
-            self.re.is_full_match(input.as_bytes(), &mut sc)
+            let mut sc = IRegexpScratch::new();
+            self.is_full_match_with(input, &mut sc)
         }
 
         /// Evaluates unanchored substring matching (RFC 9535 `search()`).
         #[inline]
         #[must_use]
         pub fn is_search_match(&self, input: &str) -> bool {
-            let mut sc = RegexScratch::new();
-            self.re.is_match(input.as_bytes(), &mut sc)
+            let mut sc = IRegexpScratch::new();
+            self.is_search_match_with(input, &mut sc)
         }
     }
 
@@ -65,13 +89,31 @@ mod impl_mod {
     use alloc::format;
     use alloc::sync::Arc;
 
-    use regex_automata::nfa::thompson::{self, pikevm::PikeVM};
+    use regex_automata::nfa::thompson::pikevm::PikeVM;
+    use regex_automata::nfa::thompson::{self, pikevm};
     use regex_automata::util::syntax;
     use regex_automata::{Anchored, Input};
 
     use crate::engine::iregexp_syntax::parse_iregexp;
 
     const NFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+
+    /// Reusable scratch state for [`IRegexp`] matching.
+    pub(crate) struct IRegexpScratch(Option<pikevm::Cache>);
+
+    impl IRegexpScratch {
+        #[inline]
+        pub(crate) const fn new() -> Self {
+            Self(None)
+        }
+
+        #[inline]
+        fn cache_for(&mut self, vm: &PikeVM) -> &mut pikevm::Cache {
+            let cache = self.0.get_or_insert_with(|| vm.create_cache());
+            cache.reset(vm);
+            cache
+        }
+    }
 
     fn build_vm(src: &str) -> Option<PikeVM> {
         PikeVM::builder()
@@ -100,24 +142,38 @@ mod impl_mod {
             })
         }
 
+        /// Evaluates full-string matching (RFC 9535 `match()`), reusing `sc`.
+        #[inline]
+        #[must_use]
+        pub(crate) fn is_full_match_with(&self, input: &str, sc: &mut IRegexpScratch) -> bool {
+            self.full.is_match(
+                sc.cache_for(&self.full),
+                Input::new(input.as_bytes()).anchored(Anchored::Yes),
+            )
+        }
+
+        /// Evaluates unanchored substring matching (RFC 9535 `search()`), reusing `sc`.
+        #[inline]
+        #[must_use]
+        pub(crate) fn is_search_match_with(&self, input: &str, sc: &mut IRegexpScratch) -> bool {
+            self.search
+                .is_match(sc.cache_for(&self.search), Input::new(input.as_bytes()))
+        }
+
         /// Evaluates full-string matching (RFC 9535 `match()`).
         #[inline]
         #[must_use]
         pub fn is_full_match(&self, input: &str) -> bool {
-            let mut cache = self.full.create_cache();
-            self.full.is_match(
-                &mut cache,
-                Input::new(input.as_bytes()).anchored(Anchored::Yes),
-            )
+            let mut sc = IRegexpScratch::new();
+            self.is_full_match_with(input, &mut sc)
         }
 
         /// Evaluates unanchored substring matching (RFC 9535 `search()`).
         #[inline]
         #[must_use]
         pub fn is_search_match(&self, input: &str) -> bool {
-            let mut cache = self.search.create_cache();
-            self.search
-                .is_match(&mut cache, Input::new(input.as_bytes()))
+            let mut sc = IRegexpScratch::new();
+            self.is_search_match_with(input, &mut sc)
         }
     }
 
@@ -129,6 +185,7 @@ mod impl_mod {
     }
 }
 
+pub(crate) use impl_mod::IRegexpScratch;
 pub use impl_mod::{IRegexp, is_valid_iregexp};
 
 #[cfg(test)]

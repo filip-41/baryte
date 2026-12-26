@@ -17,7 +17,8 @@ use crate::model::SourceError;
 use crate::model::columnar::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
     DynMorselSource, LogicalType, MAX_BUFFER_CHUNK_BYTES, MorselSource, OwnedBatch, ScalarValue,
-    ScanPredicate, StringView, TrackedBuf, ValidityBitmap, VectorBatch, eval_column_predicate,
+    ScanPredicate, StringView, TrackedBuf, ValidityBitmap, VariantColumn, VariantMeta, VectorBatch,
+    eval_column_predicate,
 };
 
 use super::compress::decode_compressed_buffer;
@@ -690,7 +691,7 @@ fn walk_layout(
     } else {
         match &f.data_type {
             ArrowType::Null => 0,
-            ArrowType::Struct(_) => 1,
+            ArrowType::Struct(_) | ArrowType::Variant(_) => 1,
             ArrowType::Utf8 | ArrowType::LargeUtf8 | ArrowType::Binary | ArrowType::LargeBinary => {
                 3
             }
@@ -710,7 +711,9 @@ fn walk_layout(
     if f.dictionary.is_none() {
         match &f.data_type {
             ArrowType::List(c) => walk_layout(c, rb, st, d + 1)?,
-            ArrowType::Struct(cs) => cs.iter().try_for_each(|c| walk_layout(c, rb, st, d + 1))?,
+            ArrowType::Struct(cs) | ArrowType::Variant(cs) => {
+                cs.iter().try_for_each(|c| walk_layout(c, rb, st, d + 1))?
+            }
             _ => {}
         }
     }
@@ -950,7 +953,10 @@ impl<'a> Ctx<'a> {
         (self.ni, self.bi, self.vi, self.depth) = (slot.0, slot.1, slot.3, 0);
         if let Some(s) = sel
             && (f.dictionary.is_some()
-                || matches!(f.data_type, ArrowType::List(_) | ArrowType::Struct(_)))
+                || matches!(
+                    f.data_type,
+                    ArrowType::List(_) | ArrowType::Struct(_) | ArrowType::Variant(_)
+                ))
         {
             let mut col = self.field(f, true, None)?;
             col.compact_by_sel(s);
@@ -1028,9 +1034,57 @@ impl<'a> Ctx<'a> {
                 val,
             ));
         }
+        if let ArrowType::Variant(cs) = &f.data_type {
+            let (mut meta_col, mut val_col) = (None, None);
+            for c in cs {
+                let col = self.field(c, true, None)?;
+                ensure(col.len() == rows, "Variant child len")?;
+                if c.name == "metadata" {
+                    meta_col = Some(col);
+                } else if c.name == "value" {
+                    val_col = Some(col);
+                }
+            }
+            let (Some(mc), Some(vc)) = (meta_col, val_col) else {
+                return Err(bad("Variant missing metadata/value child"));
+            };
+            let ColumnData::StringView {
+                views: m_views,
+                buffers: m_bufs,
+            } = mc.data
+            else {
+                return Err(bad("Variant metadata must be binary"));
+            };
+            let ColumnData::StringView {
+                views: v_views,
+                buffers: v_bufs,
+            } = vc.data
+            else {
+                return Err(bad("Variant value must be binary"));
+            };
+            let meta = if let Some(first) = m_views.first()
+                && m_views.iter().all(|v| v == first)
+            {
+                VariantMeta::from_shared(first.as_bytes(m_bufs.as_slice()))
+            } else if m_views.is_empty() {
+                VariantMeta::empty()
+            } else {
+                VariantMeta::PerRow {
+                    views: m_views,
+                    buffers: m_bufs,
+                }
+            };
+            return Ok(ColumnVector::with_validity(
+                LogicalType::Variant,
+                ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
+                    meta, v_views, v_bufs,
+                ))),
+                val,
+            ));
+        }
         let bk = self.next_buf(false)?;
         match &f.data_type {
-            ArrowType::Null | ArrowType::Struct(_) => unreachable!(),
+            ArrowType::Null | ArrowType::Struct(_) | ArrowType::Variant(_) => unreachable!(),
             ArrowType::Utf8 | ArrowType::LargeUtf8 | ArrowType::Binary | ArrowType::LargeBinary => {
                 let d = self.next_buf(true)?;
                 let lg = matches!(f.data_type, ArrowType::LargeUtf8 | ArrowType::LargeBinary);

@@ -151,7 +151,7 @@ fn as_item_node(tree: &CstTree, c: ChildId) -> Option<NodeId> {
 
 macro_rules! flow_queries {
     ($($(#[$m:meta])* fn $name:ident($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$(
-        $(#[$m])* #[inline] #[must_use] pub fn $name($($a: $t),*) -> $r { $b }
+        $(#[$m])* #[inline] #[must_use] pub(crate) fn $name($($a: $t),*) -> $r { $b }
     )*};
 }
 
@@ -368,13 +368,13 @@ impl BlockIndentInfo {
     /// Packs `indent_col` and `seq_indent_offset` into a 32-bit [`crate::model::cst::CstNode::meta`] value.
     #[inline]
     #[must_use]
-    pub const fn pack(indent_col: u16, seq_indent_offset: u16) -> u32 {
+    pub(crate) const fn pack(indent_col: u16, seq_indent_offset: u16) -> u32 {
         (indent_col as u32) | ((seq_indent_offset as u32) << 16)
     }
     /// Unpacks a 32-bit [`crate::model::cst::CstNode::meta`] value into [`BlockIndentInfo`].
     #[inline]
     #[must_use]
-    pub const fn from_meta(meta: u32) -> Self {
+    pub(crate) const fn from_meta(meta: u32) -> Self {
         Self {
             indent_col: (meta & 0xFFFF) as u16,
             seq_indent_offset: (meta >> 16) as u16,
@@ -624,8 +624,9 @@ impl IndentedBlock {
 }
 
 /// String or attribute quote style inherited across siblings.
+#[allow(dead_code)] // Used under fmt-json / fmt-yaml feature slices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QuoteStyle {
+pub(crate) enum QuoteStyle {
     /// Double-quoted (`"..."`).
     #[default]
     Double,
@@ -635,9 +636,10 @@ pub enum QuoteStyle {
 
 impl QuoteStyle {
     /// Delimiter byte (`b'"'` or `b'\''`).
+    #[allow(dead_code)] // Used under fmt-json / fmt-yaml feature slices.
     #[inline]
     #[must_use]
-    pub const fn byte(self) -> u8 {
+    pub(crate) const fn byte(self) -> u8 {
         match self {
             Self::Double => b'"',
             Self::Single => b'\'',

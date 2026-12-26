@@ -600,7 +600,7 @@ impl<'a> FlatObject<'a> {
         cur.end_object()?;
         let by_key = if entries.len() > 16 {
             let mut idx: Vec<usize> = (0..entries.len()).collect();
-            idx.sort_by(|&a, &b| entries[a].0.cmp(&entries[b].0).then(a.cmp(&b)));
+            idx.sort_unstable_by(|&a, &b| entries[a].0.cmp(&entries[b].0).then(a.cmp(&b)));
             idx
         } else {
             Vec::new()

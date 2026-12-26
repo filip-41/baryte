@@ -61,7 +61,7 @@ pub use dynamic_filter::{
 #[allow(unused_imports)]
 pub(crate) use dynamic_filter::{
     SELECTIVITY_WINDOW, Sbbf256, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS,
-    TIER3_MAX_KEYS, eval_between_is_tautology, intersect_dict_bitset, ln_f64,
+    TIER3_MAX_KEYS, eval_between_is_tautology, intersect_dict_bitset, ln_f64, prefetch_read,
 };
 #[allow(unused_imports)]
 pub(crate) use hash::{DEFAULT_HASH_SEED, mersenne_residue_u64};

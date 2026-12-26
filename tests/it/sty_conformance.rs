@@ -1037,11 +1037,9 @@ fn parallel_write_projection_pruning_late_mat_dynamic_filter_and_cancel() {
         &NeverCancel,
     )
     .expect("write pure variant");
-    let pure_reader = StyReader::open(
-        Arc::new(OwnedReadAt::new(pure_bytes.into())),
-        &StyReadOptions::default(),
-    )
-    .expect("open pure variant");
+    let pure_ra: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::new(pure_bytes.into()));
+    let pure_reader = StyReader::open(Arc::clone(&pure_ra), &StyReadOptions::default())
+        .expect("open pure variant");
     assert!(
         !pure_reader
             .variant_field_may_match(
@@ -1064,6 +1062,28 @@ fn parallel_write_projection_pruning_late_mat_dynamic_filter_and_cancel() {
             .expect("variant_field_may_match"),
         "pure shredded stripe 1 (`price in 1000..1039`) must match `price > 500`"
     );
+    // Verify `StyFileSource` wires `variant_predicates` directly into `stripe_may_match`:
+    let vp_opts = StyReadOptions {
+        variant_predicates: vec![stury::formats::sty::StyVariantPredicate {
+            col: 0,
+            field_path: vec![String::from("price")],
+            op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(500)),
+        }],
+        ..Default::default()
+    };
+    let pure_src = StyFileSource::with_meta(
+        Arc::clone(&pure_ra),
+        pure_reader.meta_arc(),
+        vp_opts.clone(),
+    )
+    .expect("open pure variant source with variant_predicates");
+    assert_eq!(pure_src.surviving_stripe_count(), 1);
+    assert_eq!(pure_src.scan_stats().stripes_pruned, 1);
+    let vbatches = pure_reader
+        .read_all_batches(vp_opts, &InlineExecutor, &NeverCancel)
+        .expect("read pruned variant batches");
+    let vrows: usize = vbatches.iter().map(VectorBatch::len).sum();
+    assert_eq!(vrows, 64, "only stripe 1 (64 rows) should be scanned");
     // File 2 (original `serial_bytes` where stripe 5 has residual drift): gate MUST soundly return `true`!
     assert!(
         lm_reader

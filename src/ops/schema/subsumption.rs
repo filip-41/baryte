@@ -25,13 +25,14 @@ use regex_automata::util::{start, syntax};
 use regex_automata::{Anchored, MatchKind};
 
 use super::ir::{
-    ArraySpec, Constraint, Decimal128, NodeKind, NormalizedPattern, NumSpec, ObjectSpec,
-    POW10_U128, RegexCapability, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType, StrSpec,
-    StringFormat, WhiteSpaceMode, escape_json_pointer_seg,
+    ArraySpec, BinaryEncoding, Constraint, Decimal128, NodeKind, NormalizedPattern, NumSpec,
+    ObjectSpec, POW10_U128, RegexCapability, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType,
+    StrSpec, StringFormat, WhiteSpaceMode, escape_json_pointer_seg, format_literal_json,
+    merge_num_bounds, push_escaped_regex_literal, quote_json_str,
 };
 use super::validate::{
-    ValidateOptions, ValidateScratch, decode_string_format, escape_json_str,
-    normalize_whitespace_cow, regex_matches_str, validate_format, validate_json_node,
+    ValidateOptions, ValidateScratch, normalize_whitespace_cow, regex_matches_str, validate_format,
+    validate_json_node,
 };
 
 #[cfg(feature = "fmt-xml")]
@@ -42,15 +43,15 @@ use super::ir::{
 use super::validate::{validate_xml_node, xsd_auto_accepts, xsd_auto_step};
 
 /// Default DNF branch cap before degrading to [`UnknownReason::BranchLimitExceeded`].
-pub const DEFAULT_MAX_DNF_BRANCHES: usize = 32;
+const DEFAULT_MAX_DNF_BRANCHES: usize = 32;
 /// Default recursion depth cap.
-pub const DEFAULT_MAX_SUBSUMPTION_DEPTH: usize = 64;
+const DEFAULT_MAX_SUBSUMPTION_DEPTH: usize = 64;
 /// Default recursive evaluation fuel cap.
-pub const DEFAULT_MAX_FUEL: usize = 50_000;
+const DEFAULT_MAX_FUEL: usize = 50_000;
 /// Default memoization table entry cap.
-pub const DEFAULT_MAX_MEMO: usize = 32_768;
+const DEFAULT_MAX_MEMO: usize = 32_768;
 /// Default DFA product BFS state cap.
-pub const DEFAULT_MAX_DFA_PRODUCT_STATES: usize = 65_536;
+const DEFAULT_MAX_DFA_PRODUCT_STATES: usize = 65_536;
 const MAX_PRODUCT_DFA_BYTES: usize = 512 * 1024;
 const MULTIPLE_OF_SCAN_CAP: usize = 10_000;
 
@@ -292,6 +293,18 @@ struct DnfCtx<'a> {
 }
 
 impl DnfCtx<'_> {
+    fn follow_ref(&mut self, tgt: SchemaNodeId, d: usize, inv: bool) -> Result<Vec<DnfTerm>, U> {
+        if !self.seen.insert(tgt) {
+            return Err(U::UnsupportedConstraint);
+        }
+        let r = if inv {
+            self.neg(tgt, d)
+        } else {
+            self.pos(tgt, d)
+        };
+        self.seen.remove(&tgt);
+        r
+    }
     fn pos(&mut self, id: SchemaNodeId, d: usize) -> Result<Vec<DnfTerm>, U> {
         if d > self.max_d {
             return Err(U::DepthExceeded);
@@ -333,15 +346,7 @@ impl DnfCtx<'_> {
                 }
                 t.arrs.push(pa);
             }),
-            NodeKind::StaticRef => {
-                let tgt = SchemaNodeId(pa);
-                if !self.seen.insert(tgt) {
-                    return Err(U::UnsupportedConstraint);
-                }
-                let r = self.pos(tgt, d + 1);
-                self.seen.remove(&tgt);
-                r
-            }
+            NodeKind::StaticRef => self.follow_ref(SchemaNodeId(pa), d + 1, false),
             NodeKind::DynamicRef => Err(U::UnsupportedConstraint),
             NodeKind::OpaqueCheck => single(SchemaType::ANY_JSON, |t| {
                 t.opaque.push(String::from(
@@ -397,15 +402,7 @@ impl DnfCtx<'_> {
             NodeKind::False => single(SchemaType::ANY_JSON, |_| {}),
             NodeKind::TypeGuard => single(SchemaType::ANY_JSON.without(node.types), |_| {}),
             NodeKind::Not => self.pos(SchemaNodeId(pa), d + 1),
-            NodeKind::StaticRef => {
-                let tgt = SchemaNodeId(pa);
-                if !self.seen.insert(tgt) {
-                    return Err(U::UnsupportedConstraint);
-                }
-                let r = self.neg(tgt, d + 1);
-                self.seen.remove(&tgt);
-                r
-            }
+            NodeKind::StaticRef => self.follow_ref(SchemaNodeId(pa), d + 1, true),
             NodeKind::AnyOf => {
                 self.fold_and(SchemaType::ANY_JSON, doc.node_list(node), d + 1, true)
             }
@@ -451,6 +448,13 @@ impl DnfCtx<'_> {
             _ => single(SchemaType::ANY_JSON, |t| t.negated.push(id)),
         }
     }
+    fn eval_child(&mut self, id: Id, d: usize, inv: bool) -> Result<Vec<DnfTerm>, U> {
+        if inv {
+            self.neg(id, d)
+        } else {
+            self.pos(id, d)
+        }
+    }
     fn fold_and(
         &mut self,
         ty: SchemaType,
@@ -460,11 +464,7 @@ impl DnfCtx<'_> {
     ) -> Result<Vec<DnfTerm>, U> {
         let mut acc = vec![DnfTerm::top(ty)];
         for &c in ls {
-            let sub = if inv {
-                self.neg(c, d)?
-            } else {
-                self.pos(c, d)?
-            };
+            let sub = self.eval_child(c, d, inv)?;
             acc = dnf_and(&acc, &sub, self.cap)?;
             if acc.is_empty() {
                 break;
@@ -472,14 +472,10 @@ impl DnfCtx<'_> {
         }
         Ok(acc)
     }
-    fn fold_or(&mut self, ls: &[SchemaNodeId], d: usize, inv: bool) -> Result<Vec<DnfTerm>, U> {
+    fn fold_or(&mut self, ls: &[Id], d: usize, inv: bool) -> Result<Vec<DnfTerm>, U> {
         let mut out = Vec::new();
         for &c in ls {
-            let sub = if inv {
-                self.neg(c, d)?
-            } else {
-                self.pos(c, d)?
-            };
+            let sub = self.eval_child(c, d, inv)?;
             dnf_or(&mut out, sub, self.cap)?;
         }
         Ok(out)
@@ -644,7 +640,10 @@ impl<'a> Engine<'a> {
                         }
                         bs
                     }
-                    _ => vec![(lit_bit(&lit), fmt_lit(&lit))],
+                    _ => vec![(
+                        lit_bit(&lit),
+                        format_literal_json(&lit, BinaryEncoding::Raw, false),
+                    )],
                 };
                 for (bit, wit) in bits {
                     match self.term_accepts_lit_bit(self.s1, lhs, &lit, bit) {
@@ -733,7 +732,16 @@ impl<'a> Engine<'a> {
                 }
             }
             if !cov {
-                return unk.map_or_else(|| ce(fmt_lit(lit), "", "type"), V::Unknown);
+                return unk.map_or_else(
+                    || {
+                        ce(
+                            format_literal_json(lit, BinaryEncoding::Raw, false),
+                            "",
+                            "type",
+                        )
+                    },
+                    V::Unknown,
+                );
             }
         }
         V::Yes
@@ -846,7 +854,7 @@ impl<'a> Engine<'a> {
         }
         if rms.is_empty() {
             return match ls.synth(self.opts.max_dfa_product_states) {
-                Ok(Some(s)) => ce(fmt_str(&s), "", "type"),
+                Ok(Some(s)) => ce(quote_json_str(&s), "", "type"),
                 Ok(None) => V::Yes,
                 Err(r) => V::Unknown(r),
             };
@@ -898,7 +906,7 @@ impl<'a> Engine<'a> {
             }
             if cur <= hi {
                 return if cur <= 65_536 {
-                    ce(fmt_str(&"a".repeat(cur as usize)), "", "length")
+                    ce(quote_json_str(&"a".repeat(cur as usize)), "", "length")
                 } else {
                     unsup()
                 };
@@ -912,7 +920,7 @@ impl<'a> Engine<'a> {
                 .iter()
                 .all(|rm| !rm.formats.iter().all(|&f| validate_format(f, &w, false)))
         {
-            return ce(fmt_str(&w), "", "format");
+            return ce(quote_json_str(&w), "", "format");
         }
         if rms
             .iter()
@@ -1187,6 +1195,7 @@ impl<'a> Engine<'a> {
         let (Some(&a), Some(&b)) = (self.s1.node(n1), self.s2.node(n2)) else {
             return unsup();
         };
+        let yes_or_unsup = |v: V| if v.is_yes() { V::Yes } else { unsup() };
         match (a.kind, b.kind) {
             (NodeKind::XsdElement, NodeKind::XsdElement) => {
                 let (e1, e2) = (
@@ -1243,53 +1252,39 @@ impl<'a> Engine<'a> {
                 }
                 for a2 in &c2.attrs {
                     let q2 = self.s2.qname(a2.qname);
-                    match a2.use_kind {
-                        XsdAttrUseKind::Required => {
-                            if !c1.attrs.iter().any(|a1| {
-                                a1.use_kind == XsdAttrUseKind::Required
-                                    && self.s1.qname(a1.qname) == q2
-                            }) {
-                                return unsup();
-                            }
-                        }
-                        XsdAttrUseKind::Prohibited => {
-                            if c1.attrs.iter().any(|a1| {
-                                a1.use_kind != XsdAttrUseKind::Prohibited
-                                    && self.s1.qname(a1.qname) == q2
-                            }) {
-                                return unsup();
-                            }
-                        }
-                        XsdAttrUseKind::Optional => {}
-                    }
-                }
-                let attr_pairs: Vec<(Id, Id)> = {
-                    let mut pairs = Vec::new();
-                    for a1 in &c1.attrs {
-                        if a1.use_kind == XsdAttrUseKind::Prohibited {
-                            continue;
-                        }
-                        let q1 = self.s1.qname(a1.qname);
-                        let Some(a2) = c2.attrs.iter().find(|a2| {
-                            a2.use_kind != XsdAttrUseKind::Prohibited
-                                && self.s2.qname(a2.qname) == q1
-                        }) else {
-                            return unsup();
-                        };
-                        if a2.fixed_val.is_some()
-                            && a1.fixed_val.and_then(|f| self.s1.sym(f))
-                                != a2.fixed_val.and_then(|f| self.s2.sym(f))
-                        {
-                            return unsup();
-                        }
-                        pairs.push((a1.ty, a2.ty));
-                    }
-                    pairs
-                };
-                for (t1, t2) in attr_pairs {
-                    if !self.check_nodes(t1, t2, depth + 1).is_yes() {
+                    let bad = match a2.use_kind {
+                        XsdAttrUseKind::Required => !c1.attrs.iter().any(|a1| {
+                            a1.use_kind == XsdAttrUseKind::Required && self.s1.qname(a1.qname) == q2
+                        }),
+                        XsdAttrUseKind::Prohibited => c1.attrs.iter().any(|a1| {
+                            a1.use_kind != XsdAttrUseKind::Prohibited
+                                && self.s1.qname(a1.qname) == q2
+                        }),
+                        XsdAttrUseKind::Optional => false,
+                    };
+                    if bad {
                         return unsup();
                     }
+                }
+                let mut attr_pairs = Vec::new();
+                for a1 in c1
+                    .attrs
+                    .iter()
+                    .filter(|a1| a1.use_kind != XsdAttrUseKind::Prohibited)
+                {
+                    let q1 = self.s1.qname(a1.qname);
+                    let Some(a2) = c2.attrs.iter().find(|a2| {
+                        a2.use_kind != XsdAttrUseKind::Prohibited && self.s2.qname(a2.qname) == q1
+                    }) else {
+                        return unsup();
+                    };
+                    if a2.fixed_val.is_some()
+                        && a1.fixed_val.and_then(|f| self.s1.sym(f))
+                            != a2.fixed_val.and_then(|f| self.s2.sym(f))
+                    {
+                        return unsup();
+                    }
+                    attr_pairs.push((a1.ty, a2.ty));
                 }
                 let (ck1, ct1, ck2, ct2) = (
                     c1.content_kind,
@@ -1297,37 +1292,39 @@ impl<'a> Engine<'a> {
                     c2.content_kind,
                     c2.content_target,
                 );
+                if attr_pairs
+                    .into_iter()
+                    .any(|(t1, t2)| !self.check_nodes(t1, t2, depth + 1).is_yes())
+                {
+                    return unsup();
+                }
                 match (ck1, ck2) {
                     (XsdContentModel::ElementOnly, XsdContentModel::ElementOnly)
                     | (XsdContentModel::Mixed, XsdContentModel::Mixed) => {
-                        let pairs = match check_xsd_auto_subset(
+                        match check_xsd_auto_subset(
                             self.s1,
                             &self.s1.automata[ct1 as usize],
                             self.s2,
                             &self.s2.automata[ct2 as usize],
                             self.opts,
                         ) {
-                            Ok(p) => p,
-                            Err(v) => return v,
-                        };
-                        for (en1, en2) in pairs {
-                            if !self.check_nodes(en1, en2, depth + 1).is_yes() {
-                                return unsup();
+                            Ok(ps) => {
+                                if ps
+                                    .into_iter()
+                                    .all(|(e1, e2)| self.check_nodes(e1, e2, depth + 1).is_yes())
+                                {
+                                    V::Yes
+                                } else {
+                                    unsup()
+                                }
                             }
+                            Err(v) => v,
                         }
-                        V::Yes
                     }
                     (XsdContentModel::Empty, XsdContentModel::Empty) => V::Yes,
-                    (XsdContentModel::Simple, XsdContentModel::Simple) => {
-                        if self
-                            .check_nodes(SchemaNodeId(ct1), SchemaNodeId(ct2), depth + 1)
-                            .is_yes()
-                        {
-                            V::Yes
-                        } else {
-                            unsup()
-                        }
-                    }
+                    (XsdContentModel::Simple, XsdContentModel::Simple) => yes_or_unsup(
+                        self.check_nodes(SchemaNodeId(ct1), SchemaNodeId(ct2), depth + 1),
+                    ),
                     _ => unsup(),
                 }
             }
@@ -1336,54 +1333,41 @@ impl<'a> Engine<'a> {
                     &self.s1.xsd_simple[a.payload_a as usize],
                     &self.s2.xsd_simple[b.payload_a as usize],
                 );
-                if sp1.variety != sp2.variety
-                    || sp1.variety != XsdSimpleVariety::Atomic
+                if sp1.variety != XsdSimpleVariety::Atomic
+                    || sp2.variety != XsdSimpleVariety::Atomic
                     || sp1.whitespace != sp2.whitespace
                 {
                     return unsup();
                 }
                 let (b1, b2, f1, f2) = (sp1.base, sp2.base, sp1.facets, sp2.facets);
-                if let Some(base1) = b1 {
-                    if b2.is_none() {
-                        return if self.check_nodes(base1, n2, depth + 1).is_yes() {
-                            V::Yes
-                        } else {
-                            unsup()
+                match (b1, b2) {
+                    (Some(base1), None) => {
+                        return yes_or_unsup(self.check_nodes(base1, n2, depth + 1));
+                    }
+                    (Some(base1), Some(base2))
+                        if !self.check_nodes(base1, base2, depth + 1).is_yes() =>
+                    {
+                        return unsup();
+                    }
+                    (None, Some(_)) => return unsup(),
+                    (None, None) => {
+                        let is_int = |n: &str| {
+                            super::parse_xsd::XSD_INT_BUILTINS
+                                .iter()
+                                .any(|&(k, _, _)| k == n)
                         };
-                    }
-                    let Some(base2) = b2 else {
-                        return unsup();
-                    };
-                    if !self.check_nodes(base1, base2, depth + 1).is_yes() {
-                        return unsup();
-                    }
-                } else if b2.is_some() {
-                    return unsup();
-                } else {
-                    let bn1 = sp1.builtin.and_then(|s| self.s1.sym(s));
-                    let bn2 = sp2.builtin.and_then(|s| self.s2.sym(s));
-                    let ok_bi = match (bn1, bn2) {
-                        (Some(x), Some(y)) if x == y => true,
-                        (Some(x), Some(y))
-                            if is_xsd_int_builtin(x)
-                                && (is_xsd_int_builtin(y) || y == "decimal") =>
-                        {
-                            true
+                        let ok = matches!(
+                            (sp1.builtin.and_then(|s| self.s1.sym(s)), sp2.builtin.and_then(|s| self.s2.sym(s))),
+                            (Some(x), Some(y)) if x == y || (is_int(x) && (is_int(y) || y == "decimal"))
+                        );
+                        if !ok {
+                            return unsup();
                         }
-                        _ => false,
-                    };
-                    if !ok_bi {
-                        return unsup();
                     }
+                    _ => {}
                 }
                 match (f1, f2) {
-                    (Some(x1), Some(x2)) => {
-                        if self.check_nodes(x1, x2, depth + 1).is_yes() {
-                            V::Yes
-                        } else {
-                            unsup()
-                        }
-                    }
+                    (Some(x1), Some(x2)) => yes_or_unsup(self.check_nodes(x1, x2, depth + 1)),
                     (_, None) => V::Yes,
                     (None, Some(_)) => unsup(),
                 }
@@ -1461,7 +1445,7 @@ impl<'a> Engine<'a> {
                         return Some(false);
                     }
                     if sp.assert_format
-                        && let Some(f) = sp.format.and_then(decode_string_format)
+                        && let Some(f) = sp.format.and_then(StringFormat::from_u16)
                         && !validate_format(f, norm.as_ref(), false)
                     {
                         return Some(false);
@@ -1480,7 +1464,7 @@ impl<'a> Engine<'a> {
             return ls
                 .into_iter()
                 .find(|l| self.term_accepts_lit(self.s1, t, l) == Some(true))
-                .map(|l| fmt_lit(&l));
+                .map(|l| format_literal_json(&l, BinaryEncoding::Raw, false));
         }
         if t.types.contains(SchemaType::NULL) {
             return Some(String::from("null"));
@@ -1504,7 +1488,7 @@ impl<'a> Engine<'a> {
             && let Ok(Some(s)) = MergedStr::from_specs(self.s1, &t.strs)
                 .and_then(|m| m.synth(self.opts.max_dfa_product_states))
         {
-            return Some(fmt_str(&s));
+            return Some(quote_json_str(&s));
         }
         if t.types.contains(SchemaType::ARRAY)
             && let Some(a) = merge_arrays(self.s1, &t.arrs)
@@ -1588,7 +1572,7 @@ impl<'a> Engine<'a> {
         Some(format!(
             "{{{}}}",
             es.iter()
-                .map(|(k, v)| format!("{}:{v}", fmt_str(k)))
+                .map(|(k, v)| format!("{}:{v}", quote_json_str(k)))
                 .collect::<Vec<_>>()
                 .join(",")
         ))
@@ -1695,45 +1679,27 @@ impl NumDomain {
             max_fraction_digits: int_only.then_some(0),
         };
         for sp in specs {
-            if let Some(lo) = sp.min {
-                match d.lo.map(|c| lo.cmp_exact(c)) {
-                    None | Some(Ordering::Greater) => {
-                        (d.lo, d.lo_excl) = (Some(lo), sp.min_exclusive)
-                    }
-                    Some(Ordering::Equal) => d.lo_excl |= sp.min_exclusive,
-                    Some(Ordering::Less) => {}
-                }
-            }
-            if let Some(hi) = sp.max {
-                match d.hi.map(|c| hi.cmp_exact(c)) {
-                    None | Some(Ordering::Less) => (d.hi, d.hi_excl) = (Some(hi), sp.max_exclusive),
-                    Some(Ordering::Equal) => d.hi_excl |= sp.max_exclusive,
-                    Some(Ordering::Greater) => {}
-                }
-            }
+            merge_num_bounds(
+                &mut d.lo,
+                &mut d.lo_excl,
+                &mut d.hi,
+                &mut d.hi_excl,
+                &mut d.max_total_digits,
+                &mut d.max_fraction_digits,
+                sp,
+            );
             if let Some(m) = sp.multiple_of {
                 d.multiple_of = Some(match d.multiple_of {
                     None => m,
                     Some(c) => decimal_lcm(c, m)?,
                 });
             }
-            if let Some(td) = sp.max_total_digits {
-                d.max_total_digits = Some(d.max_total_digits.map_or(td, |c| c.min(td)));
-            }
-            if let Some(fd) = sp.max_fraction_digits {
-                d.max_fraction_digits = Some(d.max_fraction_digits.map_or(fd, |c| c.min(fd)));
-            }
         }
         Some(d)
     }
     fn in_bounds(&self, v: Decimal128) -> bool {
-        self.lo.is_none_or(|lo| {
-            let o = v.cmp_exact(lo);
-            o == Ordering::Greater || (!self.lo_excl && o == Ordering::Equal)
-        }) && self.hi.is_none_or(|hi| {
-            let o = v.cmp_exact(hi);
-            o == Ordering::Less || (!self.hi_excl && o == Ordering::Equal)
-        })
+        self.lo.is_none_or(|lo| cmp_ge(v, lo, self.lo_excl))
+            && self.hi.is_none_or(|hi| cmp_ge(hi, v, self.hi_excl))
     }
     fn contains_checked(&self, v: Decimal128) -> Option<bool> {
         if (self.int_only && !v.is_integer())
@@ -1747,10 +1713,7 @@ impl NumDomain {
         {
             return Some(false);
         }
-        match self.multiple_of {
-            None => Some(true),
-            Some(m) => v.is_multiple_of(m),
-        }
+        self.multiple_of.map_or(Some(true), |m| v.is_multiple_of(m))
     }
     fn is_empty(&self) -> Option<bool> {
         let (Some(lo), Some(hi)) = (self.lo, self.hi) else {
@@ -1758,24 +1721,14 @@ impl NumDomain {
         };
         match lo.cmp_exact(hi) {
             Ordering::Greater => Some(true),
-            Ordering::Equal => {
-                if self.lo_excl || self.hi_excl {
-                    Some(true)
-                } else {
-                    self.contains_checked(lo).map(|ok| !ok)
-                }
-            }
-            Ordering::Less => {
-                if self.multiple_of.is_some() {
-                    match self.first_grid_point() {
-                        GridPoint::Some(_) => Some(false),
-                        GridPoint::Empty => Some(true),
-                        GridPoint::Overflow => None,
-                    }
-                } else {
-                    Some(false)
-                }
-            }
+            Ordering::Equal if self.lo_excl || self.hi_excl => Some(true),
+            Ordering::Equal => self.contains_checked(lo).map(|ok| !ok),
+            Ordering::Less if self.multiple_of.is_some() => match self.first_grid_point() {
+                GridPoint::Some(_) => Some(false),
+                GridPoint::Empty => Some(true),
+                GridPoint::Overflow => None,
+            },
+            Ordering::Less => Some(false),
         }
     }
     fn contains(&self, v: Decimal128) -> bool {
@@ -1783,17 +1736,11 @@ impl NumDomain {
     }
     fn is_subset_of(&self, o: &Self) -> bool {
         o.lo.is_none_or(|rl| {
-            self.lo.is_some_and(|ll| match ll.cmp_exact(rl) {
-                Ordering::Greater => true,
-                Ordering::Equal => !o.lo_excl || self.lo_excl,
-                Ordering::Less => false,
-            })
+            self.lo
+                .is_some_and(|ll| cmp_ge(ll, rl, o.lo_excl && !self.lo_excl))
         }) && o.hi.is_none_or(|rh| {
-            self.hi.is_some_and(|lh| match lh.cmp_exact(rh) {
-                Ordering::Less => true,
-                Ordering::Equal => !o.hi_excl || self.hi_excl,
-                Ordering::Greater => false,
-            })
+            self.hi
+                .is_some_and(|lh| cmp_ge(rh, lh, o.hi_excl && !self.hi_excl))
         }) && o.multiple_of.is_none_or(|m2| {
             self.multiple_of
                 .is_some_and(|m1| m1.is_multiple_of(m2) == Some(true))
@@ -1900,33 +1847,29 @@ impl NumDomain {
     }
 }
 
+fn cmp_ge(a: Decimal128, b: Decimal128, strict: bool) -> bool {
+    match a.cmp_exact(b) {
+        Ordering::Greater => true,
+        Ordering::Equal => !strict,
+        Ordering::Less => false,
+    }
+}
 type Seg = (Option<Decimal128>, bool, Option<Decimal128>, bool);
 fn subtract_interval(a: Seg, b: Seg, out: &mut Vec<Seg>) {
     let disj = |hi: Option<Decimal128>, he: bool, lo: Option<Decimal128>, le: bool| {
-        hi.zip(lo).is_some_and(|(h, l)| {
-            let o = h.cmp_exact(l);
-            o == Ordering::Less || (o == Ordering::Equal && (he || le))
-        })
+        hi.zip(lo).is_some_and(|(h, l)| cmp_ge(l, h, !(he || le)))
     };
     if disj(a.2, a.3, b.0, b.1) || disj(b.2, b.3, a.0, a.1) {
         out.push(a);
         return;
     }
     if let Some(bl) = b.0
-        && a.0.is_none_or(|al| match al.cmp_exact(bl) {
-            Ordering::Less => true,
-            Ordering::Equal => !a.1 && b.1,
-            Ordering::Greater => false,
-        })
+        && a.0.is_none_or(|al| cmp_ge(bl, al, !b.1 || a.1))
     {
         out.push((a.0, a.1, Some(bl), !b.1));
     }
     if let Some(bh) = b.2
-        && a.2.is_none_or(|ah| match ah.cmp_exact(bh) {
-            Ordering::Greater => true,
-            Ordering::Equal => !a.3 && b.3,
-            Ordering::Less => false,
-        })
+        && a.2.is_none_or(|ah| cmp_ge(ah, bh, !b.3 || a.3))
     {
         out.push((Some(bh), !b.3, a.2, a.3));
     }
@@ -1964,28 +1907,17 @@ fn find_uncovered_num(
     } else {
         step_norm
     };
-    let lhs_finite_unfaceted = lhs.lo.is_some()
-        && lhs.hi.is_some()
-        && lhs.max_total_digits.is_none()
-        && lhs
-            .max_fraction_digits
-            .is_none_or(|fd| fd >= step_norm.scale);
+    let unfaceted = |d: &NumDomain| {
+        d.max_total_digits.is_none() && d.max_fraction_digits.is_none_or(|fd| fd >= step_norm.scale)
+    };
+    let lhs_finite_unfaceted = lhs.lo.is_some() && lhs.hi.is_some() && unfaceted(lhs);
     let mut period = None;
     if lhs.lo.is_none()
         && lhs.hi.is_none()
-        && lhs.max_total_digits.is_none()
-        && lhs
-            .max_fraction_digits
-            .is_none_or(|fd| fd >= step_norm.scale)
-        && rhs.iter().all(|(rd, f)| {
-            rd.lo.is_none()
-                && rd.hi.is_none()
-                && f.is_none()
-                && rd.max_total_digits.is_none()
-                && rd
-                    .max_fraction_digits
-                    .is_none_or(|fd| fd >= step_norm.scale)
-        })
+        && unfaceted(lhs)
+        && rhs
+            .iter()
+            .all(|(rd, f)| rd.lo.is_none() && rd.hi.is_none() && f.is_none() && unfaceted(rd))
     {
         let mut lcm = step_norm;
         for (rd, _) in rhs {
@@ -2014,16 +1946,9 @@ fn find_uncovered_num(
         if !cov(cur) {
             return Ok(Some(cur));
         }
-        match decimal_add(cur, dir_step) {
-            Some(nx) => cur = nx,
-            None => return Err(U::MultipleOfPeriodLimitExceeded),
-        }
+        cur = decimal_add(cur, dir_step).ok_or(U::MultipleOfPeriodLimitExceeded)?;
     }
-    if period.is_some() {
-        Ok(None)
-    } else {
-        Err(U::MultipleOfPeriodLimitExceeded)
-    }
+    period.map(|_| None).ok_or(U::MultipleOfPeriodLimitExceeded)
 }
 fn fmt_num(v: Decimal128, bit: SchemaType) -> String {
     let s = format!("{v}");
@@ -2069,7 +1994,7 @@ impl<'a> MergedStr<'a> {
                 m.patterns.push(p);
             }
             if sp.assert_format
-                && let Some(f) = sp.format.and_then(decode_string_format)
+                && let Some(f) = sp.format.and_then(StringFormat::from_u16)
                 && !matches!(f, StringFormat::None | StringFormat::Unknown)
                 && !m.formats.contains(&f)
             {
@@ -2178,7 +2103,7 @@ fn check_str_dfa_product(lhs: &MergedStr<'_>, rhs: &[MergedStr<'_>], opts: &Opts
     }
     match product_bfs_witness(&ldfas, &rbr, opts.max_dfa_product_states) {
         Ok(None) => V::Yes,
-        Ok(Some(w)) => ce(fmt_str(&w), "", "pattern"),
+        Ok(Some(w)) => ce(quote_json_str(&w), "", "pattern"),
         Err(r) => V::Unknown(r),
     }
 }
@@ -2290,26 +2215,6 @@ fn product_bfs_witness(
     } else {
         Ok(None)
     }
-}
-
-#[cfg(feature = "fmt-xml")]
-fn is_xsd_int_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "integer"
-            | "nonPositiveInteger"
-            | "negativeInteger"
-            | "nonNegativeInteger"
-            | "positiveInteger"
-            | "long"
-            | "int"
-            | "short"
-            | "byte"
-            | "unsignedLong"
-            | "unsignedInt"
-            | "unsignedShort"
-            | "unsignedByte"
-    )
 }
 
 #[cfg(feature = "fmt-xml")]
@@ -2558,36 +2463,10 @@ fn lit_bit(lit: &SchemaLiteral) -> SchemaType {
         SchemaLiteral::Object(_) => SchemaType::OBJECT,
     }
 }
-fn fmt_lit(lit: &SchemaLiteral) -> String {
-    match lit {
-        SchemaLiteral::Null => String::from("null"),
-        SchemaLiteral::Bool(b) => String::from(if *b { "true" } else { "false" }),
-        SchemaLiteral::Number(d) => format!("{d}"),
-        SchemaLiteral::String(s) => fmt_str(s),
-        SchemaLiteral::Binary(_) => String::from("\"\""),
-        SchemaLiteral::Array(xs) => {
-            format!("[{}]", xs.iter().map(fmt_lit).collect::<Vec<_>>().join(","))
-        }
-        SchemaLiteral::Object(es) => format!(
-            "{{{}}}",
-            es.iter()
-                .map(|(k, v)| format!("{}:{}", fmt_str(k), fmt_lit(v)))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-    }
-}
-
-fn fmt_str(s: &str) -> String {
-    format!("\"{}\"", escape_json_str(s))
-}
 fn escape_regex_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
-        if "\\.+*?()|[]{}^$".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
+        push_escaped_regex_literal(&mut out, c);
     }
     out
 }

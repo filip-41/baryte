@@ -21,7 +21,7 @@ use super::automata::{
     eval_relative_has_fold, eval_staircase_axis,
 };
 use super::index::{TapeBitSet, TapeIndex, decode_node_str, is_vns, push_normalized_key};
-use super::iregexp::IRegexp;
+use super::iregexp::{IRegexp, IRegexpScratch};
 use super::pred::{
     XPathVal, eval_css_pred_single, eval_inline_step_pred, eval_json_pred, eval_xpath_expr,
     eval_xpath_pred, is_inline_step_pred, match_json_key, matches_node_test,
@@ -36,6 +36,7 @@ pub(crate) struct EvalCtx<'a, 'src> {
     pub(crate) quirks_mode: bool,
     pub(crate) has_cache: Vec<(HasScope, *const NavPlan, TapeBitSet)>,
     pub(crate) iregexp_cache: BTreeMap<String, Option<IRegexp>>,
+    pub(crate) iregexp_scratch: IRegexpScratch,
     pub(crate) child_elems_cache: BTreeMap<u32, Vec<u32>>,
 }
 
@@ -143,6 +144,7 @@ pub(crate) fn execute_plan(
         quirks_mode: plan.quirks_mode || opts.quirks_mode,
         has_cache: Vec::new(),
         iregexp_cache: BTreeMap::new(),
+        iregexp_scratch: IRegexpScratch::new(),
         child_elems_cache: BTreeMap::new(),
     };
     if idx.is_empty() {

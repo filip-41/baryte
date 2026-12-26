@@ -621,13 +621,6 @@ impl ParquetSource {
         }
     }
 
-    /// Returns the number of rows declared for row group `rg_idx`.
-    #[inline]
-    #[must_use]
-    pub fn row_group_num_rows(&self, rg_idx: usize) -> Option<u64> {
-        u64::try_from(self.meta.file_meta.row_groups.get(rg_idx)?.num_rows).ok()
-    }
-
     /// Returns decoded column-chunk statistics for row group `rg_idx` and projected column `proj_col`.
     #[must_use]
     pub fn row_group_column_stats(
@@ -637,19 +630,9 @@ impl ParquetSource {
     ) -> Option<RowGroupColumnStats> {
         let rg = self.meta.file_meta.row_groups.get(rg_idx)?;
         let row_count = u64::try_from(rg.num_rows).ok()?;
-        let &fc = self.projection.get(proj_col)?;
-        let stats = rg
-            .columns
-            .get(fc)?
-            .meta_data
-            .as_ref()?
-            .statistics
-            .as_ref()?;
-        Some(extract_col_stats(
-            stats,
-            self.meta.file_schema.get(fc)?,
-            row_count,
-        ))
+        let (col_meta, stats) =
+            super::prune::rg_col_stats(rg, &self.meta.file_schema, &self.projection, proj_col)?;
+        Some(extract_col_stats(stats, col_meta, row_count))
     }
 
     /// Returns O(1) metadata summary for row group `rg_idx` directly from the cached footer.
@@ -702,43 +685,6 @@ impl ParquetSource {
         (0..self.num_row_groups())
             .filter_map(|i| self.row_group_meta(i))
             .collect()
-    }
-
-    /// Returns the compression codec of row group `rg_idx`, projected column `proj_col`.
-    #[inline]
-    #[must_use]
-    pub fn column_chunk_codec(&self, rg_idx: usize, proj_col: usize) -> Option<CompressionCodec> {
-        let &fc = self.projection.get(proj_col)?;
-        Some(
-            self.meta
-                .file_meta
-                .row_groups
-                .get(rg_idx)?
-                .columns
-                .get(fc)?
-                .meta_data
-                .as_ref()?
-                .codec,
-        )
-    }
-
-    /// Returns the total compressed byte size of row group `rg_idx`, projected column `proj_col`.
-    #[inline]
-    #[must_use]
-    pub fn column_chunk_compressed_size(&self, rg_idx: usize, proj_col: usize) -> Option<u64> {
-        let &fc = self.projection.get(proj_col)?;
-        u64::try_from(
-            self.meta
-                .file_meta
-                .row_groups
-                .get(rg_idx)?
-                .columns
-                .get(fc)?
-                .meta_data
-                .as_ref()?
-                .total_compressed_size,
-        )
-        .ok()
     }
 
     /// Evaluates runtime `predicates` against row group `rg_idx`'s retained statistics.
@@ -1639,11 +1585,8 @@ mod tests {
         assert_eq!(rgs.len(), 1);
         assert_eq!(rgs[0].num_rows, 3);
         assert_eq!(rgs[0].columns.len(), 2);
-        assert_eq!(
-            src_all.column_chunk_codec(0, 0),
-            Some(CompressionCodec::Uncompressed)
-        );
-        assert!(src_all.column_chunk_compressed_size(0, 0).unwrap() > 0);
+        assert_eq!(rgs[0].columns[0].codec, CompressionCodec::Uncompressed);
+        assert!(rgs[0].columns[0].compressed_size > 0);
         assert_eq!(src_all.row_group_meta(0), Some(rgs[0].clone()));
         let _ = NeverCancel;
     }

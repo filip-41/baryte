@@ -3,8 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
-use alloc::collections::btree_map::Entry;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -20,16 +20,19 @@ use regex_automata::{MatchKind, dfa::StartKind};
 
 use super::{SchemaDialect, SchemaError};
 
-/// Maximum compiled dense DFA memory budget per pattern (256 KiB).
-pub const MAX_REGEX_DFA_BYTES: usize = 256 * 1024;
-/// Maximum Thompson NFA memory budget per pattern (2 MiB).
-pub const MAX_REGEX_NFA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REGEX_DFA_BYTES: usize = 256 * 1024;
+const MAX_REGEX_NFA_BYTES: usize = 2 * 1024 * 1024;
+
 macro_rules! id_newtype {
-    ($(#[$meta:meta])* $name:ident) => {
+    ($(#[$meta:meta])* $vis:vis $name:ident) => {
         $(#[$meta])*
         #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
         #[repr(transparent)]
-        pub struct $name(pub u32);
+        $vis struct $name(
+            /// Raw 32-bit arena index.
+            pub u32,
+        );
+        #[allow(dead_code)]
         impl $name {
             /// Sentinel representing an absent handle.
             pub const NONE: Self = Self(u32::MAX);
@@ -40,8 +43,8 @@ macro_rules! id_newtype {
     };
 }
 id_newtype!(
-    /// 32-bit typed index into [`SchemaDoc::nodes`] (`u32::MAX` is [`Self::NONE`]).
-    SchemaNodeId
+    /// 32-bit typed index into `SchemaDoc`'s node arena (`u32::MAX` is [`Self::NONE`]).
+    pub SchemaNodeId
 );
 impl SchemaNodeId {
     /// Returns the index as `usize`, or `None` for [`Self::NONE`].
@@ -52,12 +55,10 @@ impl SchemaNodeId {
 }
 id_newtype!(
     /// 32-bit interned symbol index into [`SymbolPool`].
-    SymbolId
+    pub SymbolId
 );
-id_newtype!(
-    /// 32-bit interned XML QName handle indexing `(namespace_uri: SymbolId, local_name: SymbolId)`.
-    QNameId
-);
+id_newtype!(pub(crate) QNameId);
+
 /// Static execution tier assigned per node by the Tarjan SCC classifier.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
@@ -69,167 +70,117 @@ pub enum ExecTier {
     /// Tier 3: dynamic scope (`$dynamicRef`/`$recursiveRef`) and `unevaluated*` annotation lattice.
     Tier3Dynamic = 3,
 }
-/// Alias for [`ExecTier`].
-pub type ValidationTier = ExecTier;
-/// Cross-dialect value type bitmask (`LEX_INT` vs `MATH_INT` cleanly separates Draft-04 from Draft-07+).
+
+/// Cross-dialect value type bitmask (`LEX_INT` vs `MATH_INT` separates Draft-04 from Draft-07+).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
 #[repr(transparent)]
-pub struct SchemaType(pub u16);
+pub(crate) struct SchemaType(pub(crate) u16);
 
+#[allow(dead_code)]
 impl SchemaType {
-    /// Empty type mask (uninhabited).
-    pub const EMPTY: Self = Self(0);
-    /// JSON / SQL `null`.
-    pub const NULL: Self = Self(1 << 0);
-    /// Boolean (`true` / `false`).
-    pub const BOOL: Self = Self(1 << 1);
-    /// Draft-04 lexical integer token (no `.` and no negative exponent).
-    pub const LEX_INT: Self = Self(1 << 2);
-    /// Draft-07+ non-lexical mathematical integer (`1.0`, `1e2`, zero fractional part).
-    pub const MATH_INT: Self = Self(1 << 3);
-    /// Non-integer fractional real/decimal number.
-    pub const NUMBER: Self = Self(1 << 4);
-    /// UTF-8 string value.
-    pub const STRING: Self = Self(1 << 5);
-    /// Ordered array / list value.
-    pub const ARRAY: Self = Self(1 << 6);
-    /// Key-value object / struct / relational row.
-    pub const OBJECT: Self = Self(1 << 7);
-    /// XML element node.
-    pub const XML_ELEM: Self = Self(1 << 8);
-    /// XML attribute node.
-    pub const XML_ATTR: Self = Self(1 << 9);
-    /// Raw or encoded binary byte sequence (SQL `BYTEA`, XSD `hexBinary`/`base64Binary`, `.sty` binary).
-    pub const BINARY: Self = Self(1 << 10);
-    /// Semantic integer mask matching both lexical and zero-fraction integers (`Draft-07+`, SQL, `.sty`).
-    pub const SEMANTIC_INT: Self = Self(Self::LEX_INT.0 | Self::MATH_INT.0);
-    /// Any JSON numeric value (`LEX_INT | MATH_INT | NUMBER`).
-    pub const JSON_NUM: Self = Self(Self::LEX_INT.0 | Self::MATH_INT.0 | Self::NUMBER.0);
-    /// Any standard JSON value (`NULL..=OBJECT`).
-    pub const ANY_JSON: Self = Self(0x00FF);
-    /// All known value kinds across JSON, XML, SQL, and binary formats.
-    pub const ANY: Self = Self(0x07FF);
-    /// Returns `true` when zero type bits are set.
+    pub(crate) const EMPTY: Self = Self(0);
+    pub(crate) const NULL: Self = Self(1 << 0);
+    pub(crate) const BOOL: Self = Self(1 << 1);
+    pub(crate) const LEX_INT: Self = Self(1 << 2);
+    pub(crate) const MATH_INT: Self = Self(1 << 3);
+    pub(crate) const NUMBER: Self = Self(1 << 4);
+    pub(crate) const STRING: Self = Self(1 << 5);
+    pub(crate) const ARRAY: Self = Self(1 << 6);
+    pub(crate) const OBJECT: Self = Self(1 << 7);
+    pub(crate) const XML_ELEM: Self = Self(1 << 8);
+    pub(crate) const XML_ATTR: Self = Self(1 << 9);
+    pub(crate) const BINARY: Self = Self(1 << 10);
+    pub(crate) const SEMANTIC_INT: Self = Self(Self::LEX_INT.0 | Self::MATH_INT.0);
+    pub(crate) const JSON_NUM: Self = Self(Self::LEX_INT.0 | Self::MATH_INT.0 | Self::NUMBER.0);
+    pub(crate) const ANY_JSON: Self = Self(0x00FF);
+    pub(crate) const ANY: Self = Self(0x07FF);
     #[must_use]
-    pub const fn is_empty(self) -> bool {
+    pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
     }
-    /// Returns `true` if `self` contains every bit in `other`.
     #[must_use]
-    pub const fn contains(self, other: Self) -> bool {
+    pub(crate) const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
-    /// Returns `true` if `self` and `other` share at least one type bit.
     #[must_use]
-    pub const fn intersects(self, other: Self) -> bool {
+    pub(crate) const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
-    /// Bitwise union of two type masks.
     #[must_use]
-    pub const fn union(self, other: Self) -> Self {
+    pub(crate) const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
-    /// Bitwise intersection of two type masks.
     #[must_use]
-    pub const fn intersect(self, other: Self) -> Self {
+    pub(crate) const fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
-    /// Bitwise difference (`self & !other`).
     #[must_use]
-    pub const fn without(self, other: Self) -> Self {
+    pub(crate) const fn without(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
 }
-/// Bitflags stored in [`SchemaNode::flags`].
-pub mod node_flags {
-    /// Node carries metadata annotations (`title`, `description`, `default`, etc.).
-    pub const HAS_META_ANNOT: u32 = 1 << 0;
-    /// Draft 2020-12 `contains` marks matched indices as evaluated for `unevaluatedItems`.
-    pub const CONTAINS_ANNOTATES: u32 = 1 << 1;
-    /// XSD element allows `xsi:nil="true"`.
-    pub const NILLABLE: u32 = 1 << 2;
-    /// String `format` keyword is enforced as an assertion rather than annotation-only.
-    pub const FORMAT_ASSERT: u32 = 1 << 3;
-    /// Column or property declared `UNIQUE` in SQL DDL.
-    pub const UNIQUE_COLUMN: u32 = 1 << 4;
-    /// Column declared `PRIMARY KEY` in SQL DDL.
-    pub const PRIMARY_KEY: u32 = 1 << 5;
-    /// Node is the root of a schema resource scope (`$id` or document root).
-    pub const IS_RESOURCE_ROOT: u32 = 1 << 6;
-    /// Node declares a `$dynamicAnchor` or `$recursiveAnchor: true`.
-    pub const HAS_DYNAMIC_ANCHOR: u32 = 1 << 7;
-    /// Compiler-synthesized single-schema conjunction (allows same-schema `unevaluated*` visibility).
-    pub const SYNTH_ALL_OF: u32 = 1 << 8;
+
+#[allow(dead_code)]
+pub(crate) mod node_flags {
+    pub(crate) const HAS_META_ANNOT: u32 = 1 << 0;
+    pub(crate) const CONTAINS_ANNOTATES: u32 = 1 << 1;
+    pub(crate) const NILLABLE: u32 = 1 << 2;
+    pub(crate) const FORMAT_ASSERT: u32 = 1 << 3;
+    pub(crate) const UNIQUE_COLUMN: u32 = 1 << 4;
+    pub(crate) const PRIMARY_KEY: u32 = 1 << 5;
+    pub(crate) const IS_RESOURCE_ROOT: u32 = 1 << 6;
+    pub(crate) const HAS_DYNAMIC_ANCHOR: u32 = 1 << 7;
+    pub(crate) const SYNTH_ALL_OF: u32 = 1 << 8;
 }
-/// Discriminant tag for a 16-byte [`SchemaNode`].
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub enum NodeKind {
-    /// Top schema (`true` / `{}` / `xs:anyType`).
+#[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
+pub(crate) enum NodeKind {
     True = 0,
-    /// Uninhabited bottom schema (`false`).
     False = 1,
-    /// Pure [`SchemaType`] mask check.
     TypeGuard = 2,
-    /// Exact literal equality (`payload_a` = index into [`SchemaDoc::literals`]).
     Const = 3,
-    /// Finite literal set (`payload_a` = index into [`SchemaDoc::literal_sets`]).
     Enum = 4,
-    /// Numeric bounds/scale/multipleOf (`payload_a` = index into [`SchemaDoc::num_specs`]).
     Numeric = 5,
-    /// String length/regex/format/whitespace (`payload_a` = index into [`SchemaDoc::str_specs`]).
     String = 6,
-    /// Binary byte length/encoding (`payload_a` = index into [`SchemaDoc::bin_specs`]).
     Binary = 7,
-    /// Object / row structural schema (`payload_a` = index into [`SchemaDoc::obj_specs`]).
     Object = 8,
-    /// Array / tuple / list structural schema (`payload_a` = index into [`SchemaDoc::arr_specs`]).
     Array = 9,
-    /// Conjunction (`payload_a` = start in `node_lists`, `payload_b` = len).
     AllOf = 10,
-    /// Disjunction (`payload_a` = start in `node_lists`, `payload_b` = len).
     AnyOf = 11,
-    /// Exclusive disjunction (`payload_a` = start in `node_lists`, `payload_b` = len).
     OneOf = 12,
-    /// Logical negation (`payload_a` = child [`SchemaNodeId`]).
     Not = 13,
-    /// Conditional applicator (`payload_a` = index into [`SchemaDoc::cond_specs`]).
     IfThenElse = 14,
-    /// Static lexical reference (`payload_a` = target [`SchemaNodeId`], `payload_b` = resource id or `u32::MAX`).
     StaticRef = 15,
-    /// Dynamic reference (`payload_a` = index into [`SchemaDoc::dyn_refs`]).
     DynamicRef = 16,
-    /// XSD 1.0 element declaration (`payload_a` = index into [`SchemaDoc::xsd_elems`]).
     XsdElement = 17,
-    /// XSD 1.0 complex type (`payload_a` = index into [`SchemaDoc::xsd_complex`]).
     XsdComplex = 18,
-    /// XSD 1.0 simple type (`payload_a` = index into [`SchemaDoc::xsd_simple`]).
     XsdSimple = 19,
-    /// Complex/cross-column SQL `CHECK (...)` expression (`payload_a` = SQL text [`SymbolId`]).
     OpaqueCheck = 20,
 }
+
 /// Exact 16-byte cache-aligned arena node (four nodes per 64-byte cache line).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct SchemaNode {
-    /// Semantic node kind.
-    pub kind: NodeKind,
+    pub(crate) kind: NodeKind,
     /// Assigned execution tier (populated by [`SchemaDoc::compile`]).
     pub tier: ExecTier,
-    /// Allowed value type bitmask.
-    pub types: SchemaType,
-    /// Node metadata and dialect semantic flags (see [`node_flags`]).
-    pub flags: u32,
-    /// Primary payload handle or slice start index.
-    pub payload_a: u32,
-    /// Secondary payload handle, resource ID, or slice length.
-    pub payload_b: u32,
+    pub(crate) types: SchemaType,
+    pub(crate) flags: u32,
+    pub(crate) payload_a: u32,
+    pub(crate) payload_b: u32,
 }
 
 impl SchemaNode {
-    /// Constructs a [`SchemaNode`] with default [`ExecTier::Tier1Stream`] and zero flags.
     #[must_use]
-    pub const fn new(kind: NodeKind, types: SchemaType, payload_a: u32, payload_b: u32) -> Self {
+    pub(crate) const fn new(
+        kind: NodeKind,
+        types: SchemaType,
+        payload_a: u32,
+        payload_b: u32,
+    ) -> Self {
         Self {
             kind,
             tier: ExecTier::Tier1Stream,
@@ -239,14 +190,14 @@ impl SchemaNode {
             payload_b,
         }
     }
-    /// Returns a copy with `flags` set.
     #[must_use]
-    pub const fn with_flags(mut self, flags: u32) -> Self {
+    pub(crate) const fn with_flags(mut self, flags: u32) -> Self {
         self.flags = flags;
         self
     }
 }
 const _: () = assert!(core::mem::size_of::<SchemaNode>() == 16);
+
 /// Exact base-10 decimal (`mantissa * 10^(-scale)`, `scale <= 38`).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 #[repr(C)]
@@ -277,13 +228,11 @@ const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
     )
 }
 const fn rem_u256_by_u128(hi: u128, lo: u128, d: u128) -> u128 {
-    let mut r = hi % d;
-    let mut i = 128u32;
+    let (mut r, mut i) = (hi % d, 128u32);
     while i > 0 {
         i -= 1;
-        let bit = (lo >> i) & 1;
         let shifted = if r >= d - r { r - (d - r) } else { r + r };
-        let next = shifted + bit;
+        let next = shifted + ((lo >> i) & 1);
         r = if next >= d { next - d } else { next };
     }
     r
@@ -306,10 +255,7 @@ impl Decimal128 {
     /// Constructs a normalized decimal from an `i64`.
     #[must_use]
     pub const fn from_i64(v: i64) -> Self {
-        Self {
-            mantissa: v as i128,
-            scale: 0,
-        }
+        Self::from_i128(v as i128)
     }
     /// Constructs a decimal with `scale <= 38` and strips trailing fractional zeros.
     #[must_use]
@@ -341,11 +287,6 @@ impl Decimal128 {
     pub const fn is_integer(self) -> bool {
         self.normalize().scale == 0
     }
-    /// Returns `true` when `self` equals zero.
-    #[must_use]
-    pub const fn is_zero(self) -> bool {
-        self.mantissa == 0
-    }
     /// Returns total significant decimal digits (XSD `totalDigits`).
     #[must_use]
     pub const fn total_digits(self) -> u8 {
@@ -369,7 +310,7 @@ impl Decimal128 {
     #[must_use]
     pub fn from_str_exact(s: &str) -> Option<Self> {
         let s = s.trim();
-        let (mant_str, exp, exp_overflow) = match s.find(['e', 'E']) {
+        let (mant_str, exp, exp_ovf) = match s.find(['e', 'E']) {
             Some(pos) => {
                 let eb = &s.as_bytes()[pos + 1..];
                 let (eneg, es) = match *eb.first()? {
@@ -377,14 +318,11 @@ impl Decimal128 {
                     b'+' => (false, 1),
                     _ => (false, 0),
                 };
-                if es >= eb.len() {
+                if es >= eb.len() || !eb[es..].iter().all(u8::is_ascii_digit) {
                     return None;
                 }
                 let (mut ev, mut ovf) = (0i128, false);
                 for &b in &eb[es..] {
-                    if !b.is_ascii_digit() {
-                        return None;
-                    }
                     if ev > i128::MAX / 20 {
                         ovf = true;
                     } else {
@@ -393,7 +331,7 @@ impl Decimal128 {
                 }
                 (&s[..pos], if eneg { -ev } else { ev }, ovf)
             }
-            None => (s, 0i128, false),
+            None => (s, 0, false),
         };
         let bytes = mant_str.as_bytes();
         let (neg, start) = match *bytes.first()? {
@@ -401,14 +339,13 @@ impl Decimal128 {
             b'+' => (false, 1),
             _ => (false, 0),
         };
-        let (mut seen_dot, mut seen_dig, mut frac, mut mag, mut tz) =
-            (false, false, 0i128, 0u128, 0i128);
+        let (mut dot, mut dig, mut frac, mut mag, mut tz) = (false, false, 0i128, 0u128, 0i128);
         for &b in &bytes[start..] {
             match b {
                 b'0'..=b'9' => {
-                    seen_dig = true;
+                    dig = true;
                     let d = u128::from(b - b'0');
-                    frac += i128::from(seen_dot);
+                    frac += i128::from(dot);
                     if d == 0 {
                         tz += i128::from(mag != 0);
                     } else {
@@ -419,17 +356,17 @@ impl Decimal128 {
                         mag = mag.checked_mul(10)?.checked_add(d)?;
                     }
                 }
-                b'.' if !seen_dot => seen_dot = true,
+                b'.' if !dot => dot = true,
                 _ => return None,
             }
         }
-        if !seen_dig {
+        if !dig {
             return None;
         }
         if mag == 0 {
             return Some(Self::ZERO);
         }
-        if exp_overflow {
+        if exp_ovf {
             return None;
         }
         let eff = exp - frac + tz;
@@ -439,14 +376,11 @@ impl Decimal128 {
         } else {
             u8::try_from(eff.unsigned_abs()).ok().filter(|&s| s <= 38)?
         };
-        let mantissa = if neg {
-            if mag == (i128::MAX as u128) + 1 {
-                i128::MIN
-            } else {
-                -(i128::try_from(mag).ok()?)
-            }
+        let mantissa = if neg && mag == (i128::MAX as u128) + 1 {
+            i128::MIN
         } else {
-            i128::try_from(mag).ok()?
+            let m = i128::try_from(mag).ok()?;
+            if neg { -m } else { m }
         };
         Some(Self { mantissa, scale }.normalize())
     }
@@ -520,7 +454,6 @@ impl Ord for Decimal128 {
         self.cmp_exact(*other)
     }
 }
-
 impl fmt::Display for Decimal128 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = self.normalize();
@@ -533,18 +466,15 @@ impl fmt::Display for Decimal128 {
         let digits = format!("{}", n.mantissa.unsigned_abs());
         let scale = usize::from(n.scale);
         if digits.len() <= scale {
-            f.write_str("0.")?;
-            for _ in 0..(scale - digits.len()) {
-                f.write_char('0')?;
-            }
-            f.write_str(&digits)
+            write!(f, "0.{:0>width$}", digits, width = scale)
         } else {
             let split = digits.len() - scale;
             write!(f, "{}.{}", &digits[..split], &digits[split..])
         }
     }
 }
-/// Canonical literal value stored in [`SchemaDoc::literals`] for `const`, `enum`, and defaults.
+
+/// Canonical literal value stored for `const`, `enum`, and defaults.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum SchemaLiteral {
     /// `null` literal.
@@ -563,15 +493,22 @@ pub enum SchemaLiteral {
     Object(Vec<(String, SchemaLiteral)>),
 }
 
-/// SplitMix64 finalizer shared by literal and tape structural hashing.
+impl SchemaLiteral {
+    /// Constructs a canonical [`SchemaLiteral::Object`] with entries sorted by key.
+    #[must_use]
+    pub fn object(mut entries: Vec<(String, Self)>) -> Self {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Self::Object(entries)
+    }
+}
+
+/// SplitMix64 finalizer shared by tape structural hashing.
 #[inline]
 pub(crate) const fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
 }
-
-/// Deterministic SplitMix64 byte-slice hash.
 #[inline]
 pub(crate) fn splitmix64_bytes(bytes: &[u8]) -> u64 {
     bytes
@@ -580,81 +517,71 @@ pub(crate) fn splitmix64_bytes(bytes: &[u8]) -> u64 {
             splitmix64(h ^ u64::from(b))
         })
 }
-
-/// Appends an RFC 6901 escaped JSON Pointer segment (prefixed with `'/'`) to `out`.
+pub(crate) fn escape_json_pointer_seg(seg: &str) -> Cow<'_, str> {
+    if seg.contains(['~', '/']) {
+        Cow::Owned(seg.replace('~', "~0").replace('/', "~1"))
+    } else {
+        Cow::Borrowed(seg)
+    }
+}
 pub(crate) fn push_json_pointer_seg(out: &mut String, seg: &str) {
     out.push('/');
-    if seg.contains(['~', '/']) {
-        for ch in seg.chars() {
-            match ch {
-                '~' => out.push_str("~0"),
-                '/' => out.push_str("~1"),
-                c => out.push(c),
-            }
-        }
-    } else {
-        out.push_str(seg);
-    }
+    out.push_str(&escape_json_pointer_seg(seg));
 }
-
-/// Escapes a single RFC 6901 JSON Pointer segment (`~` -> `~0`, `/` -> `~1`).
-pub(crate) fn escape_json_pointer_seg(seg: &str) -> String {
-    if !seg.contains(['~', '/']) {
-        return String::from(seg);
-    }
-    let mut out = String::with_capacity(seg.len() + 2);
-    for ch in seg.chars() {
-        match ch {
-            '~' => out.push_str("~0"),
-            '/' => out.push_str("~1"),
-            c => out.push(c),
-        }
-    }
-    out
+#[cfg(feature = "schema-tools")]
+pub(crate) fn quote_json_str(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    crate::model::write::write_json_escaped_str(s.as_bytes(), false, &mut out);
+    String::from_utf8(out).unwrap_or_default()
 }
-
-impl SchemaLiteral {
-    /// Constructs a canonical [`SchemaLiteral::Object`] with entries sorted by key.
-    #[must_use]
-    pub fn object(mut entries: Vec<(String, Self)>) -> Self {
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        Self::Object(entries)
-    }
-    /// Deterministic SplitMix64 structural hash (`1 == 1.0`, object-key-order-independent).
-    #[must_use]
-    pub fn structural_hash(&self) -> u64 {
-        match self {
-            Self::Null => splitmix64(0x01),
-            Self::Bool(b) => splitmix64(if *b { 0x03 } else { 0x02 }),
-            Self::Number(d) => {
-                let n = d.normalize();
-                splitmix64(
-                    0x04 ^ splitmix64(n.mantissa as u64)
-                        ^ splitmix64(((n.mantissa >> 64) as u64).rotate_left(17))
-                        ^ u64::from(n.scale),
-                )
+#[cfg(feature = "schema-tools")]
+pub(crate) fn format_literal_json(
+    lit: &SchemaLiteral,
+    enc: BinaryEncoding,
+    spaced: bool,
+) -> String {
+    let (sep, kv) = if spaced { (", ", ": ") } else { (",", ":") };
+    match lit {
+        SchemaLiteral::Null => String::from("null"),
+        SchemaLiteral::Bool(b) => String::from(if *b { "true" } else { "false" }),
+        SchemaLiteral::Number(d) => format!("{d}"),
+        SchemaLiteral::String(s) => quote_json_str(s),
+        SchemaLiteral::Binary(b) => {
+            let mut s = String::new();
+            match enc {
+                BinaryEncoding::Hex => crate::model::write::encode_hex_lower(b, &mut s),
+                BinaryEncoding::Base64 => crate::model::write::encode_base64_std(b, &mut s),
+                BinaryEncoding::Raw => {}
             }
-            Self::String(s) => splitmix64(0x05 ^ splitmix64_bytes(s.as_bytes())),
-            Self::Binary(b) => splitmix64(0x06 ^ splitmix64_bytes(b)),
-            Self::Array(items) => items
+            quote_json_str(&s)
+        }
+        SchemaLiteral::Array(xs) => format!(
+            "[{}]",
+            xs.iter()
+                .map(|e| format_literal_json(e, enc, spaced))
+                .collect::<Vec<_>>()
+                .join(sep)
+        ),
+        SchemaLiteral::Object(es) => {
+            let mut pairs: Vec<(&str, String)> = es
                 .iter()
-                .fold(splitmix64(0x07 ^ (items.len() as u64)), |h, item| {
-                    splitmix64(h.rotate_left(13) ^ item.structural_hash())
-                }),
-            Self::Object(entries) => {
-                let h =
-                    entries
-                        .iter()
-                        .fold(splitmix64(0x08 ^ (entries.len() as u64)), |h, (k, v)| {
-                            h.wrapping_add(splitmix64(
-                                splitmix64_bytes(k.as_bytes()) ^ v.structural_hash().rotate_left(7),
-                            ))
-                        });
-                splitmix64(h)
+                .map(|(k, v)| (k.as_str(), format_literal_json(v, enc, spaced)))
+                .collect();
+            if spaced {
+                pairs.sort_by(|a, b| a.0.cmp(b.0));
             }
+            format!(
+                "{{{}}}",
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{}{kv}{v}", quote_json_str(k)))
+                    .collect::<Vec<_>>()
+                    .join(sep)
+            )
         }
     }
 }
+
 /// Deterministic `no_std` string interner mapping UTF-8 strings to dense [`SymbolId`] handles.
 #[derive(Clone, Default, Debug)]
 pub struct SymbolPool {
@@ -677,9 +604,8 @@ impl SymbolPool {
             return id;
         }
         let id = SymbolId(u32::try_from(self.strings.len()).unwrap_or(u32::MAX - 1));
-        let owned = String::from(s);
-        self.strings.push(owned.clone());
-        self.index.insert(owned, id);
+        self.strings.push(String::from(s));
+        self.index.insert(String::from(s), id);
         id
     }
     /// Looks up an already-interned string without allocating.
@@ -703,37 +629,33 @@ impl SymbolPool {
         self.strings.is_empty()
     }
 }
-/// Lexical resource scope established by a root schema or embedded `$id` / `id`.
+
 #[derive(Clone, Debug)]
-pub struct ResourceScope {
-    /// Canonical base URI of this schema resource.
-    pub base_uri: SymbolId,
-    /// Root node of this resource.
-    pub root_node: SchemaNodeId,
-    /// Static `$anchor` (or Draft-04/07 `#fragment` id) table sorted by [`SymbolId`].
-    pub static_anchors: Vec<(SymbolId, SchemaNodeId)>,
-    /// Dynamic `$dynamicAnchor` / `$recursiveAnchor` table sorted by [`SymbolId`].
-    pub dynamic_anchors: Vec<(SymbolId, SchemaNodeId)>,
+pub(crate) struct ResourceScope {
+    pub(crate) base_uri: SymbolId,
+    pub(crate) root_node: SchemaNodeId,
+    pub(crate) static_anchors: Vec<(SymbolId, SchemaNodeId)>,
+    pub(crate) dynamic_anchors: Vec<(SymbolId, SchemaNodeId)>,
 }
 
 impl ResourceScope {
-    /// Binary-searches for a static anchor in this resource.
+    #[cfg(test)]
     #[must_use]
-    pub fn find_static_anchor(&self, sym: SymbolId) -> Option<SchemaNodeId> {
+    pub(crate) fn find_static_anchor(&self, sym: SymbolId) -> Option<SchemaNodeId> {
         self.static_anchors
             .binary_search_by_key(&sym, |&(s, _)| s)
             .ok()
             .map(|i| self.static_anchors[i].1)
     }
-    /// Binary-searches for a dynamic anchor in this resource.
     #[must_use]
-    pub fn find_dynamic_anchor(&self, sym: SymbolId) -> Option<SchemaNodeId> {
+    pub(crate) fn find_dynamic_anchor(&self, sym: SymbolId) -> Option<SchemaNodeId> {
         self.dynamic_anchors
             .binary_search_by_key(&sym, |&(s, _)| s)
             .ok()
             .map(|i| self.dynamic_anchors[i].1)
     }
 }
+
 /// Sparse optional metadata attached to a [`SchemaNodeId`] (annotations, defaults, codegen names).
 #[derive(Clone, Default, Debug)]
 pub struct NodeMeta {
@@ -741,7 +663,7 @@ pub struct NodeMeta {
     pub title: Option<SymbolId>,
     /// Optional human-readable `description`.
     pub description: Option<SymbolId>,
-    /// Optional `default` literal index into [`SchemaDoc::literals`].
+    /// Optional `default` literal index.
     pub default_literal: Option<u32>,
     /// Optional nominal type/definition name hint (for codegen hoisting and diagnostics).
     pub name_hint: Option<SymbolId>,
@@ -752,612 +674,431 @@ pub struct NodeMeta {
     /// JSON Schema `writeOnly` annotation.
     pub write_only: bool,
 }
-/// Numeric constraint specification (`minimum`, `maximum`, `multipleOf`, XSD/SQL precision/scale).
+
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub struct NumSpec {
-    /// Lower bound, if any.
-    pub min: Option<Decimal128>,
-    /// Upper bound, if any.
-    pub max: Option<Decimal128>,
-    /// Whether `min` is strictly exclusive (`>`).
-    pub min_exclusive: bool,
-    /// Whether `max` is strictly exclusive (`<`).
-    pub max_exclusive: bool,
-    /// Required exact base-10 divisor (`multipleOf` or SQL `NUMERIC(p, s)` quantum).
-    pub multiple_of: Option<Decimal128>,
-    /// Maximum total significant decimal digits (XSD `totalDigits` / SQL `NUMERIC(p, s)`).
-    pub max_total_digits: Option<u8>,
-    /// Maximum fractional decimal digits (XSD `fractionDigits` / SQL `NUMERIC(p, s)`).
-    pub max_fraction_digits: Option<u8>,
+pub(crate) struct NumSpec {
+    pub(crate) min: Option<Decimal128>,
+    pub(crate) max: Option<Decimal128>,
+    pub(crate) min_exclusive: bool,
+    pub(crate) max_exclusive: bool,
+    pub(crate) multiple_of: Option<Decimal128>,
+    pub(crate) max_total_digits: Option<u8>,
+    pub(crate) max_fraction_digits: Option<u8>,
 }
-/// XSD whitespace normalization policy applied before string/lexical checks.
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
 #[repr(u8)]
-pub enum WhiteSpaceMode {
-    /// Keep all whitespace verbatim (JSON, SQL, `xs:string`).
+#[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
+pub(crate) enum WhiteSpaceMode {
     #[default]
     Preserve = 0,
-    /// Replace `\t`, `\r`, `\n` with ASCII space (`xs:normalizedString`).
     Replace = 1,
-    /// Replace, collapse consecutive spaces to one, and trim leading/trailing spaces (`xs:token`, etc.).
     Collapse = 2,
 }
-/// Known string `format` and XSD lexical format identifiers stored in [`StrSpec::format`].
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-#[repr(u16)]
-pub enum StringFormat {
+
+macro_rules! string_formats {
+    ($($(#[$m:meta])* $v:ident = $n:literal $($json:literal)?;)*) => {
+        /// Known string `format` and XSD lexical format identifiers.
+        #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+        #[repr(u16)]
+        pub enum StringFormat { $($(#[$m])* $v = $n,)* }
+        impl StringFormat {
+            /// Parses a JSON Schema `format` keyword string into a [`StringFormat`].
+            #[must_use]
+            pub fn from_json_name(name: &str) -> Self {
+                match name { $($($json => Self::$v,)?)* _ => Self::Unknown }
+            }
+            /// Decodes a stored format discriminant.
+            #[must_use]
+            pub const fn from_u16(raw: u16) -> Option<Self> {
+                match raw { $($n => Some(Self::$v),)* _ => None }
+            }
+            /// Returns the JSON Schema `format` keyword name (`None` for XSD-only formats).
+            #[must_use]
+            pub const fn as_json_name(self) -> Option<&'static str> {
+                match self { $(Self::$v => string_formats!(@json $($json)?),)* }
+            }
+        }
+    };
+    (@json) => { None };
+    (@json $j:literal) => { Some($j) };
+}
+string_formats! {
     /// No format constraint.
-    None = 0,
+    None = 0;
     /// RFC 3339 / ISO 8601 `date-time`.
-    DateTime = 1,
+    DateTime = 1 "date-time";
     /// RFC 3339 `date`.
-    Date = 2,
+    Date = 2 "date";
     /// RFC 3339 `time`.
-    Time = 3,
+    Time = 3 "time";
     /// RFC 3339 / ISO 8601 `duration`.
-    Duration = 4,
+    Duration = 4 "duration";
     /// RFC 5321 `email`.
-    Email = 5,
+    Email = 5 "email";
     /// RFC 6531 `idn-email`.
-    IdnEmail = 6,
+    IdnEmail = 6 "idn-email";
     /// RFC 1123 `hostname`.
-    Hostname = 7,
+    Hostname = 7 "hostname";
     /// RFC 5890 `idn-hostname`.
-    IdnHostname = 8,
+    IdnHostname = 8 "idn-hostname";
     /// Dotted-quad `ipv4`.
-    Ipv4 = 9,
+    Ipv4 = 9 "ipv4";
     /// RFC 4291 `ipv6`.
-    Ipv6 = 10,
+    Ipv6 = 10 "ipv6";
     /// RFC 3986 `uri`.
-    Uri = 11,
+    Uri = 11 "uri";
     /// RFC 3986 `uri-reference`.
-    UriReference = 12,
+    UriReference = 12 "uri-reference";
     /// RFC 3987 `iri`.
-    Iri = 13,
+    Iri = 13 "iri";
     /// RFC 3987 `iri-reference`.
-    IriReference = 14,
+    IriReference = 14 "iri-reference";
     /// RFC 4122 `uuid`.
-    Uuid = 15,
+    Uuid = 15 "uuid";
     /// RFC 6570 `uri-template`.
-    UriTemplate = 16,
+    UriTemplate = 16 "uri-template";
     /// RFC 6901 `json-pointer`.
-    JsonPointer = 17,
+    JsonPointer = 17 "json-pointer";
     /// Relative JSON Pointer.
-    RelativeJsonPointer = 18,
+    RelativeJsonPointer = 18 "relative-json-pointer";
     /// ECMA-262 `regex`.
-    Regex = 19,
+    Regex = 19 "regex";
     /// XSD `xs:anyURI`.
-    AnyUri = 20,
+    AnyUri = 20;
     /// XSD `xs:QName`.
-    QName = 21,
+    QName = 21;
     /// XSD `xs:hexBinary`.
-    HexBinary = 22,
+    HexBinary = 22;
     /// XSD `xs:base64Binary`.
-    Base64Binary = 23,
+    Base64Binary = 23;
     /// XSD `xs:gYear`.
-    GYear = 24,
+    GYear = 24;
     /// XSD `xs:gYearMonth`.
-    GYearMonth = 25,
+    GYearMonth = 25;
     /// XSD `xs:gMonthDay`.
-    GMonthDay = 26,
+    GMonthDay = 26;
     /// XSD `xs:gDay`.
-    GDay = 27,
+    GDay = 27;
     /// XSD `xs:gMonth`.
-    GMonth = 28,
+    GMonth = 28;
     /// XSD `xs:language` (BCP 47).
-    Language = 29,
+    Language = 29;
     /// XSD `xs:Name`.
-    XmlName = 30,
+    XmlName = 30;
     /// XSD `xs:NCName`.
-    XmlNCName = 31,
+    XmlNCName = 31;
     /// XSD `xs:NMTOKEN`.
-    XmlNMToken = 32,
+    XmlNMToken = 32;
     /// Unrecognized custom format name.
-    Unknown = 0xFFFF,
+    Unknown = 0xFFFF;
 }
 
-impl StringFormat {
-    /// Parses a JSON Schema `format` keyword string into a [`StringFormat`].
-    #[must_use]
-    pub fn from_json_name(name: &str) -> Self {
-        match name {
-            "date-time" => Self::DateTime,
-            "date" => Self::Date,
-            "time" => Self::Time,
-            "duration" => Self::Duration,
-            "email" => Self::Email,
-            "idn-email" => Self::IdnEmail,
-            "hostname" => Self::Hostname,
-            "idn-hostname" => Self::IdnHostname,
-            "ipv4" => Self::Ipv4,
-            "ipv6" => Self::Ipv6,
-            "uri" => Self::Uri,
-            "uri-reference" => Self::UriReference,
-            "iri" => Self::Iri,
-            "iri-reference" => Self::IriReference,
-            "uuid" => Self::Uuid,
-            "uri-template" => Self::UriTemplate,
-            "json-pointer" => Self::JsonPointer,
-            "relative-json-pointer" => Self::RelativeJsonPointer,
-            "regex" => Self::Regex,
-            _ => Self::Unknown,
-        }
-    }
-}
-/// String constraint specification (character lengths, regex, format, XSD whitespace).
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub struct StrSpec {
-    /// Minimum Unicode scalar-value count (`minLength`).
-    pub min_len_chars: u32,
-    /// Optional maximum Unicode scalar-value count (`maxLength`).
-    pub max_len_chars: Option<u32>,
-    /// Optional handle into [`SchemaDoc::regex_specs`].
-    pub regex_id: Option<u32>,
-    /// Optional [`StringFormat`] discriminant (`format` keyword or XSD lexical format).
-    pub format: Option<u16>,
-    /// Whether `format` is enforced as an assertion (`true`) or recorded as annotation-only (`false`).
-    pub assert_format: bool,
-    /// Whitespace normalization applied before checking length/pattern/format.
-    pub whitespace: WhiteSpaceMode,
+pub(crate) struct StrSpec {
+    pub(crate) min_len_chars: u32,
+    pub(crate) max_len_chars: Option<u32>,
+    pub(crate) regex_id: Option<u32>,
+    pub(crate) format: Option<u16>,
+    pub(crate) assert_format: bool,
+    pub(crate) whitespace: WhiteSpaceMode,
 }
-/// Wire/lexical encoding for binary byte strings.
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
 #[repr(u8)]
-pub enum BinaryEncoding {
-    /// Raw byte sequence (SQL `BYTEA`, `.sty` binary).
+#[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
+pub(crate) enum BinaryEncoding {
     #[default]
     Raw = 0,
-    /// Hexadecimal text (`xs:hexBinary`).
     Hex = 1,
-    /// Base64 text (`xs:base64Binary`).
     Base64 = 2,
 }
-/// Binary constraint specification (byte length bounds and encoding).
+
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub struct BinSpec {
-    /// Minimum decoded byte length.
-    pub min_bytes: u32,
-    /// Optional maximum decoded byte length.
-    pub max_bytes: Option<u32>,
-    /// Expected binary encoding.
-    pub encoding: BinaryEncoding,
+pub(crate) struct BinSpec {
+    pub(crate) min_bytes: u32,
+    pub(crate) max_bytes: Option<u32>,
+    pub(crate) encoding: BinaryEncoding,
 }
-/// Declared object property binding stored sorted by [`Self::name`].
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct PropEntry {
-    /// Interned property key name.
-    pub name: SymbolId,
-    /// Subschema applied to the property's value.
-    pub schema: SchemaNodeId,
-    /// Bit slot index assigned during [`SchemaDoc::compile`] for O(1) `required` bitset checks.
-    pub bit_slot: u16,
+pub(crate) struct PropEntry {
+    pub(crate) name: SymbolId,
+    pub(crate) schema: SchemaNodeId,
 }
-/// Regex-keyed `patternProperties` binding.
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct PatternPropEntry {
-    /// Handle into [`SchemaDoc::regex_specs`].
-    pub regex_id: u32,
-    /// Subschema applied to matching properties.
-    pub schema: SchemaNodeId,
+pub(crate) struct PatternPropEntry {
+    pub(crate) regex_id: u32,
+    pub(crate) schema: SchemaNodeId,
 }
-/// `dependentRequired` trigger rule.
+
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct DepRequiredEntry {
-    /// Property key whose presence activates this rule.
-    pub trigger: SymbolId,
-    /// Property slot of `trigger` (or `u16::MAX` if undeclared in `props`).
-    pub trigger_slot: u16,
-    /// Required sibling property keys.
-    pub required: Vec<SymbolId>,
-    /// Start word offset into [`SchemaDoc::u64_pool`] for packed required bitmask.
-    pub req_mask_offset: u32,
-    /// Number of `u64` words in the packed required bitmask.
-    pub req_mask_words: u16,
+pub(crate) struct DepRequiredEntry {
+    pub(crate) trigger: SymbolId,
+    pub(crate) required: Vec<SymbolId>,
 }
-/// `dependentSchemas` trigger rule.
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct DepSchemaEntry {
-    /// Property key whose presence activates `schema`.
-    pub trigger: SymbolId,
-    /// Subschema applied to the enclosing object when `trigger` is present.
-    pub schema: SchemaNodeId,
+pub(crate) struct DepSchemaEntry {
+    pub(crate) trigger: SymbolId,
+    pub(crate) schema: SchemaNodeId,
 }
-/// Object / relational row constraint specification.
+
 #[derive(Clone, Default, Debug)]
-pub struct ObjectSpec {
-    /// Declared properties (sorted by [`PropEntry::name`] after [`SchemaDoc::compile`]).
-    pub props: Vec<PropEntry>,
-    /// Required property names (sorted by [`SymbolId`] after [`SchemaDoc::compile`]).
-    pub required: Vec<SymbolId>,
-    /// Start offset in [`SchemaDoc::u64_pool`] for the packed required-slot bitset.
-    pub required_bitset_start: u32,
-    /// Word length of the packed required-slot bitset.
-    pub required_bitset_words: u16,
-    /// Total count of required properties (`required.len()`).
-    pub required_count: u32,
-    /// `patternProperties` entries.
-    pub pattern_props: Vec<PatternPropEntry>,
-    /// Optional `propertyNames` subschema.
-    pub property_names: Option<SchemaNodeId>,
-    /// Optional `additionalProperties` subschema.
-    pub additional_props: Option<SchemaNodeId>,
-    /// Optional `unevaluatedProperties` subschema (triggers Tier 3).
-    pub unevaluated_props: Option<SchemaNodeId>,
-    /// `dependentRequired` entries (triggers Tier 2).
-    pub dep_required: Vec<DepRequiredEntry>,
-    /// `dependentSchemas` entries (triggers Tier 2).
-    pub dep_schemas: Vec<DepSchemaEntry>,
-    /// Minimum property count (`minProperties`).
-    pub min_props: u32,
-    /// Optional maximum property count (`maxProperties`).
-    pub max_props: Option<u32>,
+pub(crate) struct ObjectSpec {
+    pub(crate) props: Vec<PropEntry>,
+    pub(crate) required: Vec<SymbolId>,
+    pub(crate) pattern_props: Vec<PatternPropEntry>,
+    pub(crate) property_names: Option<SchemaNodeId>,
+    pub(crate) additional_props: Option<SchemaNodeId>,
+    pub(crate) unevaluated_props: Option<SchemaNodeId>,
+    pub(crate) dep_required: Vec<DepRequiredEntry>,
+    pub(crate) dep_schemas: Vec<DepSchemaEntry>,
+    pub(crate) min_props: u32,
+    pub(crate) max_props: Option<u32>,
 }
-/// Alias for [`ObjectSpec`].
-pub type ObjSpec = ObjectSpec;
 
 impl ObjectSpec {
-    /// Binary-searches declared properties by interned key [`SymbolId`].
     #[must_use]
-    pub fn find_prop(&self, sym: SymbolId) -> Option<&PropEntry> {
+    pub(crate) fn find_prop(&self, sym: SymbolId) -> Option<&PropEntry> {
         self.props
             .binary_search_by_key(&sym, |p| p.name)
             .ok()
             .map(|i| &self.props[i])
     }
 }
-/// Array / tuple / list constraint specification.
+
 #[derive(Clone, Default, Debug)]
-pub struct ArraySpec {
-    /// Start offset in [`SchemaDoc::node_lists`] for positional `prefixItems` schemas.
-    pub prefix_items_start: u32,
-    /// Number of positional `prefixItems` schemas.
-    pub prefix_items_len: u32,
-    /// Schema applied to elements at index `>= prefix_items_len`.
-    pub items: Option<SchemaNodeId>,
-    /// Optional `contains` subschema.
-    pub contains: Option<SchemaNodeId>,
-    /// Minimum matches for `contains` (default `1` when `contains` is `Some`; `0` allowed in 2019-09+).
-    pub min_contains: u32,
-    /// Optional maximum matches for `contains`.
-    pub max_contains: Option<u32>,
-    /// Optional `unevaluatedItems` subschema (triggers Tier 3).
-    pub unevaluated_items: Option<SchemaNodeId>,
-    /// Minimum array length (`minItems`).
-    pub min_items: u32,
-    /// Optional maximum array length (`maxItems`).
-    pub max_items: Option<u32>,
-    /// Whether all array items must be pairwise distinct (`uniqueItems`).
-    pub unique_items: bool,
-}
-/// Alias for [`ArraySpec`].
-pub type ArrSpec = ArraySpec;
-/// Conditional `if` / `then` / `else` specification.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct CondSpec {
-    /// Condition subschema (`if`).
-    pub cond: SchemaNodeId,
-    /// Optional `then` branch subschema.
-    pub then_branch: Option<SchemaNodeId>,
-    /// Optional `else` branch subschema.
-    pub else_branch: Option<SchemaNodeId>,
-}
-/// Dynamic reference (`$dynamicRef` / Draft 2019-09 `$recursiveRef`) specification.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct DynRefSpec {
-    /// Lexical target resource index in [`SchemaDoc::resources`].
-    pub init_res: u32,
-    /// Static lexical fallback target node.
-    pub fallback: SchemaNodeId,
-    /// Dynamic anchor name (`"__recursive_root__"` for Draft 2019-09 `$recursiveRef`).
-    pub anchor: SymbolId,
-    /// Draft 2020-12 bookending flag (`true` iff `init_res` declares a matching `$dynamicAnchor`).
-    pub bookended: bool,
-}
-/// XSD 1.0 attribute use requirement.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
-#[repr(u8)]
-pub enum XsdAttrUseKind {
-    /// Attribute is optional.
-    #[default]
-    Optional = 0,
-    /// Attribute must appear on the element.
-    Required = 1,
-    /// Attribute is explicitly prohibited.
-    Prohibited = 2,
-}
-/// XSD 1.0 attribute declaration/use attached to a complex type.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct XsdAttrUse {
-    /// Interned attribute QName `(ns_uri, local_name)`.
-    pub qname: QNameId,
-    /// Simple type schema node validating the attribute's lexical value.
-    pub ty: SchemaNodeId,
-    /// Required / optional / prohibited mode.
-    pub use_kind: XsdAttrUseKind,
-    /// Optional default attribute value string.
-    pub default_val: Option<SymbolId>,
-    /// Optional fixed attribute value string.
-    pub fixed_val: Option<SymbolId>,
-}
-/// XSD 1.0 wildcard namespace constraint (`xs:any` / `xs:anyAttribute`).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum XsdWildcardNs {
-    /// `##any` — matches any namespace (including absent namespace).
-    Any,
-    /// `##other` — matches any namespace other than `target_ns` and absent namespace.
-    Other {
-        /// Enclosing schema `targetNamespace` (`""` if absent).
-        target_ns: SymbolId,
-    },
-    /// Explicit whitespace-separated namespace URI list (`""` represents `##local`).
-    List(Vec<SymbolId>),
+pub(crate) struct ArraySpec {
+    pub(crate) prefix_items_start: u32,
+    pub(crate) prefix_items_len: u32,
+    pub(crate) items: Option<SchemaNodeId>,
+    pub(crate) contains: Option<SchemaNodeId>,
+    pub(crate) min_contains: u32,
+    pub(crate) max_contains: Option<u32>,
+    pub(crate) unevaluated_items: Option<SchemaNodeId>,
+    pub(crate) min_items: u32,
+    pub(crate) max_items: Option<u32>,
+    pub(crate) unique_items: bool,
 }
 
-impl XsdWildcardNs {
-    /// Returns `true` if `ns_uri` matches this namespace constraint.
-    #[must_use]
-    pub fn matches(&self, ns_uri: SymbolId, empty_sym: SymbolId) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Other { target_ns } => ns_uri != *target_ns && ns_uri != empty_sym,
-            Self::List(list) => list.contains(&ns_uri),
-        }
-    }
-    /// Returns `true` if there exists at least one namespace URI accepted by both wildcards.
-    #[must_use]
-    pub fn overlaps(&self, other: &Self, empty_sym: SymbolId) -> bool {
-        match (self, other) {
-            (Self::Any, _) | (_, Self::Any) | (Self::Other { .. }, Self::Other { .. }) => true,
-            (Self::Other { target_ns }, Self::List(list))
-            | (Self::List(list), Self::Other { target_ns }) => {
-                list.iter().any(|&ns| ns != *target_ns && ns != empty_sym)
-            }
-            (Self::List(a), Self::List(b)) => a.iter().any(|ns| b.contains(ns)),
-        }
-    }
-}
-/// XSD 1.0 wildcard validation strictness (`processContents`).
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
-#[repr(u8)]
-pub enum XsdProcessContents {
-    /// Matching element/attribute must have a global declaration and validate against it.
-    #[default]
-    Strict = 0,
-    /// Validate if a global declaration exists; otherwise accept.
-    Lax = 1,
-    /// Accept without validating subtree content.
-    Skip = 2,
-}
-/// XSD 1.0 wildcard specification (`xs:any` / `xs:anyAttribute`).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct XsdWildcard {
-    /// Permitted namespace constraint.
-    pub ns: XsdWildcardNs,
-    /// Validation strictness for matched nodes.
-    pub process: XsdProcessContents,
-}
-/// Content model category of an XSD 1.0 complex type.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
-#[repr(u8)]
-pub enum XsdContentModel {
-    /// Empty content (no child elements or non-empty character data).
-    #[default]
-    Empty = 0,
-    /// Simple text content (`content_target` is a [`SchemaNodeId`]).
-    Simple = 1,
-    /// Element-only content (`content_target` is an index into [`SchemaDoc::automata`]).
-    ElementOnly = 2,
-    /// Mixed element and character content (`content_target` is an index into [`SchemaDoc::automata`]).
-    Mixed = 3,
-}
-/// XSD 1.0 element declaration specification.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct XsdElemSpec {
-    /// Element QName `(namespace_uri, local_name)`.
-    pub qname: QNameId,
-    /// Governing type schema node (`XsdComplex`, `XsdSimple`, `True`, etc.).
-    pub default_type: SchemaNodeId,
-    /// Optional substitution group head element QName.
-    pub subst_head: Option<QNameId>,
-    /// Optional default lexical value.
-    pub default_val: Option<SymbolId>,
-    /// Optional fixed lexical value.
-    pub fixed_val: Option<SymbolId>,
-    /// Whether `xsi:nil="true"` is allowed.
-    pub nillable: bool,
-    /// Whether this element is abstract and cannot appear directly in instances.
-    pub abstract_elem: bool,
-    /// XSD `block` bitflags (`1 = extension`, `2 = restriction`, `4 = substitution`).
-    pub block_flags: u8,
-}
-/// XSD 1.0 complex type specification.
-#[derive(Clone, Default, Debug)]
-pub struct XsdComplexSpec {
-    /// Enclosing schema `targetNamespace`.
-    pub target_ns: Option<SymbolId>,
-    /// Declared attributes (sorted by [`XsdAttrUse::qname`] after [`SchemaDoc::compile`]).
-    pub attrs: Vec<XsdAttrUse>,
-    /// Optional `xs:anyAttribute` wildcard.
-    pub attr_wildcard: Option<XsdWildcard>,
-    /// Content model category.
-    pub content_kind: XsdContentModel,
-    /// `SchemaNodeId` when `Simple`, or index into [`SchemaDoc::automata`] when `ElementOnly`/`Mixed`.
-    pub content_target: u32,
-    /// Optional base type for derivation chains.
-    pub base_type: Option<SchemaNodeId>,
-    /// Whether `mixed="true"` is active.
-    pub is_mixed: bool,
-}
-/// XSD 1.0 simple type variety.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
-#[repr(u8)]
-pub enum XsdSimpleVariety {
-    /// Atomic scalar simple type.
-    #[default]
-    Atomic = 0,
-    /// Whitespace-separated list of `item_type`.
-    List = 1,
-    /// Ordered union of `member_types`.
-    Union = 2,
-}
-/// XSD 1.0 simple type specification.
-#[derive(Clone, Default, Debug)]
-pub struct XsdSimpleSpec {
-    /// Atomic, list, or union variety.
-    pub variety: XsdSimpleVariety,
-    /// Effective XSD whitespace facet normalization mode.
-    pub whitespace: WhiteSpaceMode,
-    /// Optional base type node.
-    pub base: Option<SchemaNodeId>,
-    /// Item type for [`XsdSimpleVariety::List`].
-    pub item_type: Option<SchemaNodeId>,
-    /// Member types for [`XsdSimpleVariety::Union`].
-    pub member_types: Vec<SchemaNodeId>,
-    /// Optional compiled facet constraint node (`Numeric`, `String`, `Binary`, `Enum`, `AllOf`, etc.).
-    pub facets: Option<SchemaNodeId>,
-    /// Optional built-in XSD 1.0 datatype name (e.g. `"integer"`, `"dateTime"`).
-    pub builtin: Option<SymbolId>,
-}
-/// Counter operation performed on a [`CountingAutomaton`] transition edge.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-#[repr(u8)]
-pub enum CounterOp {
-    /// Leave counter unchanged.
-    None = 0,
-    /// Reset counter to `1` upon entering a counted particle.
-    Reset = 1,
-    /// Increment counter by `1` (must be `< max`).
-    Inc = 2,
-    /// Require counter to be `>= min` before exiting the counted particle.
-    CheckRange = 3,
-}
-/// Occurrence bounds for one counter in a [`CountingAutomaton`].
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct CounterBound {
-    /// Minimum occurrences (`minOccurs`).
-    pub min: u32,
-    /// Maximum occurrences (`None` means `unbounded`).
-    pub max: Option<u32>,
+pub(crate) struct CondSpec {
+    pub(crate) cond: SchemaNodeId,
+    pub(crate) then_branch: Option<SchemaNodeId>,
+    pub(crate) else_branch: Option<SchemaNodeId>,
 }
-/// Particle label matched by a [`GlushkovTransition`].
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum GlushkovMatch {
-    /// Concrete element particle with its governing [`XsdElemSpec`] node.
-    Element {
-        /// Expected element QName.
-        qname: QNameId,
-        /// Element schema node (`NodeKind::XsdElement`).
-        elem_node: SchemaNodeId,
-    },
-    /// Wildcard particle (`xs:any`).
-    Wildcard(XsdWildcard),
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) struct DynRefSpec {
+    pub(crate) init_res: u32,
+    pub(crate) fallback: SchemaNodeId,
+    pub(crate) anchor: SymbolId,
+    pub(crate) bookended: bool,
 }
-/// Guarded edge in a Counting Glushkov automaton (`from_pos == 0` is the initial start position).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct GlushkovTransition {
-    /// Source Glushkov position (`0` = initial start state).
-    pub from_pos: u16,
-    /// Target Glushkov position (`1..=num_positions`).
-    pub to_pos: u16,
-    /// Element or wildcard matcher for this transition.
-    pub matcher: GlushkovMatch,
-    /// Counter operations evaluated/applied on this transition (`(counter_idx, op)`).
-    pub counter_ops: Vec<(u8, CounterOp)>,
+
+#[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
+mod xsd_types {
+    use super::{QNameId, SchemaNodeId, SymbolId, WhiteSpaceMode};
+    use alloc::vec::Vec;
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
+    #[repr(u8)]
+    pub(crate) enum XsdAttrUseKind {
+        #[default]
+        Optional = 0,
+        Required = 1,
+        Prohibited = 2,
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    pub(crate) struct XsdAttrUse {
+        pub(crate) qname: QNameId,
+        pub(crate) ty: SchemaNodeId,
+        pub(crate) use_kind: XsdAttrUseKind,
+        pub(crate) fixed_val: Option<SymbolId>,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub(crate) enum XsdWildcardNs {
+        Any,
+        Other { target_ns: SymbolId },
+        List(Vec<SymbolId>),
+    }
+
+    #[cfg(feature = "fmt-xml")]
+    impl XsdWildcardNs {
+        #[must_use]
+        pub(crate) fn matches(&self, ns_uri: SymbolId, empty_sym: SymbolId) -> bool {
+            match self {
+                Self::Any => true,
+                Self::Other { target_ns } => ns_uri != *target_ns && ns_uri != empty_sym,
+                Self::List(list) => list.contains(&ns_uri),
+            }
+        }
+        #[must_use]
+        pub(crate) fn overlaps(&self, other: &Self, empty_sym: SymbolId) -> bool {
+            match (self, other) {
+                (Self::Any, _) | (_, Self::Any) | (Self::Other { .. }, Self::Other { .. }) => true,
+                (Self::Other { target_ns }, Self::List(list))
+                | (Self::List(list), Self::Other { target_ns }) => {
+                    list.iter().any(|&ns| ns != *target_ns && ns != empty_sym)
+                }
+                (Self::List(a), Self::List(b)) => a.iter().any(|ns| b.contains(ns)),
+            }
+        }
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
+    #[repr(u8)]
+    pub(crate) enum XsdProcessContents {
+        #[default]
+        Strict = 0,
+        Lax = 1,
+        Skip = 2,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub(crate) struct XsdWildcard {
+        pub(crate) ns: XsdWildcardNs,
+        pub(crate) process: XsdProcessContents,
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
+    #[repr(u8)]
+    pub(crate) enum XsdContentModel {
+        #[default]
+        Empty = 0,
+        Simple = 1,
+        ElementOnly = 2,
+        Mixed = 3,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub(crate) struct XsdElemSpec {
+        pub(crate) qname: QNameId,
+        pub(crate) default_type: SchemaNodeId,
+        pub(crate) fixed_val: Option<SymbolId>,
+        pub(crate) nillable: bool,
+        pub(crate) abstract_elem: bool,
+    }
+
+    #[derive(Clone, Default, Debug)]
+    pub(crate) struct XsdComplexSpec {
+        pub(crate) attrs: Vec<XsdAttrUse>,
+        pub(crate) attr_wildcard: Option<XsdWildcard>,
+        pub(crate) content_kind: XsdContentModel,
+        pub(crate) content_target: u32,
+        pub(crate) is_mixed: bool,
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
+    #[repr(u8)]
+    pub(crate) enum XsdSimpleVariety {
+        #[default]
+        Atomic = 0,
+        List = 1,
+        Union = 2,
+    }
+
+    #[derive(Clone, Default, Debug)]
+    pub(crate) struct XsdSimpleSpec {
+        pub(crate) variety: XsdSimpleVariety,
+        pub(crate) whitespace: WhiteSpaceMode,
+        pub(crate) base: Option<SchemaNodeId>,
+        pub(crate) item_type: Option<SchemaNodeId>,
+        pub(crate) member_types: Vec<SchemaNodeId>,
+        pub(crate) facets: Option<SchemaNodeId>,
+        pub(crate) builtin: Option<SymbolId>,
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+    #[repr(u8)]
+    pub(crate) enum CounterOp {
+        Reset = 1,
+        Inc = 2,
+        CheckRange = 3,
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    pub(crate) struct CounterBound {
+        pub(crate) min: u32,
+        pub(crate) max: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub(crate) enum GlushkovMatch {
+        Element {
+            qname: QNameId,
+            elem_node: SchemaNodeId,
+        },
+        Wildcard(XsdWildcard),
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub(crate) struct GlushkovTransition {
+        pub(crate) from_pos: u16,
+        pub(crate) to_pos: u16,
+        pub(crate) matcher: GlushkovMatch,
+        pub(crate) counter_ops: Vec<(u8, CounterOp)>,
+    }
+
+    #[derive(Clone, Default, Debug)]
+    pub(crate) struct CountingAutomaton {
+        pub(crate) num_positions: u16,
+        pub(crate) num_counters: u8,
+        pub(crate) is_all_group: bool,
+        pub(crate) nullable: bool,
+        pub(crate) accept_positions: Vec<u16>,
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) accept_ops: Vec<(u16, Vec<(u8, CounterOp)>)>,
+        pub(crate) counters: Vec<CounterBound>,
+        pub(crate) transitions: Vec<GlushkovTransition>,
+        pub(crate) all_items: Vec<(QNameId, SchemaNodeId, u32, Option<u32>)>,
+    }
 }
-/// Counting Glushkov automaton representing an XSD 1.0 complex content model without occurrence unfolding.
-#[derive(Clone, Default, Debug)]
-pub struct CountingAutomaton {
-    /// Number of leaf positions (`1..=num_positions`; `0` is start).
-    pub num_positions: u16,
-    /// Number of live occurrence counters (`<= 15`).
-    pub num_counters: u8,
-    /// `true` when compiled from an `xs:all` group (uses `all_items` counter vector).
-    pub is_all_group: bool,
-    /// `true` when the empty element sequence is accepted.
-    pub nullable: bool,
-    /// Accepting leaf positions (subject to counter minimum bounds).
-    pub accept_positions: Vec<u16>,
-    /// Per-leaf accepting counter guards `(leaf_pos, counter_ops)` preserving `CheckRange` checks
-    /// required when ending the sequence at `leaf_pos`.
-    pub accept_ops: Vec<(u16, Vec<(u8, CounterOp)>)>,
-    /// Counter occurrence bounds indexed by counter id `0..num_counters`.
-    pub counters: Vec<CounterBound>,
-    /// Guarded Glushkov transitions.
-    pub transitions: Vec<GlushkovTransition>,
-    /// Unordered element particles for `xs:all` groups: `(qname, elem_node, min_occurs, max_occurs)`.
-    pub all_items: Vec<(QNameId, SchemaNodeId, u32, Option<u32>)>,
-}
-/// Frozen typed semantic constraint view returned by [`SchemaDoc::constraint`].
+pub(crate) use xsd_types::*;
+
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
-#[non_exhaustive]
-pub enum Constraint<'a> {
-    /// Top schema (`true`).
+pub(crate) enum Constraint<'a> {
     True,
-    /// Bottom schema (`false`).
     False,
-    /// Pure type mask constraint.
     TypeOnly(SchemaType),
-    /// Exact literal equality (`const`).
     Const(&'a SchemaLiteral),
-    /// Finite literal set (`enum`).
     Enum(&'a [SchemaLiteral]),
-    /// Numeric range, multipleOf, and decimal digit constraints.
     Numeric(&'a NumSpec),
-    /// String length, regex, format, and whitespace constraints.
     String(&'a StrSpec),
-    /// Binary length and encoding constraints.
     Binary(&'a BinSpec),
-    /// Object / row property and structural constraints.
     Object(&'a ObjectSpec),
-    /// Array / tuple / list structural constraints.
     Array(&'a ArraySpec),
-    /// Logical conjunction (`allOf`).
     AllOf(&'a [SchemaNodeId]),
-    /// Logical disjunction (`anyOf`).
     AnyOf(&'a [SchemaNodeId]),
-    /// Exclusive disjunction (`oneOf`).
     OneOf(&'a [SchemaNodeId]),
-    /// Logical negation (`not`).
     Not(SchemaNodeId),
-    /// Conditional applicator (`if` / `then` / `else`).
     IfThenElse {
-        /// Condition subschema.
         cond: SchemaNodeId,
-        /// Optional `then` branch.
         then_id: Option<SchemaNodeId>,
-        /// Optional `else` branch.
         else_id: Option<SchemaNodeId>,
     },
-    /// Static lexical reference (`$ref`).
     StaticRef {
-        /// Resolved target node.
         target: SchemaNodeId,
-        /// Optional target resource scope index.
         resource: Option<u32>,
     },
-    /// Dynamic reference (`$dynamicRef` / `$recursiveRef`).
     DynamicRef {
-        /// Initial lexical resource scope index.
         init_res: u32,
-        /// Static fallback target node.
         fallback: SchemaNodeId,
-        /// Dynamic anchor symbol name.
         anchor: SymbolId,
-        /// Draft 2020-12 bookending flag.
         bookended: bool,
     },
-    /// XSD 1.0 element declaration.
     XsdElement(&'a XsdElemSpec),
-    /// XSD 1.0 complex type.
     XsdComplex(&'a XsdComplexSpec),
-    /// XSD 1.0 simple type.
     XsdSimple(&'a XsdSimpleSpec),
-    /// Opaque / cross-column SQL `CHECK (...)` expression.
     OpaqueCheck {
-        /// Interned raw SQL predicate expression.
         sql: SymbolId,
     },
 }
+
 /// Compiled arena-indexed schema document shared across validation, subsumption, inference, impact, and codegen.
 #[derive(Clone, Default, Debug)]
 pub struct SchemaDoc {
@@ -1365,58 +1106,41 @@ pub struct SchemaDoc {
     pub root: SchemaNodeId,
     /// Primary source dialect of this schema.
     pub dialect: SchemaDialect,
-    /// Flat cache-aligned arena of 16-byte [`SchemaNode`] records.
-    pub nodes: Vec<SchemaNode>,
-    /// Flat pool of child [`SchemaNodeId`] lists (`AllOf`, `AnyOf`, `OneOf`, `prefixItems`).
-    pub node_lists: Vec<SchemaNodeId>,
     /// Interned UTF-8 symbol table.
     pub symbols: SymbolPool,
-    /// Interned XML QNames `(namespace_uri, local_name)`.
-    pub qnames: Vec<(SymbolId, SymbolId)>,
-    /// Reverse lookup index for [`Self::qnames`] (O(log N) interning).
-    #[doc(hidden)]
-    pub qname_index: BTreeMap<(SymbolId, SymbolId), QNameId>,
-    /// Resource scopes indexed by resource ID (`0` is always the root document scope).
-    pub resources: Vec<ResourceScope>,
-    /// Flat pool of canonical literals for `Const`, `Enum`, and defaults.
-    pub literals: Vec<SchemaLiteral>,
-    /// `(start, len)` slices into [`Self::literals`] for `Enum` nodes.
-    pub literal_sets: Vec<(u32, u32)>,
-    /// Numeric constraint side table.
-    pub num_specs: Vec<NumSpec>,
-    /// String constraint side table.
-    pub str_specs: Vec<StrSpec>,
-    /// Binary constraint side table.
-    pub bin_specs: Vec<BinSpec>,
-    /// Object constraint side table.
-    pub obj_specs: Vec<ObjectSpec>,
-    /// Array constraint side table.
-    pub arr_specs: Vec<ArraySpec>,
-    /// Conditional applicator side table.
-    pub cond_specs: Vec<CondSpec>,
-    /// Dynamic reference side table.
-    pub dyn_refs: Vec<DynRefSpec>,
-    /// XSD 1.0 element declaration side table.
-    pub xsd_elems: Vec<XsdElemSpec>,
-    /// XSD 1.0 complex type side table.
-    pub xsd_complex: Vec<XsdComplexSpec>,
-    /// XSD 1.0 simple type side table.
-    pub xsd_simple: Vec<XsdSimpleSpec>,
-    /// XSD 1.0 Counting Glushkov automata side table.
-    pub automata: Vec<CountingAutomaton>,
-    /// Normalized & compiled regex side table.
-    pub regex_specs: Vec<NormalizedPattern>,
-    /// Packed `u64` bitset word pool (`required` and `dependentRequired` masks).
-    pub u64_pool: Vec<u64>,
     /// Sparse per-node metadata side table (`title`, `description`, `default`, `name_hint`).
     pub meta: BTreeMap<SchemaNodeId, NodeMeta>,
-    /// `true` once [`Self::compile`] has completed sorting, bitset packing, fusion, SCC tiering, and regex build.
+    pub(crate) nodes: Vec<SchemaNode>,
+    pub(crate) node_lists: Vec<SchemaNodeId>,
+    #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
+    pub(crate) qnames: Vec<(SymbolId, SymbolId)>,
+    #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
+    pub(crate) qname_index: BTreeMap<(SymbolId, SymbolId), QNameId>,
+    pub(crate) resources: Vec<ResourceScope>,
+    pub(crate) literals: Vec<SchemaLiteral>,
+    pub(crate) literal_sets: Vec<(u32, u32)>,
+    pub(crate) num_specs: Vec<NumSpec>,
+    pub(crate) str_specs: Vec<StrSpec>,
+    pub(crate) bin_specs: Vec<BinSpec>,
+    pub(crate) obj_specs: Vec<ObjectSpec>,
+    pub(crate) arr_specs: Vec<ArraySpec>,
+    pub(crate) cond_specs: Vec<CondSpec>,
+    pub(crate) dyn_refs: Vec<DynRefSpec>,
+    pub(crate) xsd_elems: Vec<XsdElemSpec>,
+    pub(crate) xsd_complex: Vec<XsdComplexSpec>,
+    pub(crate) xsd_simple: Vec<XsdSimpleSpec>,
+    #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
+    pub(crate) automata: Vec<CountingAutomaton>,
+    pub(crate) regex_specs: Vec<NormalizedPattern>,
+    /// `true` once [`Self::compile`] has completed sorting, fusion, SCC tiering, and regex build.
     pub compiled: bool,
 }
+
 fn slice_range<T>(slice: &[T], start: u32, len: usize) -> &[T] {
     let s = start as usize;
     slice.get(s..s.saturating_add(len)).unwrap_or(&[])
 }
+
 macro_rules! push_side {
     ($fn_name:ident, $field:ident, $spec:ty, $kind:path) => {
         pub(crate) fn $fn_name(
@@ -1462,33 +1186,30 @@ impl SchemaDoc {
     pub fn sym(&self, id: SymbolId) -> Option<&str> {
         self.symbols.get(id)
     }
-    /// Interns an XML QName `(namespace_uri, local_name)` and returns its [`QNameId`].
-    pub fn intern_qname(&mut self, ns_uri: &str, local: &str) -> QNameId {
+    #[cfg(any(test, feature = "fmt-xml"))]
+    pub(crate) fn intern_qname(&mut self, ns_uri: &str, local: &str) -> QNameId {
         let (ns, loc) = (self.intern(ns_uri), self.intern(local));
-        if self.qname_index.len() != self.qnames.len() {
-            self.qname_index.clear();
-            for (i, &q) in self.qnames.iter().enumerate() {
-                if let Ok(u) = u32::try_from(i) {
-                    self.qname_index.insert(q, QNameId(u));
-                }
-            }
-        }
-        if let Some(&id) = self.qname_index.get(&(ns, loc)) {
-            return id;
-        }
-        let id = QNameId(u32::try_from(self.qnames.len()).unwrap_or(u32::MAX - 1));
-        self.qnames.push((ns, loc));
-        self.qname_index.insert((ns, loc), id);
-        id
+        *self.qname_index.entry((ns, loc)).or_insert_with(|| {
+            let id = QNameId(u32::try_from(self.qnames.len()).unwrap_or(u32::MAX - 1));
+            self.qnames.push((ns, loc));
+            id
+        })
     }
-    /// Resolves a [`QNameId`] into `(namespace_uri, local_name)`.
+    #[cfg(any(test, feature = "fmt-xml"))]
     #[must_use]
-    pub fn qname(&self, id: QNameId) -> Option<(&str, &str)> {
+    pub(crate) fn qname(&self, id: QNameId) -> Option<(&str, &str)> {
         let (ns, loc) = *self.qnames.get((!id.is_none()).then_some(id.0 as usize)?)?;
         Some((self.sym(ns)?, self.sym(loc)?))
     }
-    /// Appends a [`SchemaNode`] to the arena and returns its [`SchemaNodeId`].
-    pub fn push_node(&mut self, node: SchemaNode) -> Result<SchemaNodeId, SchemaError> {
+    pub(crate) fn check_node_budget(&self, max_nodes: usize) -> Result<(), SchemaError> {
+        if self.nodes.len() >= max_nodes {
+            return Err(SchemaError::LimitExceeded {
+                limit: "max_nodes exceeded",
+            });
+        }
+        Ok(())
+    }
+    pub(crate) fn push_node(&mut self, node: SchemaNode) -> Result<SchemaNodeId, SchemaError> {
         let id = u32::try_from(self.nodes.len())
             .ok()
             .filter(|&n| n < u32::MAX)
@@ -1501,8 +1222,10 @@ impl SchemaDoc {
         self.nodes.push(node);
         Ok(SchemaNodeId(id))
     }
-    /// Appends a slice of child node IDs to [`Self::node_lists`], returning `(start, len)`.
-    pub fn push_node_list(&mut self, items: &[SchemaNodeId]) -> Result<(u32, u32), SchemaError> {
+    pub(crate) fn push_node_list(
+        &mut self,
+        items: &[SchemaNodeId],
+    ) -> Result<(u32, u32), SchemaError> {
         let (s, l) = (
             to_u32(self.node_lists.len(), "node_lists overflow")?,
             to_u32(items.len(), "node_lists overflow")?,
@@ -1513,12 +1236,10 @@ impl SchemaDoc {
         self.node_lists.extend_from_slice(items);
         Ok((s, l))
     }
-    /// Appends a `True` node to the arena.
-    pub fn push_true(&mut self) -> Result<SchemaNodeId, SchemaError> {
+    pub(crate) fn push_true(&mut self) -> Result<SchemaNodeId, SchemaError> {
         self.push_node(SchemaNode::new(NodeKind::True, SchemaType::ANY, 0, 0))
     }
-    /// Appends a `False` node to the arena.
-    pub fn push_false(&mut self) -> Result<SchemaNodeId, SchemaError> {
+    pub(crate) fn push_false(&mut self) -> Result<SchemaNodeId, SchemaError> {
         self.push_node(SchemaNode::new(NodeKind::False, SchemaType::EMPTY, 0, 0))
     }
     pub(crate) fn push_type(&mut self, types: SchemaType) -> Result<SchemaNodeId, SchemaError> {
@@ -1598,8 +1319,7 @@ impl SchemaDoc {
             0,
         ))
     }
-    /// Appends a normalized pattern to [`Self::regex_specs`] and returns its `u32` handle.
-    pub fn push_regex(&mut self, pat: NormalizedPattern) -> Result<u32, SchemaError> {
+    pub(crate) fn push_regex(&mut self, pat: NormalizedPattern) -> Result<u32, SchemaError> {
         let id = to_u32(self.regex_specs.len(), "regex_specs overflow")?;
         self.regex_specs.push(pat);
         Ok(id)
@@ -1609,26 +1329,31 @@ impl SchemaDoc {
     pub fn node(&self, id: SchemaNodeId) -> Option<&SchemaNode> {
         self.nodes.get(id.index()?)
     }
-    /// Follows up to 64 chained [`NodeKind::StaticRef`] indirections to the target node.
     #[inline]
     #[must_use]
-    pub(crate) fn deref_static(&self, mut id: SchemaNodeId) -> SchemaNodeId {
+    pub(crate) fn deref_static(&self, id: SchemaNodeId) -> SchemaNodeId {
+        self.deref(id, false)
+    }
+    #[must_use]
+    pub(crate) fn deref(&self, mut id: SchemaNodeId, dynamic: bool) -> SchemaNodeId {
         for _ in 0..64 {
-            match self.node(id) {
-                Some(n) if n.kind == NodeKind::StaticRef => id = SchemaNodeId(n.payload_a),
+            id = match self.node(id) {
+                Some(n) if n.kind == NodeKind::StaticRef => SchemaNodeId(n.payload_a),
+                Some(n) if dynamic && n.kind == NodeKind::DynamicRef => {
+                    match self.dyn_refs.get(n.payload_a as usize) {
+                        Some(d) => d.fallback,
+                        None => break,
+                    }
+                }
                 _ => break,
             }
         }
         id
     }
-    /// Returns the child [`SchemaNodeId`] slice referenced by `node.payload_a..payload_a+payload_b`.
     #[inline]
     #[must_use]
     pub(crate) fn node_list(&self, node: SchemaNode) -> &[SchemaNodeId] {
-        let s = node.payload_a as usize;
-        self.node_lists
-            .get(s..s.saturating_add(node.payload_b as usize))
-            .unwrap_or(&[])
+        slice_range(&self.node_lists, node.payload_a, node.payload_b as usize)
     }
     /// Returns the execution tier assigned to node `id`.
     #[must_use]
@@ -1644,41 +1369,20 @@ impl SchemaDoc {
             .max()
             .unwrap_or(ExecTier::Tier1Stream)
     }
-    /// Returns the `prefixItems` slice of an [`ArraySpec`].
     #[must_use]
-    pub fn prefix_items(&self, arr: &ArraySpec) -> &[SchemaNodeId] {
+    pub(crate) fn prefix_items(&self, arr: &ArraySpec) -> &[SchemaNodeId] {
         slice_range(
             &self.node_lists,
             arr.prefix_items_start,
             arr.prefix_items_len as usize,
         )
     }
-    /// Returns the packed required-property `u64` bitset words for an [`ObjectSpec`].
     #[must_use]
-    pub fn required_bitset(&self, obj: &ObjectSpec) -> &[u64] {
-        slice_range(
-            &self.u64_pool,
-            obj.required_bitset_start,
-            usize::from(obj.required_bitset_words),
-        )
-    }
-    /// Returns the packed `dependentRequired` `u64` bitset words for a [`DepRequiredEntry`].
-    #[must_use]
-    pub fn dep_required_bitset(&self, dep: &DepRequiredEntry) -> &[u64] {
-        slice_range(
-            &self.u64_pool,
-            dep.req_mask_offset,
-            usize::from(dep.req_mask_words),
-        )
-    }
-    /// Returns the frozen typed [`Constraint`] view for node `id`.
-    #[must_use]
-    pub fn constraint(&self, id: SchemaNodeId) -> Constraint<'_> {
+    pub(crate) fn constraint(&self, id: SchemaNodeId) -> Constraint<'_> {
         let Some(n) = self.node(id) else {
             return Constraint::False;
         };
-        let (a, b) = (n.payload_a as usize, n.payload_b as usize);
-        let nl = || self.node_lists.get(a..a.saturating_add(b)).unwrap_or(&[]);
+        let a = n.payload_a as usize;
         macro_rules! get {
             ($v:expr, $c:path) => {
                 $v.get(a).map_or(Constraint::False, $c)
@@ -1692,19 +1396,17 @@ impl SchemaDoc {
             NodeKind::Enum => self
                 .literal_sets
                 .get(a)
-                .and_then(|&(s, l)| {
-                    self.literals
-                        .get(s as usize..(s as usize).saturating_add(l as usize))
-                })
-                .map_or(Constraint::Enum(&[]), Constraint::Enum),
+                .map_or(Constraint::Enum(&[]), |&(s, l)| {
+                    Constraint::Enum(slice_range(&self.literals, s, l as usize))
+                }),
             NodeKind::Numeric => get!(self.num_specs, Constraint::Numeric),
             NodeKind::String => get!(self.str_specs, Constraint::String),
             NodeKind::Binary => get!(self.bin_specs, Constraint::Binary),
             NodeKind::Object => get!(self.obj_specs, Constraint::Object),
             NodeKind::Array => get!(self.arr_specs, Constraint::Array),
-            NodeKind::AllOf => Constraint::AllOf(nl()),
-            NodeKind::AnyOf => Constraint::AnyOf(nl()),
-            NodeKind::OneOf => Constraint::OneOf(nl()),
+            NodeKind::AllOf => Constraint::AllOf(self.node_list(*n)),
+            NodeKind::AnyOf => Constraint::AnyOf(self.node_list(*n)),
+            NodeKind::OneOf => Constraint::OneOf(self.node_list(*n)),
             NodeKind::Not => Constraint::Not(SchemaNodeId(n.payload_a)),
             NodeKind::IfThenElse => {
                 self.cond_specs
@@ -1737,10 +1439,10 @@ impl SchemaDoc {
             },
         }
     }
-    /// Finalizes the schema IR: sorts lookup tables, packs required/dependent bitsets, runs
-    /// peephole scalar fusion, compiles regex DFAs, and classifies execution tiers via Tarjan SCC.
+    /// Finalizes the schema IR: sorts lookup tables, runs peephole scalar fusion, compiles regex
+    /// DFAs, and classifies execution tiers via Tarjan SCC.
     pub fn compile(&mut self) -> Result<(), SchemaError> {
-        self.sort_and_pack_tables()?;
+        self.sort_tables();
         self.peephole_fuse();
         for pat in &mut self.regex_specs {
             pat.compile_automaton()?;
@@ -1749,15 +1451,12 @@ impl SchemaDoc {
         self.compiled = true;
         Ok(())
     }
-    fn sort_and_pack_tables(&mut self) -> Result<(), SchemaError> {
-        const MAX_U64_POOL_WORDS: usize = 1 << 20;
-        const MAX_BIT_SLOTS: usize = (u16::MAX as usize) - 1;
-        self.u64_pool.clear();
+    fn sort_tables(&mut self) {
         for res in &mut self.resources {
-            res.static_anchors.sort_by_key(|&(s, _)| s);
-            res.static_anchors.dedup_by_key(|e| e.0);
-            res.dynamic_anchors.sort_by_key(|&(s, _)| s);
-            res.dynamic_anchors.dedup_by_key(|e| e.0);
+            for anchors in [&mut res.static_anchors, &mut res.dynamic_anchors] {
+                anchors.sort_by_key(|&(s, _)| s);
+                anchors.dedup_by_key(|e| e.0);
+            }
         }
         for cx in &mut self.xsd_complex {
             cx.attrs.sort_by_key(|a| a.qname);
@@ -1766,67 +1465,11 @@ impl SchemaDoc {
             obj.props.sort_by_key(|p| p.name);
             obj.required.sort();
             obj.required.dedup();
-            if obj.props.len() > MAX_BIT_SLOTS {
-                return Err(SchemaError::LimitExceeded {
-                    limit: "max object properties (65534)",
-                });
-            }
-            let mut slot_map: BTreeMap<SymbolId, u16> = BTreeMap::new();
-            for (idx, prop) in obj.props.iter_mut().enumerate() {
-                prop.bit_slot = idx as u16;
-                slot_map.insert(prop.name, prop.bit_slot);
-            }
-            let mut next_slot = obj.props.len();
-            for &req in obj
-                .required
-                .iter()
-                .chain(obj.dep_required.iter().flat_map(|d| &d.required))
-            {
-                if let Entry::Vacant(e) = slot_map.entry(req) {
-                    if next_slot >= u16::MAX as usize {
-                        return Err(SchemaError::LimitExceeded {
-                            limit: "max object property bitset slots (65534)",
-                        });
-                    }
-                    e.insert(next_slot as u16);
-                    next_slot += 1;
-                }
-            }
-            let words = next_slot.div_ceil(64);
-            let words_u16 = u16::try_from(words).map_err(|_| SchemaError::LimitExceeded {
-                limit: "object bitset word count",
-            })?;
-            let pack = |pool: &mut Vec<u64>, syms: &[SymbolId]| -> Result<u32, SchemaError> {
-                let new_len = pool
-                    .len()
-                    .checked_add(words)
-                    .filter(|&n| n <= MAX_U64_POOL_WORDS)
-                    .ok_or(SchemaError::LimitExceeded {
-                        limit: "schema bitset pool cap",
-                    })?;
-                let start = to_u32(pool.len(), "u64_pool overflow")?;
-                pool.try_reserve(words)
-                    .map_err(|_| SchemaError::OutOfMemory)?;
-                pool.resize(new_len, 0u64);
-                for &sym in syms {
-                    if let Some(&slot) = slot_map.get(&sym) {
-                        pool[start as usize + usize::from(slot) / 64] |= 1u64 << (slot % 64);
-                    }
-                }
-                Ok(start)
-            };
-            obj.required_bitset_start = pack(&mut self.u64_pool, &obj.required)?;
-            obj.required_bitset_words = words_u16;
-            obj.required_count = to_u32(obj.required.len(), "required count overflow")?;
             for dep in &mut obj.dep_required {
                 dep.required.sort();
                 dep.required.dedup();
-                dep.trigger_slot = slot_map.get(&dep.trigger).copied().unwrap_or(u16::MAX);
-                dep.req_mask_offset = pack(&mut self.u64_pool, &dep.required)?;
-                dep.req_mask_words = words_u16;
             }
         }
-        Ok(())
     }
     fn peephole_fuse(&mut self) {
         for idx in 0..self.nodes.len() {
@@ -1849,7 +1492,7 @@ impl SchemaDoc {
                             .with_flags(node.flags);
                         continue;
                     }
-                    let children: Vec<SchemaNodeId> = self.node_lists[s..s + len].to_vec();
+                    let children = self.node_lists[s..s + len].to_vec();
                     if children
                         .iter()
                         .any(|&c| self.node(c).is_some_and(|n| n.kind == NodeKind::False))
@@ -1878,12 +1521,10 @@ impl SchemaDoc {
                 NodeKind::TypeGuard | NodeKind::Numeric | NodeKind::String | NodeKind::Binary
             ) && !n.types.intersects(SchemaType::NULL)
         };
-        let sc = if is_null(a) && is_scalar(b) {
-            b
-        } else if is_null(b) && is_scalar(a) {
-            a
-        } else {
-            return None;
+        let sc = match (is_null(a) && is_scalar(b), is_null(b) && is_scalar(a)) {
+            (true, _) => b,
+            (_, true) => a,
+            _ => return None,
         };
         Some(
             SchemaNode::new(
@@ -2058,8 +1699,7 @@ impl SchemaDoc {
             };
             match node.kind {
                 NodeKind::AllOf | NodeKind::AnyOf | NodeKind::OneOf => {
-                    for &c in slice_range(&self.node_lists, node.payload_a, node.payload_b as usize)
-                    {
+                    for &c in self.node_list(*node) {
                         push(c);
                     }
                 }
@@ -2091,99 +1731,112 @@ impl SchemaDoc {
                 }
             }
         }
-        let (mut idx_of, mut low, mut on_stk) = (vec![u32::MAX; n], vec![0u32; n], vec![false; n]);
-        let (mut tstk, mut cstk, mut scc_id) = (Vec::new(), Vec::new(), vec![0usize; n]);
-        let (mut scc_tier, mut cur_idx) = (Vec::new(), 0u32);
-        for start in 0..n {
-            if idx_of[start] != u32::MAX {
+        let mut tier: Vec<Option<ExecTier>> = vec![None; n];
+        tarjan_scc(&adj, |comp| {
+            let t = comp
+                .iter()
+                .flat_map(|&u| adj[u].iter().filter_map(|&w| tier[w]))
+                .chain(comp.iter().map(|&u| intrinsic[u]))
+                .max()
+                .unwrap_or(ExecTier::Tier1Stream);
+            for &u in comp {
+                tier[u] = Some(t);
+                self.nodes[u].tier = t;
+            }
+        });
+    }
+}
+
+/// Iterative O(|V| + |E|) Tarjan SCC over `adj`, calling `on_scc` once per component in reverse
+/// topological order (every component reachable from `comp` is reported before `comp`).
+pub(crate) fn tarjan_scc(adj: &[Vec<usize>], mut on_scc: impl FnMut(&[usize])) {
+    let n = adj.len();
+    let (mut idx_of, mut low, mut on_stk) = (vec![u32::MAX; n], vec![0u32; n], vec![false; n]);
+    let (mut tstk, mut cstk, mut comp, mut cur) = (Vec::new(), Vec::new(), Vec::new(), 0u32);
+    for start in 0..n {
+        if idx_of[start] != u32::MAX {
+            continue;
+        }
+        cstk.push((start, 0usize));
+        (idx_of[start], low[start], on_stk[start], cur) = (cur, cur, true, cur + 1);
+        tstk.push(start);
+        while let Some((v, ne)) = cstk.last_mut() {
+            let v = *v;
+            if let Some(&w) = adj[v].get(*ne) {
+                *ne += 1;
+                if idx_of[w] == u32::MAX {
+                    (idx_of[w], low[w], on_stk[w], cur) = (cur, cur, true, cur + 1);
+                    tstk.push(w);
+                    cstk.push((w, 0));
+                } else if on_stk[w] {
+                    low[v] = low[v].min(idx_of[w]);
+                }
                 continue;
             }
-            idx_of[start] = cur_idx;
-            low[start] = cur_idx;
-            cur_idx += 1;
-            tstk.push(start);
-            on_stk[start] = true;
-            cstk.push((start, 0usize));
-            while let Some((v, ne)) = cstk.last_mut() {
-                let v = *v;
-                if *ne < adj[v].len() {
-                    let w = adj[v][*ne];
-                    *ne += 1;
-                    if idx_of[w] == u32::MAX {
-                        idx_of[w] = cur_idx;
-                        low[w] = cur_idx;
-                        cur_idx += 1;
-                        tstk.push(w);
-                        on_stk[w] = true;
-                        cstk.push((w, 0));
-                    } else if on_stk[w] {
-                        low[v] = low[v].min(idx_of[w]);
-                    }
-                } else {
-                    cstk.pop();
-                    if let Some(&(p, _)) = cstk.last() {
-                        low[p] = low[p].min(low[v]);
-                    }
-                    if low[v] == idx_of[v] {
-                        let cid = scc_tier.len();
-                        let mut comp = Vec::new();
-                        while let Some(w) = tstk.pop() {
-                            on_stk[w] = false;
-                            scc_id[w] = cid;
-                            comp.push(w);
-                            if w == v {
-                                break;
-                            }
-                        }
-                        let mut t = ExecTier::Tier1Stream;
-                        for &u in &comp {
-                            t = t.max(intrinsic[u]);
-                            for &w in &adj[u] {
-                                if scc_id[w] != cid {
-                                    t = t.max(scc_tier[scc_id[w]]);
-                                }
-                            }
-                        }
-                        scc_tier.push(t);
-                        for u in comp {
-                            self.nodes[u].tier = t;
-                        }
+            cstk.pop();
+            if let Some(&(p, _)) = cstk.last() {
+                low[p] = low[p].min(low[v]);
+            }
+            if low[v] == idx_of[v] {
+                comp.clear();
+                while let Some(w) = tstk.pop() {
+                    on_stk[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
                     }
                 }
+                on_scc(&comp);
             }
         }
     }
 }
+
 pub(crate) fn to_u32(len: usize, limit: &'static str) -> Result<u32, SchemaError> {
     u32::try_from(len).map_err(|_| SchemaError::LimitExceeded { limit })
 }
-fn merge_num_spec(acc: &mut NumSpec, other: &NumSpec) -> bool {
+
+pub(crate) fn merge_num_bounds(
+    min: &mut Option<Decimal128>,
+    min_excl: &mut bool,
+    max: &mut Option<Decimal128>,
+    max_excl: &mut bool,
+    td: &mut Option<u8>,
+    fd: &mut Option<u8>,
+    other: &NumSpec,
+) {
     if let Some(om) = other.min {
-        match acc.min.map(|am| om.cmp_exact(am)) {
-            None | Some(Ordering::Greater) => {
-                acc.min = Some(om);
-                acc.min_exclusive = other.min_exclusive;
-            }
-            Some(Ordering::Equal) => acc.min_exclusive |= other.min_exclusive,
+        match min.map(|am| om.cmp_exact(am)) {
+            None | Some(Ordering::Greater) => (*min, *min_excl) = (Some(om), other.min_exclusive),
+            Some(Ordering::Equal) => *min_excl |= other.min_exclusive,
             Some(Ordering::Less) => {}
         }
     }
     if let Some(om) = other.max {
-        match acc.max.map(|am| om.cmp_exact(am)) {
-            None | Some(Ordering::Less) => {
-                acc.max = Some(om);
-                acc.max_exclusive = other.max_exclusive;
-            }
-            Some(Ordering::Equal) => acc.max_exclusive |= other.max_exclusive,
+        match max.map(|am| om.cmp_exact(am)) {
+            None | Some(Ordering::Less) => (*max, *max_excl) = (Some(om), other.max_exclusive),
+            Some(Ordering::Equal) => *max_excl |= other.max_exclusive,
             Some(Ordering::Greater) => {}
         }
     }
     if let Some(d) = other.max_total_digits {
-        acc.max_total_digits = Some(acc.max_total_digits.map_or(d, |a| a.min(d)));
+        *td = Some(td.map_or(d, |a| a.min(d)));
     }
     if let Some(d) = other.max_fraction_digits {
-        acc.max_fraction_digits = Some(acc.max_fraction_digits.map_or(d, |a| a.min(d)));
+        *fd = Some(fd.map_or(d, |a| a.min(d)));
     }
+}
+
+fn merge_num_spec(acc: &mut NumSpec, other: &NumSpec) -> bool {
+    merge_num_bounds(
+        &mut acc.min,
+        &mut acc.min_exclusive,
+        &mut acc.max,
+        &mut acc.max_exclusive,
+        &mut acc.max_total_digits,
+        &mut acc.max_fraction_digits,
+        other,
+    );
     match (acc.multiple_of, other.multiple_of) {
         (None, Some(m)) => acc.multiple_of = Some(m),
         (Some(a), Some(b)) if a.cmp_exact(b) != Ordering::Equal => {
@@ -2197,6 +1850,7 @@ fn merge_num_spec(acc: &mut NumSpec, other: &NumSpec) -> bool {
     }
     true
 }
+
 fn is_num_spec_empty(spec: &NumSpec) -> bool {
     let (Some(lo), Some(hi)) = (spec.min, spec.max) else {
         return false;
@@ -2207,53 +1861,38 @@ fn is_num_spec_empty(spec: &NumSpec) -> bool {
         Ordering::Less => false,
     }
 }
-/// Source regex syntax dialect.
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub enum RegexDialect {
-    /// ECMA-262 regular expression (`pattern`, `patternProperties`).
+#[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
+pub(crate) enum RegexDialect {
     Ecma262 = 0,
-    /// W3C XML Schema 1.0 regular expression (`xs:pattern`).
     Xsd10 = 1,
-    /// RFC 9485 I-Regexp (delegated to `crate::engine::iregexp_syntax`).
+    #[cfg_attr(not(test), allow(dead_code))]
     IRegexp = 2,
-    /// SQL `LIKE` pattern.
     SqlLike = 3,
-    /// Case-insensitive SQL `ILIKE` pattern.
     SqlILike = 4,
-    /// SQL:1999 `SIMILAR TO` pattern.
     SqlSimilarTo = 5,
 }
-/// Compilation tier achieved for a [`NormalizedPattern`].
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub enum RegexCapability {
-    /// Full anchored `dense::DFA` (usable for Tier 1 byte streaming and DFA product subsumption).
+pub(crate) enum RegexCapability {
     AnchoredDfa = 0,
-    /// Unanchored `dense::DFA` (`StartKind::Both`).
     UnanchoredDfa = 1,
-    /// Exceeded dense DFA memory limit; backed by `PikeVM`.
     PikeVmOnly = 2,
-    /// Contains lookaround or backreferences outside regular languages.
     NonRegular = 3,
 }
-/// Normalized and optionally compiled regex pattern stored in [`SchemaDoc::regex_specs`].
+
 #[derive(Clone)]
-pub struct NormalizedPattern {
-    /// Original pattern text as authored in the schema.
-    pub raw: String,
-    /// Normalized `regex-automata` pattern string.
-    pub normalized: String,
-    /// Source regex dialect.
-    pub dialect: RegexDialect,
-    /// `true` when the pattern matches the entire string (`\A...\z`).
-    pub anchored: bool,
-    /// Regularity and DFA compilation capability.
-    pub capability: RegexCapability,
-    /// Compiled safe `dense::DFA` (zero `unsafe`, zero global state).
-    pub dfa: Option<Arc<dense::DFA<Vec<u32>>>>,
-    /// Fallback Thompson `PikeVM` when dense DFA exceeds [`MAX_REGEX_DFA_BYTES`].
-    pub pikevm: Option<Arc<PikeVM>>,
+pub(crate) struct NormalizedPattern {
+    pub(crate) raw: String,
+    pub(crate) normalized: String,
+    pub(crate) dialect: RegexDialect,
+    pub(crate) anchored: bool,
+    pub(crate) capability: RegexCapability,
+    pub(crate) dfa: Option<Arc<dense::DFA<Vec<u32>>>>,
+    pub(crate) pikevm: Option<Arc<PikeVM>>,
 }
 
 impl fmt::Debug for NormalizedPattern {
@@ -2288,8 +1927,7 @@ impl NormalizedPattern {
             pikevm: None,
         }
     }
-    /// Compiles the normalized pattern into a safe `dense::DFA` (falling back to `PikeVM`).
-    pub fn compile_automaton(&mut self) -> Result<(), SchemaError> {
+    pub(crate) fn compile_automaton(&mut self) -> Result<(), SchemaError> {
         if self.capability == RegexCapability::NonRegular
             || self.dfa.is_some()
             || self.pikevm.is_some()
@@ -2333,8 +1971,8 @@ impl NormalizedPattern {
         Ok(())
     }
 }
-/// Normalizes a pattern from `dialect` into a [`NormalizedPattern`] ready for `regex-automata`.
-pub fn normalize_pattern(
+
+pub(crate) fn normalize_pattern(
     raw: &str,
     dialect: RegexDialect,
     sql_escape: Option<char>,
@@ -2359,9 +1997,11 @@ pub fn normalize_pattern(
         RegexDialect::SqlSimilarTo => Ok(anc(normalize_sql_similar_to(raw, sql_escape)?)),
     }
 }
+
 const XML10_NAME_START: &str = r":A-Z_a-z\u{C0}-\u{D6}\u{D8}-\u{F6}\u{F8}-\u{2FF}\u{370}-\u{37D}\u{37F}-\u{1FFF}\u{200C}-\u{200D}\u{2070}-\u{218F}\u{2C00}-\u{2FEF}\u{3001}-\u{D7FF}\u{F900}-\u{FDCF}\u{FDF0}-\u{FFFD}\u{10000}-\u{EFFFF}";
 const XML10_NAME_CONT: &str = r"\-.0-9\u{B7}\u{0300}-\u{036F}\u{203F}-\u{2040}";
 const ECMA_WS_CLASS: &str = r" \t\n\r\x0B\x0C\u{00A0}\u{2028}\u{2029}\u{FEFF}\p{Zs}";
+
 fn normalize_xsd10_regex(raw: &str) -> Result<String, SchemaError> {
     let mut p = XsdRegexParser {
         src: raw,
@@ -2379,7 +2019,6 @@ struct XsdRegexParser<'a> {
     pos: usize,
     depth: usize,
 }
-
 impl XsdRegexParser<'_> {
     fn peek(&self) -> Option<char> {
         self.src[self.pos..].chars().next()
@@ -2407,13 +2046,12 @@ impl XsdRegexParser<'_> {
                     }
                     self.next_ch();
                     self.depth += 1;
-                    out.push_str("(?:");
-                    out.push_str(&self.parse_expr(true)?);
+                    let inner = self.parse_expr(true)?;
                     self.depth -= 1;
                     if self.next_ch() != Some(')') {
                         return Err(self.err("unclosed '('"));
                     }
-                    out.push(')');
+                    let _ = write!(out, "(?:{inner})");
                 }
                 '[' => out.push_str(&self.parse_char_class()?),
                 '.' => {
@@ -2422,8 +2060,7 @@ impl XsdRegexParser<'_> {
                 }
                 '^' | '$' => {
                     self.next_ch();
-                    out.push('\\');
-                    out.push(c);
+                    let _ = write!(out, "\\{c}");
                 }
                 '\\' => self.emit_escape(&mut out, false)?,
                 _ => {
@@ -2449,15 +2086,8 @@ impl XsdRegexParser<'_> {
             if c == ']' {
                 self.next_ch();
                 self.depth -= 1;
-                let inner = if negated {
-                    format!("[^{base}]")
-                } else {
-                    format!("[{base}]")
-                };
-                return Ok(match subtracted {
-                    Some(sub) => format!("[{inner}--{sub}]"),
-                    None => inner,
-                });
+                let inner = format!("[{}{base}]", if negated { "^" } else { "" });
+                return Ok(subtracted.map_or(inner.clone(), |sub| format!("[{inner}--{sub}]")));
             }
             if c == '-' && self.src[self.pos + 1..].starts_with('[') {
                 self.next_ch();
@@ -2484,17 +2114,16 @@ impl XsdRegexParser<'_> {
         let c = self
             .next_ch()
             .ok_or_else(|| self.err("trailing backslash"))?;
-        let lit = match c {
+        match c {
             'n' | 'r' | 't' | '\\' | '|' | '.' | '-' | '^' | '?' | '*' | '+' | '{' | '}' | '('
             | ')' | '[' | ']' => {
                 out.push('\\');
                 out.push(c);
-                return Ok(());
             }
-            'd' => r"\p{Nd}",
-            'D' => r"\P{Nd}",
-            'w' => r"[^\p{P}\p{Z}\p{C}]",
-            'W' => r"[\p{P}\p{Z}\p{C}]",
+            'd' => out.push_str(r"\p{Nd}"),
+            'D' => out.push_str(r"\P{Nd}"),
+            'w' => out.push_str(r"[^\p{P}\p{Z}\p{C}]"),
+            'W' => out.push_str(r"[\p{P}\p{Z}\p{C}]"),
             's' | 'S' | 'i' | 'I' | 'c' | 'C' => {
                 let neg = c.is_ascii_uppercase();
                 let (a, b) = match c.to_ascii_lowercase() {
@@ -2507,7 +2136,6 @@ impl XsdRegexParser<'_> {
                 } else {
                     write!(out, "[{}{a}{b}]", if neg { "^" } else { "" })
                 };
-                return Ok(());
             }
             'p' | 'P' => {
                 if self.next_ch() != Some('{') {
@@ -2521,15 +2149,13 @@ impl XsdRegexParser<'_> {
                 if self.next_ch() != Some('}') {
                     return Err(self.err("unclosed Unicode property escape"));
                 }
-                let _ = match xsd_unicode_block_range(name) {
-                    Some(r) => write!(out, "[{}{r}]", if c == 'P' { "^" } else { "" }),
+                let _ = match XSD_UNICODE_BLOCKS.iter().find(|&&(k, _)| k == name) {
+                    Some(&(_, r)) => write!(out, "[{}{r}]", if c == 'P' { "^" } else { "" }),
                     None => write!(out, "\\{c}{{{name}}}"),
                 };
-                return Ok(());
             }
             _ => return Err(self.err("unsupported XSD regex escape")),
-        };
-        out.push_str(lit);
+        }
         Ok(())
     }
 }
@@ -2551,12 +2177,7 @@ const XSD_UNICODE_BLOCKS: &[(&str, &str)] = &[
     ("IsKatakana", r"\u{30A0}-\u{30FF}"),
     ("IsCJKUnifiedIdeographs", r"\u{4E00}-\u{9FFF}"),
 ];
-fn xsd_unicode_block_range(name: &str) -> Option<&'static str> {
-    XSD_UNICODE_BLOCKS
-        .iter()
-        .find(|&&(k, _)| k == name)
-        .map(|&(_, v)| v)
-}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ClsState {
     Start,
@@ -2589,48 +2210,50 @@ impl ClsState {
         }
     }
 }
+
 fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> {
     let chars: Vec<char> = raw.chars().collect();
-    let non_reg = || {
-        Ok(NormalizedPattern::uncompiled(
-            raw,
-            String::from(raw),
-            RegexDialect::Ecma262,
-            false,
-            RegexCapability::NonRegular,
-        ))
-    };
     let (mut in_cls, mut depth, mut has_top_alt, mut i) = (false, 0usize, false, 0usize);
     while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' {
-            if !in_cls
-                && let Some(&nx) = chars.get(i + 1)
-                && ((nx.is_ascii_digit() && nx != '0')
-                    || (nx == 'k' && chars.get(i + 2) == Some(&'<')))
-            {
-                return non_reg();
+        match chars[i] {
+            '\\' => {
+                if !in_cls
+                    && let Some(&nx) = chars.get(i + 1)
+                    && ((nx.is_ascii_digit() && nx != '0')
+                        || (nx == 'k' && chars.get(i + 2) == Some(&'<')))
+                {
+                    return Ok(NormalizedPattern::uncompiled(
+                        raw,
+                        String::from(raw),
+                        RegexDialect::Ecma262,
+                        false,
+                        RegexCapability::NonRegular,
+                    ));
+                }
+                i += 2;
+                continue;
             }
-            i += 2;
-            continue;
-        }
-        if in_cls {
-            in_cls = c != ']';
-        } else if c == '[' {
-            in_cls = true;
-        } else if c == '(' {
-            depth += 1;
-            if chars.get(i + 1) == Some(&'?')
-                && (matches!(chars.get(i + 2), Some('=' | '!'))
-                    || (chars.get(i + 2) == Some(&'<')
-                        && matches!(chars.get(i + 3), Some('=' | '!'))))
-            {
-                return non_reg();
+            c if in_cls => in_cls = c != ']',
+            '[' => in_cls = true,
+            '(' => {
+                depth += 1;
+                if chars.get(i + 1) == Some(&'?')
+                    && (matches!(chars.get(i + 2), Some('=' | '!'))
+                        || (chars.get(i + 2) == Some(&'<')
+                            && matches!(chars.get(i + 3), Some('=' | '!'))))
+                {
+                    return Ok(NormalizedPattern::uncompiled(
+                        raw,
+                        String::from(raw),
+                        RegexDialect::Ecma262,
+                        false,
+                        RegexCapability::NonRegular,
+                    ));
+                }
             }
-        } else if c == ')' {
-            depth = depth.saturating_sub(1);
-        } else if c == '|' && depth == 0 {
-            has_top_alt = true;
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => has_top_alt = true,
+            _ => {}
         }
         i += 1;
     }
@@ -2661,24 +2284,17 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
         {
             match nx {
                 'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
-                    match nx {
-                        'd' => out.push_str(if in_cls { "0-9" } else { "[0-9]" }),
-                        'D' => out.push_str("[^0-9]"),
-                        'w' => out.push_str(if in_cls { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }),
-                        'W' => out.push_str("[^A-Za-z0-9_]"),
-                        's' => {
-                            if !in_cls {
-                                out.push('[');
-                            }
-                            out.push_str(ECMA_WS_CLASS);
-                            if !in_cls {
-                                out.push(']');
-                            }
-                        }
-                        _ => {
-                            let _ = write!(out, "[^{ECMA_WS_CLASS}]");
-                        }
-                    }
+                    let body = match nx.to_ascii_lowercase() {
+                        'd' => "0-9",
+                        'w' => "A-Za-z0-9_",
+                        _ => ECMA_WS_CLASS,
+                    };
+                    let neg = nx.is_ascii_uppercase();
+                    let _ = if !neg && in_cls {
+                        out.write_str(body)
+                    } else {
+                        write!(out, "[{}{body}]", if neg { "^" } else { "" })
+                    };
                     cls_st = ClsState::Start;
                 }
                 '0' if !slice.get(k + 2).is_some_and(char::is_ascii_digit) => {
@@ -2714,8 +2330,7 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                     continue;
                 }
                 _ => {
-                    out.push('\\');
-                    out.push(nx);
+                    let _ = write!(out, "\\{nx}");
                     cls_st = cls_st.on_atom();
                 }
             }
@@ -2733,8 +2348,7 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                 k += 3;
                 continue;
             }
-            in_cls = true;
-            cls_st = ClsState::Start;
+            (in_cls, cls_st) = (true, ClsState::Start);
             out.push('[');
             k += 1;
             if slice.get(k) == Some(&'^') {
@@ -2750,14 +2364,13 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
             } else {
                 cls_st.emit_class_char(&mut out, c, slice.get(k + 1).copied(), false);
             }
-            k += 1;
-            continue;
-        }
-        match c {
-            '^' => out.push_str(r"\A"),
-            '$' => out.push_str(r"\z"),
-            '.' => out.push_str(r"[^\n\r\u{2028}\u{2029}]"),
-            _ => out.push(c),
+        } else {
+            match c {
+                '^' => out.push_str(r"\A"),
+                '$' => out.push_str(r"\z"),
+                '.' => out.push_str(r"[^\n\r\u{2028}\u{2029}]"),
+                _ => out.push(c),
+            }
         }
         k += 1;
     }
@@ -2777,27 +2390,8 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
         cap,
     ))
 }
-fn push_escaped_regex_literal(out: &mut String, c: char) {
-    if matches!(
-        c,
-        '\\' | '.'
-            | '+'
-            | '*'
-            | '?'
-            | '('
-            | ')'
-            | '|'
-            | '['
-            | ']'
-            | '{'
-            | '}'
-            | '^'
-            | '$'
-            | '#'
-            | '-'
-            | '&'
-            | '~'
-    ) {
+pub(crate) fn push_escaped_regex_literal(out: &mut String, c: char) {
+    if r"\.+*?()|[]{}^$#-&~".contains(c) {
         out.push('\\');
     }
     out.push(c);
@@ -2821,6 +2415,7 @@ fn normalize_sql_like(raw: &str, escape: Option<char>, ci: bool) -> String {
     out.push_str(if ci { r"))\z" } else { r")\z" });
     out
 }
+
 fn normalize_sql_similar_to(raw: &str, escape: Option<char>) -> Result<String, SchemaError> {
     let mut out = String::from(r"\A(?:");
     let chars: Vec<char> = raw.chars().collect();
@@ -2881,6 +2476,7 @@ fn normalize_sql_similar_to(raw: &str, escape: Option<char>) -> Result<String, S
     out.push_str(r")\z");
     Ok(out)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3045,12 +2641,10 @@ mod tests {
                 PropEntry {
                     name: k_b,
                     schema: dyn_node,
-                    bit_slot: 0,
                 },
                 PropEntry {
                     name: k_a,
                     schema: nullable_num,
-                    bit_slot: 0,
                 },
             ],
             required: vec![k_a],
@@ -3118,49 +2712,6 @@ mod tests {
             scale: 50,
         };
         assert_eq!(weird.cmp_exact(Decimal128::from_i64(1)), Ordering::Less);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)] // Safe-Rust 35k/65k limit-cap scale test; runs natively & under ASan.
-    fn sort_and_pack_tables_caps_pool_and_property_slots_p0_5() {
-        // Pool cap test: 2048 required keys (32 words) * 35_000 dep_required entries > 1M words cap.
-        let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
-        let mut obj = ObjectSpec::default();
-        let reqs: Vec<SymbolId> = (0..2048).map(|i| doc.intern(&format!("k{i}"))).collect();
-        obj.required = reqs.clone();
-        for i in 0..35_000usize {
-            let trig = reqs[i % reqs.len()];
-            obj.dep_required.push(DepRequiredEntry {
-                trigger: trig,
-                trigger_slot: u16::MAX,
-                required: vec![reqs[0]],
-                req_mask_offset: 0,
-                req_mask_words: 0,
-            });
-        }
-        doc.root = doc.push_obj(SchemaType::OBJECT, obj).unwrap();
-        assert!(matches!(
-            doc.compile(),
-            Err(SchemaError::LimitExceeded { .. })
-        ));
-
-        // > 65_534 properties returns clean LimitExceeded instead of truncating bit_slot.
-        let mut doc2 = SchemaDoc::new(SchemaDialect::JsonDraft202012);
-        let t = doc2.push_true().unwrap();
-        let mut obj2 = ObjectSpec::default();
-        for i in 0..65_535usize {
-            let name = doc2.intern(&format!("p{i}"));
-            obj2.props.push(PropEntry {
-                name,
-                schema: t,
-                bit_slot: 0,
-            });
-        }
-        doc2.root = doc2.push_obj(SchemaType::OBJECT, obj2).unwrap();
-        assert!(matches!(
-            doc2.compile(),
-            Err(SchemaError::LimitExceeded { .. })
-        ));
     }
 
     #[test]

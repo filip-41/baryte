@@ -28,37 +28,32 @@ use super::super::sort::{
 };
 use super::super::unwrap_dict_type;
 
+pub(super) use crate::model::columnar::prefetch_read;
+
 pub(super) const SKETCH_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
-macro_rules! define_prefetch {
-    ($name:ident, $arm_insn:literal) => {
-        #[inline(always)]
-        pub(super) fn $name<T>(ptr: *const T) {
-            #[cfg(all(target_arch = "aarch64", not(miri)))]
-            // SAFETY: non-faulting prefetch hint with no observable side effects.
-            unsafe {
-                core::arch::asm!(
-                    concat!("prfm ", $arm_insn, ", [{p}]"),
-                    p = in(reg) ptr,
-                    options(nostack, readonly, preserves_flags)
-                );
-            }
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
-            // SAFETY: `_mm_prefetch` is a non-faulting prefetch hint on baseline x86_64 SSE.
-            unsafe {
-                core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
-            }
-            #[cfg(not(any(
-                all(target_arch = "aarch64", not(miri)),
-                all(target_arch = "x86_64", not(miri))
-            )))]
-            let _ = ptr;
-        }
-    };
+#[inline(always)]
+pub(super) fn prefetch_write<T>(ptr: *const T) {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: non-faulting prefetch hint with no observable side effects.
+    unsafe {
+        core::arch::asm!(
+            "prfm pstl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `_mm_prefetch` is a non-faulting prefetch hint on baseline x86_64 SSE.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", not(miri)),
+        all(target_arch = "x86_64", not(miri))
+    )))]
+    let _ = ptr;
 }
-
-define_prefetch!(prefetch_write, "pstl1keep");
-define_prefetch!(prefetch_read, "pldl1keep");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AggStateKind {

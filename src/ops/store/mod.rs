@@ -6,15 +6,15 @@
 
 #![forbid(unsafe_code)]
 
-pub(crate) mod btree;
-pub(crate) mod db;
-pub(crate) mod manifest;
+mod btree;
+mod db;
+mod manifest;
 #[cfg(feature = "query-core")]
-pub(crate) mod query;
-pub(crate) mod sidx;
-pub(crate) mod vlog;
-pub(crate) mod wal;
-pub(crate) mod wire;
+mod query;
+mod sidx;
+mod vlog;
+mod wal;
+mod wire;
 
 pub use db::{DbEngine, OptimisticTx, ReadTx, RowIter, SearchHit, WriteTx};
 #[cfg(feature = "query-core")]
@@ -34,14 +34,11 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 pub type TableId = u32;
 /// Stable 32-bit identifier for a secondary or search index in the database catalog.
 pub type IndexId = u32;
-/// Monotonic 64-bit transaction identifier.
-pub type TxId = u64;
 /// Monotonic 64-bit MVCC commit sequence number.
 pub type CommitSeq = u64;
-/// Monotonic 64-bit file and segment identifier within a `.dbsty/` directory.
-pub type SegmentId = u64;
-/// Zero-based page index inside an `INDEX-*.idx` file.
-pub type PageId = u64;
+pub(crate) type TxId = u64;
+pub(crate) type SegmentId = u64;
+pub(crate) type PageId = u64;
 
 /// Commit durability policy controlling whether foreground commits flush the WAL before returning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -490,6 +487,8 @@ impl From<StyError> for DbError {
 pub enum TxError {
     /// Optimistic transaction conflicted with a concurrent committed write.
     WriteConflict,
+    /// Another exclusive [`WriteTx`] is already active (returned by [`DbEngine::try_begin_write`]).
+    Busy,
     /// Mutation violated a unique secondary index constraint.
     UniqueViolation {
         /// Name of the violated unique index.
@@ -507,6 +506,7 @@ impl fmt::Display for TxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WriteConflict => f.write_str("transaction write conflict"),
+            Self::Busy => f.write_str("exclusive write transaction already active"),
             Self::UniqueViolation { index } => {
                 write!(f, "unique constraint violation on index `{index}`")
             }
@@ -649,11 +649,6 @@ impl SegmentKind {
     }
 }
 
-#[must_use]
-pub(crate) fn seg_name_search(id: SegmentId) -> String {
-    SegmentKind::Search.file_name(id)
-}
-
 pub(crate) fn validate_segment_name(name: &str) -> Result<(), DbError> {
     let ok = !name.is_empty()
         && name.len() <= 32
@@ -685,7 +680,7 @@ pub(crate) fn parse_segment_name(name: &str) -> Option<(SegmentKind, SegmentId)>
 }
 
 #[cfg(test)]
-pub(crate) mod test_vfs {
+mod test_vfs {
     use alloc::boxed::Box;
     use alloc::collections::BTreeMap;
     use alloc::string::String;

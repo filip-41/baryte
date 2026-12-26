@@ -12,14 +12,14 @@ use crate::io::compress::{BlockDecompressor, Codec};
 
 use super::wire::{
     LeCursor, compute_masked_crc, copy_vec, decompress_lz4_checked, push_le, try_compress_lz4,
-    try_reserve_exact_checked, verify_masked_crc, wire_usize,
+    try_reserve_exact_checked, vec_zeroed, verify_masked_crc, wire_usize,
 };
 use super::{CommitSeq, DbError, SegmentId, SegmentKind, ensure};
 
-pub(crate) const VLOG_MAGIC: [u8; 4] = *b"STYV";
-pub(crate) const VLOG_FRAME_HEADER_LEN: usize = 32;
+const VLOG_MAGIC: [u8; 4] = *b"STYV";
+const VLOG_FRAME_HEADER_LEN: usize = 32;
 pub(crate) const VLOG_PTR_LEN: usize = 24;
-pub(crate) const VLOG_MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+const VLOG_MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
 const VLOG_CODEC_MASK: u16 = 0x000F;
 const VLOG_CODEC_NONE: u16 = 0;
 const VLOG_CODEC_LZ4_RAW: u16 = 2;
@@ -289,9 +289,7 @@ fn read_frame_at_with_decomp(
     let slen = wire_usize(u64::from(hdr.stored_val_len), DbError::OutOfMemory)?;
     let ulen = wire_usize(u64::from(hdr.uncompressed_val_len), DbError::OutOfMemory)?;
     let plen = klen.checked_add(slen).ok_or(DbError::OutOfMemory)?;
-    let mut payload = Vec::new();
-    try_reserve_exact_checked(&mut payload, plen)?;
-    payload.resize(plen, 0);
+    let mut payload = vec_zeroed(plen)?;
     file.read_exact_at(
         offset
             .checked_add(VLOG_FRAME_HEADER_LEN as u64)
@@ -333,16 +331,8 @@ pub(crate) fn read_vlog_frame_with_len(
     )?;
     Ok((pk, val, hdr.aligned_frame_len()?))
 }
-#[cfg(test)]
-pub(crate) fn read_vlog_frame(
-    file: &dyn ReadAt,
-    ptr: VLogPtr,
-    exp_pk: Option<&[u8]>,
-) -> Result<(Vec<u8>, Vec<u8>), DbError> {
-    read_vlog_frame_with_len(file, ptr, exp_pk).map(|(pk, val, _)| (pk, val))
-}
 
-pub(crate) type RelocatedVLogFrame = (VLogPtr, VLogPtr, Vec<u8>, CommitSeq);
+type RelocatedVLogFrame = (VLogPtr, VLogPtr, Vec<u8>, CommitSeq);
 
 fn has_later_valid_vlog_header(file: &dyn ReadAt, file_len: u64, start_off: u64) -> bool {
     let mut hdr_raw = [0u8; VLOG_FRAME_HEADER_LEN];
@@ -359,7 +349,7 @@ fn has_later_valid_vlog_header(file: &dyn ReadAt, file_len: u64, start_off: u64)
     false
 }
 
-pub(crate) fn visit_vlog_frames<F>(
+fn visit_vlog_frames<F>(
     file: &dyn ReadAt,
     vlog_id: SegmentId,
     committed_floor: u64,
@@ -467,6 +457,14 @@ mod tests {
     use super::*;
     use crate::ops::store::test_vfs::MemStoreVfs;
     use alloc::vec;
+
+    fn read_vlog_frame(
+        file: &dyn ReadAt,
+        ptr: VLogPtr,
+        exp_pk: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, Vec<u8>), DbError> {
+        read_vlog_frame_with_len(file, ptr, exp_pk).map(|(pk, val, _)| (pk, val))
+    }
 
     fn create_synced(vfs: &dyn StoreVfs, id: SegmentId) -> VLogWriter {
         let w = VLogWriter::create_unsynced(vfs, id).unwrap();

@@ -12,6 +12,7 @@ pub mod csv;
 /// Non-draining multi-format binary, compression, archive, and text stream sniffer.
 pub mod detect;
 /// Single `match FormatId` gateway for tree/table readers, validators, CST drivers, and writers.
+#[doc(hidden)]
 pub mod dispatch;
 /// Dotenv (`.env`) lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and
 /// streaming writer.

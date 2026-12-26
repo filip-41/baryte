@@ -50,7 +50,7 @@ impl TrailingSplit {
     /// Returns `true` if a same-line inline comment (Zone 3) is present.
     #[inline]
     #[must_use]
-    pub const fn has_inline_comment(self) -> bool {
+    pub(crate) const fn has_inline_comment(self) -> bool {
         self.inline_comment_start.is_some()
     }
 }
@@ -117,13 +117,13 @@ trivia_fns!(
     /// Zone 4 (Footer) trivia pinned to the container's closing delimiter token.
     #[cfg(test)] pub(crate) fn footer_trivia(tree: &CstTree, container: NodeId) -> &[TriviaPiece] = tree.last_child_token(container).map_or(&[], |t| tree.leading_trivia(t));
     /// Leading indentation bytes immediately preceding `node` on its starting line.
-    pub fn leading_indent_bytes(tree: &CstTree, node: NodeId) -> Vec<u8> = tree.first_token(node).map_or_else(Vec::new, |t| extract_line_indent(tree, tree.leading_trivia(t)));
+    pub(crate) fn leading_indent_bytes(tree: &CstTree, node: NodeId) -> Vec<u8> = tree.first_token(node).map_or_else(Vec::new, |t| extract_line_indent(tree, tree.leading_trivia(t)));
     /// Returns `true` if `container` contains any newline strictly inside its interior.
-    pub fn is_multiline_interior(tree: &CstTree, container: NodeId) -> bool = find_interior_nl(tree, container, true).is_some();
+    pub(crate) fn is_multiline_interior(tree: &CstTree, container: NodeId) -> bool = find_interior_nl(tree, container, true).is_some();
     /// Detects the line-ending style (`b"\r\n"` vs `b"\n"`) strictly from interior tokens/trivia of `container`.
-    pub fn detect_newline_style_opt(tree: &CstTree, container: NodeId) -> Option<&'static [u8]> = find_interior_nl(tree, container, false);
+    pub(crate) fn detect_newline_style_opt(tree: &CstTree, container: NodeId) -> Option<&'static [u8]> = find_interior_nl(tree, container, false);
     /// Detects the line-ending style (`b"\r\n"` vs `b"\n"`) strictly from interior tokens/trivia of `container` (defaults to `b"\n"`).
-    pub fn detect_newline_style(tree: &CstTree, container: NodeId) -> &'static [u8] = detect_newline_style_opt(tree, container).unwrap_or(b"\n");
+    pub(crate) fn detect_newline_style(tree: &CstTree, container: NodeId) -> &'static [u8] = detect_newline_style_opt(tree, container).unwrap_or(b"\n");
     fn find_newline_in_bytes(bytes: &[u8]) -> Option<&'static [u8]> = bytes.iter().position(|&b| b == b'\n').map(|p| if p > 0 && bytes[p - 1] == b'\r' { b"\r\n".as_slice() } else { b"\n".as_slice() });
     fn leading_starts_at_line_start(leading: &[TriviaPiece], prev_had_nl: bool) -> bool = leading.iter().rev().find(|p| !p.kind().is_horizontal_ws()).map_or(prev_had_nl, |p| p.kind() == TriviaKind::Newline);
     pub(crate) fn token_ends_with_nl(tree: &CstTree, tid: TokenId, check_trail: bool) -> bool = (check_trail && tree.trailing_trivia(tid).iter().rev().find(|p| !p.kind().is_horizontal_ws()).is_some_and(|p| p.kind() == TriviaKind::Newline)) || tree.is_tok_kind(tid, TokenKind::NEWLINE) || matches!(tree.token_bytes(tid).last(), Some(b'\n' | b'\r'));

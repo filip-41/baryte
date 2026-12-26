@@ -231,23 +231,27 @@ pub struct CompiledSql {
 /// Non-recursive CTE identity metadata recording a multi-referenced CTE and all bound
 /// [`crate::ir::PlanId`] roots sharing its definition (ready for downstream spool sharing).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SharedCteRef {
+pub(crate) struct SharedCteRef {
     /// Canonical CTE name as declared in `WITH`.
-    pub name: String,
+    #[allow(dead_code)]
+    pub(crate) name: String,
     /// Primary bound [`crate::ir::PlanId`] of the first CTE reference.
-    pub primary_plan_id: crate::ir::PlanId,
+    #[allow(dead_code)]
+    pub(crate) primary_plan_id: crate::ir::PlanId,
     /// Additional cloned [`crate::ir::PlanId`]s referencing the same CTE definition.
-    pub cloned_plan_ids: Vec<crate::ir::PlanId>,
+    #[allow(dead_code)]
+    pub(crate) cloned_plan_ids: Vec<crate::ir::PlanId>,
 }
 
 /// Output of [`compile_sql_with_cte_meta`] pairing [`CompiledSql`] with multi-referenced
 /// non-recursive CTE metadata for downstream spool-stage deduplication.
 #[derive(Debug, Clone)]
-pub struct CompiledSqlWithCtes {
+pub(crate) struct CompiledSqlWithCtes {
     /// Compiled SQL plan and output metadata.
-    pub compiled: CompiledSql,
+    pub(crate) compiled: CompiledSql,
     /// Non-recursive CTEs referenced more than once in the query.
-    pub shared_ctes: Vec<SharedCteRef>,
+    #[allow(dead_code)]
+    pub(crate) shared_ctes: Vec<SharedCteRef>,
 }
 
 /// Compiles `query` against `catalog` using default [`SqlOptions`].
@@ -266,7 +270,7 @@ pub fn compile_sql_with_options(
 
 /// Compiles `query` against `catalog`, additionally returning multi-referenced non-recursive CTE
 /// identity metadata for downstream spool sharing.
-pub fn compile_sql_with_cte_meta(
+pub(crate) fn compile_sql_with_cte_meta(
     query: &str,
     catalog: &SqlCatalog,
     options: &SqlOptions,

@@ -55,8 +55,6 @@ impl TomlCstAdapter {
         #[inline] #[must_use] pub const fn spec(self) -> TomlSpec { self.spec }
         /// Appends a new item to an inline array or a new `[[array.of.tables]]` element section.
         pub fn append_at(self, tree: &mut CstTree, path: &[EditStep<'_>], value: ValueSpec) -> Result<NodeId, EE> { let t = self.resolve_path(tree, path)?; match tree.kind_of(t) { Some(SK::ARRAY) => self.insert(tree, ChildId::node(t)?, Position::Last, InsertSpec::Item(value)), Some(SK_ARRAY_TABLE_SECTION) => match value { ValueSpec::Object(ms) => self.append_array_table_at(tree, &section_path(tree, t, self.spec)?, Some(t), &ms), _ => Err(EE::UnspellableValue) }, _ => Err(EE::InvalidTarget) } }
-        /// Appends a new `[[header_path]]` array-of-tables section strictly after the last existing element and all of its trailing sub-table sections.
-        pub fn append_array_table(self, tree: &mut CstTree, header_path: &[String], members: &[(String, ValueSpec)]) -> Result<NodeId, EE> { self.append_array_table_at(tree, header_path, None, members) }
     }
 
     fn append_array_table_at(

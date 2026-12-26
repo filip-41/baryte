@@ -30,7 +30,7 @@ pub mod node_flags {
     /// Flow-style container (`{...}` / `[...]`).
     pub const FLOW: u16 = 1 << 0;
     /// Node itself was mutated (e.g. child slice spliced).
-    pub const DIRTY: u16 = 1 << 1;
+    pub(crate) const DIRTY: u16 = 1 << 1;
     /// At least one descendant node or token was mutated.
     pub const SUBTREE_DIRTY: u16 = 1 << 2;
     /// XML element carries `xml:space="preserve"`.
@@ -38,7 +38,7 @@ pub mod node_flags {
     /// YAML mapping contains a `<<` merge key.
     pub const MERGED_MAP: u16 = 1 << 4;
     /// Node was allocated synthetically after initial parse.
-    pub const SYNTHETIC: u16 = 1 << 5;
+    pub(crate) const SYNTHETIC: u16 = 1 << 5;
 }
 
 /// Bitflag constants stored in [`CstToken::flags`].
@@ -50,11 +50,11 @@ pub mod token_flags {
     /// YAML block scalar (`|` or `>`).
     pub const BLOCK_SCALAR: u8 = 1 << 2;
     /// Token text or trivia was mutated since parse.
-    pub const DIRTY: u8 = 1 << 3;
+    pub(crate) const DIRTY: u8 = 1 << 3;
     /// Token was synthesized after initial parse.
-    pub const SYNTHETIC: u8 = 1 << 4;
+    pub(crate) const SYNTHETIC: u8 = 1 << 4;
     /// At least one leading or trailing trivia piece on this token is a comment.
-    pub const HAS_COMMENT: u8 = 1 << 5;
+    pub(crate) const HAS_COMMENT: u8 = 1 << 5;
 }
 
 macro_rules! define_ids {
@@ -79,6 +79,9 @@ define_ids!(
 );
 
 macro_rules! const_getters {
+    (pub(crate); $($(#[$doc:meta])* fn $name:ident(&$self:ident $(, $a:ident : $t:ty)*) -> $ret:ty = $body:expr;)*) => {$(
+        $(#[$doc])* #[inline] #[must_use] pub(crate) const fn $name(&$self $(, $a: $t)*) -> $ret { $body }
+    )*};
     ($($(#[$doc:meta])* fn $name:ident(&$self:ident $(, $a:ident : $t:ty)*) -> $ret:ty = $body:expr;)*) => {$(
         $(#[$doc])* #[inline] #[must_use] pub const fn $name(&$self $(, $a: $t)*) -> $ret { $body }
     )*};
@@ -418,6 +421,7 @@ impl ContainerHashIndex {
     }
 
     const_getters!(
+        pub(crate);
         /// Number of indexed keys.
         fn len(&self) -> usize = self.len;
         /// Returns `true` when empty.
@@ -520,7 +524,12 @@ impl CstTree {
         fn children_slab -> &[ChildId] = |s| &s.children;
         /// Root branch [`NodeId`].
         fn root -> NodeId = |s| s.root;
+    );
+
+    crate::model::ref_getters!(
+        pub(crate);
         /// Hash seed used for container side-indices and downstream projection hash tables.
+        #[allow(dead_code)] // Used under fmt-json / fmt-yaml / ops-edit feature slices.
         fn index_seed -> u64 = |s| s.index_seed;
     );
 
@@ -532,13 +541,23 @@ impl CstTree {
         &self.trivia_overflow
     }
 
+    /// Resolves a [`SpanRef`] against [`SourceBuf`] or `SyntheticArena`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn span_bytes(&self, span: SpanRef) -> &[u8] {
+        (if span.is_synth() {
+            self.synth.slice(span)
+        } else {
+            self.source.slice(span)
+        })
+        .unwrap_or(&[])
+    }
+
     pub_tree_fns!(
         /// Returns branch node `id`.
         fn node(&self, id: NodeId) -> Option<&CstNode> = self.nodes.get(id.0 as usize);
         /// Returns leaf token `id`.
         fn token(&self, id: TokenId) -> Option<&CstToken> = self.tokens.get(id.0 as usize);
-        /// Resolves a [`SpanRef`] against [`SourceBuf`] or `SyntheticArena`.
-        fn span_bytes(&self, span: SpanRef) -> &[u8] = (if span.is_synth() { self.synth.slice(span) } else { self.source.slice(span) }).unwrap_or(&[]);
         /// Raw lexeme bytes for token `id`.
         fn token_bytes(&self, id: TokenId) -> &[u8] = self.token(id).map_or(&[], |t| self.span_bytes(t.span));
         /// Raw bytes for trivia `piece`.
@@ -659,7 +678,7 @@ impl CstTree {
 
     /// Exact epoch-0 source range `[lo, hi)` of a clean, non-synthetic token (including trivia).
     #[must_use]
-    pub fn clean_token_origin_range(&self, id: TokenId) -> Option<Range<usize>> {
+    pub(crate) fn clean_token_origin_range(&self, id: TokenId) -> Option<Range<usize>> {
         let tok = self.token(id)?;
         let (lead, trail) = (self.leading_trivia(id), self.trailing_trivia(id));
         if (tok.flags & (token_flags::DIRTY | token_flags::SYNTHETIC)) != 0
@@ -677,7 +696,7 @@ impl CstTree {
 
     /// Exact epoch-0 source range `[lo, hi)` of a clean, non-synthetic subtree.
     #[must_use]
-    pub fn clean_subtree_origin_range(&self, id: NodeId) -> Option<Range<usize>> {
+    pub(crate) fn clean_subtree_origin_range(&self, id: NodeId) -> Option<Range<usize>> {
         let n = self.node(id)?;
         if (n.flags & (node_flags::DIRTY | node_flags::SUBTREE_DIRTY | node_flags::SYNTHETIC)) != 0
         {
@@ -713,7 +732,7 @@ impl CstTree {
 
     /// Finds the live branch node directly owning `tid` by iterative DFS from [`Self::root`].
     #[must_use]
-    pub fn find_token_parent(&self, tid: TokenId) -> Option<NodeId> {
+    pub(crate) fn find_token_parent(&self, tid: TokenId) -> Option<NodeId> {
         let target = ChildId::token(tid).ok()?;
         if self.token(tid).is_none() || self.root.is_none() {
             return None;
@@ -815,7 +834,7 @@ impl CstTree {
     }
 
     /// Allocates a detached synthetic branch node.
-    pub fn alloc_synth_node(
+    pub(crate) fn alloc_synth_node(
         &mut self,
         kind: SyntaxKind,
         flags: u16,
@@ -848,7 +867,7 @@ impl CstTree {
     }
 
     /// Allocates a detached synthetic leaf token backed by the synthetic arena.
-    pub fn alloc_synth_token(
+    pub(crate) fn alloc_synth_token(
         &mut self,
         kind: TokenKind,
         flags: u8,
@@ -879,7 +898,7 @@ impl CstTree {
     }
 
     /// Interns synthetic trivia bytes into the synthetic arena and returns its [`TriviaPiece`].
-    pub fn make_synth_trivia(
+    pub(crate) fn make_synth_trivia(
         &mut self,
         kind: TriviaKind,
         bytes: &[u8],

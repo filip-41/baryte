@@ -5056,3 +5056,495 @@ fn deep_cte_chain_diamond_and_huge_max_depth_are_bounded_without_stack_overflow(
         "expected CTE expansion limit error on dia10, got: {dia_err}"
     );
 }
+
+fn range_join_cell(v: ScalarValue) -> String {
+    match v {
+        ScalarValue::Null => String::from("NULL"),
+        ScalarValue::Int64(n) => n.to_string(),
+        ScalarValue::Utf8(s) => s,
+        other => format!("{other:?}"),
+    }
+}
+
+fn range_join_rows(eng: &QueryEngine, sql: &str) -> Vec<Vec<String>> {
+    eng.query_sql_serial(sql)
+        .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"))
+        .rows()
+        .into_iter()
+        .map(|r| r.into_iter().map(range_join_cell).collect())
+        .collect()
+}
+
+/// `(id, v, f, s)` probe rows and `(id, lo, hi, v, f, s)` build rows with NULLs and duplicates.
+type RangeJoinA = (i64, Option<i64>, Option<f64>, Option<&'static str>);
+type RangeJoinB = (
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<f64>,
+    Option<&'static str>,
+);
+
+const RANGE_JOIN_A: &[RangeJoinA] = &[
+    (1, Some(1), Some(1.0), Some("a")),
+    (2, Some(3), Some(2.5), Some("c")),
+    (3, Some(3), Some(-0.0), Some("c")),
+    (4, Some(7), Some(7.25), Some("m")),
+    (5, None, None, None),
+    (6, Some(10), Some(10.0), Some("z")),
+    (7, Some(-4), Some(-4.0), Some("")),
+    (8, Some(20), Some(20.0), Some("zz")),
+];
+
+const RANGE_JOIN_B: &[RangeJoinB] = &[
+    (10, Some(0), Some(2), Some(2), Some(2.0), Some("b")),
+    (11, Some(3), Some(3), Some(3), Some(3.0), Some("c")),
+    (12, Some(2), Some(8), Some(3), Some(0.0), Some("c")),
+    (13, None, Some(5), None, None, None),
+    (14, Some(6), None, Some(8), Some(8.0), Some("n")),
+    (15, Some(9), Some(4), Some(11), Some(10.5), Some("y")),
+    (16, Some(-10), Some(100), Some(-5), Some(-5.0), Some("a")),
+    (17, Some(3), Some(3), Some(3), Some(3.0), Some("c")),
+];
+
+fn range_join_engine(a: &[RangeJoinA], b: &[RangeJoinB], nan: bool) -> QueryEngine {
+    let i = |v: Option<i64>| v.map_or(ScalarValue::Null, ScalarValue::Int64);
+    let f = |v: Option<f64>| v.map_or(ScalarValue::Null, ScalarValue::Float64);
+    let s = |v: Option<&str>| v.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(s.into()));
+    let mut a_rows: Vec<_> = a
+        .iter()
+        .map(|&(id, v, fl, st)| vec![ScalarValue::Int64(id), i(v), f(fl), s(st)])
+        .collect();
+    let mut b_rows: Vec<_> = b
+        .iter()
+        .map(|&(id, lo, hi, v, fl, st)| {
+            vec![ScalarValue::Int64(id), i(lo), i(hi), i(v), f(fl), s(st)]
+        })
+        .collect();
+    if nan {
+        a_rows.push(vec![
+            ScalarValue::Int64(9),
+            i(Some(2)),
+            f(Some(f64::NAN)),
+            s(Some("n")),
+        ]);
+        b_rows.push(vec![
+            ScalarValue::Int64(18),
+            i(Some(1)),
+            i(Some(9)),
+            i(Some(2)),
+            f(Some(f64::NAN)),
+            s(Some("n")),
+        ]);
+    }
+    let a_schema = TableSchema::from_pairs([
+        ("id", LogicalType::Int64),
+        ("v", LogicalType::Int64),
+        ("f", LogicalType::Float64),
+        ("s", LogicalType::Utf8),
+    ]);
+    let b_schema = TableSchema::from_pairs([
+        ("id", LogicalType::Int64),
+        ("lo", LogicalType::Int64),
+        ("hi", LogicalType::Int64),
+        ("v", LogicalType::Int64),
+        ("f", LogicalType::Float64),
+        ("s", LogicalType::Utf8),
+    ]);
+    QueryEngine::new()
+        .with_table(
+            "a",
+            Arc::new(BatchTableSource::from_rows(a_schema, &a_rows).unwrap()),
+        )
+        .with_table(
+            "b",
+            Arc::new(BatchTableSource::from_rows(b_schema, &b_rows).unwrap()),
+        )
+}
+
+const RANGE_JOIN_QUERIES: &[&str] = &[
+    "SELECT a.id, b.id FROM a JOIN b ON a.v BETWEEN b.lo AND b.hi ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.v BETWEEN b.v - 2 AND b.v + 2 ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.v < b.v ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.v <= b.v ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.v > b.v ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.v >= b.v ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON b.v >= a.v - 1 AND b.v < a.v + 3 ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON b.v BETWEEN a.v - 1 AND a.v + 1 ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.v BETWEEN b.v - 3 AND b.v + 3 AND a.id + b.id <> 13 ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.v > b.lo AND a.v < b.hi ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.f BETWEEN b.f - 0.5 AND b.f + 0.5 ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.f >= b.f ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.s < b.s ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.s >= b.s AND a.v <= b.hi ORDER BY 1, 2",
+    "SELECT a.id, b.id FROM a JOIN b ON a.v < b.f ORDER BY 1, 2",
+    "SELECT a.id, COALESCE(b.id, -1) FROM a LEFT JOIN b ON a.v BETWEEN b.v - 1 AND b.v + 1 ORDER BY 1, 2",
+    "SELECT COALESCE(a.id, -1), b.id FROM a RIGHT JOIN b ON a.v BETWEEN b.v - 1 AND b.v + 1 ORDER BY 2, 1",
+    "SELECT COALESCE(a.id, -1), COALESCE(b.id, -1) FROM a FULL JOIN b ON a.v BETWEEN b.v - 1 AND b.v + 1 ORDER BY 1, 2",
+    "SELECT a.id, COALESCE(b.id, -1) FROM a LEFT JOIN b ON a.v < b.lo AND a.id < 4 ORDER BY 1, 2",
+    "SELECT COALESCE(a.id, -1), COALESCE(b.id, -1) FROM a FULL JOIN b ON a.v > b.hi ORDER BY 1, 2",
+    "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.v BETWEEN b.v - 1 AND b.v + 1) ORDER BY 1",
+    "SELECT a.id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.v BETWEEN b.v - 1 AND b.v + 1) ORDER BY 1",
+    "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.v < b.lo AND b.id <> 16) ORDER BY 1",
+    "SELECT a.id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.v >= b.hi) ORDER BY 1",
+    "SELECT a.id, b.id FROM a JOIN (SELECT * FROM b WHERE id < 0) b ON a.v < b.v ORDER BY 1, 2",
+    "SELECT a.id, COALESCE(b.id, -1) FROM a LEFT JOIN (SELECT * FROM b WHERE id < 0) b ON a.v < b.v ORDER BY 1, 2",
+    "SELECT COALESCE(a.id, -1), b.id FROM (SELECT * FROM a WHERE id < 0) a RIGHT JOIN b ON a.v < b.v ORDER BY 2, 1",
+    "SELECT a.id FROM a WHERE NOT EXISTS (SELECT 1 FROM (SELECT * FROM b WHERE id < 0) b WHERE a.v < b.v) ORDER BY 1",
+];
+
+#[test]
+fn keyless_range_band_join_duckdb_parity() {
+    let eng = range_join_engine(RANGE_JOIN_A, RANGE_JOIN_B, false);
+    let lit = |v: Option<String>| v.unwrap_or_else(|| String::from("NULL"));
+    let mut script = String::from(
+        "CREATE TABLE a(id BIGINT, v BIGINT, f DOUBLE, s VARCHAR); \
+         CREATE TABLE b(id BIGINT, lo BIGINT, hi BIGINT, v BIGINT, f DOUBLE, s VARCHAR);",
+    );
+    for &(id, v, f, s) in RANGE_JOIN_A {
+        script.push_str(&format!(
+            "INSERT INTO a VALUES ({id}, {}, {}, {});",
+            lit(v.map(|x| x.to_string())),
+            lit(f.map(|x| format!("{x:?}"))),
+            lit(s.map(|x| format!("'{x}'")))
+        ));
+    }
+    for &(id, lo, hi, v, f, s) in RANGE_JOIN_B {
+        script.push_str(&format!(
+            "INSERT INTO b VALUES ({id}, {}, {}, {}, {}, {});",
+            lit(lo.map(|x| x.to_string())),
+            lit(hi.map(|x| x.to_string())),
+            lit(v.map(|x| x.to_string())),
+            lit(f.map(|x| format!("{x:?}"))),
+            lit(s.map(|x| format!("'{x}'")))
+        ));
+    }
+    let got: Vec<_> = RANGE_JOIN_QUERIES
+        .iter()
+        .map(|q| range_join_rows(&eng, q))
+        .collect();
+    // Self-consistency against the non-extractable spelling, which keeps the nested-loop path.
+    for (q, rows) in RANGE_JOIN_QUERIES.iter().zip(&got) {
+        if let Some((head, tail)) = q.split_once(" ON ")
+            && let Some((pred, order)) = tail.split_once(" ORDER BY ")
+        {
+            let slow = format!("{head} ON COALESCE({pred}, FALSE) ORDER BY {order}");
+            assert_eq!(
+                &range_join_rows(&eng, &slow),
+                rows,
+                "fallback mismatch: {q}"
+            );
+        }
+    }
+    for (idx, q) in RANGE_JOIN_QUERIES.iter().enumerate() {
+        script.push_str(&format!("\nSELECT '__RJ_{idx}__';\n{q};"));
+    }
+    let require = std::env::var("STURY_REQUIRE_DUCKDB").as_deref() == Ok("1");
+    let output = match std::process::Command::new("duckdb")
+        .args(["-csv", "-noheader", "-c", &script])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            assert!(
+                !require,
+                "STURY_REQUIRE_DUCKDB=1 set but failed to run duckdb: {e}"
+            );
+            return;
+        }
+    };
+    assert!(
+        output.status.success(),
+        "duckdb failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut duck: Vec<Vec<Vec<String>>> = vec![Vec::new(); RANGE_JOIN_QUERIES.len()];
+    let mut cur = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("__RJ_").and_then(|s| s.strip_suffix("__"))
+            && let Ok(i) = rest.parse::<usize>()
+        {
+            cur = Some(i);
+        } else if let Some(i) = cur
+            && !t.is_empty()
+        {
+            duck[i].push(t.split(',').map(|s| s.trim().to_string()).collect());
+        }
+    }
+    for (idx, q) in RANGE_JOIN_QUERIES.iter().enumerate() {
+        assert_eq!(got[idx], duck[idx], "DuckDB mismatch on #{idx}: {q}");
+    }
+}
+
+#[test]
+fn keyless_range_band_join_nan_matches_fallback() {
+    // NaN never satisfies an ordering comparison under SQL 3VL here; the range path must agree
+    // with the nested-loop spelling rather than DuckDB's NaN-is-largest order.
+    let eng = range_join_engine(RANGE_JOIN_A, RANGE_JOIN_B, true);
+    for (pred, sel, join) in [
+        ("a.f BETWEEN b.f - 0.5 AND b.f + 0.5", "a.id, b.id", "JOIN"),
+        ("a.f < b.f", "a.id, b.id", "JOIN"),
+        ("a.f >= b.f - 1", "a.id, COALESCE(b.id, -1)", "LEFT JOIN"),
+        (
+            "a.f <= b.f",
+            "COALESCE(a.id, -1), COALESCE(b.id, -1)",
+            "FULL JOIN",
+        ),
+    ] {
+        let fast = format!("SELECT {sel} FROM a {join} b ON {pred} ORDER BY 1, 2");
+        let slow = format!("SELECT {sel} FROM a {join} b ON COALESCE({pred}, FALSE) ORDER BY 1, 2");
+        assert_eq!(
+            range_join_rows(&eng, &fast),
+            range_join_rows(&eng, &slow),
+            "{fast}"
+        );
+    }
+    for neg in ["", "NOT "] {
+        let q = |p: &str| {
+            format!("SELECT a.id FROM a WHERE {neg}EXISTS (SELECT 1 FROM b WHERE {p}) ORDER BY 1")
+        };
+        let p = "a.f BETWEEN b.f - 0.5 AND b.f + 0.5";
+        assert_eq!(
+            range_join_rows(&eng, &q(p)),
+            range_join_rows(&eng, &q(&format!("COALESCE({p}, FALSE)")))
+        );
+    }
+}
+
+#[test]
+fn keyless_range_band_join_decimal_temporal_null_and_guards() {
+    use stury::host::{CancelToken, InlineExecutor, NoopClock};
+    use stury::model::columnar::TimeUnit;
+
+    let dec = |v: i128| ScalarValue::Decimal128 {
+        value: v,
+        precision: 10,
+        scale: 2,
+    };
+    let dec_ty = LogicalType::Decimal {
+        precision: 10,
+        scale: 2,
+    };
+    let ts_ty = LogicalType::Timestamp64 {
+        unit: TimeUnit::Microsecond,
+        tz_id: 0,
+    };
+    let ts = |s: i64| ScalarValue::Timestamp64 {
+        ticks: s * 1_000_000,
+        tz_id: 0,
+        unit: TimeUnit::Microsecond,
+    };
+    let d0 = 20_000i32;
+    let schema = TableSchema::from_pairs([
+        ("id", LogicalType::Int64),
+        ("p", dec_ty.clone()),
+        ("d", LogicalType::Date32),
+        ("t", ts_ty.clone()),
+    ]);
+    let a_rows = vec![
+        vec![
+            ScalarValue::Int64(1),
+            dec(1000),
+            ScalarValue::Date32(d0),
+            ts(100),
+        ],
+        vec![
+            ScalarValue::Int64(2),
+            dec(1550),
+            ScalarValue::Date32(d0 + 2),
+            ts(250),
+        ],
+        vec![
+            ScalarValue::Int64(3),
+            ScalarValue::Null,
+            ScalarValue::Null,
+            ScalarValue::Null,
+        ],
+        vec![
+            ScalarValue::Int64(4),
+            dec(2500),
+            ScalarValue::Date32(d0 + 5),
+            ts(500),
+        ],
+    ];
+    let b_rows = vec![
+        vec![
+            ScalarValue::Int64(10),
+            dec(1100),
+            ScalarValue::Date32(d0 + 1),
+            ts(150),
+        ],
+        vec![
+            ScalarValue::Int64(11),
+            dec(1550),
+            ScalarValue::Date32(d0 + 2),
+            ts(250),
+        ],
+        vec![
+            ScalarValue::Int64(12),
+            ScalarValue::Null,
+            ScalarValue::Null,
+            ScalarValue::Null,
+        ],
+        vec![
+            ScalarValue::Int64(13),
+            dec(3000),
+            ScalarValue::Date32(d0 + 6),
+            ts(600),
+        ],
+    ];
+    let eng = QueryEngine::new()
+        .with_table(
+            "a",
+            Arc::new(BatchTableSource::from_rows(schema.clone(), &a_rows).unwrap()),
+        )
+        .with_table(
+            "b",
+            Arc::new(BatchTableSource::from_rows(schema, &b_rows).unwrap()),
+        );
+
+    for q in [
+        "SELECT a.id, b.id FROM a JOIN b ON a.p BETWEEN b.p - 5.00 AND b.p + 5.00 ORDER BY 1, 2",
+        "SELECT a.id, COALESCE(b.id, -1) FROM a LEFT JOIN b ON a.d < b.d ORDER BY 1, 2",
+        "SELECT COALESCE(a.id, -1), b.id FROM a RIGHT JOIN b ON a.t >= b.t ORDER BY 2, 1",
+        "SELECT COALESCE(a.id, -1), COALESCE(b.id, -1) FROM a FULL JOIN b ON a.p <= b.p ORDER BY 1, 2",
+        "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.t < b.t) ORDER BY 1",
+        "SELECT a.id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.d >= b.d) ORDER BY 1",
+    ] {
+        if let Some((head, tail)) = q.split_once(" ON ")
+            && let Some((pred, order)) = tail.split_once(" ORDER BY ")
+        {
+            let slow = format!("{head} ON COALESCE({pred}, FALSE) ORDER BY {order}");
+            assert_eq!(
+                range_join_rows(&eng, q),
+                range_join_rows(&eng, &slow),
+                "{q}"
+            );
+        } else if let Some((head, tail)) = q.rsplit_once("WHERE ")
+            && let Some((pred, order)) = tail.split_once(") ORDER BY ")
+        {
+            let slow = format!("{head}WHERE COALESCE({pred}, FALSE)) ORDER BY {order}");
+            assert_eq!(
+                range_join_rows(&eng, q),
+                range_join_rows(&eng, &slow),
+                "{q}"
+            );
+        }
+    }
+
+    // All-NULL build side + Mark (`NOT IN`) fallback parity.
+    let all_null_b: &[RangeJoinB] = &[
+        (20, None, None, None, None, None),
+        (21, None, None, None, None, None),
+    ];
+    let eng_null = range_join_engine(RANGE_JOIN_A, all_null_b, false);
+    for q in [
+        "SELECT a.id, b.id FROM a JOIN b ON a.v < b.v ORDER BY 1, 2",
+        "SELECT a.id, COALESCE(b.id, -1) FROM a LEFT JOIN b ON a.v < b.v ORDER BY 1, 2",
+        "SELECT COALESCE(a.id, -1), b.id FROM a RIGHT JOIN b ON a.v < b.v ORDER BY 2, 1",
+        "SELECT COALESCE(a.id, -1), COALESCE(b.id, -1) FROM a FULL JOIN b ON a.v < b.v ORDER BY 1, 2",
+        "SELECT a.id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.v < b.v) ORDER BY 1",
+        "SELECT a.id FROM a WHERE a.v NOT IN (SELECT b.v FROM b) ORDER BY 1",
+    ] {
+        if let Some((head, tail)) = q.split_once(" ON ")
+            && let Some((pred, order)) = tail.split_once(" ORDER BY ")
+        {
+            let slow = format!("{head} ON COALESCE({pred}, FALSE) ORDER BY {order}");
+            assert_eq!(
+                range_join_rows(&eng_null, q),
+                range_join_rows(&eng_null, &slow),
+                "{q}"
+            );
+        } else if q.contains("NOT IN") {
+            // NULL in RHS poisons NOT IN -> 0 rows.
+            assert!(range_join_rows(&eng_null, q).is_empty(), "{q}");
+        } else {
+            assert_eq!(
+                range_join_rows(&eng_null, q).len(),
+                RANGE_JOIN_A.len(),
+                "{q}"
+            );
+        }
+    }
+
+    // BudgetPool memory_limit + CancelToken enforcement on the range-join path.
+    let schema =
+        || TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
+    let rows: Vec<_> = (0..2_000i64)
+        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
+        .collect();
+    let src = Arc::new(BatchTableSource::from_rows(schema(), &rows).unwrap());
+    let mut tight = QueryOptions::default();
+    tight.engine.memory_limit = 16 * 1024;
+    let eng_tight = QueryEngine::new()
+        .with_options(tight)
+        .with_table("a", src.clone())
+        .with_table("b", src.clone());
+    let mem_err = eng_tight
+        .query_sql_serial("SELECT COUNT(*) FROM a JOIN b ON a.v BETWEEN b.v - 5 AND b.v + 5")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mem_err.to_ascii_lowercase().contains("memory") || mem_err.contains("budget"),
+        "expected memory-limit error, got: {mem_err}"
+    );
+
+    struct PreCancelled;
+    impl CancelToken for PreCancelled {
+        fn is_cancelled(&self) -> bool {
+            true
+        }
+    }
+    let eng_cancel = QueryEngine::new()
+        .with_table("a", src.clone())
+        .with_table("b", src);
+    let cancel_err = eng_cancel
+        .query_sql(
+            "SELECT COUNT(*) FROM a JOIN b ON a.v BETWEEN b.v - 5 AND b.v + 5",
+            &InlineExecutor,
+            &PreCancelled,
+            &NoopClock,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        cancel_err.to_ascii_lowercase().contains("cancel"),
+        "expected cancellation error, got: {cancel_err}"
+    );
+}
+
+#[test]
+fn keyless_band_join_scales_past_nested_loop() {
+    for n in [5_000i64, 20_000] {
+        let schema =
+            || TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
+        let a: Vec<_> = (0..n)
+            .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
+            .collect();
+        let b: Vec<_> = (0..n)
+            .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64((i * 7) % n)])
+            .collect();
+        let eng = QueryEngine::new()
+            .with_table(
+                "a",
+                Arc::new(BatchTableSource::from_rows(schema(), &a).unwrap()),
+            )
+            .with_table(
+                "b",
+                Arc::new(BatchTableSource::from_rows(schema(), &b).unwrap()),
+            );
+        let expected: i64 = (0..n)
+            .map(|v| (v + 5).min(n - 1) - (v - 5).max(0) + 1)
+            .sum();
+        let t0 = std::time::Instant::now();
+        let res = eng
+            .query_sql_serial("SELECT COUNT(*) FROM a JOIN b ON a.v BETWEEN b.v - 5 AND b.v + 5")
+            .unwrap();
+        let elapsed = t0.elapsed();
+        eprintln!("keyless band join n={n}: {elapsed:?}");
+        assert_eq!(res.rows(), vec![vec![ScalarValue::Int64(expected)]]);
+        assert!(elapsed.as_secs() < 2, "band join n={n} took {elapsed:?}");
+    }
+}

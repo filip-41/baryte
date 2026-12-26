@@ -553,14 +553,6 @@ impl WorkbookData {
             sheets: Vec::new(),
         }
     }
-
-    /// Finds a worksheet by name (case-insensitive).
-    #[must_use]
-    pub fn sheet_by_name(&self, name: &str) -> Option<&SheetData> {
-        self.sheets
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
-    }
 }
 
 /// Column header name and inferred Arrow [`LogicalType`] in a [`SheetSchema`].

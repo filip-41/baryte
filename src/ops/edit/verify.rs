@@ -59,6 +59,20 @@ pub fn verify_commit(
     if tapes_semantically_equal_mode(&edited_tape, &reparsed_tape, cross_spec && is_json) {
         return Ok(());
     }
+    let is_typed = |k: Option<NK>| {
+        matches!(
+            k,
+            Some(NK::Int | NK::Uint | NK::Bytes | NK::Date32 | NK::Timestamp64 | NK::Decimal64)
+        )
+    };
+    let has_typed = edited_tape.nodes().iter().any(|n| is_typed(n.kind()))
+        || reparsed_tape.nodes().iter().any(|n| is_typed(n.kind()));
+    if has_typed
+        && crate::ops::diff::DiffValue::from_tape(&edited_tape, 0)
+            == crate::ops::diff::DiffValue::from_tape(&reparsed_tape, 0)
+    {
+        return Ok(());
+    }
     if !cross_spec {
         return Err(EditError::InvalidResult);
     }

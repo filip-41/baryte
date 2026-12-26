@@ -94,21 +94,6 @@ impl fmt::Debug for SpillSegment {
     }
 }
 
-#[allow(dead_code)]
-impl SpillSegment {
-    /// Creates a segment covering the full contents of `file`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn whole(file: Arc<dyn SpillFile>) -> Self {
-        let len = file.len();
-        Self {
-            file,
-            offset: 0,
-            len,
-        }
-    }
-}
-
 /// Block-buffered sequential writer over a lock-free [`SpillFile`].
 pub(crate) struct BufferedSpillWriter {
     file: Arc<dyn SpillFile>,
@@ -261,9 +246,9 @@ pub(crate) struct BufferedSpillReader<'a> {
     block_size: usize,
 }
 
-#[allow(dead_code)]
 impl<'a> BufferedSpillReader<'a> {
     /// Creates a new reader over `file` using the default [`SPILL_BLOCK_BYTES`] block size.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn new(file: &'a dyn SpillFile) -> Self {
@@ -534,9 +519,9 @@ pub(crate) struct SpillBatchReader<'a> {
     budget: Option<Arc<dyn BudgetAccount>>,
 }
 
-#[allow(dead_code)]
 impl<'a> SpillBatchReader<'a> {
     /// Creates a new [`SpillBatchReader`] over `file`.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn new(file: &'a dyn SpillFile) -> Self {

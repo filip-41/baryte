@@ -15,7 +15,7 @@ use alloc::{vec, vec::Vec};
 use super::parse::{
     DEFAULT_YAML_MAX_DEPTH, FastProps, MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES,
     YamlModePolicy, check_yaml_input_bytes, parse_tag_directive, parse_yaml_with_policy,
-    push_fast_prop, record_fast_tag_directive, resolve_fast_tag,
+    record_fast_tag_directive, resolve_fast_tag,
 };
 use super::scalar::{
     ResolvedKey as RK, YamlNumStyle, YamlScalarStyle as YSS, YamlScalarValue as YSV,
@@ -1444,18 +1444,7 @@ impl<'a> YamlBackend<'a> for CstBackend<'a> {
             let (mut total, mut stack) = (0usize, vec![ChildId::node(n)?]);
             while let Some(cid) = stack.pop() {
                 if let Some(tid) = cid.as_token() {
-                    let add = tree.token_bytes(tid).len()
-                        + tree
-                            .leading_trivia(tid)
-                            .iter()
-                            .map(|p| tree.trivia_bytes(*p).len())
-                            .sum::<usize>()
-                        + tree
-                            .trailing_trivia(tid)
-                            .iter()
-                            .map(|p| tree.trivia_bytes(*p).len())
-                            .sum::<usize>();
-                    total = total.saturating_add(add);
+                    total = total.saturating_add(super::token_total_bytes(tree, tid));
                     if total > cap {
                         return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
                     }
@@ -1734,35 +1723,11 @@ impl<'a: 'f, 'f> YamlModePolicy for TapePolicy<'a, 'f> {
     const COLLECT_TRIVIA: bool = false;
     type Sink = FastDocSink<'a, 'f>;
     type NodeRef = u32;
-    type Props = FastProps;
+    super::parse::impl_fast_props_policy!();
 
     #[inline(always)]
     fn src(s: &Self::Sink) -> &[u8] {
         s.doc.src
-    }
-    #[inline(always)]
-    fn empty_props() -> Self::Props {
-        FastProps::default()
-    }
-    #[inline(always)]
-    fn props_is_empty(p: &Self::Props) -> bool {
-        p.anchor.is_none() && p.tag.is_none()
-    }
-    #[inline(always)]
-    fn props_last_ended_line(p: &Self::Props) -> bool {
-        p.last_ended_line
-    }
-    #[inline(always)]
-    fn push_prop(
-        p: &mut Self::Props,
-        kind: TK,
-        start: usize,
-        end: usize,
-        _: Vec<TriviaPiece>,
-        _: Vec<TriviaPiece>,
-        ended_line: bool,
-    ) -> Result<(), EE> {
-        push_fast_prop(p, kind, start, end, ended_line)
     }
     #[inline(always)]
     fn start_doc(s: &mut Self::Sink) -> Result<(), EE> {

@@ -21,6 +21,9 @@ pub(crate) mod value_view;
 pub mod write;
 
 macro_rules! ref_getters {
+    (pub(crate); $($(#[$doc:meta])* fn $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
+        $(#[$doc])* #[inline] #[must_use] pub(crate) fn $name(&self) -> $ret { let $s = self; $body }
+    )*};
     ($($(#[$doc:meta])* fn $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
         $(#[$doc])* #[inline] #[must_use] pub fn $name(&self) -> $ret { let $s = self; $body }
     )*};

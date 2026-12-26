@@ -8,7 +8,7 @@ use crate::ir::auto::{
     CharClass, CoerceKind, ConstVal, FirstSet, GrokError, RegexSpec, expand_grok_pattern,
     is_valid_capture_name, split_grok_body,
 };
-use crate::lang::{CompileError, CompileErrorKind, hex_nib};
+use crate::lang::{CompileError, CompileErrorKind, read_hex_n};
 
 use super::PegCompileOptions;
 
@@ -763,12 +763,6 @@ fn parse_class_atom(raw: &str, i: usize) -> Result<(ClassAtom, usize), &'static 
     }
     let c = raw[i..].chars().next().unwrap();
     Ok((ClassAtom::Char(c), i + c.len_utf8()))
-}
-
-fn read_hex_n(b: &[u8], i: usize, n: usize) -> Option<u32> {
-    (0..n).try_fold(0u32, |v, k| {
-        Some((v << 4) | u32::from(hex_nib(*b.get(i + k)?)?))
-    })
 }
 
 fn decode_escape(raw: &str, i: usize) -> Result<(char, usize), &'static str> {

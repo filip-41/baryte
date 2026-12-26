@@ -13,7 +13,7 @@ use super::wal::{BlockLogWriter, WAL_BLOCK_SIZE, scan_block_log};
 use super::wire::{
     LeCursor, SUPERBLOCK_FILE_LEN, SUPERBLOCK_SLOT_LEN, SuperblockSlot, decode_index_def,
     decode_table_def, encode_index_def, encode_table_def, push_le, push_len_bytes,
-    try_reserve_exact_checked, wire_usize,
+    try_reserve_exact_checked, vec_zeroed, wire_usize,
 };
 use super::{
     CURRENT_FILE_NAME, CommitSeq, DbError, IndexDef, IndexId, SegmentId, SegmentKind, TableDef,
@@ -228,7 +228,7 @@ pub(crate) enum VersionEdit {
 
 impl VersionEdit {
     /// Serializes a slice of version edits into a length-prefixed `MNFE` batch payload.
-    pub(crate) fn encode_batch(edits: &[Self], out: &mut Vec<u8>) -> Result<(), DbError> {
+    fn encode_batch(edits: &[Self], out: &mut Vec<u8>) -> Result<(), DbError> {
         let count =
             u32::try_from(edits.len()).map_err(|_| DbError::InvalidArgument("manifest batch"))?;
         try_reserve_exact_checked(out, 12)?;
@@ -254,13 +254,9 @@ impl VersionEdit {
                     push_len_bytes(&mut b, bm, true, DbError::InvalidArgument("bitmap"))?;
                     EDIT_TAG_UPDATE_SEGMENT_DELETES
                 }
-                Self::AddVLog(m) => {
-                    push_le!(b, m.vlog_id, m.total_bytes, m.dead_bytes);
-                    EDIT_TAG_ADD_VLOG
-                }
+                Self::AddVLog(m) => (encode_vlog_meta(m, &mut b), EDIT_TAG_ADD_VLOG).1,
                 Self::UpdateVLogStats(m) => {
-                    push_le!(b, m.vlog_id, m.total_bytes, m.dead_bytes);
-                    EDIT_TAG_UPDATE_VLOG_STATS
+                    (encode_vlog_meta(m, &mut b), EDIT_TAG_UPDATE_VLOG_STATS).1
                 }
                 Self::RetireVLog(id, s) => (push_le!(b, *id, *s), EDIT_TAG_RETIRE_VLOG).1,
                 Self::SetMinLiveWal(id) => (push_le!(b, *id), EDIT_TAG_SET_MIN_LIVE_WAL).1,
@@ -283,7 +279,7 @@ impl VersionEdit {
     }
 
     /// Decodes an `MNFE` batch payload, cleanly skipping unknown ignorable tags (`tag & 0x8000 != 0`).
-    pub(crate) fn decode_batch(bytes: &[u8]) -> Result<Vec<Self>, DbError> {
+    fn decode_batch(bytes: &[u8]) -> Result<Vec<Self>, DbError> {
         let mut c = LeCursor::new(bytes, DbError::CorruptManifest);
         ensure!(
             c.array::<4>("m")? == MANIFEST_BATCH_MAGIC && c.u16("v")? == MANIFEST_BATCH_VERSION,
@@ -457,6 +453,9 @@ fn decode_sidx_meta(c: &mut LeCursor<'_>) -> Result<SidxSegmentMeta, DbError> {
         max_seq: c.u64("max_seq")?,
     })
 }
+fn encode_vlog_meta(m: &VLogFileMeta, out: &mut Vec<u8>) {
+    push_le!(out, m.vlog_id, m.total_bytes, m.dead_bytes);
+}
 fn decode_vlog_meta(c: &mut LeCursor<'_>) -> Result<VLogFileMeta, DbError> {
     Ok(VLogFileMeta {
         vlog_id: c.u64("vlog_id")?,
@@ -482,7 +481,7 @@ fn encode_catalog_state(s: &CatalogState, out: &mut Vec<u8>) -> Result<(), DbErr
         encode_segment_meta,
     )?;
     encode_u32_list(out, s.vlogs.len(), s.vlogs.values(), |v, o| {
-        push_le!(o, v.vlog_id, v.total_bytes, v.dead_bytes);
+        encode_vlog_meta(v, o);
         Ok(())
     })?;
     encode_u32_list(
@@ -623,9 +622,7 @@ pub(crate) fn bootstrap_current_file(
 }
 
 fn hash_file_range(file: &dyn ReadAt, end: u64, crc: &mut Crc32c) -> Result<(), DbError> {
-    let mut buf = Vec::new();
-    try_reserve_exact_checked(&mut buf, WAL_BLOCK_SIZE)?;
-    buf.resize(WAL_BLOCK_SIZE, 0);
+    let mut buf = vec_zeroed(WAL_BLOCK_SIZE)?;
     let mut pos = 0u64;
     while pos < end {
         let take = ((end - pos).min(WAL_BLOCK_SIZE as u64)) as usize;
@@ -825,13 +822,8 @@ impl ManifestLog {
     }
     #[inline]
     #[must_use]
-    pub(crate) const fn prefix_crc_masked(&self) -> u32 {
+    const fn prefix_crc_masked(&self) -> u32 {
         mask_crc32c(self.prefix_crc.finalize())
-    }
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn state(&self) -> &CatalogState {
-        &self.state
     }
 }
 
@@ -846,6 +838,12 @@ mod tests {
         derive_db_uuid,
     };
     use alloc::vec;
+
+    impl ManifestLog {
+        const fn state(&self) -> &CatalogState {
+            &self.state
+        }
+    }
 
     fn sample_slot(
         generation: u64,

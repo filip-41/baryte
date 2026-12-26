@@ -16,13 +16,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use stury::engine::vm::{
-    ArenaSlotKind, BigIntVal, ForkFrame, ValueHandle, ValueTag, VectorVmOperator, VmStore,
+    ArenaSlotKind, BigIntVal, ValueHandle, ValueTag, VectorVmOperator, VmStore,
 };
 use stury::engine::{
-    BatchSliceSource, BudgetPool, CoalesceBatches, EngineError, EvalErrorCode, PipelineGraph,
-    PushOperator, Sink, StageCancel, TopKCollector, VmPushOp, aggregate_batches,
-    apply_filter_arena, apply_project_arena, eval_expr_arena, eval_expr_arena_capturing,
-    project_schema_arena, sort_batches,
+    BatchSliceSource, BudgetPool, EngineError, EvalErrorCode, PipelineGraph, PushOperator, Sink,
+    StageCancel, TopKCollector, VmPushOp, aggregate_batches, apply_filter_arena,
+    apply_project_arena, eval_expr_arena, eval_expr_arena_capturing, project_schema_arena,
+    sort_batches,
 };
 use stury::formats::json::{
     Framing, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource, ParseOptions,
@@ -32,14 +32,14 @@ use stury::host::{InlineExecutor, IoError, NeverCancel, NoopClock, OwnedReadAt, 
 use stury::ir::{
     ACC_STEP_BACKTRACK, AggOp, AggregateSpec, BinaryOp, BuiltinId, CmpMode, ColId, DialectConfig,
     EvalDialect, ExprArena, Instr, JqProgram, LogicMode, LogicPlanes, Op, PlanArena, PlanOp,
-    ScanSourceId, SortKey, UnaryOp, on_backtrack,
+    ScanSourceId, SortKey, UnaryOp,
 };
 use stury::model::SourceErrorKind;
 use stury::model::columnar::hash::{hash_col_row, hash_scalar};
 use stury::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, CmpOp, ColSpec, ColumnData,
     ColumnVector, ColumnarProjectSink, ColumnarProjectState, DictKeys, Duplicates, LogicalType,
-    NumericDriftMode, OutlierRows, PredicateOp, ProjectionPlan, ScalarValue, StringView, TimeUnit,
+    NumericDriftMode, PredicateOp, ProjectionPlan, ScalarValue, StringView, TimeUnit,
     VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantMetadataBuilder, VariantRef,
     VectorBatch, eval_column_predicate, hash_numeric_decimal128, hash_numeric_f64,
     hash_numeric_i64, merge_and_promote, mersenne_residue_decimal128, mersenne_residue_f64,
@@ -1147,8 +1147,6 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
         res_b.columns[1].slice_row_scalar(0),
         ScalarValue::Utf8(String::from("long_const_value_survives"))
     );
-
-    let _ = ForkFrame::new(0, on_backtrack(Op::Comma), 0, ValueHandle::NULL, 0);
 }
 
 // ============================================================================
@@ -1578,149 +1576,6 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
     };
     assert_eq!(collect(&out_mem).len(), 2);
     assert_eq!(collect(&out_mem), collect(&out_ra));
-}
-
-// ============================================================================
-// 6. CoalesceBatches Mixed ColumnData, Outlier Rows & Variant Metadata Merge
-// ============================================================================
-
-#[test]
-fn coalesce_mixed_column_data_outlier_rows_and_variant_metadata_merge() {
-    let mut coal = CoalesceBatches::with_target_rows(4, NumericDriftMode::StrictExact);
-    let dict_ty = LogicalType::Dict {
-        key_bits: 32,
-        value_type: Box::new(LogicalType::Utf8),
-    };
-    let mut mb1 = VariantMetadataBuilder::new();
-    let k1 = mb1.intern(b"first_key");
-    let (meta1, m1) = mb1.finish();
-    let mut o1 = Vec::new();
-    let mut v1 = Vec::new();
-    variant_enc::encode_i64(&mut v1, 11);
-    variant_enc::encode_object(&mut o1, &[(m1[k1 as usize], &v1)]);
-
-    let mut mb2 = VariantMetadataBuilder::new();
-    let k2 = mb2.intern(b"alpha_key");
-    let (meta2, m2) = mb2.finish();
-    let mut o2 = Vec::new();
-    let mut v2 = Vec::new();
-    variant_enc::encode_i64(&mut v2, 22);
-    variant_enc::encode_object(&mut o2, &[(m2[k2 as usize], &v2)]);
-
-    let raw_out1 = b"{\"bad\":1e500_row_one}";
-    let mut b1 = VectorBatch {
-        columns: vec![
-            ColumnVector::new(
-                dict_ty.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(vec![0, 1]),
-                    values: Arc::new(ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::StringView {
-                            views: vec![
-                                StringView::new_inline(b"alpha"),
-                                StringView::new_inline(b"beta"),
-                            ],
-                            buffers: BufferBackingList::Empty,
-                        },
-                    )),
-                },
-            ),
-            ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1, 0])),
-            ColumnVector::new(
-                LogicalType::Variant,
-                ColumnData::Variant(Box::new(VariantColumn::from_parts(
-                    meta1,
-                    vec![
-                        StringView::try_new_inline(&o1)
-                            .unwrap_or_else(|| StringView::new_outline(&o1, 0, 0)),
-                        VariantColumn::null_view(),
-                    ],
-                    BufferBackingList::One(BufferBacking::from_vec(o1.clone())),
-                ))),
-            ),
-        ],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: Some(OutlierRows {
-            entries: vec![(1, StringView::new_outline(raw_out1, 0, 0))],
-            buffers: BufferBackingList::One(BufferBacking::from_vec(raw_out1.to_vec())),
-        }),
-    };
-    b1.mark_outlier(1);
-
-    let b2 = VectorBatch {
-        columns: vec![
-            ColumnVector::new(
-                dict_ty,
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(vec![0, 1]),
-                    values: Arc::new(ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::StringView {
-                            views: vec![
-                                StringView::new_inline(b"gamma"),
-                                StringView::new_inline(b"delta"),
-                            ],
-                            buffers: BufferBackingList::Empty,
-                        },
-                    )),
-                },
-            ),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20])),
-            ColumnVector::new(
-                LogicalType::Variant,
-                ColumnData::Variant(Box::new(VariantColumn::from_parts(
-                    meta2,
-                    vec![
-                        StringView::try_new_inline(&o2)
-                            .unwrap_or_else(|| StringView::new_outline(&o2, 0, 0)),
-                        VariantColumn::null_view(),
-                    ],
-                    BufferBackingList::One(BufferBacking::from_vec(o2.clone())),
-                ))),
-            ),
-        ],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 1,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-
-    assert!(coal.push(b1).is_empty());
-    let out = coal.push(b2);
-    assert_eq!(out.len(), 1);
-    let m = &out[0];
-    assert_eq!(m.raw_len(), 4);
-    assert_eq!(
-        m.columns[0].slice_row_scalar(0),
-        ScalarValue::Utf8(String::from("alpha"))
-    );
-    assert_eq!(
-        m.columns[0].slice_row_scalar(3),
-        ScalarValue::Utf8(String::from("delta"))
-    );
-    assert_eq!(m.columns[1].slice_row_scalar(0), ScalarValue::Bool(true));
-    assert_eq!(m.columns[1].slice_row_scalar(3), ScalarValue::Int64(20));
-    assert_eq!(m.outlier_raw_bytes(1), Some(raw_out1.as_slice()));
-
-    // Merged VariantColumn remapped field IDs across different metadata dictionaries!
-    let ColumnData::Variant(mvc) = &m.columns[2].data else {
-        panic!("expected VariantColumn");
-    };
-    let Some(VariantRef::Object(mo1)) = mvc.value_ref(0) else {
-        panic!("expected Object at row 0");
-    };
-    assert!(matches!(mo1.get(b"first_key"), Some(VariantRef::Int64(11))));
-    let Some(VariantRef::Object(mo2)) = mvc.value_ref(2) else {
-        panic!("expected Object at row 2");
-    };
-    assert!(matches!(mo2.get(b"alpha_key"), Some(VariantRef::Int64(22))));
 }
 
 // ============================================================================

@@ -184,76 +184,75 @@ fn try_apply_static_root_json_sets(
         src: &'a [u8],
         sets: &'a [(&'a str, &'a ValueSpec)],
         spans: Vec<Option<(usize, usize)>>,
+        depth: u32,
+        act: u32,
         found: usize,
         fallback: bool,
     }
     impl DemandSink for RootKeySink<'_> {
         const CAN_SKIP: bool = false;
-        type Regs = (u32, u32);
+        type Regs = ();
         #[inline]
-        fn init_regs(&mut self) -> Self::Regs {
-            (0, u32::MAX)
-        }
+        fn init_regs(&mut self) {}
         #[inline]
-        fn finish_regs(&mut self, _: Self::Regs) {}
+        fn finish_regs(&mut self, _: ()) {}
         #[inline]
-        fn on_open(
-            &mut self,
-            (d, act): Self::Regs,
-            _: u64,
-            k: NodeKind,
-            _: NodeRole,
-        ) -> (Self::Regs, SinkAction) {
-            if (d == 0 && k != NodeKind::Object) || (d == 1 && act != u32::MAX) {
+        fn on_open(&mut self, _: (), _: u64, k: NodeKind, _: NodeRole) -> ((), SinkAction) {
+            if (self.depth == 0 && k != NodeKind::Object)
+                || (self.depth == 1 && self.act != u32::MAX)
+            {
                 self.fallback = true;
-                return ((d, u32::MAX), SinkAction::Stop);
+                self.act = u32::MAX;
+                return ((), SinkAction::Stop);
             }
-            ((d + 1, u32::MAX), SinkAction::Continue)
+            self.depth += 1;
+            self.act = u32::MAX;
+            ((), SinkAction::Continue)
         }
         #[inline]
-        fn on_close(
-            &mut self,
-            (d, _): Self::Regs,
-            _: u64,
-            _: NodeKind,
-        ) -> (Self::Regs, SinkAction) {
-            ((d.saturating_sub(1), u32::MAX), SinkAction::Continue)
+        fn on_close(&mut self, _: (), _: u64, _: NodeKind) -> ((), SinkAction) {
+            self.depth = self.depth.saturating_sub(1);
+            self.act = u32::MAX;
+            ((), SinkAction::Continue)
         }
         #[inline]
         fn on_scalar(
             &mut self,
-            (d, act): Self::Regs,
+            _: (),
             lo: u64,
             len: u32,
             kind: NodeKind,
             role: NodeRole,
             flags: u16,
-        ) -> (Self::Regs, SinkAction) {
-            if d == 1 && role == NodeRole::Key {
+        ) -> ((), SinkAction) {
+            if self.depth == 1 && role == NodeRole::Key {
                 if (flags & (node_flags::NEEDS_DECODE | node_flags::IN_ARENA)) != 0 {
                     self.fallback = true;
-                    return ((1, u32::MAX), SinkAction::Stop);
+                    self.act = u32::MAX;
+                    return ((), SinkAction::Stop);
                 }
                 let kb = self.src.get(lo as usize..lo as usize + len as usize);
-                return match kb.and_then(|k| self.sets.iter().position(|(s, _)| s.as_bytes() == k))
-                {
-                    Some(pos) => ((1, pos as u32), SinkAction::Continue),
-                    None => ((1, u32::MAX), SinkAction::Continue),
-                };
+                self.act = kb
+                    .and_then(|k| self.sets.iter().position(|(s, _)| s.as_bytes() == k))
+                    .map_or(u32::MAX, |pos| pos as u32);
+                return ((), SinkAction::Continue);
             }
-            if d == 1 && act != u32::MAX {
+            if self.depth == 1 && self.act != u32::MAX {
                 let Some(sp) = json_scalar_span(self.src, lo as usize, len as usize, kind, flags)
                 else {
                     self.fallback = true;
-                    return ((1, u32::MAX), SinkAction::Stop);
+                    self.act = u32::MAX;
+                    return ((), SinkAction::Stop);
                 };
-                if self.spans[act as usize].replace(sp).is_some() {
+                if self.spans[self.act as usize].replace(sp).is_some() {
                     self.fallback = true;
-                    return ((1, u32::MAX), SinkAction::Stop);
+                    self.act = u32::MAX;
+                    return ((), SinkAction::Stop);
                 }
                 self.found += 1;
             }
-            ((d, u32::MAX), SinkAction::Continue)
+            self.act = u32::MAX;
+            ((), SinkAction::Continue)
         }
     }
 
@@ -261,6 +260,8 @@ fn try_apply_static_root_json_sets(
         src: src_utf8,
         sets,
         spans: vec![None; sets.len()],
+        depth: 0,
+        act: u32::MAX,
         found: 0,
         fallback: false,
     };

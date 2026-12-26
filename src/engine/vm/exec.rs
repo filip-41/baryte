@@ -16,50 +16,13 @@ use crate::model::{NodeKind as NK, node_flags};
 use super::jq::{NodeKey, NodeRef, UnpackedNode as UN, unpack_node};
 use super::store::{VmStore, subslice_offset, tape_next_sibling};
 use super::value::{
-    ARENA_FLAG_SHARED, ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueHandle,
-    ValueTag as VT,
+    ARENA_FLAG_SHARED, ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT,
 };
 
 /// Default maximum bytecode steps executed per VM run.
 pub(crate) const DEFAULT_MAX_STEPS: u64 = 10_000_000;
 /// Sentinel indicating an empty arena-linked stack chain in the VM.
 pub(crate) const STACK_EMPTY: u32 = u32::MAX;
-
-/// Snapshot descriptor for fork-stack backtrack points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ForkFrame {
-    /// Instruction pointer to resume on backtrack.
-    pub pc: usize,
-    /// Dual-mode backtrack opcode (`on_backtrack(op)`).
-    pub backtrack_opcode: u8,
-    /// Saved value-stack head index (`STACK_EMPTY` when empty).
-    pub saved_sp: u32,
-    /// Generator container or branch value preserved across backtracks.
-    pub saved_val: ValueHandle,
-    /// Next logical element index for iteration forks.
-    pub next_idx: u32,
-}
-
-impl ForkFrame {
-    /// Constructs a [`ForkFrame`] snapshot.
-    #[inline]
-    #[must_use]
-    pub const fn new(
-        pc: usize,
-        backtrack_opcode: u8,
-        saved_sp: u32,
-        saved_val: ValueHandle,
-        next_idx: u32,
-    ) -> Self {
-        Self {
-            pc,
-            backtrack_opcode,
-            saved_sp,
-            saved_val,
-            next_idx,
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum ExtractedVariant {
@@ -869,7 +832,7 @@ pub(super) fn cmp_values_strict(
 #[cfg(test)]
 mod tests {
     use super::super::jq::EvalLimits;
-    use super::super::value::ValueTag;
+    use super::super::value::{ValueHandle, ValueTag};
     use super::*;
     use crate::ir::{EvalDialect, JqBinOp};
     use crate::model::columnar::TimeUnit;

@@ -23,9 +23,7 @@ use crate::formats::json::scan::{
     scan_and_emit_number, scan_and_emit_string, skip_ws, skip_ws_after_colon, skip_ws_indent,
 };
 use crate::formats::json::skip::skip_scalar_or_value;
-#[cfg(feature = "__columnar")]
-use crate::formats::json::tier::dispatch_parser_tier_cold;
-use crate::formats::json::tier::{ParserTier, dispatch_parser_tier};
+use crate::formats::json::tier::{ParserTier, dispatch_parser_tier, dispatch_parser_tier_cold};
 use crate::host::CancelToken;
 use crate::kern::json::JsonKernel;
 use crate::kern::{IsaTier, detect_tier};
@@ -2171,6 +2169,173 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
     }
 }
 
+/// Object-safe bridge routing cold / zero-register [`DemandSink`]s through a single parser
+/// monomorphization (`DynSinkAdapter`) while preserving `TapeSink`/`ValidateSink`/`ColumnarProjectSink`
+/// specialization.
+trait DynDemandSink {
+    fn dyn_on_scalar(
+        &mut self,
+        lo: u64,
+        len: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> SinkAction;
+    fn dyn_on_open(&mut self, lo: u64, kind: NodeKind, role: NodeRole) -> SinkAction;
+    fn dyn_on_close(&mut self, close_offset: u64, kind: NodeKind) -> SinkAction;
+    fn dyn_open_array_run(&mut self, start_off: u64, count: usize) -> (SinkAction, usize);
+    fn dyn_close_array_run(&mut self, start_off: u64, count: usize) -> (SinkAction, usize);
+    fn dyn_close_inline_run(
+        &mut self,
+        step: &mut dyn FnMut() -> (u64, NodeKind, bool),
+    ) -> SinkAction;
+}
+
+struct DynSinkWrapper<'a, S: DemandSink> {
+    inner: &'a mut S,
+    regs: S::Regs,
+}
+
+impl<S: DemandSink> DynDemandSink for DynSinkWrapper<'_, S> {
+    #[inline]
+    fn dyn_on_scalar(
+        &mut self,
+        lo: u64,
+        len: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> SinkAction {
+        let (r, act) = self.inner.on_scalar(self.regs, lo, len, kind, role, flags);
+        self.regs = r;
+        act
+    }
+    #[inline]
+    fn dyn_on_open(&mut self, lo: u64, kind: NodeKind, role: NodeRole) -> SinkAction {
+        let (r, act) = self.inner.on_open(self.regs, lo, kind, role);
+        self.regs = r;
+        act
+    }
+    #[inline]
+    fn dyn_on_close(&mut self, close_offset: u64, kind: NodeKind) -> SinkAction {
+        let (r, act) = self.inner.on_close(self.regs, close_offset, kind);
+        self.regs = r;
+        act
+    }
+    #[inline]
+    fn dyn_open_array_run(&mut self, start_off: u64, count: usize) -> (SinkAction, usize) {
+        let (r, act, n) = self.inner.open_array_run(self.regs, start_off, count);
+        self.regs = r;
+        (act, n)
+    }
+    #[inline]
+    fn dyn_close_array_run(&mut self, start_off: u64, count: usize) -> (SinkAction, usize) {
+        let (r, act, n) = self.inner.close_array_run(self.regs, start_off, count);
+        self.regs = r;
+        (act, n)
+    }
+    #[inline]
+    fn dyn_close_inline_run(
+        &mut self,
+        step: &mut dyn FnMut() -> (u64, NodeKind, bool),
+    ) -> SinkAction {
+        let (r, act) = self.inner.close_inline_run(self.regs, step);
+        self.regs = r;
+        act
+    }
+}
+
+struct DynSinkAdapter<'a>(&'a mut dyn DynDemandSink);
+
+impl DemandSink for DynSinkAdapter<'_> {
+    const IS_NOOP: bool = false;
+    const CAN_SKIP: bool = true;
+    type Regs = ();
+
+    #[inline(always)]
+    fn init_regs(&mut self) {}
+    #[inline(always)]
+    fn finish_regs(&mut self, _: ()) {}
+    #[inline]
+    fn on_scalar(
+        &mut self,
+        _: (),
+        lo: u64,
+        len: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> ((), SinkAction) {
+        ((), self.0.dyn_on_scalar(lo, len, kind, role, flags))
+    }
+    #[inline]
+    fn on_open(&mut self, _: (), lo: u64, kind: NodeKind, role: NodeRole) -> ((), SinkAction) {
+        ((), self.0.dyn_on_open(lo, kind, role))
+    }
+    #[inline]
+    fn on_close(&mut self, _: (), close_offset: u64, kind: NodeKind) -> ((), SinkAction) {
+        ((), self.0.dyn_on_close(close_offset, kind))
+    }
+    #[inline]
+    fn open_array_run(&mut self, _: (), start_off: u64, count: usize) -> ((), SinkAction, usize) {
+        let (act, n) = self.0.dyn_open_array_run(start_off, count);
+        ((), act, n)
+    }
+    #[inline]
+    fn close_array_run(&mut self, _: (), start_off: u64, count: usize) -> ((), SinkAction, usize) {
+        let (act, n) = self.0.dyn_close_array_run(start_off, count);
+        ((), act, n)
+    }
+    #[inline]
+    fn close_inline_run<F>(&mut self, _: (), mut step_close: F) -> ((), SinkAction)
+    where
+        F: FnMut() -> (u64, NodeKind, bool),
+    {
+        ((), self.0.dyn_close_inline_run(&mut step_close))
+    }
+}
+
+#[inline(never)]
+fn parse_dyn_with_gaps(
+    gap_slice: &[u8],
+    rec: core::ops::Range<usize>,
+    gaps: &mut MemberGaps,
+    sink: &mut dyn DynDemandSink,
+    tier: IsaTier,
+    opts: ParseOptions,
+    cold: bool,
+) -> Result<u64, ParseError> {
+    let mut adapter = DynSinkAdapter(sink);
+    if cold {
+        dispatch_parser_tier_cold!(
+            tier,
+            parse_entry_with_gaps(gap_slice, rec.start, rec.end, gaps, &mut adapter, opts)
+        )
+    } else {
+        dispatch_parser_tier!(
+            tier,
+            parse_entry_with_gaps(gap_slice, rec.start, rec.end, gaps, &mut adapter, opts)
+        )
+    }
+}
+
+#[inline]
+fn run_dyn_sink<S: DemandSink>(
+    gap_slice: &[u8],
+    rec: core::ops::Range<usize>,
+    gaps: &mut MemberGaps,
+    sink: &mut S,
+    tier: IsaTier,
+    opts: ParseOptions,
+    cold: bool,
+) -> Result<u64, ParseError> {
+    let regs = sink.init_regs();
+    let mut wrap = DynSinkWrapper { inner: sink, regs };
+    let res = parse_dyn_with_gaps(gap_slice, rec, gaps, &mut wrap, tier, opts, cold);
+    wrap.inner.finish_regs(wrap.regs);
+    res
+}
+
 /// Parses strict RFC 8259 JSON into `sink` using an explicit [`IsaTier`] and [`ParseOptions`].
 ///
 /// Returns the byte offset immediately past the root value (or the early-stop offset when `sink`
@@ -2187,18 +2352,23 @@ pub fn parse_with_tier<S: DemandSink>(
     parse_with_gaps(src, 0, src.len(), &mut gaps, sink, tier, opts)
 }
 
-/// Cold-sink parser entry point capping x86-64 tiers at `X86V2Tier` to avoid redundant
-/// AVX2/AVX-512 parser copies on allocating sinks.
-#[cfg(feature = "__columnar")]
+/// Cold-sink parser entry point routing through a single dynamic `DemandSink` parser copy and
+/// capping x86-64 tiers at `X86V2Tier`.
+#[inline]
 pub(super) fn parse_with_options_cold<S: DemandSink>(
     src: &[u8],
     sink: &mut S,
     opts: ParseOptions,
 ) -> Result<u64, ParseError> {
     let mut gaps = MemberGaps::new();
-    dispatch_parser_tier_cold!(
+    run_dyn_sink(
+        src,
+        0..src.len(),
+        &mut gaps,
+        sink,
         detect_tier(),
-        parse_entry_with_gaps(src, 0, src.len(), &mut gaps, sink, opts)
+        opts,
+        true,
     )
 }
 
@@ -2212,6 +2382,9 @@ pub fn parse_with_options<S: DemandSink>(
     sink: &mut S,
     opts: ParseOptions,
 ) -> Result<u64, ParseError> {
+    if !S::IS_NOOP && core::mem::size_of::<S::Regs>() == 0 {
+        return parse_with_options_cold(src, sink, opts);
+    }
     parse_with_tier(src, sink, detect_tier(), opts)
 }
 
@@ -2221,7 +2394,7 @@ pub fn parse_with_options<S: DemandSink>(
 /// returns [`SinkAction::Stop`]).
 #[inline]
 pub fn parse<S: DemandSink>(src: &[u8], sink: &mut S) -> Result<u64, ParseError> {
-    parse_with_tier(src, sink, detect_tier(), ParseOptions::default())
+    parse_with_options(src, sink, ParseOptions::default())
 }
 
 /// Internal NDJSON / RFC 7464 entry reusing a chunk-scoped `MemberGaps` table across records.
@@ -2236,6 +2409,9 @@ pub(crate) fn parse_with_gaps<S: DemandSink>(
     tier: IsaTier,
     opts: ParseOptions,
 ) -> Result<u64, ParseError> {
+    if !S::IS_NOOP && core::mem::size_of::<S::Regs>() == 0 {
+        return run_dyn_sink(gap_slice, rec_lo..rec_hi, gaps, sink, tier, opts, false);
+    }
     dispatch_parser_tier!(
         tier,
         parse_entry_with_gaps(gap_slice, rec_lo, rec_hi, gaps, sink, opts)

@@ -187,7 +187,6 @@ macro_rules! dispatch_unpack32 {
 ///
 /// # Panics
 /// Panics if `bit_width > 32` or `src.len() < (bit_width as usize) * 4`.
-#[inline]
 pub(crate) fn unpack32_u32(src: &[u8], bit_width: u8, out: &mut [u32; 32]) {
     debug_assert!(bit_width <= 32);
     debug_assert!(src.len() >= (bit_width as usize) * 4);

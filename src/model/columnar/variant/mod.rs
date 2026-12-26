@@ -162,7 +162,6 @@ pub(crate) struct VariantMetadata<'a> {
     bytes_start: usize,
 }
 
-#[allow(dead_code)]
 impl<'a> VariantMetadata<'a> {
     /// Parses Parquet VARIANT v1 metadata bytes without allocating.
     #[inline]
@@ -192,18 +191,11 @@ impl<'a> VariantMetadata<'a> {
     }
 
     /// Returns the number of field names stored in the metadata dictionary.
+    #[allow(dead_code)] // Used under fmt-sty / query-core feature slices.
     #[inline]
     #[must_use]
     pub(crate) const fn len(&self) -> usize {
         self.dict_size as usize
-    }
-
-    /// Returns `true` if the metadata dictionary has zero entries.
-    #[inline]
-    #[must_use]
-    #[allow(dead_code)]
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.dict_size == 0
     }
 
     /// Returns `true` if dictionary entries are sorted lexicographically.
@@ -228,6 +220,7 @@ impl<'a> VariantMetadata<'a> {
     }
 
     /// Looks up `name` in the dictionary, using binary search when `is_sorted()`.
+    #[allow(dead_code)] // Used under fmt-sty / query-core feature slices.
     #[must_use]
     pub(crate) fn find_key(&self, name: &[u8]) -> Option<u32> {
         if self.sorted {

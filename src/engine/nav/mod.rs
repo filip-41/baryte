@@ -28,8 +28,8 @@ use crate::ir::nav::{DisplaySuffix, NavOp, NavPlan, NavPred, NodeTest};
 use crate::model::TreeTape;
 
 #[cfg(feature = "__columnar")]
-pub use display::{extract_display_node, extract_nav_result, node_pup_json};
-pub use display::{extract_display_text, node_attr, node_html, node_text};
+pub use display::{extract_display_node, node_pup_json};
+pub use display::{extract_display_text, node_text};
 pub use index::{ElementView, TapeElementView, TapeIndex, is_vns};
 pub use iregexp::{IRegexp, is_valid_iregexp};
 

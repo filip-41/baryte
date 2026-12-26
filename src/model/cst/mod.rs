@@ -25,12 +25,12 @@ pub mod trivia;
 
 use core::fmt;
 
-pub use editor::{
-    BatchEditor, CommitStats, ProvenanceHandle, TapeProvenance, TextEdit, apply_edits,
-};
 #[allow(unused_imports)]
-pub(crate) use layout::{BlockIndentInfo, DelimitedFlow, IndentedBlock};
-pub use layout::{EditError, QuoteStyle, RefusalGroup, ScalarEdit};
+pub(crate) use editor::{BatchEditor, CommitStats};
+pub use editor::{TapeProvenance, TextEdit, apply_edits};
+#[allow(unused_imports)]
+pub(crate) use layout::{BlockIndentInfo, DelimitedFlow, IndentedBlock, QuoteStyle};
+pub use layout::{EditError, RefusalGroup, ScalarEdit};
 #[allow(unused_imports)]
 pub(crate) use source::SyntheticArena;
 pub use source::{OffsetMap, SourceBuf, SourceEncoding, SpanRef};

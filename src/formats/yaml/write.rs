@@ -762,8 +762,10 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         }
         if self.sink.cfg.sort_keys {
             let (tape, s1, s2) = (self.tape, &mut self.scratch, &mut self.scratch2);
-            pairs.sort_by(|&(ka, _), &(kb, _)| {
-                decode_tape_str(tape, nodes[ka], s1).cmp(decode_tape_str(tape, nodes[kb], s2))
+            pairs.sort_unstable_by(|&(ka, _), &(kb, _)| {
+                decode_tape_str(tape, nodes[ka], s1)
+                    .cmp(decode_tape_str(tape, nodes[kb], s2))
+                    .then_with(|| ka.cmp(&kb))
             });
         }
         let had_props = self.emit_props(idx, dec, flow)?;
@@ -933,7 +935,7 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
             return self.sink.emit_string(&text, flow, false, indent, None);
         }
         if self.sink.cfg.sort_keys {
-            children.sort_by(|a, b| a.0.cmp(b.0));
+            children.sort_unstable_by(|a, b| a.0.cmp(b.0));
         }
         let child_ind = indent + self.sink.cfg.indent_step;
         if flow {
@@ -1228,7 +1230,9 @@ fn write_scalar_yaml(
         ScalarValue::Struct(fields) => {
             let mut order: Vec<usize> = (0..fields.len()).collect();
             if sink.cfg.sort_keys {
-                order.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
+                order.sort_unstable_by(|&a, &b| {
+                    fields[a].0.cmp(&fields[b].0).then_with(|| a.cmp(&b))
+                });
             }
             if flow {
                 sink.push_byte(b'{')?;

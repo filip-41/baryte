@@ -797,7 +797,7 @@ impl EditSession {
                             _ => unreachable!(),
                         })
                         .collect();
-                    order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                     order.dedup_by_key(|(idx, _)| *idx);
                     for (_, k) in order {
                         if let BatchEditOp::Delete { path: p } = ops[k] {
@@ -869,12 +869,7 @@ impl EditSession {
         };
         if opts.verify {
             if !cross_spec || crate::formats::dispatch::cst_driver(target_fmt).is_some() {
-                if let Err(err) = verify::verify_commit(&self.tree, target_fmt, &result, cross_spec)
-                    && (err != EditError::InvalidResult
-                        || !verify_typed_cst_commit(&self.tree, self.driver, target_fmt, &result))
-                {
-                    return Err(err);
-                }
+                verify::verify_commit(&self.tree, target_fmt, &result, cross_spec)?;
             } else {
                 crate::formats::dispatch::validate_bytes(
                     &result.bytes,
@@ -888,52 +883,6 @@ impl EditSession {
         }
         Ok(result)
     }
-}
-
-fn verify_typed_cst_commit(
-    tree: &CstTree,
-    src_driver: &dyn CstEditDriver,
-    target_fmt: FormatId,
-    result: &CommitResult,
-) -> bool {
-    use crate::model::NodeKind as NK;
-    let Ok(eff_driver) = driver_for_format(target_fmt) else {
-        return false;
-    };
-    if apply_edits(tree.source().as_bytes(), &result.edits) != result.bytes
-        || eff_driver.validate_bytes(&result.bytes).is_err()
-    {
-        return false;
-    }
-    let Ok(src) = SourceBuf::from_utf8(result.bytes.clone()) else {
-        return false;
-    };
-    let Ok(reparsed) = eff_driver.parse(src) else {
-        return false;
-    };
-    if reparsed.render() != result.bytes
-        || !reparsed.is_clean()
-        || !reparsed.render_edits().is_empty()
-    {
-        return false;
-    }
-    let (Ok((rt, _, _)), Ok((et, _, _))) = (
-        eff_driver.project_tape(&reparsed),
-        src_driver.project_tape(tree),
-    ) else {
-        return false;
-    };
-    let is_typed = |k: Option<NK>| {
-        matches!(
-            k,
-            Some(NK::Int | NK::Uint | NK::Bytes | NK::Date32 | NK::Timestamp64 | NK::Decimal64)
-        )
-    };
-    let has_typed = et.nodes().iter().any(|n| is_typed(n.kind()))
-        || rt.nodes().iter().any(|n| is_typed(n.kind()));
-    has_typed
-        && crate::ops::diff::DiffValue::from_tape(&et, 0)
-            == crate::ops::diff::DiffValue::from_tape(&rt, 0)
 }
 
 /// Resolves `path` to a [`TreeTape`] node index (`require_unique_key` rejects duplicate keys).

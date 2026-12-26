@@ -27,17 +27,13 @@ use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
 const RECURSIVE_ANCHOR_NAME: &str = "__recursive_root__";
 const DEFAULT_BASE_URI: &str = "urn:stury:root";
-fn inv(path: &str, msg: impl Into<String>) -> SchemaError {
-    SchemaError::InvalidSchema {
-        path: String::from(path),
-        message: msg.into(),
-    }
-}
+
 fn opt_u32(val: &JVal, key: &str, ptr: &str) -> Result<Option<u32>, SchemaError> {
     val.get(key)
         .map(|v| {
-            v.as_u32_nonneg()
-                .ok_or_else(|| inv(ptr, format!("`{key}` must be a non-negative integer")))
+            v.as_u32_nonneg().ok_or_else(|| {
+                SchemaError::invalid(ptr, format!("`{key}` must be a non-negative integer"))
+            })
         })
         .transpose()
 }
@@ -47,11 +43,11 @@ fn req_obj<'a>(
     ptr: &str,
 ) -> Result<&'a [(String, Arc<JVal>)], SchemaError> {
     v.as_object()
-        .ok_or_else(|| inv(ptr, format!("`{key}` must be an object")))
+        .ok_or_else(|| SchemaError::invalid(ptr, format!("`{key}` must be an object")))
 }
 fn req_arr<'a>(v: &'a JVal, key: &str, ptr: &str) -> Result<&'a [Arc<JVal>], SchemaError> {
     v.as_array()
-        .ok_or_else(|| inv(ptr, format!("`{key}` must be an array")))
+        .ok_or_else(|| SchemaError::invalid(ptr, format!("`{key}` must be an array")))
 }
 fn intern_str_arr(
     doc: &mut SchemaDoc,
@@ -61,9 +57,9 @@ fn intern_str_arr(
 ) -> Result<Vec<super::SymbolId>, SchemaError> {
     arr.iter()
         .map(|item| {
-            item.as_str()
-                .map(|s| doc.intern(s))
-                .ok_or_else(|| inv(ptr, format!("`{key}` entries must be strings")))
+            item.as_str().map(|s| doc.intern(s)).ok_or_else(|| {
+                SchemaError::invalid(ptr, format!("`{key}` entries must be strings"))
+            })
         })
         .collect()
 }
@@ -164,7 +160,7 @@ fn tape_to_jval(
                 }
             })?;
             let d = Decimal128::from_str_exact(s).ok_or_else(|| {
-                inv(
+                SchemaError::invalid(
                     "#",
                     format!("numeric literal `{s}` out of Decimal128 range"),
                 )
@@ -258,9 +254,8 @@ fn remove_dot_segments(path: &str) -> String {
     }
     res
 }
-/// Resolves a relative or absolute RFC 3986 URI reference against `base`.
 #[must_use]
-pub fn resolve_uri(base: &str, reference: &str) -> String {
+pub(crate) fn resolve_uri(base: &str, reference: &str) -> String {
     let (b, r) = (split_uri(base), split_uri(reference));
     let (scheme, authority, path, query) = if r.scheme.is_some() {
         (r.scheme, r.authority, remove_dot_segments(r.path), r.query)
@@ -528,9 +523,9 @@ impl JsonSchemaLoader<'_> {
                     "$id"
                 };
                 if let Some(raw_v) = val.get(id_key) {
-                    let raw_id = raw_v
-                        .as_str()
-                        .ok_or_else(|| inv(pointer, format!("`{id_key}` must be a string")))?;
+                    let raw_id = raw_v.as_str().ok_or_else(|| {
+                        SchemaError::invalid(pointer, format!("`{id_key}` must be a string"))
+                    })?;
                     if let Some(frag) = raw_id.strip_prefix('#') {
                         if is_legacy && !frag.is_empty() && !frag.starts_with('/') {
                             static_ancs.push(String::from(frag));
@@ -565,11 +560,11 @@ impl JsonSchemaLoader<'_> {
                     SchemaDialect::JsonDraft201909 | SchemaDialect::JsonDraft202012
                 ) && let Some(av) = val.get("$anchor")
                 {
-                    let anchor = av
-                        .as_str()
-                        .ok_or_else(|| inv(pointer, "`$anchor` must be a string"))?;
+                    let anchor = av.as_str().ok_or_else(|| {
+                        SchemaError::invalid(pointer, "`$anchor` must be a string")
+                    })?;
                     if ctx.dialect == SchemaDialect::JsonDraft202012 && anchor.contains(':') {
-                        return Err(inv(
+                        return Err(SchemaError::invalid(
                             pointer,
                             format!("Draft 2020-12 $anchor `{anchor}` cannot contain `:`"),
                         ));
@@ -579,9 +574,9 @@ impl JsonSchemaLoader<'_> {
                 if ctx.dialect == SchemaDialect::JsonDraft202012
                     && let Some(dav) = val.get("$dynamicAnchor")
                 {
-                    let da = dav
-                        .as_str()
-                        .ok_or_else(|| inv(pointer, "`$dynamicAnchor` must be a string"))?;
+                    let da = dav.as_str().ok_or_else(|| {
+                        SchemaError::invalid(pointer, "`$dynamicAnchor` must be a string")
+                    })?;
                     dyn_anc = Some(String::from(da));
                     if !static_ancs.iter().any(|a| a == da) {
                         static_ancs.push(String::from(da));
@@ -730,8 +725,8 @@ impl JsonSchemaLoader<'_> {
         let doc_idx = self.resource_meta[init_res as usize].doc_idx;
         let root_local = self.resource_meta[init_res as usize].root_local_idx;
         let frag_owned = frag_opt.map(String::from);
-        match frag_opt {
-            None | Some("") => Ok((doc_idx, root_local, init_res, init_res, frag_owned)),
+        let local = match frag_opt {
+            None | Some("") => root_local,
             Some(frag) if frag.starts_with('/') => {
                 let segs: Vec<String> = frag
                     .split('/')
@@ -744,60 +739,49 @@ impl JsonSchemaLoader<'_> {
                     target_ptr.push_str(&escape_json_pointer_seg(s));
                 }
                 if let Some(&local) = self.loaded_docs[doc_idx].by_pointer.get(&target_ptr) {
-                    return Ok((
-                        doc_idx,
-                        local,
-                        self.loaded_docs[doc_idx].nodes[local].resource_id,
-                        init_res,
-                        frag_owned,
-                    ));
-                }
-                let found = {
-                    let mut cur = &self.loaded_docs[doc_idx].nodes[root_local].val;
-                    for s in &segs {
-                        cur = match cur.as_ref() {
-                            JVal::Object(_) => cur.get(s),
-                            JVal::Array(a) => s.parse::<usize>().ok().and_then(|i| a.get(i)),
-                            _ => None,
+                    local
+                } else {
+                    let found = {
+                        let mut cur = &self.loaded_docs[doc_idx].nodes[root_local].val;
+                        for s in &segs {
+                            cur = match cur.as_ref() {
+                                JVal::Object(_) => cur.get(s),
+                                JVal::Array(a) => s.parse::<usize>().ok().and_then(|i| a.get(i)),
+                                _ => None,
+                            }
+                            .ok_or_else(|| {
+                                SchemaError::UnresolvedRef {
+                                    uri: String::from(uri_ref),
+                                }
+                            })?;
                         }
-                        .ok_or_else(|| SchemaError::UnresolvedRef {
-                            uri: String::from(uri_ref),
-                        })?;
-                    }
-                    Arc::clone(cur)
-                };
-                let rn = &self.loaded_docs[doc_idx].nodes[root_local];
-                let idx_ctx = CompileCtx {
-                    doc_idx,
-                    res_id: init_res,
-                    dialect: rn.dialect,
-                    assert_format: rn.assert_format,
-                    depth: 0,
-                };
-                let local =
-                    self.index_value(idx_ctx, &found, &target_ptr, target_base, None, true)?;
-                Ok((doc_idx, local, init_res, init_res, frag_owned))
+                        Arc::clone(cur)
+                    };
+                    let rn = &self.loaded_docs[doc_idx].nodes[root_local];
+                    let idx_ctx = CompileCtx {
+                        doc_idx,
+                        res_id: init_res,
+                        dialect: rn.dialect,
+                        assert_format: rn.assert_format,
+                        depth: 0,
+                    };
+                    self.index_value(idx_ctx, &found, &target_ptr, target_base, None, true)?
+                }
             }
             Some(anchor) => {
                 let dec = percent_decode(anchor);
                 let rm = &self.resource_meta[init_res as usize];
-                let local = rm
-                    .static_anchors
+                rm.static_anchors
                     .get(&dec)
                     .or_else(|| rm.dynamic_anchors.get(&dec))
                     .copied()
                     .ok_or_else(|| SchemaError::UnresolvedRef {
                         uri: String::from(uri_ref),
-                    })?;
-                Ok((
-                    doc_idx,
-                    local,
-                    self.loaded_docs[doc_idx].nodes[local].resource_id,
-                    init_res,
-                    frag_owned,
-                ))
+                    })?
             }
-        }
+        };
+        let res_id = self.loaded_docs[doc_idx].nodes[local].resource_id;
+        Ok((doc_idx, local, res_id, init_res, frag_owned))
     }
     fn compile_ref_target(
         &mut self,
@@ -813,11 +797,7 @@ impl JsonSchemaLoader<'_> {
                 limit: "json schema compilation depth",
             });
         }
-        if self.doc.nodes.len() >= self.opts.max_nodes {
-            return Err(SchemaError::LimitExceeded {
-                limit: "max_nodes exceeded",
-            });
-        }
+        self.doc.check_node_budget(self.opts.max_nodes)?;
         let placeholder = self.doc.push_true()?;
         self.compiled_map.insert((doc_idx, local_idx), placeholder);
         let (res_id, dialect, assert_format, pointer, name_hint, val) = {
@@ -895,7 +875,10 @@ impl JsonSchemaLoader<'_> {
             JVal::Bool(true) => Ok(SchemaNode::new(NodeKind::True, SchemaType::ANY_JSON, 0, 0)),
             JVal::Bool(false) => Ok(SchemaNode::new(NodeKind::False, SchemaType::EMPTY, 0, 0)),
             JVal::Object(_) => self.compile_schema_object(ctx, pointer, val, name_hint),
-            _ => Err(inv(pointer, "JSON Schema must be an object or boolean")),
+            _ => Err(SchemaError::invalid(
+                pointer,
+                "JSON Schema must be an object or boolean",
+            )),
         }
     }
     fn opt_child(
@@ -940,7 +923,7 @@ impl JsonSchemaLoader<'_> {
         if let Some(rv) = val.get("$ref") {
             let ref_str = rv
                 .as_str()
-                .ok_or_else(|| inv(pointer, "`$ref` must be a string"))?;
+                .ok_or_else(|| SchemaError::invalid(pointer, "`$ref` must be a string"))?;
             let (td, tl, tr, _, _) = self.resolve_target(ctx.res_id, ref_str)?;
             let target = self.compile_ref_target(td, tl, ctx.depth + 1)?;
             let sr = SchemaNode::new(NodeKind::StaticRef, SchemaType::ANY_JSON, target.0, tr);
@@ -952,20 +935,18 @@ impl JsonSchemaLoader<'_> {
             }
             parts.push(self.doc.push_node(sr)?);
         }
-        if ctx.dialect == SchemaDialect::JsonDraft202012
-            && let Some(drv) = val.get("$dynamicRef")
+        let (dyn_kw, is_rec) = match ctx.dialect {
+            SchemaDialect::JsonDraft202012 => (Some("$dynamicRef"), false),
+            SchemaDialect::JsonDraft201909 => (Some("$recursiveRef"), true),
+            _ => (None, false),
+        };
+        if let Some(kw) = dyn_kw
+            && let Some(rv) = val.get(kw)
         {
-            let dr = drv
+            let rs = rv
                 .as_str()
-                .ok_or_else(|| inv(pointer, "`$dynamicRef` must be a string"))?;
-            parts.push(self.compile_dynamic_ref(ctx.res_id, dr, ctx.depth + 1)?);
-        } else if ctx.dialect == SchemaDialect::JsonDraft201909
-            && let Some(rrv) = val.get("$recursiveRef")
-        {
-            let rr = rrv
-                .as_str()
-                .ok_or_else(|| inv(pointer, "`$recursiveRef` must be a string"))?;
-            parts.push(self.compile_recursive_ref(ctx.res_id, rr, ctx.depth + 1)?);
+                .ok_or_else(|| SchemaError::invalid(pointer, format!("`{kw}` must be a string")))?;
+            parts.push(self.compile_dyn_or_rec_ref(ctx.res_id, rs, is_rec, ctx.depth + 1)?);
         }
         let has_explicit_type = val.get("type").is_some();
         let type_mask = match val.get("type") {
@@ -1111,58 +1092,47 @@ impl JsonSchemaLoader<'_> {
             || meta.write_only;
         Ok((meta, has))
     }
-    fn compile_dynamic_ref(
+    fn compile_dyn_or_rec_ref(
         &mut self,
         res_id: u32,
-        dref: &str,
+        ref_str: &str,
+        is_recursive: bool,
         depth: usize,
     ) -> Result<SchemaNodeId, SchemaError> {
-        let (td, tl, _, init_res, frag_opt) = self.resolve_target(res_id, dref)?;
-        let fallback = self.compile_ref_target(td, tl, depth + 1)?;
-        let (anchor, bookended) = match frag_opt.as_deref() {
-            Some(f) if !f.is_empty() && !f.starts_with('/') => {
-                let dec = percent_decode(f);
-                let has_da = self.resource_meta[init_res as usize]
-                    .dynamic_anchors
-                    .contains_key(&dec);
-                (self.doc.intern(&dec), has_da)
+        let (doc_idx, local, init_res, anchor, bookended) = if is_recursive {
+            if ref_str != "#" {
+                return Err(SchemaError::invalid(
+                    "$recursiveRef",
+                    format!("Draft 2019-09 $recursiveRef only permits `#`, got `{ref_str}`"),
+                ));
             }
-            _ => (self.doc.intern(""), false),
+            let rm = &self.resource_meta[res_id as usize];
+            (
+                rm.doc_idx,
+                rm.root_local_idx,
+                res_id,
+                self.doc.intern(RECURSIVE_ANCHOR_NAME),
+                rm.dynamic_anchors.contains_key(RECURSIVE_ANCHOR_NAME),
+            )
+        } else {
+            let (td, tl, _, init_res, frag_opt) = self.resolve_target(res_id, ref_str)?;
+            let (anchor, bookended) = match frag_opt.as_deref() {
+                Some(f) if !f.is_empty() && !f.starts_with('/') => {
+                    let dec = percent_decode(f);
+                    let has_da = self.resource_meta[init_res as usize]
+                        .dynamic_anchors
+                        .contains_key(&dec);
+                    (self.doc.intern(&dec), has_da)
+                }
+                _ => (self.doc.intern(""), false),
+            };
+            (td, tl, init_res, anchor, bookended)
         };
+        let fallback = self.compile_ref_target(doc_idx, local, depth + 1)?;
         self.doc.push_dyn_ref(
             SchemaType::ANY_JSON,
             DynRefSpec {
                 init_res,
-                fallback,
-                anchor,
-                bookended,
-            },
-        )
-    }
-    fn compile_recursive_ref(
-        &mut self,
-        res_id: u32,
-        rref: &str,
-        depth: usize,
-    ) -> Result<SchemaNodeId, SchemaError> {
-        if rref != "#" {
-            return Err(inv(
-                "$recursiveRef",
-                format!("Draft 2019-09 $recursiveRef only permits `#`, got `{rref}`"),
-            ));
-        }
-        let rm = &self.resource_meta[res_id as usize];
-        let (doc_idx, root_local, bookended) = (
-            rm.doc_idx,
-            rm.root_local_idx,
-            rm.dynamic_anchors.contains_key(RECURSIVE_ANCHOR_NAME),
-        );
-        let fallback = self.compile_ref_target(doc_idx, root_local, depth + 1)?;
-        let anchor = self.doc.intern(RECURSIVE_ANCHOR_NAME);
-        self.doc.push_dyn_ref(
-            SchemaType::ANY_JSON,
-            DynRefSpec {
-                init_res: res_id,
                 fallback,
                 anchor,
                 bookended,
@@ -1196,7 +1166,7 @@ impl JsonSchemaLoader<'_> {
             Some(v) => {
                 let raw = v
                     .as_str()
-                    .ok_or_else(|| inv(ptr, "`pattern` must be a string"))?;
+                    .ok_or_else(|| SchemaError::invalid(ptr, "`pattern` must be a string"))?;
                 Some(
                     self.doc
                         .push_regex(normalize_pattern(raw, RegexDialect::Ecma262, None)?)?,
@@ -1207,7 +1177,7 @@ impl JsonSchemaLoader<'_> {
         let format = match val.get("format") {
             Some(v) => Some(StringFormat::from_json_name(
                 v.as_str()
-                    .ok_or_else(|| inv(ptr, "`format` must be a string"))?,
+                    .ok_or_else(|| SchemaError::invalid(ptr, "`format` must be a string"))?,
             ) as u16),
             None => None,
         };
@@ -1233,13 +1203,8 @@ impl JsonSchemaLoader<'_> {
     ) -> Result<(), SchemaError> {
         let trigger = self.doc.intern(tk);
         let required = intern_str_arr(&mut self.doc, arr, kw, ptr)?;
-        spec.dep_required.push(DepRequiredEntry {
-            trigger,
-            trigger_slot: u16::MAX,
-            required,
-            req_mask_offset: 0,
-            req_mask_words: 0,
-        });
+        spec.dep_required
+            .push(DepRequiredEntry { trigger, required });
         Ok(())
     }
     fn push_dep_schema(
@@ -1280,11 +1245,7 @@ impl JsonSchemaLoader<'_> {
                     sv,
                 )?;
                 let name = self.doc.intern(k);
-                spec.props.push(PropEntry {
-                    name,
-                    schema,
-                    bit_slot: 0,
-                });
+                spec.props.push(PropEntry { name, schema });
             }
         }
         if let Some(rv) = val.get("required") {
@@ -1316,19 +1277,23 @@ impl JsonSchemaLoader<'_> {
                     .push(PatternPropEntry { regex_id, schema });
             }
         }
-        if ctx.dialect != SchemaDialect::JsonDraft04
-            && let Some(id) = self.opt_child(ctx, ptr, val, "propertyNames")?
-        {
-            active = true;
-            spec.property_names = Some(id);
-        }
-        if let Some(id) = self.opt_child(ctx, ptr, val, "additionalProperties")? {
-            active = true;
-            spec.additional_props = Some(id);
-        }
-        if is_2019_plus && let Some(id) = self.opt_child(ctx, ptr, val, "unevaluatedProperties")? {
-            active = true;
-            spec.unevaluated_props = Some(id);
+        for (ok, kw, slot) in [
+            (
+                ctx.dialect != SchemaDialect::JsonDraft04,
+                "propertyNames",
+                &mut spec.property_names,
+            ),
+            (true, "additionalProperties", &mut spec.additional_props),
+            (
+                is_2019_plus,
+                "unevaluatedProperties",
+                &mut spec.unevaluated_props,
+            ),
+        ] {
+            if ok && let Some(id) = self.opt_child(ctx, ptr, val, kw)? {
+                *slot = Some(id);
+                active = true;
+            }
         }
         if !is_2019_plus && let Some(dv) = val.get("dependencies") {
             active = true;
@@ -1361,12 +1326,10 @@ impl JsonSchemaLoader<'_> {
             }
         }
         if let Some(n) = opt_u32(val, "minProperties", ptr)? {
-            spec.min_props = n;
-            active = true;
+            (spec.min_props, active) = (n, true);
         }
         if let Some(n) = opt_u32(val, "maxProperties", ptr)? {
-            spec.max_props = Some(n);
-            active = true;
+            (spec.max_props, active) = (Some(n), true);
         }
         Ok(active.then_some(spec))
     }
@@ -1427,17 +1390,15 @@ impl JsonSchemaLoader<'_> {
             spec.unevaluated_items = Some(id);
         }
         if let Some(n) = opt_u32(val, "minItems", ptr)? {
-            spec.min_items = n;
-            active = true;
+            (spec.min_items, active) = (n, true);
         }
         if let Some(n) = opt_u32(val, "maxItems", ptr)? {
-            spec.max_items = Some(n);
-            active = true;
+            (spec.max_items, active) = (Some(n), true);
         }
         if let Some(v) = val.get("uniqueItems") {
             spec.unique_items = v
                 .as_bool()
-                .ok_or_else(|| inv(ptr, "`uniqueItems` must be a boolean"))?;
+                .ok_or_else(|| SchemaError::invalid(ptr, "`uniqueItems` must be a boolean"))?;
             active |= spec.unique_items;
         }
         Ok(active.then_some((spec, flags)))
@@ -1460,20 +1421,26 @@ fn parse_type_mask(
         "string" => Ok(SchemaType::STRING),
         "array" => Ok(SchemaType::ARRAY),
         "object" => Ok(SchemaType::OBJECT),
-        _ => Err(inv(ptr, format!("unknown JSON Schema type `{s}`"))),
+        _ => Err(SchemaError::invalid(
+            ptr,
+            format!("unknown JSON Schema type `{s}`"),
+        )),
     };
     if let Some(s) = val.as_str() {
         one(s)
     } else if let Some(arr) = val.as_array() {
         let mut mask = SchemaType::EMPTY;
         for item in arr {
-            mask = mask.union(one(item
-                .as_str()
-                .ok_or_else(|| inv(ptr, "`type` entries must be strings"))?)?);
+            mask = mask.union(one(item.as_str().ok_or_else(|| {
+                SchemaError::invalid(ptr, "`type` entries must be strings")
+            })?)?);
         }
         Ok(mask)
     } else {
-        Err(inv(ptr, "`type` must be a string or array of strings"))
+        Err(SchemaError::invalid(
+            ptr,
+            "`type` must be a string or array of strings",
+        ))
     }
 }
 fn parse_num_spec(
@@ -1485,21 +1452,18 @@ fn parse_num_spec(
         val.get(k)
             .map(|v| {
                 v.as_decimal()
-                    .ok_or_else(|| inv(ptr, format!("`{k}` must be a number")))
+                    .ok_or_else(|| SchemaError::invalid(ptr, format!("`{k}` must be a number")))
             })
             .transpose()
     };
-    let (mut spec, mut active) = (NumSpec::default(), false);
-    if let Some(d) = dec("minimum")? {
-        spec.min = Some(d);
-        active = true;
-    }
-    if let Some(d) = dec("maximum")? {
-        spec.max = Some(d);
-        active = true;
-    }
+    let mut spec = NumSpec {
+        min: dec("minimum")?,
+        max: dec("maximum")?,
+        ..NumSpec::default()
+    };
+    let mut active = spec.min.is_some() || spec.max.is_some();
     if dialect == SchemaDialect::JsonDraft04 {
-        for (k, bound, flag) in [
+        for (k, has_b, flag) in [
             (
                 "exclusiveMinimum",
                 spec.min.is_some(),
@@ -1512,36 +1476,45 @@ fn parse_num_spec(
             ),
         ] {
             if let Some(v) = val.get(k) {
-                let b = v
-                    .as_bool()
-                    .ok_or_else(|| inv(ptr, format!("Draft-04 `{k}` must be a boolean")))?;
-                if bound {
+                let b = v.as_bool().ok_or_else(|| {
+                    SchemaError::invalid(ptr, format!("Draft-04 `{k}` must be a boolean"))
+                })?;
+                if has_b {
                     *flag = b;
                 }
             }
         }
     } else {
-        if let Some(d) = dec("exclusiveMinimum")? {
-            active = true;
-            if spec.min.is_none_or(|c| d.cmp_exact(c) != Ordering::Less) {
-                spec.min = Some(d);
-                spec.min_exclusive = true;
-            }
-        }
-        if let Some(d) = dec("exclusiveMaximum")? {
-            active = true;
-            if spec.max.is_none_or(|c| d.cmp_exact(c) != Ordering::Greater) {
-                spec.max = Some(d);
-                spec.max_exclusive = true;
+        for (k, slot, flag, keep_ord) in [
+            (
+                "exclusiveMinimum",
+                &mut spec.min,
+                &mut spec.min_exclusive,
+                Ordering::Less,
+            ),
+            (
+                "exclusiveMaximum",
+                &mut spec.max,
+                &mut spec.max_exclusive,
+                Ordering::Greater,
+            ),
+        ] {
+            if let Some(d) = dec(k)? {
+                active = true;
+                if slot.is_none_or(|c| d.cmp_exact(c) != keep_ord) {
+                    (*slot, *flag) = (Some(d), true);
+                }
             }
         }
     }
     if let Some(d) = dec("multipleOf")? {
         if d.mantissa <= 0 {
-            return Err(inv(ptr, "`multipleOf` must be strictly greater than zero"));
+            return Err(SchemaError::invalid(
+                ptr,
+                "`multipleOf` must be strictly greater than zero",
+            ));
         }
-        spec.multiple_of = Some(d);
-        active = true;
+        (spec.multiple_of, active) = (Some(d), true);
     }
     Ok(active.then_some(spec))
 }

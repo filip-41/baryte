@@ -10,7 +10,8 @@ use alloc::vec::Vec;
 
 use crate::host::ByteWrite;
 use crate::model::columnar::{
-    BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, VectorBatch,
+    BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView,
+    VARIANT_EMPTY_METADATA, VariantColumn, VariantMeta, VectorBatch, decode_variant_framed,
 };
 use crate::model::facts::FactMask;
 use crate::model::format::{FormatId, RecordFraming};
@@ -434,12 +435,33 @@ fn to_field(name: &str, ty: &LogicalType, view: bool, did: &mut i64) -> ArrowFie
                 ArrowType::Utf8
             }
         }
-        LogicalType::Binary | LogicalType::Variant => {
+        LogicalType::Binary => {
             if view {
                 ArrowType::BinaryView
             } else {
                 ArrowType::Binary
             }
+        }
+        LogicalType::Variant => {
+            let bin = if view {
+                ArrowType::BinaryView
+            } else {
+                ArrowType::Binary
+            };
+            ArrowType::Variant(alloc::vec![
+                ArrowField {
+                    name: String::from("metadata"),
+                    data_type: bin.clone(),
+                    nullable: false,
+                    dictionary: None,
+                },
+                ArrowField {
+                    name: String::from("value"),
+                    data_type: bin,
+                    nullable: false,
+                    dictionary: None,
+                },
+            ])
         }
         LogicalType::List(el) => ArrowType::List(Box::new(to_field("item", el, view, did))),
         LogicalType::Struct(fs) => {
@@ -686,12 +708,182 @@ impl BatchBufs {
                     self.collect(cf, cc, true, shifts)?;
                 }
             }
+            ArrowType::Variant(cfs) => {
+                self.collect_variant_children(cfs, col, rows)?;
+            }
             ty => {
                 let mut out = Vec::new();
                 for i in 0..rows {
                     write_fixed(ty, col.slice_row_typed_scalar(i), &mut out);
                 }
                 self.bufs.push(out);
+            }
+        }
+        Ok(())
+    }
+
+    fn push_views_child(&mut self, views: &[StringView], buffers: &[BufferBacking<'_>]) {
+        let mut vb = Vec::with_capacity(views.len() * 16);
+        for &sv in views {
+            let (lo, hi) = sv.words_u64();
+            vb.extend_from_slice(&lo.to_le_bytes());
+            vb.extend_from_slice(&hi.to_le_bytes());
+        }
+        self.push_node(views.len(), 0);
+        self.bufs.push(Vec::new());
+        self.bufs.push(vb);
+        self.var.push(buffers.len() as i64);
+        self.bufs
+            .extend(buffers.iter().map(|b| b.as_slice().to_vec()));
+    }
+
+    fn push_shared_view_child(&mut self, bytes: &[u8], rows: usize) {
+        let mut vb = Vec::with_capacity(rows * 16);
+        let (sv, extra) = if bytes.len() <= 12 {
+            (StringView::new_inline(bytes), None)
+        } else {
+            (StringView::new_outline(bytes, 0, 0), Some(bytes.to_vec()))
+        };
+        let (lo, hi) = sv.words_u64();
+        let (lo_b, hi_b) = (lo.to_le_bytes(), hi.to_le_bytes());
+        for _ in 0..rows {
+            vb.extend_from_slice(&lo_b);
+            vb.extend_from_slice(&hi_b);
+        }
+        self.push_node(rows, 0);
+        self.bufs.push(Vec::new());
+        self.bufs.push(vb);
+        if let Some(buf) = extra {
+            self.var.push(1);
+            self.bufs.push(buf);
+        } else {
+            self.var.push(0);
+        }
+    }
+
+    fn push_offset_bytes_child<'a>(
+        &mut self,
+        large: bool,
+        rows: usize,
+        get_row: &dyn Fn(usize) -> &'a [u8],
+    ) -> Result<(), ArrowError> {
+        let (mut offs, mut data) = (Vec::new(), Vec::new());
+        for i in 0..=rows {
+            if i > 0 {
+                data.extend_from_slice(get_row(i - 1));
+            }
+            if large {
+                offs.extend_from_slice(&(data.len() as i64).to_le_bytes());
+            } else {
+                push_i32(data.len(), &mut offs)?;
+            }
+        }
+        self.push_node(rows, 0);
+        self.bufs.extend([Vec::new(), offs, data]);
+        Ok(())
+    }
+
+    fn collect_variant_children(
+        &mut self,
+        cfs: &[ArrowField],
+        col: &ColumnVector<'_>,
+        rows: usize,
+    ) -> Result<(), ArrowError> {
+        let emit_from_vc =
+            |this: &mut Self, cf: &ArrowField, vc: &VariantColumn<'_>| -> Result<(), ArrowError> {
+                let is_meta = cf.name == "metadata";
+                match &cf.data_type {
+                    ArrowType::BinaryView => {
+                        if is_meta {
+                            match &vc.metadata {
+                                VariantMeta::Shared(arc) => {
+                                    this.push_shared_view_child(arc.as_ref(), rows);
+                                }
+                                VariantMeta::PerRow { views, buffers } => {
+                                    this.push_views_child(views, buffers.as_slice());
+                                }
+                            }
+                        } else {
+                            this.push_views_child(&vc.values, vc.buffers.as_slice());
+                        }
+                        Ok(())
+                    }
+                    ArrowType::Binary | ArrowType::LargeBinary => {
+                        let lg = matches!(cf.data_type, ArrowType::LargeBinary);
+                        let get_row = |i: usize| -> &[u8] {
+                            if is_meta {
+                                vc.meta_for_row(i)
+                            } else {
+                                vc.raw_value(i)
+                            }
+                        };
+                        this.push_offset_bytes_child(lg, rows, &get_row)
+                    }
+                    _ => Err(ArrowError::InvalidArgument("variant child must be binary")),
+                }
+            };
+
+        if let ColumnData::Variant(vc) = &col.data {
+            for cf in cfs {
+                emit_from_vc(self, cf, vc)?;
+            }
+            return Ok(());
+        }
+
+        // Constant or fallback column: materialize split `(meta, value)` bytes.
+        const NULL_VAL: [u8; 1] = [0];
+        let mut owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rows);
+        for i in 0..rows {
+            if !col.is_valid(i) {
+                owned_pairs.push((VARIANT_EMPTY_METADATA.to_vec(), NULL_VAL.to_vec()));
+            } else if let ScalarValue::Variant(framed) = col.slice_row_scalar(i)
+                && let Some((m, v)) = decode_variant_framed(&framed)
+            {
+                owned_pairs.push((m.to_vec(), v.to_vec()));
+            } else {
+                owned_pairs.push((VARIANT_EMPTY_METADATA.to_vec(), NULL_VAL.to_vec()));
+            }
+        }
+        for cf in cfs {
+            let is_meta = cf.name == "metadata";
+            match &cf.data_type {
+                ArrowType::BinaryView => {
+                    let (mut vb, mut db) = (Vec::with_capacity(rows * 16), Vec::new());
+                    for (m, v) in &owned_pairs {
+                        let b = if is_meta { m.as_slice() } else { v.as_slice() };
+                        let sv = if b.len() <= 12 {
+                            StringView::new_inline(b)
+                        } else {
+                            let o = db.len() as u32;
+                            db.extend_from_slice(b);
+                            StringView::new_outline(b, 0, o)
+                        };
+                        let (lo, hi) = sv.words_u64();
+                        vb.extend_from_slice(&lo.to_le_bytes());
+                        vb.extend_from_slice(&hi.to_le_bytes());
+                    }
+                    self.push_node(rows, 0);
+                    self.bufs.push(Vec::new());
+                    self.bufs.push(vb);
+                    if db.is_empty() {
+                        self.var.push(0);
+                    } else {
+                        self.var.push(1);
+                        self.bufs.push(db);
+                    }
+                }
+                ArrowType::Binary | ArrowType::LargeBinary => {
+                    let lg = matches!(cf.data_type, ArrowType::LargeBinary);
+                    let get_row = |i: usize| -> &[u8] {
+                        if is_meta {
+                            owned_pairs[i].0.as_slice()
+                        } else {
+                            owned_pairs[i].1.as_slice()
+                        }
+                    };
+                    self.push_offset_bytes_child(lg, rows, &get_row)?;
+                }
+                _ => return Err(ArrowError::InvalidArgument("variant child must be binary")),
             }
         }
         Ok(())
@@ -743,5 +935,101 @@ mod tests {
         sw.finish(&mut stream_buf).unwrap();
         assert!(!stream_buf.starts_with(ARROW_MAGIC));
         assert_eq!(&stream_buf[..4], &IPC_CONTINUATION.to_le_bytes());
+    }
+
+    #[test]
+    fn canonical_arrow_parquet_variant_roundtrip() {
+        use super::super::read::{ArrowReadOptions, read_arrow_file, read_arrow_stream};
+        use crate::host::{InlineExecutor, NeverCancel, OwnedReadAt};
+        use crate::model::columnar::{
+            BufferBackingList, ValidityBitmap, VariantMetadataBuilder, variant_enc,
+        };
+        use alloc::sync::Arc;
+
+        let mut mb = VariantMetadataBuilder::new();
+        let raw_a = mb.intern(b"a") as usize;
+        let (meta, remap) = mb.finish();
+        let k_a = remap[raw_a];
+        let (mut v_num, mut obj_val, mut str_val) = (Vec::new(), Vec::new(), Vec::new());
+        variant_enc::encode_i64(&mut v_num, 42);
+        variant_enc::encode_object(&mut obj_val, &[(k_a, v_num.as_slice())]);
+        variant_enc::encode_str(&mut str_val, b"hello world long string");
+
+        let mut bufs = BufferBackingList::new();
+        let v0 = if obj_val.len() <= 12 {
+            StringView::new_inline(&obj_val)
+        } else {
+            let bi = bufs.push(BufferBacking::from_vec(obj_val.clone()));
+            StringView::new_outline(&obj_val, bi, 0)
+        };
+        let v1 = StringView::new_inline(&[0]);
+        let bi2 = bufs.push(BufferBacking::from_vec(str_val.clone()));
+        let v2 = StringView::new_outline(&str_val, bi2, 0);
+        let vc = VariantColumn::from_parts(meta.clone(), alloc::vec![v0, v1, v2], bufs);
+        let mut bm = ValidityBitmap::all_valid(3);
+        bm.set_null(1);
+        let col = ColumnVector::with_validity(
+            LogicalType::Variant,
+            ColumnData::Variant(Box::new(vc)),
+            Some(bm),
+        );
+        let batch = VectorBatch {
+            columns: alloc::vec![col],
+            sel: None,
+            raw_len: 3,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+
+        for use_string_view in [true, false] {
+            let opts = ArrowWriteOptions {
+                use_string_view,
+                ..Default::default()
+            };
+            let file_bytes = write_arrow_file(
+                &["v"],
+                &[LogicalType::Variant],
+                core::slice::from_ref(&batch),
+                opts,
+            )
+            .unwrap();
+            let rd = Arc::new(OwnedReadAt::new(Arc::from(file_bytes)));
+            let (sch, batches) = read_arrow_file(
+                rd,
+                ArrowReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+            assert!(matches!(sch.fields[0].data_type, ArrowType::Variant(_)));
+            assert_eq!(sch.logical_types(), alloc::vec![LogicalType::Variant]);
+            assert_eq!(batches.len(), 1);
+            let out_col = &batches[0].columns[0];
+            assert_eq!(out_col.logical_type, LogicalType::Variant);
+            assert!(out_col.is_valid(0));
+            assert!(!out_col.is_valid(1));
+            assert!(out_col.is_valid(2));
+            let ColumnData::Variant(out_vc) = &out_col.data else {
+                panic!("expected Variant column");
+            };
+            assert_eq!(out_vc.meta_for_row(0), meta.as_slice());
+            assert_eq!(out_vc.raw_value(0), obj_val.as_slice());
+            assert_eq!(out_vc.raw_value(2), str_val.as_slice());
+
+            let stream_bytes = write_arrow_stream(
+                &["v"],
+                &[LogicalType::Variant],
+                core::slice::from_ref(&batch),
+                opts,
+            )
+            .unwrap();
+            let (ssch, sbatches) =
+                read_arrow_stream(&mut stream_bytes.as_slice(), ArrowReadOptions::default())
+                    .unwrap();
+            assert!(matches!(ssch.fields[0].data_type, ArrowType::Variant(_)));
+            assert_eq!(sbatches[0].columns[0].logical_type, LogicalType::Variant);
+        }
     }
 }

@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::ir::EmbedMode;
-use crate::lang::{EmbedScanErrKind, hex_nib, scan_embed};
+use crate::lang::{EmbedScanErrKind, decode_json_unicode_escape, scan_embed};
 
 use super::ast::Span;
 use super::{SqError, SqErrorKind};
@@ -296,20 +296,6 @@ impl<'a> Lexer<'a> {
         Err(self.err(start, format!("unterminated {kind}-quoted string literal")))
     }
 
-    fn decode_u4(&mut self) -> Result<u16, SqError> {
-        if self.i + 4 > self.bytes.len() {
-            return Err(self.err(self.i, "incomplete \\uXXXX escape"));
-        }
-        let mut v = 0u16;
-        for k in 0..4 {
-            let d = hex_nib(self.bytes[self.i + k])
-                .ok_or_else(|| self.err(self.i + k, "invalid hex digit in \\uXXXX escape"))?;
-            v = (v << 4) | u16::from(d);
-        }
-        self.i += 4;
-        Ok(v)
-    }
-
     fn decode_dquote_escape(&mut self, out: &mut String) -> Result<(), SqError> {
         let pos = self.i;
         let c = self
@@ -325,27 +311,8 @@ impl<'a> Lexer<'a> {
             b'n' => '\n',
             b'r' => '\r',
             b't' => '\t',
-            b'u' => {
-                let hi = self.decode_u4()?;
-                if (0xD800..=0xDBFF).contains(&hi) {
-                    if self.peek(0) != Some(b'\\') || self.peek(1) != Some(b'u') {
-                        return Err(
-                            self.err(pos, "unpaired UTF-16 high surrogate in \\uXXXX escape")
-                        );
-                    }
-                    self.i += 2;
-                    let lo = self.decode_u4()?;
-                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                        return Err(self.err(pos, "invalid UTF-16 low surrogate in \\uXXXX escape"));
-                    }
-                    let cp = 0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
-                    char::from_u32(cp).unwrap_or('\u{FFFD}')
-                } else {
-                    char::from_u32(u32::from(hi)).ok_or_else(|| {
-                        self.err(pos, "unpaired UTF-16 surrogate in \\uXXXX escape")
-                    })?
-                }
-            }
+            b'u' => decode_json_unicode_escape(self.bytes, &mut self.i, false)
+                .map_err(|msg| self.err(pos, msg))?,
             _ => return Err(self.err(pos, format!("invalid string escape '\\{}'", c as char))),
         };
         out.push(ch);

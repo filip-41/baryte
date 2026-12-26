@@ -8,7 +8,6 @@
 //!   deterministic `splitmix64` compaction).
 //! - [`DdSketch`]: Bounded relative-error quantile sketch (`alpha = 0.01`, `2,048` bins/sign,
 //!   exact additive merge) for floating-point telemetry distributions.
-//! - [`NumericSketch`]: Unified versioned binary wire envelope (`SKETCH_WIRE_VERSION = 1`).
 
 #![forbid(unsafe_code)]
 
@@ -18,21 +17,19 @@ use alloc::vec::Vec;
 
 use crate::model::columnar::hash::mix64;
 
-/// Binary wire format version for [`NumericSketch`] envelopes.
-pub const SKETCH_WIRE_VERSION: u8 = 1;
-
 /// Minimum supported [`UltraLogLog`] precision exponent (`2^8 = 256` registers).
-pub const ULL_MIN_P: u8 = 8;
+pub(crate) const ULL_MIN_P: u8 = 8;
 /// Maximum supported [`UltraLogLog`] precision exponent (`2^16 = 65,536` registers).
-pub const ULL_MAX_P: u8 = 16;
+pub(crate) const ULL_MAX_P: u8 = 16;
 /// Default [`UltraLogLog`] precision exponent (`2^12 = 4,096` registers).
-pub const ULL_DEFAULT_P: u8 = 12;
+pub(crate) const ULL_DEFAULT_P: u8 = 12;
 
 /// Default KLL accuracy parameter (`K = 200` gives `±1.33%` normalized rank error at 99% confidence).
-pub const KLL_DEFAULT_K: usize = 200;
+#[allow(dead_code)] // Used under query-core / schema feature slices.
+pub(crate) const KLL_DEFAULT_K: usize = 200;
 
 /// Default bounded bin cap per sign store for [`DdSketch`].
-pub const DDSKETCH_MAX_BINS: usize = 2_048;
+pub(crate) const DDSKETCH_MAX_BINS: usize = 2_048;
 
 macro_rules! push_le {
     ($out:expr, $($v:expr),+ $(,)?) => { $($out.extend_from_slice(&($v).to_le_bytes());)+ };
@@ -570,7 +567,7 @@ impl UltraLogLog {
 /// Returns the KLL compactor capacity at `level` given `k` and total `num_levels`.
 #[inline]
 #[must_use]
-pub fn kll_capacity_at(k: usize, num_levels: usize, level: usize) -> usize {
+pub(crate) fn kll_capacity_at(k: usize, num_levels: usize, level: usize) -> usize {
     let depth = num_levels.saturating_sub(1).saturating_sub(level);
     let mut cap = k as f64;
     for _ in 0..depth {
@@ -584,9 +581,10 @@ pub fn kll_capacity_at(k: usize, num_levels: usize, level: usize) -> usize {
 }
 
 /// Maps an `f64` to an order-preserving `u64` key (`-inf < finite < +inf < NaN`, `-0.0 == +0.0`).
+#[allow(dead_code)] // Used under query-core / schema feature slices.
 #[inline(always)]
 #[must_use]
-pub const fn f64_kll_key(v: f64) -> u64 {
+pub(crate) const fn f64_kll_key(v: f64) -> u64 {
     if v.is_nan() {
         u64::MAX
     } else if v == 0.0 {
@@ -598,9 +596,10 @@ pub const fn f64_kll_key(v: f64) -> u64 {
 }
 
 /// Maps a signed `i64` to an unsigned order-preserving `u64` key.
+#[allow(dead_code)] // Used under query-core feature slice.
 #[inline(always)]
 #[must_use]
-pub const fn i64_kll_key(v: i64) -> u64 {
+pub(crate) const fn i64_kll_key(v: i64) -> u64 {
     (v as u64) ^ (1u64 << 63)
 }
 
@@ -830,73 +829,6 @@ impl<T: Copy> FlatKll<T> {
     pub fn estimated_bytes(&self) -> usize {
         self.items.capacity() * core::mem::size_of::<T>()
             + self.level_starts.capacity() * core::mem::size_of::<usize>()
-    }
-
-    fn encode_with(&self, out: &mut Vec<u8>, to_u64: fn(T) -> u64) {
-        push_le!(
-            out,
-            to_u64(self.min_val),
-            to_u64(self.max_val),
-            self.num_levels() as u32
-        );
-        for lvl in 0..self.num_levels() {
-            let sl = self.level_slice(lvl);
-            push_le!(out, sl.len() as u32);
-            for &v in sl {
-                push_le!(out, to_u64(v));
-            }
-        }
-    }
-
-    fn decode_with(r: &mut LeReader<'_>, from_u64: fn(u64) -> T) -> Option<Self> {
-        let min_val = from_u64(r.u64()?);
-        let max_val = from_u64(r.u64()?);
-        let n_levels = r.u32()? as usize;
-        if n_levels == 0 || n_levels > 64 || n_levels > r.0.len() / 4 {
-            return None;
-        }
-        let mut levels = Vec::with_capacity(n_levels);
-        for _ in 0..n_levels {
-            let len = r.u32()? as usize;
-            if len > r.0.len() / 8 {
-                return None;
-            }
-            let items = (0..len)
-                .map(|_| Some(from_u64(r.u64()?)))
-                .collect::<Option<Vec<T>>>()?;
-            levels.push(items);
-        }
-        Some(Self::from_levels(&levels, min_val, max_val))
-    }
-}
-
-impl FlatKll<i64> {
-    /// Serializes this `i64` KLL store into compact little-endian bytes.
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        self.encode_with(out, |v| v as u64);
-    }
-
-    /// Deserializes an `i64` KLL store previously written by [`Self::encode`].
-    #[must_use]
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut r = LeReader(bytes);
-        let sk = Self::decode_with(&mut r, |v| v as i64)?;
-        r.0.is_empty().then_some(sk)
-    }
-}
-
-impl FlatKll<f64> {
-    /// Serializes this `f64` KLL store into compact little-endian bytes.
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        self.encode_with(out, f64::to_bits);
-    }
-
-    /// Deserializes an `f64` KLL store previously written by [`Self::encode`].
-    #[must_use]
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut r = LeReader(bytes);
-        let sk = Self::decode_with(&mut r, f64::from_bits)?;
-        r.0.is_empty().then_some(sk)
     }
 }
 
@@ -1151,67 +1083,6 @@ impl DdSketch {
     }
 }
 
-// ============================================================================
-// Unified Compact Versioned Binary Sketch Codec
-// ============================================================================
-
-/// Tagged wire envelope unifying all Layer-3 numeric/hash sketches under one versioned codec
-/// (`[version: u8 = SKETCH_WIRE_VERSION][kind: u8][payload...]`).
-#[derive(Debug, Clone)]
-pub enum NumericSketch {
-    /// UltraLogLog cardinality sketch (`kind = 1`).
-    UltraLogLog(UltraLogLog),
-    /// Signed 64-bit KLL quantile sketch (`kind = 2`).
-    KllI64(FlatKll<i64>),
-    /// 64-bit IEEE-754 KLL quantile sketch (`kind = 3`).
-    KllF64(FlatKll<f64>),
-    /// Relative-error DDSketch (`kind = 4`).
-    DdSketch(DdSketch),
-}
-
-impl NumericSketch {
-    /// Encodes this sketch with the versioned `[version, kind, payload]` binary header.
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(SKETCH_WIRE_VERSION);
-        match self {
-            Self::UltraLogLog(sk) => {
-                out.push(1);
-                sk.encode(out);
-            }
-            Self::KllI64(sk) => {
-                out.push(2);
-                sk.encode(out);
-            }
-            Self::KllF64(sk) => {
-                out.push(3);
-                sk.encode(out);
-            }
-            Self::DdSketch(sk) => {
-                out.push(4);
-                sk.encode(out);
-            }
-        }
-    }
-
-    /// Decodes a sketch previously encoded with [`Self::encode`], rejecting unknown versions,
-    /// unknown kinds, truncated payloads, or trailing garbage.
-    #[must_use]
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut r = LeReader(bytes);
-        if r.u8()? != SKETCH_WIRE_VERSION {
-            return None;
-        }
-        let sketch = match r.u8()? {
-            1 => Self::UltraLogLog(UltraLogLog::decode_reader(&mut r)?),
-            2 => Self::KllI64(FlatKll::decode_with(&mut r, |v| v as i64)?),
-            3 => Self::KllF64(FlatKll::decode_with(&mut r, f64::from_bits)?),
-            4 => Self::DdSketch(DdSketch::decode_reader(&mut r)?),
-            _ => return None,
-        };
-        r.0.is_empty().then_some(sketch)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,61 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_sketch_versioned_wire_codec_roundtrips_and_rejects_corrupt() {
-        let mut ull = UltraLogLog::with_precision(10);
-        for i in 0..500u64 {
-            ull.insert_hash(mix64(i));
-        }
-
-        let mut rng = 7u64;
-        let mut kll_i64 = FlatKll::from_first(0i64);
-        let mut kll_f64 = FlatKll::from_first(0.0f64);
-        let mut dd = DdSketch::new(0.01);
-        for i in 1..=300i64 {
-            kll_i64.update(i, KLL_DEFAULT_K, &mut rng, i64_kll_key);
-            kll_f64.update(i as f64 * 0.5, KLL_DEFAULT_K, &mut rng, f64_kll_key);
-            dd.update(i as f64 * 0.5);
-        }
-
-        let cases = [
-            NumericSketch::UltraLogLog(ull.clone()),
-            NumericSketch::KllI64(kll_i64.clone()),
-            NumericSketch::KllF64(kll_f64.clone()),
-            NumericSketch::DdSketch(dd.clone()),
-        ];
-        for case in &cases {
-            let mut buf = Vec::new();
-            case.encode(&mut buf);
-            assert_eq!(buf[0], SKETCH_WIRE_VERSION);
-            let dec = NumericSketch::decode(&buf).unwrap();
-            match (case, dec) {
-                (NumericSketch::UltraLogLog(a), NumericSketch::UltraLogLog(b)) => {
-                    assert_eq!(a, &b);
-                }
-                (NumericSketch::KllI64(a), NumericSketch::KllI64(b)) => {
-                    assert_eq!(a.quantile(0.5, i64_kll_key), b.quantile(0.5, i64_kll_key));
-                }
-                (NumericSketch::KllF64(a), NumericSketch::KllF64(b)) => {
-                    assert_eq!(
-                        a.quantile(0.5, f64_kll_key).to_bits(),
-                        b.quantile(0.5, f64_kll_key).to_bits()
-                    );
-                }
-                (NumericSketch::DdSketch(a), NumericSketch::DdSketch(b)) => {
-                    assert_eq!(a, &b);
-                }
-                _ => panic!("kind mismatch"),
-            }
-            // Reject wrong version, unknown kind, truncation, and trailing bytes.
-            let mut bad_ver = buf.clone();
-            bad_ver[0] = SKETCH_WIRE_VERSION + 1;
-            assert!(NumericSketch::decode(&bad_ver).is_none());
-            let mut bad_trail = buf.clone();
-            bad_trail.push(0);
-            assert!(NumericSketch::decode(&bad_trail).is_none());
-            assert!(NumericSketch::decode(&buf[..buf.len() - 1]).is_none());
-        }
-        assert!(NumericSketch::decode(&[SKETCH_WIRE_VERSION, 99]).is_none());
+    fn ultraloglog_rejects_out_of_range_precision() {
         assert!(UltraLogLog::decode(&[2, 7, 0, 0, 0, 0]).is_none());
         assert!(UltraLogLog::decode(&[2, 17, 0, 0, 0, 0]).is_none());
     }

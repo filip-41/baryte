@@ -124,6 +124,8 @@ pub enum ArrowType {
     List(Box<ArrowField>),
     /// Fixed-schema nested struct (`Struct`).
     Struct(Vec<ArrowField>),
+    /// Canonical `arrow.parquet.variant` extension (`struct<metadata, value>` of binary/view).
+    Variant(Vec<ArrowField>),
 }
 
 /// Dictionary encoding descriptor attached to an [`ArrowField`].
@@ -195,6 +197,7 @@ impl ArrowType {
                     .map(|c| (c.name.clone().into_boxed_str(), c.logical_type()))
                     .collect(),
             ),
+            Self::Variant(_) => LogicalType::Variant,
         }
     }
 }

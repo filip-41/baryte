@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::ir::EmbedMode;
-use crate::lang::{EmbedScanErrKind, hex_nib, scan_embed};
+use crate::lang::{EmbedScanErrKind, decode_json_unicode_escape, scan_embed};
 
 use super::{JqError, JqErrorKind};
 
@@ -522,34 +522,9 @@ fn lex_string_piece(
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'u' => {
-                    let u1 = read_hex4(src, file, i, esc_off)?;
-                    if (0xD800..=0xDBFF).contains(&u1) {
-                        if bytes.get(*i..*i + 2) != Some(b"\\u") {
-                            return Err(syn_err(
-                                src,
-                                file,
-                                esc_off,
-                                "Invalid \\uXXXX\\uXXXX surrogate pair escape",
-                            ));
-                        }
-                        *i += 2;
-                        let u2 = read_hex4(src, file, i, esc_off)?;
-                        if !(0xDC00..=0xDFFF).contains(&u2) {
-                            return Err(syn_err(
-                                src,
-                                file,
-                                esc_off,
-                                "Invalid \\uXXXX\\uXXXX surrogate pair escape",
-                            ));
-                        }
-                        let cp =
-                            0x10000 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
-                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                    } else if (0xDC00..=0xDFFF).contains(&u1) {
-                        out.push('\u{FFFD}');
-                    } else {
-                        out.push(char::from_u32(u32::from(u1)).unwrap_or('\u{FFFD}'));
-                    }
+                    let ch = decode_json_unicode_escape(bytes, i, true)
+                        .map_err(|msg| syn_err(src, file, esc_off, msg))?;
+                    out.push(ch);
                 }
                 other => {
                     return Err(syn_err(
@@ -570,22 +545,6 @@ fn lex_string_piece(
         *i += ch.len_utf8();
     }
     Err(syn_err(src, file, str_start, "unterminated string literal"))
-}
-
-fn read_hex4(src: &str, file: &str, i: &mut usize, err_off: usize) -> Result<u16, JqError> {
-    let bytes = src.as_bytes();
-    if *i + 4 > bytes.len() {
-        return Err(syn_err(src, file, err_off, "Invalid \\uXXXX escape"));
-    }
-    let mut val = 0u16;
-    for k in 0..4 {
-        let Some(n) = hex_nib(bytes[*i + k]) else {
-            return Err(syn_err(src, file, err_off, "Invalid \\uXXXX escape"));
-        };
-        val = (val << 4) | u16::from(n);
-    }
-    *i += 4;
-    Ok(val)
 }
 
 fn lex_embed(src: &str, file: &str, i: &mut usize, max_depth: usize) -> Result<Tok, JqError> {

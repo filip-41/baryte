@@ -51,7 +51,7 @@ pub(crate) struct EvalLimits<'a> {
 
 impl EvalLimits<'_> {
     #[cfg(test)]
-    pub const UNBOUNDED: Self = Self {
+    pub(crate) const UNBOUNDED: Self = Self {
         max_mem_bytes: 0,
         max_work: MAX_BUILTIN_WORK,
         cancel: None,
@@ -59,7 +59,7 @@ impl EvalLimits<'_> {
     };
 
     #[inline]
-    pub fn check_work(&self, local: &mut usize, msg: &'static str) -> Result<(), String> {
+    pub(crate) fn check_work(&self, local: &mut usize, msg: &'static str) -> Result<(), String> {
         if let Some(cell) = self.work_used {
             let mut total = cell.get();
             let res = check_work(&mut total, self.max_work, self.cancel, msg);
@@ -72,14 +72,14 @@ impl EvalLimits<'_> {
     }
 
     #[inline]
-    pub fn charge_work(&self, used: usize) {
+    pub(crate) fn charge_work(&self, used: usize) {
         if let Some(cell) = self.work_used {
             cell.set(cell.get().saturating_add(used));
         }
     }
 
     #[inline]
-    pub const fn str_limit(&self) -> usize {
+    pub(crate) const fn str_limit(&self) -> usize {
         if self.max_mem_bytes == 0 || self.max_mem_bytes >= MAX_GENERATED_STR_BYTES {
             MAX_GENERATED_STR_BYTES
         } else {
@@ -88,7 +88,7 @@ impl EvalLimits<'_> {
     }
 
     #[inline]
-    pub const fn elem_limit(&self, elem_bytes: usize) -> usize {
+    pub(crate) const fn elem_limit(&self, elem_bytes: usize) -> usize {
         if self.max_mem_bytes == 0 {
             MAX_FLATTEN_ELEMS
         } else {
@@ -104,7 +104,7 @@ impl EvalLimits<'_> {
     }
 
     #[inline]
-    pub const fn avail_elems(&self, owned_bytes: usize, elem_bytes: usize) -> usize {
+    pub(crate) const fn avail_elems(&self, owned_bytes: usize, elem_bytes: usize) -> usize {
         let max = self.elem_limit(elem_bytes);
         if self.max_mem_bytes == 0 {
             return max;

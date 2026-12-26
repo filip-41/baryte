@@ -5,8 +5,10 @@
 use super::SchemaError;
 use super::ir::{
     ArraySpec, BinaryEncoding, Constraint, NodeKind, NumSpec, ObjectSpec, SchemaDoc, SchemaLiteral,
-    SchemaNodeId, SchemaType as ST, StrSpec, StringFormat, SymbolId, node_flags,
+    SchemaNodeId, SchemaType as ST, StrSpec, StringFormat, SymbolId, format_literal_json,
+    node_flags, tarjan_scc,
 };
+use crate::model::write::encode_hex_lower;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -358,7 +360,7 @@ fn visit_doc_children(doc: &SchemaDoc, id: SchemaNodeId, mut f: impl FnMut(Schem
     }
 }
 fn compute_in_degrees(doc: &SchemaDoc) -> BTreeMap<SchemaNodeId, usize> {
-    let root_id = deref_doc(doc, doc.root);
+    let root_id = doc.deref(doc.root, true);
     let mut in_deg = BTreeMap::new();
     let mut visited = BTreeSet::new();
     let mut stack = vec![root_id];
@@ -367,7 +369,7 @@ fn compute_in_degrees(doc: &SchemaDoc) -> BTreeMap<SchemaNodeId, usize> {
             continue;
         }
         visit_doc_children(doc, u, |raw_c| {
-            let c = deref_doc(doc, raw_c);
+            let c = doc.deref(raw_c, true);
             *in_deg.entry(c).or_insert(0) += 1;
             if !visited.contains(&c) {
                 stack.push(c);
@@ -413,7 +415,7 @@ impl Lowerer<'_> {
         if self.d > MAX_LOWER_DEPTH {
             return Ok(T::Any);
         }
-        let id = deref_doc(self.doc, raw_id);
+        let id = self.doc.deref(raw_id, true);
         if let Some(ty) = self.memo.get(&id) {
             return Ok(ty.clone());
         }
@@ -631,7 +633,7 @@ impl Lowerer<'_> {
         add_false: &mut bool,
     ) {
         for &cid in list {
-            let dc = deref_doc(self.doc, cid);
+            let dc = self.doc.deref(cid, true);
             if !seen.insert(dc) {
                 continue;
             }
@@ -730,7 +732,7 @@ impl Lowerer<'_> {
         }
         let (mut nn, mut saw_null) = (Vec::new(), false);
         for &c in list {
-            let dc = deref_doc(self.doc, c);
+            let dc = self.doc.deref(c, true);
             if matches!(self.doc.constraint(dc), Constraint::TypeOnly(ST::NULL)) {
                 saw_null = true;
             } else {
@@ -765,7 +767,7 @@ impl Lowerer<'_> {
                 let tv = tag_vals[i].clone();
                 let vn = unique_name(&variant_name_from_tag(&tag_vals[i], i), &mut used_v);
                 let pn = self.reserve(&format!("{name}{vn}"), false);
-                if let Constraint::Object(spec) = self.doc.constraint(deref_doc(self.doc, bid)) {
+                if let Constraint::Object(spec) = self.doc.constraint(self.doc.deref(bid, true)) {
                     self.d += 1;
                     let (fields, add) = self.lower_obj_fields(spec, &pn, Some(&tag_field))?;
                     self.d -= 1;
@@ -813,7 +815,7 @@ impl Lowerer<'_> {
         }
         let objs: Vec<_> = branches
             .iter()
-            .map(|&b| match self.doc.constraint(deref_doc(self.doc, b)) {
+            .map(|&b| match self.doc.constraint(self.doc.deref(b, true)) {
                 Constraint::Object(o) => Some(o),
                 _ => None,
             })
@@ -823,7 +825,7 @@ impl Lowerer<'_> {
             let (mut vals, mut seen) = (Vec::with_capacity(objs.len()), BTreeSet::new());
             let ok = objs.iter().all(|o| {
                 o.find_prop(prop.name).is_some_and(|p| {
-                    match self.doc.constraint(deref_doc(self.doc, p.schema)) {
+                    match self.doc.constraint(self.doc.deref(p.schema, true)) {
                         Constraint::Const(SchemaLiteral::String(s))
                         | Constraint::Enum([SchemaLiteral::String(s)])
                             if seen.insert(s.clone()) =>
@@ -843,7 +845,7 @@ impl Lowerer<'_> {
     }
 }
 fn is_false(doc: &SchemaDoc, id: SchemaNodeId) -> bool {
-    doc.node(deref_doc(doc, id)).map(|n| n.kind) == Some(NodeKind::False)
+    doc.node(doc.deref(id, true)).map(|n| n.kind) == Some(NodeKind::False)
 }
 fn wrap_null(mask: ST, inner: CodegenType) -> CodegenType {
     if mask.intersects(ST::NULL) {
@@ -860,41 +862,41 @@ fn lower_type_mask(mask: ST) -> CodegenType {
         return T::Any;
     }
     let mut ps = Vec::new();
-    if mask.intersects(ST::BOOL) {
-        ps.push(T::Bool);
+    for (b, ty) in [
+        (ST::BOOL, T::Bool),
+        (
+            if mask.intersects(ST::NUMBER) {
+                ST::NUMBER
+            } else {
+                ST::SEMANTIC_INT
+            },
+            if mask.intersects(ST::NUMBER) {
+                T::Float
+            } else {
+                T::Int
+            },
+        ),
+        (
+            ST::STRING,
+            T::String {
+                format: None,
+                min_len: None,
+                max_len: None,
+            },
+        ),
+        (ST::BINARY, T::Bytes),
+        (ST::ARRAY, T::Array(Box::new(T::Any))),
+        (ST::OBJECT, T::Map(Box::new(T::Any))),
+    ] {
+        if mask.intersects(b) {
+            ps.push(ty);
+        }
     }
-    if mask.intersects(ST::NUMBER) {
-        ps.push(T::Float);
-    } else if mask.intersects(ST::SEMANTIC_INT) {
-        ps.push(T::Int);
+    match ps.len() {
+        0 => T::Null,
+        1 => wrap_null(mask, ps.remove(0)),
+        _ => wrap_null(mask, T::Union(ps)),
     }
-    if mask.intersects(ST::STRING) {
-        ps.push(T::String {
-            format: None,
-            min_len: None,
-            max_len: None,
-        });
-    }
-    if mask.intersects(ST::BINARY) {
-        ps.push(T::Bytes);
-    }
-    if mask.intersects(ST::ARRAY) {
-        ps.push(T::Array(Box::new(T::Any)));
-    }
-    if mask.intersects(ST::OBJECT) {
-        ps.push(T::Map(Box::new(T::Any)));
-    }
-    if ps.is_empty() {
-        return T::Null;
-    }
-    wrap_null(
-        mask,
-        if ps.len() == 1 {
-            ps.remove(0)
-        } else {
-            T::Union(ps)
-        },
-    )
 }
 fn lower_numeric(mask: ST, spec: &NumSpec) -> CodegenType {
     let base = if !mask.intersects(ST::NUMBER) && mask.intersects(ST::SEMANTIC_INT) {
@@ -913,8 +915,8 @@ fn lower_string(mask: ST, spec: &StrSpec) -> CodegenType {
     let min_len = (spec.min_len_chars > 0).then_some(spec.min_len_chars);
     let format = spec
         .format
-        .and_then(fmt_name_from_u16)
-        .map(StringFormat::from_json_name);
+        .and_then(StringFormat::from_u16)
+        .filter(|f| f.as_json_name().is_some());
     wrap_null(
         mask,
         T::String {
@@ -1014,46 +1016,13 @@ fn mark_recursive_cycles_tarjan(ir: &mut CodegenIr) {
             }
         });
     }
-    let (mut idx_of, mut low, mut on_stk) = (vec![u32::MAX; n], vec![0u32; n], vec![false; n]);
-    let (mut tstk, mut cstk, mut scc_id, mut scc_sz, mut cur) =
-        (Vec::new(), Vec::new(), vec![0usize; n], Vec::new(), 0u32);
-    for s in 0..n {
-        if idx_of[s] != u32::MAX {
-            continue;
+    let (mut scc_id, mut scc_sz) = (vec![0usize; n], Vec::new());
+    tarjan_scc(&adj, |comp| {
+        for &w in comp {
+            scc_id[w] = scc_sz.len();
         }
-        (idx_of[s], low[s], cur, on_stk[s]) = (cur, cur, cur + 1, true);
-        tstk.push(s);
-        cstk.push((s, 0usize));
-        while let Some((v, ne)) = cstk.last_mut() {
-            let v = *v;
-            if *ne < adj[v].len() {
-                let w = adj[v][*ne];
-                *ne += 1;
-                if idx_of[w] == u32::MAX {
-                    (idx_of[w], low[w], cur, on_stk[w]) = (cur, cur, cur + 1, true);
-                    tstk.push(w);
-                    cstk.push((w, 0));
-                } else if on_stk[w] {
-                    low[v] = low[v].min(idx_of[w]);
-                }
-            } else {
-                cstk.pop();
-                if let Some(&(p, _)) = cstk.last() {
-                    low[p] = low[p].min(low[v]);
-                }
-                if low[v] == idx_of[v] {
-                    let (cid, mut cnt) = (scc_sz.len(), 0usize);
-                    while let Some(w) = tstk.pop() {
-                        (on_stk[w], scc_id[w], cnt) = (false, cid, cnt + 1);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    scc_sz.push(cnt);
-                }
-            }
-        }
-    }
+        scc_sz.push(comp.len());
+    });
     for (u, decl) in ir.decls.iter_mut().enumerate() {
         let us = scc_id[u];
         visit_decl_mut(decl, false, &mut |name, boxed| {
@@ -1091,46 +1060,37 @@ fn ir_uses_never(ir: &CodegenIr) -> bool {
         })
 }
 fn find_cyclic_aliases(ir: &CodegenIr) -> BTreeSet<String> {
-    let mut alias_names = Vec::new();
-    let mut idx_map = BTreeMap::new();
+    let aliases: BTreeMap<&str, usize> = ir
+        .decls
+        .iter()
+        .filter_map(|d| matches!(d, D::Alias { .. }).then_some(d.name()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| (n, i))
+        .collect();
+    let mut adj = vec![Vec::new(); aliases.len()];
     for d in &ir.decls {
-        if let D::Alias { name, .. } = d {
-            idx_map.insert(name.as_str(), alias_names.len());
-            alias_names.push(name.as_str());
-        }
-    }
-    if alias_names.is_empty() {
-        return BTreeSet::new();
-    }
-    let mut adj = vec![Vec::new(); alias_names.len()];
-    for d in &ir.decls {
-        if let D::Alias { name, target, .. } = d
-            && let Some(&u) = idx_map.get(name.as_str())
-        {
+        if let D::Alias { name, target, .. } = d {
             let mut t = target.clone();
             visit_types_mut(&mut t, true, &mut |n, _| {
-                if let Some(&v) = idx_map.get(n.as_str()) {
-                    adj[u].push(v);
+                if let Some(&v) = aliases.get(n.as_str()) {
+                    adj[aliases[name.as_str()]].push(v);
                 }
             });
         }
     }
-    let mut out = BTreeSet::new();
-    for start in 0..alias_names.len() {
-        let mut seen = vec![false; alias_names.len()];
-        let mut stk = adj[start].clone();
-        while let Some(v) = stk.pop() {
-            if v == start {
-                out.insert(String::from(alias_names[start]));
-                break;
-            }
-            if !seen[v] {
-                seen[v] = true;
-                stk.extend_from_slice(&adj[v]);
-            }
+    let mut cyclic = vec![false; adj.len()];
+    tarjan_scc(&adj, |comp| {
+        for &u in comp {
+            cyclic[u] = comp.len() > 1 || adj[u].contains(&u);
         }
-    }
-    out
+    });
+    aliases
+        .into_iter()
+        .filter(|&(_, i)| cyclic[i])
+        .map(|(n, _)| String::from(n))
+        .collect()
 }
 fn rs_rename(out: &mut String, ind: &str, sr: bool, wire: &str, ident: &str) {
     if sr && ident.strip_prefix("r#").unwrap_or(ident) != wire {
@@ -1412,63 +1372,76 @@ fn emit_python(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                     .iter()
                     .map(|f| (unique_name(&py_ident(&f.wire_name), &mut used), f))
                     .collect();
-                if is_dc {
-                    let _ = writeln!(out, "@dataclass\nclass {name}:");
-                    if let Some(d) = description {
+                let py_doc = |out: &mut String, desc: &Option<String>| {
+                    if let Some(d) = desc {
                         let _ = writeln!(out, "{ind}\"\"\"{}\"\"\"", escape_str(d));
                     }
+                };
+                if is_dc {
+                    let _ = writeln!(out, "@dataclass\nclass {name}:");
+                    py_doc(&mut out, description);
                     if named_fields.is_empty() {
                         let _ = writeln!(out, "{ind}pass");
                     } else {
-                        let mut ord: Vec<&(String, &CodegenField)> = named_fields.iter().collect();
+                        let mut ord: Vec<_> = named_fields.iter().collect();
                         ord.sort_by_key(|(_, f)| !f.required);
                         for (id, f) in ord {
                             let pt = py_type(&f.ty);
-                            if !f.required {
-                                let suf = if matches!(f.ty, T::Nullable(_)) {
-                                    ""
-                                } else {
-                                    " | None"
-                                };
-                                let _ = writeln!(out, "{ind}{id}: {pt}{suf} = None");
+                            let suf = if f.required {
+                                ""
+                            } else if matches!(f.ty, T::Nullable(_)) {
+                                " = None"
                             } else {
-                                let _ = writeln!(out, "{ind}{id}: {pt}");
-                            }
+                                " | None = None"
+                            };
+                            let _ = writeln!(out, "{ind}{id}: {pt}{suf}");
                         }
                     }
                 } else {
-                    let req_fs: Vec<_> = named_fields.iter().filter(|(_, f)| f.required).collect();
-                    let opt_fs: Vec<_> = named_fields.iter().filter(|(_, f)| !f.required).collect();
+                    let (req_fs, opt_fs): (Vec<_>, Vec<_>) =
+                        named_fields.iter().partition(|(_, f)| f.required);
+                    let emit_td =
+                        |out: &mut String,
+                         hdr: &str,
+                         desc: &Option<String>,
+                         fs: &[&(String, &CodegenField)]| {
+                            let _ = writeln!(out, "{hdr}");
+                            py_doc(out, desc);
+                            if fs.is_empty() {
+                                let _ = writeln!(out, "{ind}pass");
+                            }
+                            for (id, f) in fs {
+                                let _ = writeln!(out, "{ind}{id}: {}", py_type(&f.ty));
+                            }
+                        };
                     if !req_fs.is_empty() && !opt_fs.is_empty() {
                         let base = format!("_{name}Required");
-                        let _ = writeln!(out, "class {base}(TypedDict):");
-                        for (id, f) in &req_fs {
-                            let _ = writeln!(out, "{ind}{id}: {}", py_type(&f.ty));
-                        }
-                        let _ = writeln!(out, "\n\nclass {name}({base}, total=False):");
-                        if let Some(d) = description {
-                            let _ = writeln!(out, "{ind}\"\"\"{}\"\"\"", escape_str(d));
-                        }
-                        for (id, f) in &opt_fs {
-                            let _ = writeln!(out, "{ind}{id}: {}", py_type(&f.ty));
-                        }
+                        emit_td(
+                            &mut out,
+                            &format!("class {base}(TypedDict):"),
+                            &None,
+                            &req_fs,
+                        );
+                        out.push_str("\n\n");
+                        emit_td(
+                            &mut out,
+                            &format!("class {name}({base}, total=False):"),
+                            description,
+                            &opt_fs,
+                        );
                     } else {
-                        let tot = if req_fs.len() == named_fields.len() {
+                        let tot = if opt_fs.is_empty() {
                             ""
                         } else {
                             ", total=False"
                         };
-                        let _ = writeln!(out, "class {name}(TypedDict{tot}):");
-                        if let Some(d) = description {
-                            let _ = writeln!(out, "{ind}\"\"\"{}\"\"\"", escape_str(d));
-                        }
-                        if named_fields.is_empty() {
-                            let _ = writeln!(out, "{ind}pass");
-                        } else {
-                            for (id, f) in &named_fields {
-                                let _ = writeln!(out, "{ind}{id}: {}", py_type(&f.ty));
-                            }
-                        }
+                        let all: Vec<_> = named_fields.iter().collect();
+                        emit_td(
+                            &mut out,
+                            &format!("class {name}(TypedDict{tot}):"),
+                            description,
+                            &all,
+                        );
                     }
                 }
             }
@@ -1575,7 +1548,7 @@ fn node_allows_null(doc: &SchemaDoc, id: SchemaNodeId, depth: usize) -> bool {
     if depth > MAX_LOWER_DEPTH {
         return true;
     }
-    let id = deref_doc(doc, id);
+    let id = doc.deref(id, true);
     let Some(node) = doc.node(id) else {
         return true;
     };
@@ -1616,7 +1589,7 @@ fn emit_sql_ddl(doc: &SchemaDoc, ir: &CodegenIr, opts: &CodegenOptions) -> Strin
         "CREATE TABLE {} (\n",
         sql_ident(if raw.is_empty() { "root" } else { &raw })
     );
-    let root_id = deref_doc(doc, doc.root);
+    let root_id = doc.deref(doc.root, true);
     let mut used_cols = BTreeSet::new();
     if let Constraint::Object(obj) = doc.constraint(root_id)
         && !obj.props.is_empty()
@@ -1631,7 +1604,7 @@ fn emit_sql_ddl(doc: &SchemaDoc, ir: &CodegenIr, opts: &CodegenOptions) -> Strin
         for (i, (k, prop)) in sorted.iter().enumerate() {
             let (col, target) = (
                 unique_sql_col(k, &mut used_cols),
-                deref_doc(doc, prop.schema),
+                doc.deref(prop.schema, true),
             );
             let node = doc.node(target);
             let (ty, checks) = sql_col_type_and_checks(doc, target, &col);
@@ -1681,22 +1654,22 @@ fn emit_sql_ddl(doc: &SchemaDoc, ir: &CodegenIr, opts: &CodegenOptions) -> Strin
 fn common_sql_enum_type(types: &[&str]) -> Option<&'static str> {
     let first = *types.first()?;
     if types.iter().all(|&t| t == first) {
-        return Some(match first {
+        Some(match first {
             "BOOLEAN" => "BOOLEAN",
             "BIGINT" => "BIGINT",
             "DOUBLE PRECISION" => "DOUBLE PRECISION",
             "TEXT" => "TEXT",
             "BYTEA" => "BYTEA",
             _ => "JSON",
-        });
-    }
-    if types
+        })
+    } else if types
         .iter()
         .all(|&t| matches!(t, "BIGINT" | "DOUBLE PRECISION"))
     {
-        return Some("DOUBLE PRECISION");
+        Some("DOUBLE PRECISION")
+    } else {
+        None
     }
-    None
 }
 fn sql_col_type_and_checks(doc: &SchemaDoc, id: SchemaNodeId, col: &str) -> (String, Vec<String>) {
     let mut checks = Vec::new();
@@ -1779,10 +1752,19 @@ fn sql_lit(lit: &SchemaLiteral) -> (String, String) {
         SchemaLiteral::Number(d) if d.is_integer() => ("BIGINT".into(), format!("{d}")),
         SchemaLiteral::Number(d) => ("DOUBLE PRECISION".into(), format!("{d}")),
         SchemaLiteral::String(s) => ("TEXT".into(), format!("'{}'", s.replace('\'', "''"))),
-        SchemaLiteral::Binary(b) => ("BYTEA".into(), format!("'\\x{}'", encode_hex(b))),
+        SchemaLiteral::Binary(b) => {
+            let mut h = String::with_capacity(b.len() * 2 + 4);
+            h.push_str("'\\x");
+            encode_hex_lower(b, &mut h);
+            h.push('\'');
+            ("BYTEA".into(), h)
+        }
         SchemaLiteral::Array(_) | SchemaLiteral::Object(_) => (
             "JSON".into(),
-            format!("'{}'", lit_json(lit).replace('\'', "''")),
+            format!(
+                "'{}'",
+                format_literal_json(lit, BinaryEncoding::Base64, true).replace('\'', "''")
+            ),
         ),
     }
 }
@@ -1859,7 +1841,7 @@ fn fmt_jobj(m: &JMap, ind: &str, lvl: usize) -> String {
     fmt_jseq('{', '}', &items, ind, lvl)
 }
 fn emit_json_schema_202012(doc: &SchemaDoc, opts: &CodegenOptions) -> Res<String> {
-    let root_id = deref_doc(doc, doc.root);
+    let root_id = doc.deref(doc.root, true);
     let in_deg = compute_in_degrees(doc);
     let hoist: BTreeSet<SchemaNodeId> = in_deg
         .into_iter()
@@ -1952,7 +1934,7 @@ impl JsonSchemaEmitter<'_> {
         if lvl > MAX_LOWER_DEPTH {
             return Ok("true".into());
         }
-        let id = deref_doc(self.doc, raw_id);
+        let id = self.doc.deref(raw_id, true);
         if matches!(self.doc.constraint(id), Constraint::False) {
             return Ok("false".into());
         }
@@ -1978,7 +1960,7 @@ impl JsonSchemaEmitter<'_> {
             self.defs
                 .entry(dn.clone())
                 .or_insert_with(|| o.fmt(self.ind, 2));
-            if id != deref_doc(self.doc, self.doc.root) {
+            if id != self.doc.deref(self.doc.root, true) {
                 return Ok(self.ref_json(&dn, lvl));
             }
         }
@@ -2005,12 +1987,17 @@ impl JsonSchemaEmitter<'_> {
         }
         Ok(())
     }
-    fn emit_map(&mut self, o: &mut JObj, k: &str, pairs: Vec<(String, SchemaNodeId)>) -> Res<()> {
-        if !pairs.is_empty() {
-            let mut m = JMap::new();
-            for (key, cid) in pairs {
-                m.insert(key, self.emit_node(cid, self.d + 2)?);
-            }
+    fn emit_map(
+        &mut self,
+        o: &mut JObj,
+        k: &str,
+        pairs: impl IntoIterator<Item = (String, SchemaNodeId)>,
+    ) -> Res<()> {
+        let mut m = JMap::new();
+        for (key, cid) in pairs {
+            m.insert(key, self.emit_node(cid, self.d + 2)?);
+        }
+        if !m.is_empty() {
             o.s(k, fmt_jobj(&m, self.ind, self.d + 1));
         }
         Ok(())
@@ -2030,7 +2017,7 @@ impl JsonSchemaEmitter<'_> {
             let dl = m
                 .default_literal
                 .and_then(|i| self.doc.literals.get(i as usize))
-                .map(|l| lit_json_enc(l, bin_enc));
+                .map(|l| format_literal_json(l, bin_enc, true));
             o.opt("default", dl);
             o.b("deprecated", m.deprecated);
             o.b("readOnly", m.read_only);
@@ -2039,9 +2026,12 @@ impl JsonSchemaEmitter<'_> {
         match self.doc.constraint(id) {
             Constraint::True | Constraint::False => {}
             Constraint::TypeOnly(m) => insert_type_kw(&mut o.0, m, self.ind, d + 1),
-            Constraint::Const(l) => o.s("const", lit_json_enc(l, bin_enc)),
+            Constraint::Const(l) => o.s("const", format_literal_json(l, bin_enc, true)),
             Constraint::Enum(ls) => {
-                let xs: Vec<_> = ls.iter().map(|l| lit_json_enc(l, bin_enc)).collect();
+                let xs: Vec<_> = ls
+                    .iter()
+                    .map(|l| format_literal_json(l, bin_enc, true))
+                    .collect();
                 o.s("enum", fmt_jseq('[', ']', &xs, self.ind, d + 1));
             }
             Constraint::Numeric(s) => {
@@ -2072,7 +2062,8 @@ impl JsonSchemaEmitter<'_> {
                     .and_then(|r| self.doc.regex_specs.get(r as usize))
                     .map(|p| qstr(&p.raw));
                 o.opt("pattern", pat);
-                o.opt("format", s.format.and_then(fmt_name_from_u16).map(qstr));
+                let fmt = s.format.and_then(StringFormat::from_u16);
+                o.opt("format", fmt.and_then(StringFormat::as_json_name).map(qstr));
             }
             Constraint::Binary(s) => {
                 let mask = node.types.without(ST::BINARY).union(ST::STRING);
@@ -2094,27 +2085,32 @@ impl JsonSchemaEmitter<'_> {
             }
             Constraint::Object(s) => {
                 insert_type_kw(&mut o.0, node.types, self.ind, d + 1);
-                let mut ps = Vec::new();
-                for p in &s.props {
-                    if let Some(k) = self.doc.sym(p.name) {
-                        ps.push((k.into(), p.schema));
-                    }
-                }
+                let ps: Vec<_> = s
+                    .props
+                    .iter()
+                    .filter_map(|p| self.doc.sym(p.name).map(|k| (k.into(), p.schema)))
+                    .collect();
                 self.emit_map(&mut o, "properties", ps)?;
                 o.opt("required", self.syms_arr(&s.required, d + 1));
-                let mut pps = Vec::new();
-                for p in &s.pattern_props {
-                    if let Some(r) = self.doc.regex_specs.get(p.regex_id as usize) {
-                        pps.push((r.raw.clone(), p.schema));
-                    }
-                }
+                let pps: Vec<_> = s
+                    .pattern_props
+                    .iter()
+                    .filter_map(|p| {
+                        self.doc
+                            .regex_specs
+                            .get(p.regex_id as usize)
+                            .map(|r| (r.raw.clone(), p.schema))
+                    })
+                    .collect();
                 self.emit_map(&mut o, "patternProperties", pps)?;
-                let subs = [
-                    ("propertyNames", s.property_names),
-                    ("additionalProperties", s.additional_props),
-                    ("unevaluatedProperties", s.unevaluated_props),
-                ];
-                self.emit_subs(&mut o, &subs)?;
+                self.emit_subs(
+                    &mut o,
+                    &[
+                        ("propertyNames", s.property_names),
+                        ("additionalProperties", s.additional_props),
+                        ("unevaluatedProperties", s.unevaluated_props),
+                    ],
+                )?;
                 let mut dm = JObj(JMap::new());
                 for dr in &s.dep_required {
                     if let Some(t) = self.doc.sym(dr.trigger) {
@@ -2124,12 +2120,11 @@ impl JsonSchemaEmitter<'_> {
                 if !dm.0.is_empty() {
                     o.s("dependentRequired", dm.fmt(self.ind, d + 1));
                 }
-                let mut dss = Vec::new();
-                for ds in &s.dep_schemas {
-                    if let Some(t) = self.doc.sym(ds.trigger) {
-                        dss.push((t.into(), ds.schema));
-                    }
-                }
+                let dss: Vec<_> = s
+                    .dep_schemas
+                    .iter()
+                    .filter_map(|ds| self.doc.sym(ds.trigger).map(|t| (t.into(), ds.schema)))
+                    .collect();
                 self.emit_map(&mut o, "dependentSchemas", dss)?;
                 o.u32("minProperties", (s.min_props > 0).then_some(s.min_props));
                 o.u32("maxProperties", s.max_props);
@@ -2204,84 +2199,12 @@ fn insert_type_kw(obj: &mut JMap, mask: ST, ind: &str, lvl: usize) {
         obj.insert("type".into(), fmt_jseq('[', ']', &ns, ind, lvl));
     }
 }
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-fn encode_base64(bytes: &[u8]) -> String {
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
-        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64[((n >> 18) & 0x3f) as usize] as char);
-        out.push(B64[((n >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64[((n >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-fn lit_json(lit: &SchemaLiteral) -> String {
-    lit_json_enc(lit, BinaryEncoding::Base64)
-}
-fn lit_json_enc(lit: &SchemaLiteral, enc: BinaryEncoding) -> String {
-    match lit {
-        SchemaLiteral::Null => "null".into(),
-        SchemaLiteral::Bool(b) => if *b { "true" } else { "false" }.into(),
-        SchemaLiteral::Number(d) => format!("{d}"),
-        SchemaLiteral::String(s) => qstr(s),
-        SchemaLiteral::Binary(b) => qstr(&if enc == BinaryEncoding::Hex {
-            encode_hex(b)
-        } else {
-            encode_base64(b)
-        }),
-        SchemaLiteral::Array(a) => format!("[{}]", join_map(a, ", ", |e| lit_json_enc(e, enc))),
-        SchemaLiteral::Object(es) => {
-            let m: JMap = es
-                .iter()
-                .map(|(k, v)| (k.clone(), lit_json_enc(v, enc)))
-                .collect();
-            format!(
-                "{{{}}}",
-                m.iter()
-                    .map(|(k, v)| format!("{}: {v}", qstr(k)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-    }
-}
 // Identifier sanitization, keyword escaping, and format helpers.
 fn qstr(s: &str) -> String {
     format!("\"{}\"", escape_str(s))
 }
 fn join_map<X>(xs: &[X], sep: &str, f: impl Fn(&X) -> String) -> String {
     xs.iter().map(f).collect::<Vec<_>>().join(sep)
-}
-fn deref_doc(doc: &SchemaDoc, mut id: SchemaNodeId) -> SchemaNodeId {
-    for _ in 0..MAX_LOWER_DEPTH {
-        match doc.constraint(id) {
-            Constraint::StaticRef { target, .. } if target != id => id = target,
-            Constraint::DynamicRef { fallback, .. } if fallback != id => id = fallback,
-            _ => break,
-        }
-    }
-    id
 }
 fn emit_doc(out: &mut String, pfx: &str, desc: Option<&str>, ind: &str) {
     if let Some(d) = desc {
@@ -2427,7 +2350,6 @@ const RUST_KW: &str = "abstract as async await become box break const continue d
 const TS_KW: &str = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield";
 const PY_KW: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case type";
 const SQL_KW: &str = "all alter and as by case check create date default delete distinct drop else end from group having in index insert into is join key limit not null offset on or order primary select set table then time timestamp type union unique update user value values when where";
-const FMT_LIST: &str = "date-time date time duration email idn-email hostname idn-hostname ipv4 ipv6 uri uri-reference iri iri-reference uuid uri-template json-pointer relative-json-pointer regex";
 fn rust_field_ident(wire: &str) -> String {
     let s = to_snake_case(wire);
     if matches!(s.as_str(), "self" | "Self" | "super" | "crate") {
@@ -2483,12 +2405,6 @@ fn sql_ident(w: &str) -> String {
     } else {
         format!("\"{}\"", w.replace('"', "\"\""))
     }
-}
-fn fmt_name_from_u16(code: u16) -> Option<&'static str> {
-    (1..=19)
-        .contains(&code)
-        .then(|| FMT_LIST.split_ascii_whitespace().nth((code - 1) as usize))
-        .flatten()
 }
 
 #[cfg(test)]

@@ -25,7 +25,6 @@ use crate::model::{
     DemandSink, NodeKind as TapeKind, NodeRole, SinkAction, TreeTape, node_flags as tape_flags,
     unescape_json_string,
 };
-use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -136,6 +135,24 @@ fn path_key_bytes(key: &[PathSeg]) -> usize {
             })
             .sum::<usize>()
 }
+fn map_key_bytes<V>(m: &BTreeMap<String, V>) -> usize {
+    m.keys().map(|k| 48 + k.capacity()).sum()
+}
+fn evict_min_entry(m: &mut BTreeMap<String, u64>) -> Option<(u64, usize)> {
+    let (k, v, cap) = m
+        .iter()
+        .min_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| kb.cmp(ka)))
+        .map(|(k, &v)| (k.clone(), v, k.capacity()))?;
+    m.remove(&k);
+    Some((v, 48 + cap))
+}
+fn wildcard_path(base: &[PathSeg], tail: &[PathSeg]) -> PathKey {
+    let mut out = Vec::with_capacity(base.len() + 1 + tail.len());
+    out.extend_from_slice(base);
+    out.push(PathSeg::MapVal);
+    out.extend_from_slice(tail);
+    out
+}
 fn path_entry_bytes(key: &[PathSeg], st: &PathStats) -> usize {
     48usize
         .saturating_add(path_key_bytes(key))
@@ -182,11 +199,7 @@ impl ShapeCluster {
     }
     fn estimated_bytes(&self) -> usize {
         core::mem::size_of::<Self>()
-            + self
-                .key_counts
-                .keys()
-                .map(|k| 48 + k.capacity())
-                .sum::<usize>()
+            + map_key_bytes(&self.key_counts)
             + self
                 .const_strs
                 .iter()
@@ -302,16 +315,8 @@ impl PathStats {
             + self.num_kll.as_ref().map_or(0, FlatKll::estimated_bytes)
             + self.num_dd.as_ref().map_or(0, DdSketch::estimated_bytes)
             + self.arr_pos_types.capacity() * core::mem::size_of::<ST>()
-            + self
-                .str_top_k
-                .keys()
-                .map(|k| 48 + k.capacity())
-                .sum::<usize>()
-            + self
-                .prop_presence
-                .keys()
-                .map(|k| 48 + k.capacity())
-                .sum::<usize>()
+            + map_key_bytes(&self.str_top_k)
+            + map_key_bytes(&self.prop_presence)
             + self.shapes.capacity() * core::mem::size_of::<ShapeCluster>()
             + self
                 .shapes
@@ -337,15 +342,7 @@ impl PathStats {
             .get_or_insert_with(|| DdSketch::new(0.01))
             .update(v);
     }
-    fn evict_top_k_min(&mut self) -> Option<(u64, usize)> {
-        let (k, v, cap) = self
-            .str_top_k
-            .iter()
-            .min_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| kb.cmp(ka)))
-            .map(|(k, &v)| (k.clone(), v, k.capacity()))?;
-        self.str_top_k.remove(&k);
-        Some((v, 48 + cap))
-    }
+
     /// Observes a scalar and returns `(removed_bytes, added_bytes)` for incremental budget updates.
     fn observe_scalar(
         &mut self,
@@ -417,7 +414,7 @@ impl PathStats {
                     self.str_top_k.insert(owned, 1);
                 } else {
                     self.flags |= F_TOPK_OVF;
-                    if let Some((vc, evicted)) = self.evict_top_k_min() {
+                    if let Some((vc, evicted)) = evict_min_entry(&mut self.str_top_k) {
                         sub = evicted;
                         let owned = String::from(s);
                         add = 48 + owned.capacity();
@@ -449,16 +446,7 @@ impl PathStats {
             *d = d.union(t);
         }
     }
-    fn evict_prop_min(&mut self) {
-        if let Some(k) = self
-            .prop_presence
-            .iter()
-            .min_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| kb.cmp(ka)))
-            .map(|(k, _)| k.clone())
-        {
-            self.prop_presence.remove(&k);
-        }
-    }
+
     fn add_prop(&mut self, k: &str, c: u64) {
         if k.len() > MAX_KEY_BYTES {
             self.flags |= F_PROP_OVF;
@@ -470,7 +458,7 @@ impl PathStats {
             self.prop_presence.insert(k.into(), c);
             if self.prop_presence.len() > MAX_PROP_PRESENCE {
                 self.flags |= F_PROP_OVF;
-                self.evict_prop_min();
+                let _ = evict_min_entry(&mut self.prop_presence);
             }
         }
     }
@@ -536,23 +524,35 @@ impl PathStats {
         self.enum_cap = self.enum_cap.max(other.enum_cap);
         self.shape_cap = self.shape_cap.max(other.shape_cap);
         self.format_mask &= other.format_mask;
-        for (k, &c) in &other.str_top_k {
-            let e = self.str_top_k.entry(k.clone()).or_insert(0);
-            *e = e.saturating_add(c);
-        }
-        while self.str_top_k.len() > self.enum_cap {
-            self.flags |= F_TOPK_OVF;
-            self.evict_top_k_min();
-        }
+        let merge_counts = |flags: &mut u16,
+                            dst: &mut BTreeMap<String, u64>,
+                            src: &BTreeMap<String, u64>,
+                            cap,
+                            ovf| {
+            for (k, &c) in src {
+                let e = dst.entry(k.clone()).or_insert(0);
+                *e = e.saturating_add(c);
+            }
+            while dst.len() > cap {
+                *flags |= ovf;
+                let _ = evict_min_entry(dst);
+            }
+        };
+        merge_counts(
+            &mut self.flags,
+            &mut self.str_top_k,
+            &other.str_top_k,
+            self.enum_cap,
+            F_TOPK_OVF,
+        );
         self.merge_pos(&other.arr_pos_types);
-        for (k, &c) in &other.prop_presence {
-            let e = self.prop_presence.entry(k.clone()).or_insert(0);
-            *e = e.saturating_add(c);
-        }
-        while self.prop_presence.len() > MAX_PROP_PRESENCE {
-            self.flags |= F_PROP_OVF;
-            self.evict_prop_min();
-        }
+        merge_counts(
+            &mut self.flags,
+            &mut self.prop_presence,
+            &other.prop_presence,
+            MAX_PROP_PRESENCE,
+            F_PROP_OVF,
+        );
         for cl in &other.shapes {
             self.insert_shape_no_trunc(cl.clone());
         }
@@ -661,10 +661,7 @@ impl SchemaInferrer {
             self.estimated_bytes = self
                 .estimated_bytes
                 .saturating_sub(path_entry_bytes(&old_key, &st));
-            let mut dst = Vec::with_capacity(old_key.len());
-            dst.extend_from_slice(parent);
-            dst.push(PathSeg::MapVal);
-            dst.extend_from_slice(&old_key[prefix.len()..]);
+            let dst = wildcard_path(parent, &old_key[prefix.len()..]);
             if let Some(cur) = self.paths.get_mut(&dst) {
                 let before = cur.estimated_bytes();
                 cur.merge(&st, seed);
@@ -786,10 +783,7 @@ impl SchemaInferrer {
                 continue;
             }
             self.mark_parent_ovf(&key[..d - 1]);
-            let mut wc = Vec::with_capacity(key.len());
-            wc.extend_from_slice(&key[..d - 1]);
-            wc.push(PathSeg::MapVal);
-            wc.extend_from_slice(&key[d..]);
+            let wc = wildcard_path(&key[..d - 1], &key[d..]);
             if self.paths.contains_key(&wc) {
                 return Some(wc);
             }
@@ -1028,6 +1022,7 @@ enum KeyState {
     Named(String),
     Oversized,
 }
+#[derive(Clone)]
 enum FrameKind {
     Obj {
         props: BTreeMap<String, Option<String>>,
@@ -1324,20 +1319,7 @@ impl<'a> StreamObs<'a> {
         let dup_tuple = tuple_path.filter(|tp| path.as_ref() != Some(tp));
         match (path, dup_tuple) {
             (Some(p), Some(tp)) => {
-                let kind2 = match &kind {
-                    FrameKind::Obj {
-                        props,
-                        total_keys,
-                        prop_ovf,
-                        shape_ovf,
-                    } => FrameKind::Obj {
-                        props: props.clone(),
-                        total_keys: *total_keys,
-                        prop_ovf: *prop_ovf,
-                        shape_ovf: *shape_ovf,
-                    },
-                    FrameKind::Arr(idx, pos) => FrameKind::Arr(*idx, pos.clone()),
-                };
+                let kind2 = kind.clone();
                 self.apply_close_stats(&p, kind, false);
                 self.apply_close_stats(&tp, kind2, true);
             }
@@ -1384,10 +1366,7 @@ impl DemandSink for InferJsonSink<'_> {
                 } else {
                     raw
                 };
-                let txt = match core::str::from_utf8(bytes) {
-                    Ok(s) => Cow::Borrowed(s),
-                    Err(_) => String::from_utf8_lossy(bytes),
-                };
+                let txt = String::from_utf8_lossy(bytes);
                 if role == NodeRole::Key {
                     self.obs.set_key_str(&txt);
                 } else {
@@ -1598,10 +1577,8 @@ fn feed_ts64(obs: &mut StreamObs<'_>, ticks: i64, unit: crate::model::columnar::
 }
 #[cfg(feature = "__columnar")]
 fn feed_str_bytes(obs: &mut StreamObs<'_>, b: &[u8]) {
-    match core::str::from_utf8(b) {
-        Ok(s) => obs.scalar(ObsScalar::Str(s)),
-        Err(_) => obs.scalar(ObsScalar::Str(&String::from_utf8_lossy(b))),
-    }
+    let s = String::from_utf8_lossy(b);
+    obs.scalar(ObsScalar::Str(&s));
 }
 #[cfg(feature = "__columnar")]
 fn feed_variant_ref(obs: &mut StreamObs<'_>, vref: VariantRef<'_>, depth: usize) {
@@ -1639,10 +1616,7 @@ fn feed_variant_ref(obs: &mut StreamObs<'_>, vref: VariantRef<'_>, depth: usize)
             if depth < MAX_DEPTH {
                 for i in 0..obj.len() {
                     if let Some((kb, val)) = obj.get_at(i) {
-                        match core::str::from_utf8(kb) {
-                            Ok(s) => obs.set_key_str(s),
-                            Err(_) => obs.set_key_str(&String::from_utf8_lossy(kb)),
-                        }
+                        obs.set_key_str(&String::from_utf8_lossy(kb));
                         feed_variant_ref(obs, val, depth + 1);
                     }
                 }
@@ -1953,11 +1927,7 @@ impl Builder<'_> {
             } else {
                 self.child(path, PathSeg::Prop(k.clone()))?
             };
-            spec.props.push(PropEntry {
-                name: sym,
-                schema,
-                bit_slot: 0,
-            });
+            spec.props.push(PropEntry { name: sym, schema });
             if (w & W_REQ) == 0 && cnt == req && req > 0 {
                 spec.required.push(sym);
             }
@@ -1975,10 +1945,7 @@ impl Builder<'_> {
             {
                 return;
             }
-            let mut dst = Vec::with_capacity(k.len());
-            dst.extend_from_slice(path);
-            dst.push(PathSeg::MapVal);
-            dst.extend_from_slice(&k[plen + 1..]);
+            let dst = wildcard_path(path, &k[plen + 1..]);
             match merged.get_mut(&dst) {
                 Some(cur) => cur.merge(st, seed),
                 None => {

@@ -11,16 +11,15 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::fmt;
 
-use crate::host::{IoError, ReadAt, SyncLock};
+use crate::host::{ReadAt, SyncLock};
 use crate::io::checksum::{compute_masked_crc, verify_masked_crc, xxh64_seed0};
 use crate::model::columnar::Sbbf256;
 use crate::model::columnar::encoding::{pack32_u32, read_uleb128, unpack32_u32, write_uleb128};
 
 use super::DbError;
-use super::wire::push_le;
-use SidxError::{ChecksumMismatch, Corrupt, InvalidArgument, OutOfMemory};
+use super::wire::{push_le, vec_zeroed};
+use DbError::{ChecksumMismatch, CorruptSearch as Corrupt, InvalidArgument, OutOfMemory};
 
 const SIDX_MAGIC: [u8; 4] = *b"STYS";
 const SIDX_VERSION: u16 = 1;
@@ -35,47 +34,7 @@ const KNOWN_FLAGS: u16 = MODE_HAS_TERMS | MODE_HAS_TRIGRAMS | MODE_HAS_SBBF;
 
 type MemPostMap = BTreeMap<String, BTreeMap<Vec<u8>, Vec<(usize, u32)>>>;
 type BlockProbe<'a> = (&'a [u32], &'a mut Vec<(u32, u32)>);
-type SidxRes<T> = Result<T, SidxError>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SidxError {
-    Io(IoError),
-    Corrupt(&'static str),
-    ChecksumMismatch(&'static str),
-    InvalidArgument(&'static str),
-    OutOfMemory,
-}
-impl fmt::Display for SidxError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "sidx I/O: {e}"),
-            Corrupt(m) => write!(f, "sidx corrupt: {m}"),
-            ChecksumMismatch(m) => write!(f, "sidx crc: {m}"),
-            InvalidArgument(m) => write!(f, "sidx arg: {m}"),
-            OutOfMemory => f.write_str("sidx oom"),
-        }
-    }
-}
-impl core::error::Error for SidxError {}
-impl From<IoError> for SidxError {
-    fn from(e: IoError) -> Self {
-        match e {
-            IoError::OutOfMemory => OutOfMemory,
-            e => Self::Io(e),
-        }
-    }
-}
-impl From<SidxError> for DbError {
-    fn from(e: SidxError) -> Self {
-        match e {
-            SidxError::Io(i) => Self::from(i),
-            Corrupt(m) => Self::CorruptSearch(m),
-            ChecksumMismatch(m) => Self::ChecksumMismatch(m),
-            InvalidArgument(m) => Self::InvalidArgument(m),
-            OutOfMemory => Self::OutOfMemory,
-        }
-    }
-}
+type SidxRes<T> = Result<T, DbError>;
 
 macro_rules! put_le {
     ($b:expr, $p:expr, $($v:expr),+) => {{
@@ -98,12 +57,6 @@ fn chk(c: bool, m: &'static str) -> SidxRes<()> {
 fn chk_arg(c: bool, m: &'static str) -> SidxRes<()> {
     c.then_some(()).ok_or(InvalidArgument(m))
 }
-fn alloc_zeroed(n: usize) -> SidxRes<Vec<u8>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| OutOfMemory)?;
-    v.resize(n, 0);
-    Ok(v)
-}
 fn pad_align(buf: &mut Vec<u8>, align: usize) -> SidxRes<()> {
     let rem = buf.len() % align;
     if rem != 0 {
@@ -125,20 +78,20 @@ fn step_doc(prev: Option<u32>, g: u32, max: u32) -> SidxRes<u32> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SearchSegmentHeader {
-    pub mode_flags: u16,
-    pub segment_id: u64,
-    pub bound_sty_id: u64,
-    pub min_seq: u64,
-    pub max_seq: u64,
-    pub doc_count: u32,
-    pub index_id: u32,
-    pub term_cnt: u32,
-    pub tri_cnt: u32,
+pub(crate) struct SearchSegmentHeader {
+    pub(crate) mode_flags: u16,
+    pub(crate) segment_id: u64,
+    pub(crate) bound_sty_id: u64,
+    pub(crate) min_seq: u64,
+    pub(crate) max_seq: u64,
+    pub(crate) doc_count: u32,
+    pub(crate) index_id: u32,
+    pub(crate) term_cnt: u32,
+    pub(crate) tri_cnt: u32,
 }
 impl SearchSegmentHeader {
     #[must_use]
-    pub fn encode(&self) -> [u8; 64] {
+    fn encode(&self) -> [u8; 64] {
         let (mut b, mut p) = ([0u8; 64], 4usize);
         b[0..4].copy_from_slice(&SIDX_MAGIC);
         put_le!(b, p, SIDX_VERSION, self.mode_flags, self.segment_id);
@@ -157,7 +110,7 @@ impl SearchSegmentHeader {
         b[60..64].copy_from_slice(&crc.to_le_bytes());
         b
     }
-    pub fn decode(r: &[u8; 64]) -> SidxRes<Self> {
+    fn decode(r: &[u8; 64]) -> SidxRes<Self> {
         let (w, q) = (r.as_chunks::<4>().0, r.as_chunks::<8>().0);
         let u32_ = |i: usize| u32::from_le_bytes(w[i]);
         let u64_ = |i: usize| u64::from_le_bytes(q[i]);
@@ -185,31 +138,31 @@ impl SearchSegmentHeader {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SectionSpan {
-    pub blk64: u32,
-    pub byte_len: u32,
-    pub crc: u32,
+struct SectionSpan {
+    blk64: u32,
+    byte_len: u32,
+    crc: u32,
 }
 impl SectionSpan {
-    pub(crate) const fn is_empty(self) -> bool {
+    const fn is_empty(self) -> bool {
         self.byte_len == 0
     }
-    pub(crate) const fn offset(self) -> u64 {
+    const fn offset(self) -> u64 {
         (self.blk64 as u64) * 64
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SearchSegmentTrailer {
-    pub sbbf: SectionSpan,
-    pub term_dict: SectionSpan,
-    pub trigram_dict: SectionSpan,
-    pub postings: SectionSpan,
-    pub total_file_bytes: u64,
+struct SearchSegmentTrailer {
+    sbbf: SectionSpan,
+    term_dict: SectionSpan,
+    trigram_dict: SectionSpan,
+    postings: SectionSpan,
+    total_file_bytes: u64,
 }
 impl SearchSegmentTrailer {
     #[must_use]
-    pub fn encode(&self) -> [u8; 64] {
+    fn encode(&self) -> [u8; 64] {
         let (mut b, mut p) = ([0u8; 64], 0usize);
         for s in [self.sbbf, self.term_dict, self.trigram_dict, self.postings] {
             put_le!(b, p, s.blk64, s.byte_len, s.crc);
@@ -221,7 +174,7 @@ impl SearchSegmentTrailer {
         b[60..64].copy_from_slice(&SIDX_MAGIC);
         b
     }
-    pub fn decode(r: &[u8; 64]) -> SidxRes<Self> {
+    fn decode(r: &[u8; 64]) -> SidxRes<Self> {
         let (w, q) = (r.as_chunks::<4>().0, r.as_chunks::<8>().0);
         let u32_ = |i: usize| u32::from_le_bytes(w[i]);
         chk(w[15] == SIDX_MAGIC, "trailer magic")?;
@@ -275,7 +228,7 @@ pub(crate) fn tokenize_unique(q: &str) -> Vec<String> {
 }
 
 #[must_use]
-pub(crate) fn make_term_key(token: &str, field: Option<&str>) -> String {
+fn make_term_key(token: &str, field: Option<&str>) -> String {
     field.map_or_else(|| String::from(token), |c| [token, "\0", c].concat())
 }
 
@@ -301,21 +254,36 @@ fn dec_dl(q: u8) -> f64 {
     }
 }
 
+fn tokenize_field_tfs(text: &str, tbuf: &mut Vec<String>, tfm: &mut BTreeMap<String, u32>) -> u32 {
+    tbuf.clear();
+    tokenize_utf8(text, tbuf);
+    let dl = u32::try_from(tbuf.len()).unwrap_or(u32::MAX);
+    tfm.clear();
+    for tok in tbuf.drain(..) {
+        *tfm.entry(tok).or_insert(0) += 1;
+    }
+    dl
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SidxBuildSpec {
-    pub segment_id: u64,
-    pub bound_sty_id: u64,
-    pub min_seq: u64,
-    pub max_seq: u64,
-    pub index_id: u32,
-    pub field_names: Vec<String>,
-    pub enable_terms: bool,
-    pub enable_trigrams: bool,
-    pub enable_sbbf: bool,
+pub(crate) struct SidxBuildSpec {
+    pub(crate) segment_id: u64,
+    pub(crate) bound_sty_id: u64,
+    pub(crate) min_seq: u64,
+    pub(crate) max_seq: u64,
+    pub(crate) index_id: u32,
+    pub(crate) field_names: Vec<String>,
 }
 impl SidxBuildSpec {
     #[must_use]
-    pub fn standard(seg: u64, sty: u64, min: u64, max: u64, idx: u32, fields: Vec<String>) -> Self {
+    pub(crate) fn standard(
+        seg: u64,
+        sty: u64,
+        min: u64,
+        max: u64,
+        idx: u32,
+        fields: Vec<String>,
+    ) -> Self {
         Self {
             segment_id: seg,
             bound_sty_id: sty,
@@ -323,16 +291,13 @@ impl SidxBuildSpec {
             max_seq: max,
             index_id: idx,
             field_names: fields,
-            enable_terms: true,
-            enable_trigrams: true,
-            enable_sbbf: true,
         }
     }
 }
 
-pub struct SidxWriter;
+pub(crate) struct SidxWriter;
 impl SidxWriter {
-    pub fn write_to_vec<D: AsRef<[S]>, S: AsRef<str>>(
+    pub(crate) fn write_to_vec<D: AsRef<[S]>, S: AsRef<str>>(
         spec: &SidxBuildSpec,
         docs: &[D],
     ) -> SidxRes<Vec<u8>> {
@@ -351,12 +316,7 @@ impl SidxWriter {
         let mut tpost = BTreeMap::<String, Vec<(u32, u32)>>::new();
         let mut tripost = BTreeMap::<u32, Vec<u32>>::new();
         let mut fsums = vec![0u64; fc];
-        let n_norms = if spec.enable_terms {
-            fc.checked_mul(docs.len()).ok_or(OutOfMemory)?
-        } else {
-            0
-        };
-        let mut norms = alloc_zeroed(n_norms)?;
+        let mut norms = vec_zeroed(fc.checked_mul(docs.len()).ok_or(OutOfMemory)?)?;
         let (mut tbuf, mut dtf, mut dtris) =
             (Vec::new(), BTreeMap::<String, u32>::new(), Vec::new());
         for (di, fields) in docs.iter().enumerate() {
@@ -365,27 +325,17 @@ impl SidxWriter {
             dtris.clear();
             for (fi, cell) in row.iter().enumerate() {
                 let text = cell.as_ref();
-                if spec.enable_terms {
-                    tbuf.clear();
-                    tokenize_utf8(text, &mut tbuf);
-                    let dl = u32::try_from(tbuf.len()).unwrap_or(u32::MAX);
-                    fsums[fi] = fsums[fi].saturating_add(u64::from(dl));
-                    norms[fi * docs.len() + di] = enc_dl(dl);
-                    dtf.clear();
-                    for tok in tbuf.drain(..) {
-                        *dtf.entry(tok).or_insert(0) += 1;
-                    }
-                    let col = (fc > 1).then_some(spec.field_names[fi].as_str());
-                    for (tok, &tf) in &dtf {
-                        tpost
-                            .entry(make_term_key(tok, col))
-                            .or_default()
-                            .push((di as u32, tf));
-                    }
+                let dl = tokenize_field_tfs(text, &mut tbuf, &mut dtf);
+                fsums[fi] = fsums[fi].saturating_add(u64::from(dl));
+                norms[fi * docs.len() + di] = enc_dl(dl);
+                let col = (fc > 1).then_some(spec.field_names[fi].as_str());
+                for (tok, &tf) in &dtf {
+                    tpost
+                        .entry(make_term_key(tok, col))
+                        .or_default()
+                        .push((di as u32, tf));
                 }
-                if spec.enable_trigrams {
-                    collect_trigrams(text.as_bytes(), &mut dtris);
-                }
+                collect_trigrams(text.as_bytes(), &mut dtris);
             }
             dtris.sort_unstable();
             dtris.dedup();
@@ -395,29 +345,23 @@ impl SidxWriter {
         }
 
         let mut postings = Vec::new();
-        if spec.enable_terms {
-            push_le!(postings, fc as u16, 0u16);
-            for &s in &fsums {
-                let n = u128::from(s) * 16 + u128::from(doc_count / 2);
-                let q = n.checked_div(u128::from(doc_count)).unwrap_or(0);
-                push_le!(postings, u32::try_from(q).unwrap_or(u32::MAX));
-            }
-            postings.extend_from_slice(&norms);
-            pad_align(&mut postings, 8)?;
+        push_le!(postings, fc as u16, 0u16);
+        for &s in &fsums {
+            let n = u128::from(s) * 16 + u128::from(doc_count / 2);
+            let q = n.checked_div(u128::from(doc_count)).unwrap_or(0);
+            push_le!(postings, u32::try_from(q).unwrap_or(u32::MAX));
         }
+        postings.extend_from_slice(&norms);
+        pad_align(&mut postings, 8)?;
 
         let (mut term_dict, mut sbbf_bytes) = (Vec::new(), Vec::new());
         let term_cnt = u32::try_from(tpost.len()).map_err(|_| InvalidArgument("too many terms"))?;
-        if spec.enable_terms && term_cnt > 0 {
-            let mut sbbf = spec
-                .enable_sbbf
-                .then(|| Sbbf256::with_ndv_parquet(tpost.len()));
+        if term_cnt > 0 {
+            let mut sbbf = Sbbf256::with_ndv_parquet(tpost.len());
             let (mut prev, mut tail) = (&[][..], Vec::with_capacity(24));
             for (key, list) in &tpost {
                 let kb = key.as_bytes();
-                if let Some(ref mut f) = sbbf {
-                    f.insert_hash(xxh64_seed0(kb));
-                }
+                sbbf.insert_hash(xxh64_seed0(kb));
                 let off = postings.len() as u64;
                 encode_postings(list.len(), |i| list[i], true, &mut postings)?;
                 let df = list.len() as u32;
@@ -446,15 +390,13 @@ impl SidxWriter {
                 prev = kb;
             }
             pad_align(&mut term_dict, 256)?;
-            if let Some(mut f) = sbbf {
-                f.fold_to_target_fpp(tpost.len(), 0.01);
-                sbbf_bytes.extend_from_slice(f.as_bytes());
-            }
+            sbbf.fold_to_target_fpp(tpost.len(), 0.01);
+            sbbf_bytes.extend_from_slice(sbbf.as_bytes());
         }
 
         let mut tri_dict = Vec::new();
         let tri_cnt = u32::try_from(tripost.len()).map_err(|_| InvalidArgument("too many tris"))?;
-        if spec.enable_trigrams && tri_cnt > 0 {
+        if tri_cnt > 0 {
             tri_dict
                 .try_reserve_exact(tripost.len() * 12)
                 .map_err(|_| OutOfMemory)?;
@@ -472,8 +414,8 @@ impl SidxWriter {
             }
         }
 
-        let mode_flags = (u16::from(spec.enable_terms) * MODE_HAS_TERMS)
-            | (u16::from(spec.enable_trigrams) * MODE_HAS_TRIGRAMS)
+        let mode_flags = MODE_HAS_TERMS
+            | MODE_HAS_TRIGRAMS
             | (u16::from(!sbbf_bytes.is_empty()) * MODE_HAS_SBBF);
         let mut out = SearchSegmentHeader {
             mode_flags,
@@ -605,25 +547,25 @@ fn encode_postings(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TermEntry {
-    pub doc_freq: u32,
-    pub postings_rel_off: u64,
+struct TermEntry {
+    doc_freq: u32,
+    postings_rel_off: u64,
 }
 
 #[cfg(any(feature = "query-core", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CandidateDocs {
+pub(crate) enum CandidateDocs {
     All(u32),
     Docs(Vec<u32>),
 }
 #[cfg(any(feature = "query-core", test))]
 impl CandidateDocs {
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         matches!(self, Self::All(0)) || matches!(self, Self::Docs(v) if v.is_empty())
     }
     #[must_use]
-    pub fn intersect(self, other: Self) -> Self {
+    pub(crate) fn intersect(self, other: Self) -> Self {
         match (self, other) {
             (Self::All(0), _) | (_, Self::All(0)) => Self::All(0),
             (Self::All(a), Self::All(b)) => Self::All(a.min(b)),
@@ -632,7 +574,7 @@ impl CandidateDocs {
         }
     }
     #[must_use]
-    pub fn union(self, other: Self) -> Self {
+    fn union(self, other: Self) -> Self {
         match (self, other) {
             (Self::All(a), Self::All(b)) => Self::All(a.max(b)),
             (Self::All(n), _) | (_, Self::All(n)) => Self::All(n),
@@ -666,7 +608,7 @@ fn union_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
-pub struct SidxReader {
+pub(crate) struct SidxReader {
     reader: Arc<dyn ReadAt>,
     header: SearchSegmentHeader,
     trailer: SearchSegmentTrailer,
@@ -675,7 +617,7 @@ pub struct SidxReader {
 }
 
 impl SidxReader {
-    pub fn open(
+    pub(crate) fn open(
         reader: Arc<dyn ReadAt>,
         exp_seg: Option<u64>,
         exp_sty: Option<u64>,
@@ -738,11 +680,11 @@ impl SidxReader {
     }
 
     #[must_use]
-    pub const fn header(&self) -> SearchSegmentHeader {
+    pub(crate) const fn header(&self) -> SearchSegmentHeader {
         self.header
     }
     #[must_use]
-    pub fn may_contain_term_key(&self, key: &[u8]) -> bool {
+    fn may_contain_term_key(&self, key: &[u8]) -> bool {
         let h = xxh64_seed0(key);
         self.header.term_cnt > 0 && self.sbbf.as_ref().is_none_or(|f| f.contains_hash(h))
     }
@@ -779,16 +721,16 @@ impl SidxReader {
         Ok((fc, plen, &p[noff..nend]))
     }
 
-    pub fn field_count(&self) -> SidxRes<u16> {
+    pub(crate) fn field_count(&self) -> SidxRes<u16> {
         Ok(self.norms(&self.postings()?)?.0)
     }
-    pub fn avg_dl_x16(&self) -> SidxRes<Vec<u32>> {
+    pub(crate) fn avg_dl_x16(&self) -> SidxRes<Vec<u32>> {
         let p = self.postings()?;
         (0..usize::from(self.norms(&p)?.0))
             .map(|i| le_u32(&p, 4 + i * 4))
             .collect()
     }
-    pub fn sum_doc_lens(
+    pub(crate) fn sum_doc_lens(
         &self,
         ords: impl IntoIterator<Item = u32>,
         fl_sums: &mut [f64],
@@ -808,7 +750,7 @@ impl SidxReader {
         Ok(())
     }
 
-    pub fn lookup_term(&self, key: &[u8]) -> SidxRes<Option<TermEntry>> {
+    fn lookup_term(&self, key: &[u8]) -> SidxRes<Option<TermEntry>> {
         if !self.may_contain_term_key(key) {
             return Ok(None);
         }
@@ -838,7 +780,7 @@ impl SidxReader {
     }
 
     #[cfg(any(feature = "query-core", test))]
-    pub fn eval_trigram(&self, query: &TrigramQuery) -> SidxRes<CandidateDocs> {
+    pub(crate) fn eval_trigram(&self, query: &TrigramQuery) -> SidxRes<CandidateDocs> {
         if (self.header.mode_flags & MODE_HAS_TRIGRAMS) == 0 {
             return Ok(CandidateDocs::All(self.header.doc_count));
         }
@@ -917,7 +859,11 @@ impl SidxReader {
     }
 
     #[cfg(any(feature = "query-core", test))]
-    pub fn eval_col_fulltext_and(&self, query: &str, col: Option<&str>) -> SidxRes<Vec<u32>> {
+    pub(crate) fn eval_col_fulltext_and(
+        &self,
+        query: &str,
+        col: Option<&str>,
+    ) -> SidxRes<Vec<u32>> {
         let toks = tokenize_unique(query);
         if toks.is_empty() || self.header.doc_count == 0 || self.header.term_cnt == 0 {
             return Ok(Vec::new());
@@ -936,8 +882,7 @@ impl SidxReader {
         let dc = self.header.doc_count;
         let mut acc: Option<Vec<u32>> = None;
         for e in terms {
-            let off = usize::try_from(e.postings_rel_off).map_err(|_| OutOfMemory)?;
-            chk(off >= plen, "posting in norms")?;
+            let off = posting_off(e, plen)?;
             let list = decode_postings(&p, off, e.doc_freq, dc, true, acc.as_deref())?;
             let ids: Vec<u32> = list.into_iter().map(|(d, _)| d).collect();
             if ids.is_empty() {
@@ -948,7 +893,7 @@ impl SidxReader {
         Ok(acc.unwrap_or_default())
     }
 
-    pub fn collect_bm25f_candidates(
+    pub(crate) fn collect_bm25f_candidates(
         &self,
         toks: &[String],
         fields: &[&str],
@@ -974,8 +919,7 @@ impl SidxReader {
                 let Some(e) = self.lookup_term(key.as_bytes())? else {
                     continue;
                 };
-                let off = usize::try_from(e.postings_rel_off).map_err(|_| OutOfMemory)?;
-                chk(off >= plen, "posting in norms")?;
+                let off = posting_off(e, plen)?;
                 for (d, tf) in decode_postings(&p, off, e.doc_freq, dc, true, None)? {
                     seen.push(d);
                     map.entry(d).or_default().push((ti, fi, tf));
@@ -1002,7 +946,7 @@ impl SidxReader {
         Ok((dfs, out))
     }
 
-    pub fn verify(&self) -> SidxRes<()> {
+    pub(crate) fn verify(&self) -> SidxRes<()> {
         let p = self.postings()?;
         let (_, plen, _) = self.norms(&p)?;
         let dict = self.load(0, self.trailer.term_dict, "term_dict")?;
@@ -1020,8 +964,7 @@ impl SidxReader {
                 )?;
                 prev.clear();
                 prev.extend_from_slice(k);
-                let off = usize::try_from(e.postings_rel_off).map_err(|_| OutOfMemory)?;
-                chk(off >= plen, "posting in norms")?;
+                let off = posting_off(e, plen)?;
                 decode_postings(&p, off, e.doc_freq, dc, true, None)?;
                 seen += 1;
                 Ok(true)
@@ -1047,6 +990,12 @@ impl SidxReader {
     }
 }
 
+fn posting_off(e: TermEntry, plen: usize) -> SidxRes<usize> {
+    let off = usize::try_from(e.postings_rel_off).map_err(|_| OutOfMemory)?;
+    chk(off >= plen, "posting in norms")?;
+    Ok(off)
+}
+
 fn all_terms_hit(n: usize, tfs: &[(usize, usize, u32)]) -> bool {
     tfs.iter()
         .fold(0usize, |exp, &(t, _, _)| exp + usize::from(t == exp))
@@ -1058,7 +1007,7 @@ fn read_section(reader: &dyn ReadAt, span: SectionSpan, ctx: &'static str) -> Si
         return Ok(Vec::new());
     }
     let len = usize::try_from(u64::from(span.byte_len)).map_err(|_| OutOfMemory)?;
-    let mut buf = alloc_zeroed(len)?;
+    let mut buf = vec_zeroed(len)?;
     reader.read_exact_at(span.offset(), &mut buf)?;
     verify_masked_crc(&buf, span.crc)
         .then_some(buf)
@@ -1297,7 +1246,7 @@ fn decode_postings(
 
 #[cfg(any(feature = "query-core", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TrigramQuery {
+pub(crate) enum TrigramQuery {
     All,
     None,
     Tri(u32),
@@ -1307,19 +1256,19 @@ pub enum TrigramQuery {
 #[cfg(any(feature = "query-core", test))]
 impl TrigramQuery {
     #[must_use]
-    pub fn and(items: Vec<Self>) -> Self {
+    pub(crate) fn and(items: Vec<Self>) -> Self {
         combine_q(items, true)
     }
     #[must_use]
-    pub fn or(items: Vec<Self>) -> Self {
+    pub(crate) fn or(items: Vec<Self>) -> Self {
         combine_q(items, false)
     }
     #[must_use]
-    pub fn from_contains(lit: &str) -> Self {
+    pub(crate) fn from_contains(lit: &str) -> Self {
         q_bytes(lit.as_bytes())
     }
     #[must_use]
-    pub fn from_like_mode(pat: &str, escape: Option<char>, ci: bool) -> Self {
+    pub(crate) fn from_like_mode(pat: &str, escape: Option<char>, ci: bool) -> Self {
         let (mut parts, mut run, mut chars) = (Vec::new(), Vec::new(), pat.chars());
         let is_esc = |c: char| {
             escape.is_some_and(|e| {
@@ -1353,7 +1302,7 @@ impl TrigramQuery {
         Self::and(parts)
     }
     #[must_use]
-    pub fn from_regex(pat: &str) -> Self {
+    pub(crate) fn from_regex(pat: &str) -> Self {
         let mut p = ReParser {
             ch: pat.chars().collect(),
             pos: 0,
@@ -1710,19 +1659,19 @@ impl Default for SearchOptions {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Bm25fDocInput<K> {
-    pub key: K,
-    pub field_lens: Vec<f64>,
-    pub term_field_tfs: Vec<(usize, usize, u32)>,
+pub(crate) struct Bm25fDocInput<K> {
+    pub(crate) key: K,
+    pub(crate) field_lens: Vec<f64>,
+    pub(crate) term_field_tfs: Vec<(usize, usize, u32)>,
 }
 #[derive(Debug, Clone, PartialEq)]
-pub struct ScoredDoc<K> {
-    pub key: K,
-    pub score: f64,
+pub(crate) struct ScoredDoc<K> {
+    pub(crate) key: K,
+    pub(crate) score: f64,
 }
 
 #[must_use]
-pub fn bm25f_merge_hits<K: Ord>(
+pub(crate) fn bm25f_merge_hits<K: Ord>(
     total_docs: u64,
     term_dfs: &[u64],
     avg_field_lens: &[f64],
@@ -1788,7 +1737,7 @@ pub fn bm25f_merge_hits<K: Ord>(
 
 #[cfg(any(feature = "query-core", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MemTrigramResult {
+pub(crate) enum MemTrigramResult {
     All,
     Keys(BTreeSet<Vec<u8>>),
 }
@@ -1801,7 +1750,7 @@ struct MemDocEntry {
 }
 
 #[derive(Debug, Clone)]
-pub struct MemSearchDelta {
+pub(crate) struct MemSearchDelta {
     field_count: usize,
     docs: BTreeMap<Vec<u8>, MemDocEntry>,
     term_postings: MemPostMap,
@@ -1812,7 +1761,7 @@ pub struct MemSearchDelta {
 
 impl MemSearchDelta {
     #[must_use]
-    pub fn new(field_count: usize) -> Self {
+    pub(crate) fn new(field_count: usize) -> Self {
         Self {
             field_count,
             docs: BTreeMap::new(),
@@ -1823,19 +1772,19 @@ impl MemSearchDelta {
         }
     }
     #[must_use]
-    pub fn contains_doc(&self, k: &[u8]) -> bool {
+    pub(crate) fn contains_doc(&self, k: &[u8]) -> bool {
         self.docs.contains_key(k)
     }
     #[must_use]
-    pub fn term_df(&self, tok: &str) -> u64 {
+    pub(crate) fn term_df(&self, tok: &str) -> u64 {
         self.term_postings.get(tok).map_or(0, |m| m.len() as u64)
     }
     #[must_use]
-    pub fn field_len_sums(&self) -> &[u64] {
+    pub(crate) fn field_len_sums(&self) -> &[u64] {
         &self.field_len_sums
     }
 
-    pub fn upsert_doc(&mut self, doc_key: Vec<u8>, field_texts: &[&str]) {
+    pub(crate) fn upsert_doc(&mut self, doc_key: Vec<u8>, field_texts: &[&str]) {
         self.remove_doc(&doc_key);
         let fc = self.field_count;
         let (mut flens, mut terms) = (vec![0u32; fc], Vec::new());
@@ -1843,15 +1792,9 @@ impl MemSearchDelta {
         let mut tris = Vec::new();
         let (mut tbuf, mut tfm) = (Vec::new(), BTreeMap::<String, u32>::new());
         for (fi, &text) in field_texts.iter().take(fc).enumerate() {
-            tbuf.clear();
-            tokenize_utf8(text, &mut tbuf);
-            let dl = u32::try_from(tbuf.len()).unwrap_or(u32::MAX);
+            let dl = tokenize_field_tfs(text, &mut tbuf, &mut tfm);
             flens[fi] = dl;
             self.field_len_sums[fi] = self.field_len_sums[fi].saturating_add(u64::from(dl));
-            tfm.clear();
-            for tok in tbuf.drain(..) {
-                *tfm.entry(tok).or_insert(0) += 1;
-            }
             for (tok, &tf) in &tfm {
                 terms.push(tok.clone());
                 let p = self.term_postings.entry(tok.clone()).or_default();
@@ -1882,7 +1825,7 @@ impl MemSearchDelta {
         self.docs.insert(doc_key, entry);
     }
 
-    pub fn remove_doc(&mut self, doc_key: &[u8]) -> bool {
+    pub(crate) fn remove_doc(&mut self, doc_key: &[u8]) -> bool {
         let Some(old) = self.docs.remove(doc_key) else {
             return false;
         };
@@ -1911,7 +1854,7 @@ impl MemSearchDelta {
 
     #[cfg(any(feature = "query-core", test))]
     #[must_use]
-    pub fn eval_trigram(&self, query: &TrigramQuery) -> MemTrigramResult {
+    pub(crate) fn eval_trigram(&self, query: &TrigramQuery) -> MemTrigramResult {
         use MemTrigramResult as Mtr;
         use TrigramQuery as Tq;
         match query {
@@ -1947,7 +1890,11 @@ impl MemSearchDelta {
     }
 
     #[must_use]
-    pub fn eval_terms(&self, tokens: &[String], require_all: bool) -> Vec<Bm25fDocInput<Vec<u8>>> {
+    pub(crate) fn eval_terms(
+        &self,
+        tokens: &[String],
+        require_all: bool,
+    ) -> Vec<Bm25fDocInput<Vec<u8>>> {
         if tokens.is_empty() || self.docs.is_empty() {
             return Vec::new();
         }
@@ -1992,11 +1939,7 @@ mod tests {
     use crate::ops::store::test_vfs::MemStoreVfs;
     use alloc::format;
 
-    fn open_bytes(
-        bytes: Vec<u8>,
-        seg_id: Option<u64>,
-        sty_id: Option<u64>,
-    ) -> Result<SidxReader, SidxError> {
+    fn open_bytes(bytes: Vec<u8>, seg_id: Option<u64>, sty_id: Option<u64>) -> SidxRes<SidxReader> {
         let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.into()));
         SidxReader::open(ra, seg_id, sty_id)
     }
@@ -2192,11 +2135,11 @@ mod tests {
 
         assert!(matches!(
             open_bytes(clean.clone(), Some(78), Some(88)),
-            Err(SidxError::Corrupt(_))
+            Err(Corrupt(_))
         ));
         assert!(matches!(
             open_bytes(clean.clone(), Some(77), Some(89)),
-            Err(SidxError::Corrupt(_))
+            Err(Corrupt(_))
         ));
 
         let mut offsets = vec![0usize, 10, 59, 63, clean.len() - 1, clean.len() - 10];
@@ -2210,12 +2153,9 @@ mod tests {
             let mut corrupted = clean.clone();
             corrupted[off] ^= 0x01;
             match open_bytes(corrupted, Some(77), Some(88)) {
-                Err(SidxError::Corrupt(_) | SidxError::ChecksumMismatch(_)) => {}
+                Err(Corrupt(_) | ChecksumMismatch(_)) => {}
                 Ok(r) => assert!(
-                    matches!(
-                        r.verify(),
-                        Err(SidxError::Corrupt(_) | SidxError::ChecksumMismatch(_))
-                    ),
+                    matches!(r.verify(), Err(Corrupt(_) | ChecksumMismatch(_))),
                     "bit flip at {off} escaped verify()"
                 ),
                 Err(other) => panic!("unexpected err at {off}: {other:?}"),
@@ -2406,13 +2346,13 @@ mod tests {
         }
         assert!(matches!(
             decode_postings(&bomb_post, 0, 1024, u32::MAX, false, None),
-            Err(SidxError::Corrupt(_))
+            Err(Corrupt(_))
         ));
 
         // P1 #7: all-zero 256B term_dict block rejected by verify().
         assert!(matches!(
             scan_term_block(&[0u8; 256], true, |_, _| Ok(true)),
-            Err(SidxError::Corrupt(_))
+            Err(Corrupt(_))
         ));
 
         // P0-2 (Wave 2b): non-quantifier `{...}` containing `|` must fall back to `All`.
@@ -2457,7 +2397,7 @@ mod tests {
         };
         assert!(matches!(
             SearchSegmentHeader::decode(&bad_hdr.encode()),
-            Err(SidxError::Corrupt(_))
+            Err(Corrupt(_))
         ));
         bad_hdr.mode_flags = MODE_HAS_TERMS;
         let zero_norms = vec![0u8; 64];
@@ -2472,7 +2412,7 @@ mod tests {
         };
         craft.extend_from_slice(&trl.encode());
         let r = open_bytes(craft, Some(1), Some(1)).unwrap();
-        assert!(matches!(r.field_count(), Err(SidxError::Corrupt(_))));
+        assert!(matches!(r.field_count(), Err(Corrupt(_))));
 
         // P1 #10: df > N and NaN options still emit matches with positive score.
         let cands = vec![Bm25fDocInput {

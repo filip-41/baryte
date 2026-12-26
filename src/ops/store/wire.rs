@@ -18,19 +18,19 @@ use super::{
     TxId, ensure, validate_row_against_cols,
 };
 
-pub(crate) const LOCK_MAGIC: [u8; 8] = *b"DBSTYLK1";
-pub(crate) const LOCK_FORMAT_VERSION: u32 = 1;
-pub(crate) const LOCK_MODE_EXCLUSIVE_WRITER: u32 = 1;
-pub(crate) const LOCK_FRAME_LEN: usize = 64;
+const LOCK_MAGIC: [u8; 8] = *b"DBSTYLK1";
+const LOCK_FORMAT_VERSION: u32 = 1;
+const LOCK_MODE_EXCLUSIVE_WRITER: u32 = 1;
+const LOCK_FRAME_LEN: usize = 64;
 
 pub(crate) const SUPERBLOCK_MAGIC: [u8; 8] = *b"DBSTYSB1";
-pub(crate) const SUPERBLOCK_FORMAT_VERSION: u32 = 1;
+const SUPERBLOCK_FORMAT_VERSION: u32 = 1;
 pub(crate) const SUPERBLOCK_SLOT_LEN: usize = 4096;
 pub(crate) const SUPERBLOCK_FILE_LEN: usize = 8192;
-pub(crate) const SUPERBLOCK_RESERVED_LEN: usize = 3900;
+const SUPERBLOCK_RESERVED_LEN: usize = 3900;
 pub(crate) const SUPERBLOCK_FLAG_CLEAN_SHUTDOWN: u8 = 1 << 0;
 pub(crate) const SUPERBLOCK_FLAG_STRICT_DURABILITY: u8 = 1 << 1;
-pub(crate) const SUPERBLOCK_KNOWN_FLAGS: u8 =
+const SUPERBLOCK_KNOWN_FLAGS: u8 =
     SUPERBLOCK_FLAG_CLEAN_SHUTDOWN | SUPERBLOCK_FLAG_STRICT_DURABILITY;
 
 pub(crate) const DEFAULT_PAGE_SIZE_EXP: u8 = 14;
@@ -43,7 +43,7 @@ pub(crate) const ROW_OP_DELETE: u8 = 2;
 pub(crate) const STORAGE_TIER_TOMBSTONE: u8 = 0;
 pub(crate) const STORAGE_TIER_STY_SEG: u8 = 1;
 pub(crate) const STORAGE_TIER_VLOG_INLINE: u8 = 2;
-pub(crate) const ROW_LOCATOR_LEN: usize = 16;
+const ROW_LOCATOR_LEN: usize = 16;
 
 pub(crate) const MAX_TABLE_COLUMNS: usize = 4_096;
 const MAX_NESTING_DEPTH: usize = 64;
@@ -87,6 +87,22 @@ pub(crate) fn copy_vec(raw: &[u8]) -> Result<Vec<u8>, DbError> {
     try_reserve_exact_checked(&mut out, raw.len())?;
     out.extend_from_slice(raw);
     Ok(out)
+}
+
+pub(crate) fn vec_zeroed(n: usize) -> Result<Vec<u8>, DbError> {
+    let mut out = Vec::new();
+    try_reserve_exact_checked(&mut out, n)?;
+    out.resize(n, 0);
+    Ok(out)
+}
+
+#[inline]
+pub(crate) fn key_prefix_u32(k: &[u8]) -> Option<u32> {
+    k.as_chunks::<4>()
+        .0
+        .first()
+        .copied()
+        .map(u32::from_be_bytes)
 }
 
 pub(crate) fn wire_usize(val: u64, err: DbError) -> Result<usize, DbError> {
@@ -202,7 +218,7 @@ impl<'a> LeCursor<'a> {
         };
         self.bytes(n, ctx)
     }
-    pub(crate) fn str_len(&mut self, wide: bool, ctx: &'static str) -> Result<String, DbError> {
+    fn str_len(&mut self, wide: bool, ctx: &'static str) -> Result<String, DbError> {
         let s = core::str::from_utf8(self.len_bytes(wide, ctx)?).map_err(|_| (self.1)(ctx))?;
         let mut out = String::new();
         out.try_reserve_exact(s.len())
@@ -473,9 +489,10 @@ fn encode_escaped_bytes(src: &[u8], out: &mut Vec<u8>) -> Result<(), DbError> {
     try_reserve_exact_checked(
         out,
         src.len()
-            .checked_add(extra + 2)
+            .checked_add(extra + 3)
             .ok_or(DbError::OutOfMemory)?,
     )?;
+    out.push(KEY_TAG_NON_NULL);
     for &b in src {
         if b == KEY_BYTES_ESC {
             out.extend_from_slice(&[KEY_BYTES_ESC, KEY_BYTES_ESC_LITERAL]);
@@ -526,14 +543,8 @@ pub(crate) fn encode_pk_scalar(val: &ScalarValue, out: &mut Vec<u8>) -> Result<(
             &((*v as u128) ^ (1u128 << 127)).to_be_bytes(),
         ),
         ScalarValue::Float64(v) => push_tagged(out, KEY_TAG_NON_NULL, &encode_f64_ordered(*v)),
-        ScalarValue::Utf8(s) => {
-            push_checked(out, &[KEY_TAG_NON_NULL])?;
-            encode_escaped_bytes(s.as_bytes(), out)
-        }
-        ScalarValue::Binary(b) => {
-            push_checked(out, &[KEY_TAG_NON_NULL])?;
-            encode_escaped_bytes(b, out)
-        }
+        ScalarValue::Utf8(s) => encode_escaped_bytes(s.as_bytes(), out),
+        ScalarValue::Binary(b) => encode_escaped_bytes(b, out),
         _ => Err(DbError::InvalidArgument("unsupported scalar type in PK")),
     }
 }
@@ -797,11 +808,7 @@ const SIMPLE_LT: &[(u8, LogicalType)] = &[
     (12, LogicalType::Variant),
 ];
 
-pub(crate) fn encode_logical_type(
-    ty: &LogicalType,
-    out: &mut Vec<u8>,
-    depth: usize,
-) -> Result<(), DbError> {
+fn encode_logical_type(ty: &LogicalType, out: &mut Vec<u8>, depth: usize) -> Result<(), DbError> {
     ensure!(
         depth <= MAX_NESTING_DEPTH,
         DbError::InvalidArgument("LogicalType depth")
@@ -850,10 +857,7 @@ pub(crate) fn encode_logical_type(
     Ok(())
 }
 
-pub(crate) fn decode_logical_type(
-    c: &mut LeCursor<'_>,
-    depth: usize,
-) -> Result<LogicalType, DbError> {
+fn decode_logical_type(c: &mut LeCursor<'_>, depth: usize) -> Result<LogicalType, DbError> {
     ensure!(
         depth <= MAX_NESTING_DEPTH,
         DbError::CorruptManifest("LogicalType depth")
@@ -901,6 +905,14 @@ fn push_u16_idxs(out: &mut Vec<u8>, idxs: &[usize], big: DbError) -> Result<(), 
     Ok(())
 }
 
+fn decode_u16_idxs(
+    c: &mut LeCursor<'_>,
+    n: usize,
+    ctx: &'static str,
+) -> Result<Vec<usize>, DbError> {
+    decode_vec_checked(c, n, 2, ctx, |c| Ok(usize::from(c.u16(ctx)?)))
+}
+
 pub(crate) fn encode_table_def(def: &TableDef, out: &mut Vec<u8>) -> Result<(), DbError> {
     def.validate()?;
     let big = DbError::InvalidArgument("TableDef wire overflow");
@@ -943,7 +955,7 @@ pub(crate) fn decode_table_def(c: &mut LeCursor<'_>) -> Result<TableDef, DbError
     })?;
     let pkc = usize::from(c.u16("pkc")?);
     ensure!(pkc > 0 && pkc <= cc, DbError::CorruptManifest("pk_cols"));
-    let pk_cols = decode_vec_checked(c, pkc, 2, "pk_cols", |c| Ok(usize::from(c.u16("pk")?)))?;
+    let pk_cols = decode_u16_idxs(c, pkc, "pk_cols")?;
     let def = TableDef {
         table_id,
         name,
@@ -982,7 +994,7 @@ pub(crate) fn decode_index_def(c: &mut LeCursor<'_>) -> Result<IndexDef, DbError
         index_id > 0 && !name.is_empty() && cc > 0 && cc <= MAX_TABLE_COLUMNS,
         DbError::CorruptManifest("IndexDef")
     );
-    let cols = decode_vec_checked(c, cc, 2, "index cols", |c| Ok(usize::from(c.u16("ic")?)))?;
+    let cols = decode_u16_idxs(c, cc, "index cols")?;
     let wc = usize::from(c.u16("iwc")?);
     ensure!(
         wc == 0 || wc == cc,

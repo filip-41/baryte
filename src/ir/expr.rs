@@ -1196,7 +1196,7 @@ impl ExprArena {
         &mut self,
         src: &ExprArena,
         root: ExprId,
-        map_col: &mut impl FnMut(ColId) -> ColId,
+        map_col: &mut dyn FnMut(ColId) -> ColId,
     ) -> ExprId {
         let Some(node) = src.node(root) else {
             return self.lit_expr(ScalarValue::Null);
@@ -1206,7 +1206,11 @@ impl ExprArena {
                 self.import_subtree(src, $x, map_col)
             };
         }
-        let imp_args = |this: &mut Self, s: u32, n: u32, map_col: &mut _| -> Vec<ExprId> {
+        let imp_args = |this: &mut Self,
+                        s: u32,
+                        n: u32,
+                        map_col: &mut dyn FnMut(ColId) -> ColId|
+         -> Vec<ExprId> {
             src.args(s, n)
                 .iter()
                 .map(|&id| this.import_subtree(src, id, map_col))

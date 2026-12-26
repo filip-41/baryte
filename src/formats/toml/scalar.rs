@@ -70,11 +70,11 @@ macro_rules! const_fns {
 
 const_fns!(
     /// Returns `true` if `b` is a valid TOML bare key byte (`A-Za-z0-9_-`).
-    #[inline] #[must_use] pub const fn is_bare_key_byte(b: u8) -> bool = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    #[inline] #[must_use] pub(super) const fn is_bare_key_byte(b: u8) -> bool = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     /// Returns `true` if `b` is a valid TOML value terminator byte.
-    #[inline] #[must_use] pub const fn is_value_terminator(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}');
+    #[inline] #[must_use] pub(super) const fn is_value_terminator(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}');
     /// Returns `true` if `b` is a permitted unescaped ASCII byte inside TOML comments/strings.
-    #[inline] #[must_use] pub const fn is_plain_toml_ascii(b: u8) -> bool = (b >= 0x20 && b != 0x7F) || b == b'\t';
+    #[inline] #[must_use] pub(super) const fn is_plain_toml_ascii(b: u8) -> bool = (b >= 0x20 && b != 0x7F) || b == b'\t';
     #[inline] const fn days_in_month(y: u32, m: u32) -> u32 = { let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400); match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => 28 + leap as u32, _ => 0 } };
 );
 

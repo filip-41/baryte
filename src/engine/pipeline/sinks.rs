@@ -1,5 +1,5 @@
 //! Open [`PipelineSink`] / [`WorkerSink`] contracts, global parallel [`LimitSink`], and built-in
-//! terminal [`Sink`] implementations (`Collect`, `Discard`, `HashAggregate`, `Sort`, `TopK`,
+//! terminal [`Sink`] implementations (`Collect`, `HashAggregate`, `Sort`, `TopK`,
 //! `Window`).
 
 use alloc::boxed::Box;
@@ -75,13 +75,6 @@ impl<W: FormatBatchWriter, O: ByteWrite> WriterBatchSink<W, O> {
     #[must_use]
     pub const fn rows_written(&self) -> u64 {
         self.rows_written
-    }
-
-    /// Final [`WriteReport`] populated after [`BatchSink::finish`].
-    #[inline]
-    #[must_use]
-    pub const fn report(&self) -> WriteReport {
-        self.report
     }
 
     /// Consumes the sink and returns the underlying `(writer, out)`.
@@ -579,8 +572,6 @@ impl PipelineSink for LimitSink {
 pub enum Sink {
     /// Materializes all surviving batches in deterministic [`crate::model::columnar::BatchSeq`] order.
     Collect,
-    /// Discards all surviving rows.
-    Discard,
     /// Caps output globally across all workers to at most `usize` rows.
     Limit(usize),
     /// Executes grouped or ungrouped adaptive hash aggregation.
@@ -618,7 +609,6 @@ impl Sink {
 
 enum BuiltInWorker {
     Collect(Vec<OwnedBatch>, MemoryReservation),
-    Discard,
     Limit {
         target: Option<usize>,
         cutoff_seq: Arc<AtomicU64>,
@@ -645,7 +635,6 @@ impl WorkerSink for BuiltInWorker {
             return Ok(false);
         }
         match self {
-            Self::Discard => Ok(false),
             Self::Collect(_, _) | Self::Limit { .. } => {
                 if let Self::Limit {
                     target, cutoff_seq, ..
@@ -797,7 +786,6 @@ impl PipelineSink for Sink {
     fn name(&self) -> &'static str {
         match self {
             Self::Collect => "Collect",
-            Self::Discard => "Discard",
             Self::Limit(_) => "Limit",
             Self::HashAggregate(_) => "HashAggregate",
             Self::Sort(_) => "Sort",
@@ -852,7 +840,7 @@ impl PipelineSink for Sink {
                 }
             }
             Self::Custom(c) => c.validate_schema(schema)?,
-            Self::Collect | Self::Discard | Self::Limit(_) => {}
+            Self::Collect | Self::Limit(_) => {}
         }
         Ok(())
     }
@@ -863,7 +851,6 @@ impl PipelineSink for Sink {
             Self::Window(spec) => {
                 super::super::window::window_output_schema(input_schema, spec).ok()
             }
-            Self::Discard => Some(Vec::new()),
             Self::Custom(c) => c.output_schema(input_schema),
             Self::Collect | Self::Limit(_) | Self::Sort(_) | Self::TopK { .. } => {
                 Some(input_schema.to_vec())
@@ -883,7 +870,6 @@ impl PipelineSink for Sink {
         };
         let w = match self {
             Self::Collect => BuiltInWorker::Collect(Vec::new(), ctx.budget.register_reservation(0)),
-            Self::Discard => BuiltInWorker::Discard,
             Self::Window(s) if s.partition_by.is_empty() && ctx.budget.spill_io().is_some() => {
                 BuiltInWorker::WindowSingleSpill(
                     Box::new(RadixPartitionStore::new(
@@ -971,7 +957,6 @@ impl PipelineSink for Sink {
             };
         }
         match self {
-            Self::Discard => {}
             Self::Collect => {
                 let (all, res) = collect_sorted_workers(workers);
                 push_all_batches(out_sink, all)?;

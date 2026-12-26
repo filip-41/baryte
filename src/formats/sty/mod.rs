@@ -26,8 +26,8 @@ use crate::model::write::WriteError;
 use crate::model::{SourceError, SourceErrorKind};
 
 pub use io::{
-    StyFileMeta, StyFileSource, StyReadOptions, StyReader, StyScanStats, StyWriteOptions,
-    StyWriter, read_sty_batches, validate_sty, write_sty_batches,
+    StyFileMeta, StyFileSource, StyReadOptions, StyReader, StyScanStats, StyVariantPredicate,
+    StyWriteOptions, StyWriter, read_sty_batches, validate_sty, write_sty_batches,
 };
 #[doc(hidden)]
 pub use io::{StyMorsel, StyWorkerState};

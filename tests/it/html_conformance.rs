@@ -1479,7 +1479,7 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
     .unwrap();
     assert!(crep.dropped_facts.contains(FactMask::XML_CDATA));
     assert!(
-        stury::api::convert(
+        stury::convert(
             xml_cdata,
             FormatId::Xml,
             FormatId::Html,

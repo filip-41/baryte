@@ -113,7 +113,7 @@ fn compact_opts(seed: u64, durability: Durability) -> DbOptions {
 }
 
 fn apply_model_ops_to_write_tx(
-    tx: &mut stury::ops::store::WriteTx<'_>,
+    tx: &mut stury::ops::store::WriteTx,
     ops: &[ModelOp],
 ) -> Result<(), TxError> {
     for op in ops {

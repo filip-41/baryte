@@ -12,7 +12,10 @@ use alloc::vec::Vec;
 use crate::ir::nav::{
     JsonPathFunc, NavAxis, NavCmpOp, NavDialect, NavOp, NavPlan, NavPred, NodeTest,
 };
-use crate::lang::{CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, hex_nib, is_ascii_ws};
+use crate::lang::{
+    CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, decode_json_unicode_escape,
+    is_ascii_ws,
+};
 
 const MAX_SAFE_INT: i64 = (1i64 << 53) - 1;
 
@@ -363,7 +366,10 @@ impl<'a> Parser<'a> {
                     b't' => out.push('\t'),
                     b'"' if q == b'"' => out.push('"'),
                     b'\'' if q == b'\'' => out.push('\''),
-                    b'u' => out.push(self.parse_unicode_esc()?),
+                    b'u' => out.push(
+                        decode_json_unicode_escape(self.bytes, &mut self.pos, false)
+                            .map_err(|msg| self.syn(msg))?,
+                    ),
                     _ => return Err(self.syn("invalid escape sequence")),
                 }
                 continue;
@@ -373,39 +379,6 @@ impl<'a> Parser<'a> {
             self.pos += ch.len_utf8();
         }
         Err(self.syn("unterminated string literal"))
-    }
-
-    fn parse_unicode_esc(&mut self) -> Result<char, CompileError> {
-        let hi = self.parse_hex4()?;
-        let cp = if (0xD800..=0xDBFF).contains(&hi) {
-            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                return Err(self.syn("lone high surrogate"));
-            }
-            self.pos += 2;
-            let lo = self.parse_hex4()?;
-            if !(0xDC00..=0xDFFF).contains(&lo) {
-                return Err(self.syn("invalid low surrogate"));
-            }
-            0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(lo) - 0xDC00))
-        } else if (0xDC00..=0xDFFF).contains(&hi) {
-            return Err(self.syn("lone low surrogate"));
-        } else {
-            u32::from(hi)
-        };
-        char::from_u32(cp).ok_or_else(|| self.syn("invalid unicode escape"))
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, CompileError> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err(self.syn("incomplete \\uXXXX escape"));
-        }
-        let mut val = 0u16;
-        for _ in 0..4 {
-            let d = hex_nib(self.bytes[self.pos]).ok_or_else(|| self.syn("invalid hex digit"))?;
-            self.pos += 1;
-            val = (val << 4) | u16::from(d);
-        }
-        Ok(val)
     }
 
     // Filter expressions (RFC 9535 §2.3.5 + Errata 8343 & 8352).

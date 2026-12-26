@@ -601,7 +601,7 @@ impl<'src> ColumnVector<'src> {
 
     /// Allocates an empty [`ColumnVector`] matching `logical_type` with reserved `capacity`.
     #[must_use]
-    pub fn new_empty(logical_type: LogicalType, capacity: usize) -> Self {
+    pub(crate) fn new_empty(logical_type: LogicalType, capacity: usize) -> Self {
         let data = match &logical_type {
             LogicalType::Null => ColumnData::Constant {
                 value: ScalarValue::Null,
@@ -757,8 +757,9 @@ impl<'src> ColumnVector<'src> {
     }
 
     /// Splits simultaneous mutable borrows of `self.data` and the inline Arrow validity bitmap.
+    #[allow(dead_code)]
     #[inline(always)]
-    pub fn data_and_arrow_validity_mut(
+    pub(crate) fn data_and_arrow_validity_mut(
         &mut self,
     ) -> (&mut ColumnData<'src>, &mut Option<ValidityBitmap>) {
         self.absent = None;
@@ -848,7 +849,7 @@ impl<'src> ColumnVector<'src> {
 
     /// Extends bitmaps (if allocated) by one valid row; zero-cost when both bitmaps are `None`.
     #[inline(always)]
-    pub fn push_valid_row(&mut self) {
+    pub(crate) fn push_valid_row(&mut self) {
         if let Some(bm) = &mut self.validity {
             bm.push(true);
         }
@@ -930,7 +931,7 @@ impl<'src> ColumnVector<'src> {
 
     /// Rewrites live out-of-line payloads into fresh owned buffer(s) when `< 25%` of this column's
     /// backing buffers are referenced by live rows.
-    pub fn compact_dead_buffers_with_budget(
+    pub(crate) fn compact_dead_buffers_with_budget(
         &mut self,
         sel: Option<&[u32]>,
         raw_len: usize,
@@ -974,7 +975,7 @@ impl<'src> ColumnVector<'src> {
     /// Converts all borrowed per-column backing buffers into owned `'static` buffers, reserving
     /// against `budget` when provided.
     #[must_use]
-    pub fn into_owned_with_budget(
+    pub(crate) fn into_owned_with_budget(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<ColumnVector<'static>> {

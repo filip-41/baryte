@@ -220,18 +220,24 @@ fn match_iregexp_cached(
     pattern: &str,
     anchored: bool,
 ) -> bool {
-    let run = |re: &IRegexp| {
-        if anchored {
-            re.is_full_match(input)
-        } else {
-            re.is_search_match(input)
-        }
-    };
+    let sc = &mut ctx.iregexp_scratch;
     if let Some(cached) = ctx.iregexp_cache.get(pattern) {
-        return cached.as_ref().is_some_and(run);
+        return cached.as_ref().is_some_and(|re| {
+            if anchored {
+                re.is_full_match_with(input, sc)
+            } else {
+                re.is_search_match_with(input, sc)
+            }
+        });
     }
     let compiled = IRegexp::compile(pattern);
-    let matched = compiled.as_ref().is_some_and(run);
+    let matched = compiled.as_ref().is_some_and(|re| {
+        if anchored {
+            re.is_full_match_with(input, sc)
+        } else {
+            re.is_search_match_with(input, sc)
+        }
+    });
     if ctx.iregexp_cache.len() < MAX_IREGEXP_CACHE {
         ctx.iregexp_cache.insert(String::from(pattern), compiled);
     }

@@ -58,6 +58,17 @@ pub(crate) fn yaml_driver() -> &'static dyn CstEditDriver {
     &YAML_DRIVER
 }
 
+#[inline]
+pub(super) fn token_total_bytes(tree: &CstTree, tid: TokenId) -> usize {
+    tree.token_bytes(tid).len()
+        + tree
+            .leading_trivia(tid)
+            .iter()
+            .chain(tree.trailing_trivia(tid))
+            .map(|p| tree.trivia_bytes(*p).len())
+            .sum::<usize>()
+}
+
 impl Default for YamlCstAdapter {
     #[inline]
     fn default() -> Self {

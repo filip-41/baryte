@@ -155,7 +155,7 @@ impl KllSketch {
     /// Creates an empty [`KllSketch`] with parameter `k` (`>= 8`) and deterministic `seed`.
     #[inline]
     #[must_use]
-    pub fn new(k: usize, seed: u64) -> Self {
+    pub(crate) fn new(k: usize, seed: u64) -> Self {
         Self {
             k: k.max(8),
             n: 0,
@@ -188,7 +188,7 @@ impl KllSketch {
 
     /// Inserts a non-null [`ScalarValue`] into the sketch.
     #[inline]
-    pub fn update(&mut self, val: ScalarValue) {
+    pub(crate) fn update(&mut self, val: ScalarValue) {
         if val.is_null_or_absent() {
             return;
         }
@@ -228,7 +228,7 @@ impl KllSketch {
     }
 
     /// Merges `other` into `self` deterministically across parallel workers.
-    pub fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         if other.n == 0 {
             return;
         }
@@ -296,7 +296,7 @@ impl KllSketch {
 
     /// Returns the approximate quantile at rank fraction `q` in `[0.0, 1.0]`.
     #[must_use]
-    pub fn quantile(&self, q: f64) -> Option<ScalarValue> {
+    pub(crate) fn quantile(&self, q: f64) -> Option<ScalarValue> {
         if self.n == 0 || q.is_nan() {
             return None;
         }
@@ -343,7 +343,7 @@ impl KllSketch {
 
     /// Returns estimated heap bytes occupied by this sketch.
     #[must_use]
-    pub fn estimated_bytes(&self) -> usize {
+    pub(crate) fn estimated_bytes(&self) -> usize {
         match &self.store {
             KllStore::Empty => 0,
             KllStore::F64(f) => f.estimated_bytes(),
@@ -356,7 +356,7 @@ impl KllSketch {
     }
 
     /// Serializes this sketch into compact binary bytes for partial batches / spill.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         push_le!(out, self.k as u32, self.n, self.rng_state);
         let mut tmp = Vec::new();
         match &self.store {
@@ -417,7 +417,7 @@ impl KllSketch {
 
     /// Deserializes a sketch previously written by [`Self::encode`].
     #[must_use]
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = LeReader(bytes);
         let (k, n, rng_state) = (r.u32()? as usize, r.u64()?, r.u64()?);
         let read_opt = |r: &mut LeReader<'_>| match r.u8()? {

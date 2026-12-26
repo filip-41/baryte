@@ -94,6 +94,16 @@ fn rescale_decimal_exact(v: i128, src_scale: i8, dst_scale: i8) -> Option<i128> 
     }
 }
 
+fn scalar_as_i128(v: &ScalarValue) -> Option<i128> {
+    match *v {
+        ScalarValue::Int32(n) => Some(i128::from(n)),
+        ScalarValue::Int64(n) => Some(i128::from(n)),
+        ScalarValue::UInt64(n) => Some(i128::from(n)),
+        ScalarValue::Int128(n) => Some(n),
+        _ => None,
+    }
+}
+
 /// Losslessly coerces a filter literal into `target` for exact `ByteComparable` PK probing.
 /// Rejects `Float64(NaN)` (SQL 3VL), lossy `Decimal` rescaling, and mismatched `Timestamp64`
 /// timezones or fractional truncation so callers fall back to full SQL 3VL evaluation.
@@ -138,11 +148,7 @@ fn coerce_pk_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarVal
                 SV::Decimal128 {
                     value, scale: ss, ..
                 } => (value, ss),
-                SV::Int32(n) => (i128::from(n), 0),
-                SV::Int64(n) => (i128::from(n), 0),
-                SV::UInt64(n) => (i128::from(n), 0),
-                SV::Int128(n) => (n, 0),
-                _ => return None,
+                _ => (scalar_as_i128(v)?, 0),
             };
             Some(SV::Decimal128 {
                 value: rescale_decimal_exact(raw, ss, *scale)?,
@@ -151,12 +157,7 @@ fn coerce_pk_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarVal
             })
         }
         (LT::Int32 | LT::Int64 | LT::UInt64, SV::Int32(_) | SV::Int64(_) | SV::UInt64(_)) => {
-            let v: i128 = match *val {
-                SV::Int32(n) => i128::from(n),
-                SV::Int64(n) => i128::from(n),
-                SV::UInt64(n) => i128::from(n),
-                _ => unreachable!(),
-            };
+            let v = scalar_as_i128(val)?;
             match target.unwrap_dict() {
                 LT::Int32 => i32::try_from(v).ok().map(SV::Int32),
                 LT::Int64 => i64::try_from(v).ok().map(SV::Int64),
@@ -180,11 +181,51 @@ fn rows_to_batches(
     super::db::rows_to_batches(rows, &tys).map_err(db_err_to_engine)
 }
 
+fn apply_predicates(preds: &[ScanPredicate], out: &mut VectorBatch<'_>, sel: &mut Vec<u32>) {
+    for sp in preds {
+        if let Some(col) = out.columns.get(sp.col) {
+            eval_column_predicate(col, &sp.op, out.sel.as_deref(), out.raw_len, sel);
+            out.apply_selection(sel.clone());
+            if out.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedSegment {
     meta_entry: StySegmentMeta,
     reader: Arc<dyn ReadAt>,
     sty_meta: Arc<StyFileMeta>,
+}
+impl CachedSegment {
+    fn open_source(
+        &self,
+        proj: Vec<usize>,
+        predicates: Vec<ScanPredicate>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+    ) -> Result<StyFileSource, EngineError> {
+        let opts = StyReadOptions {
+            projection: Some(proj),
+            predicates,
+            budget,
+            dynamic_filter,
+            ..Default::default()
+        };
+        StyFileSource::with_meta(Arc::clone(&self.reader), Arc::clone(&self.sty_meta), opts)
+            .map_err(|e| EngineError::Source(SourceError::from(e)))
+    }
+}
+
+fn empty_source(
+    schema: TableSchema,
+    budget: Option<Arc<dyn BudgetAccount>>,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+    BatchTableSource::new(schema, Vec::new()).open_source(None, &[], None, budget, exec, cancel)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,21 +324,7 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
                     out.apply_selection(st.sel.clone());
                 }
             }
-            for sp in &self.predicates {
-                if let Some(col) = out.columns.get(sp.col) {
-                    eval_column_predicate(
-                        col,
-                        &sp.op,
-                        out.sel.as_deref(),
-                        out.raw_len,
-                        &mut st.sel,
-                    );
-                    out.apply_selection(st.sel.clone());
-                    if out.is_empty() {
-                        break;
-                    }
-                }
-            }
+            apply_predicates(&self.predicates, out, &mut st.sel);
             if out.is_empty() {
                 continue;
             }
@@ -320,21 +347,7 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
                             &mut st.dyn_gates,
                         );
                     } else if let Some(ref pred) = st.dyn_pred {
-                        for sp in pred.predicates() {
-                            if let Some(col) = out.columns.get(sp.col) {
-                                eval_column_predicate(
-                                    col,
-                                    &sp.op,
-                                    out.sel.as_deref(),
-                                    out.raw_len,
-                                    &mut st.sel,
-                                );
-                                out.apply_selection(st.sel.clone());
-                                if out.is_empty() {
-                                    break;
-                                }
-                            }
-                        }
+                        apply_predicates(pred.predicates(), out, &mut st.sel);
                     }
                 }
                 if out.is_empty() {
@@ -694,14 +707,7 @@ impl DbTableSource {
                     .map_err(db_err_to_engine)?
                 {
                     Some(c) if c.is_empty() => {
-                        return BatchTableSource::new(out_schema, Vec::new()).open_source(
-                            None,
-                            &[],
-                            None,
-                            budget,
-                            exec,
-                            cancel,
-                        );
+                        return empty_source(out_schema, budget, exec, cancel);
                     }
                     Some(CandidateDocs::Docs(ords)) => {
                         let batches = self
@@ -726,17 +732,12 @@ impl DbTableSource {
                     _ => {}
                 }
             }
-            let opts = StyReadOptions {
-                projection: Some(proj_cols),
-                predicates: predicates.to_vec(),
+            return Ok(Box::new(seg.open_source(
+                proj_cols,
+                predicates.to_vec(),
                 budget,
                 dynamic_filter,
-                ..Default::default()
-            };
-            return Ok(Box::new(
-                StyFileSource::with_meta(Arc::clone(&seg.reader), Arc::clone(&seg.sty_meta), opts)
-                    .map_err(|e| EngineError::Source(SourceError::from(e)))?,
-            ));
+            )?));
         }
         if self.clean_mode == CleanMode::StyWithDelta && lookup.is_none() && text_filters.is_empty()
         {
@@ -753,39 +754,24 @@ impl DbTableSource {
                     .unwrap_or_default();
                 let has_del = seg.meta_entry.deleted_bitmap.iter().any(|&b| b != 0);
                 if !has_del && extra.is_empty() {
-                    let opts = StyReadOptions {
-                        projection: Some(proj_cols.clone()),
-                        predicates: predicates.to_vec(),
-                        budget: budget.clone(),
-                        dynamic_filter: dynamic_filter.clone(),
-                        ..Default::default()
-                    };
-                    sources.push(Box::new(
-                        StyFileSource::with_meta(
-                            Arc::clone(&seg.reader),
-                            Arc::clone(&seg.sty_meta),
-                            opts,
-                        )
-                        .map_err(|e| EngineError::Source(SourceError::from(e)))?,
-                    ));
+                    sources.push(Box::new(seg.open_source(
+                        proj_cols.clone(),
+                        predicates.to_vec(),
+                        budget.clone(),
+                        dynamic_filter.clone(),
+                    )?));
                 } else {
                     let mut excluded = seg.meta_entry.deleted_bitmap.clone();
                     for ord in extra {
                         set_bitmap_bit(&mut excluded, ord as usize);
                     }
-                    let opts = StyReadOptions {
-                        projection: Some(proj_cols.clone()),
-                        budget: budget.clone(),
-                        ..Default::default()
-                    };
-                    let inner = StyFileSource::with_meta(
-                        Arc::clone(&seg.reader),
-                        Arc::clone(&seg.sty_meta),
-                        opts,
-                    )
-                    .map_err(|e| EngineError::Source(SourceError::from(e)))?;
                     sources.push(Box::new(BitmapFilterMorselSource {
-                        inner,
+                        inner: seg.open_source(
+                            proj_cols.clone(),
+                            Vec::new(),
+                            budget.clone(),
+                            None,
+                        )?,
                         meta: Arc::clone(&seg.sty_meta),
                         excluded,
                         predicates: predicates.to_vec(),
@@ -812,14 +798,7 @@ impl DbTableSource {
                 }
             }
             return match sources.len() {
-                0 => BatchTableSource::new(out_schema, Vec::new()).open_source(
-                    None,
-                    &[],
-                    None,
-                    None,
-                    exec,
-                    cancel,
-                ),
+                0 => empty_source(out_schema, None, exec, cancel),
                 1 => Ok(sources.pop().unwrap()),
                 _ => Ok(Box::new(ConcatMorselSource::new(&out_schema, sources))),
             };
@@ -903,17 +882,17 @@ impl RowLookup for DbTableSource {
                 scan_cols.len() - 1
             });
         let extra_col = scan_cols.len() > proj_cols.len();
-        let op = PredicateOp::Cmp(CmpOp::Eq, key.clone());
+        let pred = [ScanPredicate {
+            col: pred_pos,
+            op: PredicateOp::Cmp(CmpOp::Eq, key.clone()),
+        }];
         let batches = self
             .tx
             .scan_table(&self.def.name, Some(&scan_cols), cancel)
             .map_err(db_err_to_engine)?;
         let (mut out, mut sel) = (Vec::new(), Vec::new());
         for mut b in batches {
-            if let Some(col) = b.columns.get(pred_pos) {
-                eval_column_predicate(col, &op, b.sel.as_deref(), b.raw_len, &mut sel);
-                b.apply_selection(sel.clone());
-            }
+            apply_predicates(&pred, &mut b, &mut sel);
             if !b.is_empty() {
                 if extra_col {
                     b.columns.pop();

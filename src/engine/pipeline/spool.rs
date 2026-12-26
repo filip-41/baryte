@@ -61,6 +61,7 @@ impl CollectBatchSink {
         }
     }
     crate::model::ref_getters! {
+        pub(crate);
         /// Returns total rows received so far.
         fn rows -> u64 = |s| s.rows;
         /// Returns a slice of collected output batches.

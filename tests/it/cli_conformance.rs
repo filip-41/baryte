@@ -3024,6 +3024,39 @@ fn cli_diff_and_merge_subcommands() {
         "{diff_txt}"
     );
 
+    // 1b. Tape fast-path removals resolve old values via RFC 6901 pointers (incl. escaped keys & arrays).
+    let r_old = dir.write(
+        "rem_old.json",
+        "{\"a/b~c\":{\"arr\":[10,20,30]},\"keep\":1}\n",
+    );
+    let r_new = dir.write("rem_new.json", "{\"a/b~c\":{\"arr\":[10,30]}}\n");
+    let r_txt = run_cli(
+        &["diff", r_old.to_str().unwrap(), r_new.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&r_txt), 1, "stderr: {}", stderr_str(&r_txt));
+    let r_txt_s = stdout_str(&r_txt);
+    assert!(
+        r_txt_s.contains("- /keep: 1") && r_txt_s.contains("- /a~1b~0c/arr/1: 20"),
+        "expected tape-resolved old values in text diff:\n{r_txt_s}"
+    );
+    let r_json = run_cli(
+        &[
+            "diff",
+            "--to",
+            "json",
+            r_old.to_str().unwrap(),
+            r_new.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&r_json), 1, "stderr: {}", stderr_str(&r_json));
+    let r_json_s = stdout_str(&r_json);
+    assert!(
+        r_json_s.contains("\"old_value\":1") && r_json_s.contains("\"old_value\":20"),
+        "expected old_value in --to json diff:\n{r_json_s}"
+    );
+
     // 2. `--emit-patch`: valid RFC 6902 JSON Patch that round-trips through `stury edit`.
     let patch_out = run_cli(
         &[

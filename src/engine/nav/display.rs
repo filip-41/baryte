@@ -9,8 +9,6 @@ use crate::ir::nav::DisplaySuffix;
 use crate::model::{Node, NodeKind, NodeRole, TreeTape};
 
 #[cfg(feature = "__columnar")]
-use super::{NavResult, NavValue};
-#[cfg(feature = "__columnar")]
 use crate::model::columnar::ScalarValue;
 #[cfg(feature = "__columnar")]
 use crate::model::node_flags;
@@ -82,7 +80,7 @@ pub fn node_text(tape: &TreeTape<'_>, idx: usize) -> String {
 /// Extracts attribute `name` from element node `idx` (matching CSS `attr{name}`), returning
 /// `None` if `idx` is not an element or does not carry attribute `name`.
 #[must_use]
-pub fn node_attr(tape: &TreeTape<'_>, idx: usize, name: &str) -> Option<String> {
+pub(crate) fn node_attr(tape: &TreeTape<'_>, idx: usize, name: &str) -> Option<String> {
     let mut scratch = Vec::new();
     let (_, attrs, _, _) = elem_parts(tape, idx, &mut scratch)?;
     attrs.into_iter().find(|(k, _)| k == name).map(|(_, v)| v)
@@ -90,7 +88,7 @@ pub fn node_attr(tape: &TreeTape<'_>, idx: usize, name: &str) -> Option<String> 
 
 /// Serializes `tape` node `idx` as HTML/XML markup (matching CSS `html{}`).
 #[must_use]
-pub fn node_html(tape: &TreeTape<'_>, idx: usize) -> String {
+pub(crate) fn node_html(tape: &TreeTape<'_>, idx: usize) -> String {
     let mut scratch = Vec::new();
     elem_html_depth(tape, idx, &mut scratch, 0)
 }
@@ -324,22 +322,6 @@ pub fn extract_display_node(
     }
 }
 
-/// Extracts all scalar values from a [`NavResult`] against `tape`, honoring `res.display_suffix`
-/// (`text{}`, `attr{name}`, `html{}`, `json{}`, and `Default`) as well as scalar XPath values.
-#[cfg(feature = "__columnar")]
-#[must_use]
-pub fn extract_nav_result(tape: &TreeTape<'_>, res: &NavResult) -> Vec<ScalarValue> {
-    match &res.value {
-        NavValue::NodeSet(handles) => handles
-            .iter()
-            .filter_map(|&h| extract_display_node(tape, h as usize, &res.display_suffix))
-            .collect(),
-        NavValue::Boolean(b) => alloc::vec![ScalarValue::Bool(*b)],
-        NavValue::Number(n) => alloc::vec![ScalarValue::Float64(*n)],
-        NavValue::String(s) => alloc::vec![ScalarValue::Utf8(s.clone())],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,48 +388,6 @@ mod tests {
         assert_eq!(
             node_html(&tape, 0),
             "<a title=\"a &amp; &quot;b&quot;\"></a>"
-        );
-    }
-
-    #[cfg(feature = "__columnar")]
-    #[test]
-    fn extract_nav_result_honors_all_display_suffixes() {
-        let tape = build_sample_tape();
-        let make_res = |suffix: DisplaySuffix| NavResult {
-            value: NavValue::NodeSet(alloc::vec![4, 9]),
-            normalized_paths: Vec::new(),
-            display_suffix: suffix,
-        };
-        assert_eq!(
-            extract_nav_result(&tape, &make_res(DisplaySuffix::Text)),
-            alloc::vec![
-                ScalarValue::Utf8(String::from("hi")),
-                ScalarValue::Utf8(String::from("!")),
-            ]
-        );
-        assert_eq!(
-            extract_nav_result(&tape, &make_res(DisplaySuffix::Attr(String::from("href")))),
-            alloc::vec![ScalarValue::Utf8(String::from("https://ex"))]
-        );
-        assert_eq!(
-            extract_nav_result(&tape, &make_res(DisplaySuffix::Html)),
-            alloc::vec![
-                ScalarValue::Utf8(String::from("<a href=\"https://ex\">hi</a>")),
-                ScalarValue::Utf8(String::from("<span>!</span>")),
-            ]
-        );
-        let pup = extract_nav_result(&tape, &make_res(DisplaySuffix::Json));
-        assert_eq!(pup.len(), 2);
-        assert_eq!(
-            pup[0],
-            ScalarValue::Struct(alloc::vec![
-                (Box::from("tag"), ScalarValue::Utf8(String::from("a"))),
-                (
-                    Box::from("href"),
-                    ScalarValue::Utf8(String::from("https://ex"))
-                ),
-                (Box::from("text"), ScalarValue::Utf8(String::from("hi"))),
-            ])
         );
     }
 }

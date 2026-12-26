@@ -30,19 +30,13 @@ use super::ir::{
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
-/// W3C XML Schema namespace URI.
-pub const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema";
+pub(crate) const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema";
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const VC_NS: &str = "http://www.w3.org/2007/XMLSchema-versioning";
 const MAX_UPA_STATES: usize = 65_536;
 const MAX_GLUSHKOV_TRANSITIONS: usize = 65_536;
 const MAX_COUNTERS: usize = 15;
-fn xsd_inv(path: &str, msg: impl Into<String>) -> SchemaError {
-    SchemaError::InvalidSchema {
-        path: String::from(path),
-        message: msg.into(),
-    }
-}
+
 #[derive(Clone, Debug)]
 struct XElem {
     ns: String,
@@ -71,18 +65,21 @@ impl XElem {
     fn resolve_qname(&self, qname: &str) -> Result<(String, String), SchemaError> {
         let qn = qname.trim();
         if qn.is_empty() {
-            return Err(xsd_inv("QName", "empty QName"));
+            return Err(SchemaError::invalid("QName", "empty QName"));
         }
         match qn.split_once(':') {
             Some((pfx, local)) => {
                 if pfx.is_empty() || local.is_empty() || local.contains(':') {
-                    return Err(xsd_inv("QName", format!("invalid QName `{qn}`")));
+                    return Err(SchemaError::invalid(
+                        "QName",
+                        format!("invalid QName `{qn}`"),
+                    ));
                 }
                 let uri = if pfx == "xml" {
                     String::from(XML_NS)
                 } else {
                     self.ns_map.get(pfx).cloned().ok_or_else(|| {
-                        xsd_inv(
+                        SchemaError::invalid(
                             "QName",
                             format!("undeclared namespace prefix `{pfx}` in `{qn}`"),
                         )
@@ -307,7 +304,7 @@ impl XsdAssembler<'_> {
         }
         let root = parse_xml_elem_tree(src, self.opts.max_depth)?;
         if !root.is_xsd("schema") {
-            return Err(xsd_inv(
+            return Err(SchemaError::invalid(
                 doc_uri,
                 format!("expected root element <xs:schema>, found <{}>", root.local),
             ));
@@ -318,7 +315,7 @@ impl XsdAssembler<'_> {
             && let (Some(decl), Some(expected)) = (declared_ns, chameleon_ns)
             && decl != expected
         {
-            return Err(xsd_inv(
+            return Err(SchemaError::invalid(
                 doc_uri,
                 format!("xs:include/redefine targetNamespace `{decl}` does not match `{expected}`"),
             ));
@@ -402,18 +399,19 @@ fn register_top_decl(unit: &SchemaUnit, ch: &XElem, cat: &mut XsdCatalog, is_red
         entry.push((unit.clone(), ch.clone()));
     }
 }
+type VersionKey = (String, String, usize);
 struct XsdCompiler<'a> {
     doc: SchemaDoc,
     cat: &'a XsdCatalog,
     opts: &'a SchemaLoadOptions,
     empty_sym: SymbolId,
-    compiled_types: BTreeMap<(String, String, usize), SchemaNodeId>,
+    compiled_types: BTreeMap<VersionKey, SchemaNodeId>,
     compiled_elems: BTreeMap<(String, String), SchemaNodeId>,
     complex_particles: BTreeMap<SchemaNodeId, Particle>,
     builtin_cache: BTreeMap<String, SchemaNodeId>,
-    active_derivation: BTreeSet<(String, String, usize)>,
-    active_groups: BTreeSet<(String, String, usize)>,
-    active_attr_groups: BTreeSet<(String, String, usize)>,
+    active_derivation: BTreeSet<VersionKey>,
+    active_groups: BTreeSet<VersionKey>,
+    active_attr_groups: BTreeSet<VersionKey>,
     particle_count: usize,
 }
 /// Parses and compiles a W3C XSD 1.0 schema document into a compiled [`SchemaDoc`].
@@ -456,7 +454,7 @@ pub fn parse_xsd_schema(
     c.doc.compile()?;
     Ok(c.doc)
 }
-const XSD_INT_BUILTINS: &[(&str, Option<i128>, Option<i128>)] = &[
+pub(crate) const XSD_INT_BUILTINS: &[(&str, Option<i128>, Option<i128>)] = &[
     ("integer", None, None),
     ("nonPositiveInteger", None, Some(0)),
     ("negativeInteger", None, Some(-1)),
@@ -495,15 +493,32 @@ const XSD_FMT_BUILTINS: &[(&str, StringFormat)] = &[
 
 impl XsdCompiler<'_> {
     fn check_node_budget(&self) -> Result<(), SchemaError> {
-        if self.doc.nodes.len() >= self.opts.max_nodes {
-            return Err(SchemaError::LimitExceeded {
-                limit: "max_nodes exceeded",
-            });
-        }
-        Ok(())
+        self.doc.check_node_budget(self.opts.max_nodes)
+    }
+    fn enter_versioned(
+        map: &BTreeMap<(String, String), Vec<(SchemaUnit, XElem)>>,
+        active: &mut BTreeSet<VersionKey>,
+        elem: &XElem,
+        rqn: &str,
+    ) -> Result<(VersionKey, SchemaUnit, XElem), SchemaError> {
+        let (ns, loc) = elem.resolve_qname(rqn)?;
+        let versions =
+            map.get(&(ns.clone(), loc.clone()))
+                .ok_or_else(|| SchemaError::UnresolvedRef {
+                    uri: format!("{{{ns}}}{loc}"),
+                })?;
+        let ver = Self::pick_version(active, &ns, &loc, versions.len()).ok_or_else(|| {
+            SchemaError::CyclicInclude {
+                uri: format!("{{{ns}}}{loc}"),
+            }
+        })?;
+        let vkey = (ns, loc, ver);
+        active.insert(vkey.clone());
+        let (u, e) = versions[ver].clone();
+        Ok((vkey, u, e))
     }
     fn pick_version(
-        active: &BTreeSet<(String, String, usize)>,
+        active: &BTreeSet<VersionKey>,
         ns: &str,
         local: &str,
         versions_len: usize,
@@ -569,9 +584,9 @@ impl XsdCompiler<'_> {
                 qn,
             ));
         }
-        let local = elem
-            .attr("name")
-            .ok_or_else(|| xsd_inv("xs:element", "xs:element requires `name` or `ref`"))?;
+        let local = elem.attr("name").ok_or_else(|| {
+            SchemaError::invalid("xs:element", "xs:element requires `name` or `ref`")
+        })?;
         let elem_ns = if is_global
             || elem.attr("form") == Some("qualified")
             || (elem.attr("form").is_none() && unit.elem_qualified)
@@ -591,26 +606,15 @@ impl XsdCompiler<'_> {
         } else {
             self.compile_builtin_type("anyType")?
         };
-        let subst_head = elem
-            .attr("substitutionGroup")
-            .map(|sg| {
-                let (sns, sloc) = elem.resolve_qname(sg)?;
-                Ok(self.doc.intern_qname(&sns, &sloc))
-            })
-            .transpose()?;
         let nillable = elem.attr("nillable") == Some("true");
-        let default_val = elem.attr("default").map(|s| self.doc.intern(s));
         let fixed_val = elem.attr("fixed").map(|s| self.doc.intern(s));
         let idx = to_u32(self.doc.xsd_elems.len(), "xsd_elems overflow")?;
         self.doc.xsd_elems.push(XsdElemSpec {
             qname,
             default_type,
-            subst_head,
-            default_val,
             fixed_val,
             nillable,
             abstract_elem: elem.attr("abstract") == Some("true"),
-            block_flags: parse_block_flags(elem.attr("block")),
         });
         Ok((
             SchemaNode::new(NodeKind::XsdElement, SchemaType::XML_ELEM, idx, 0)
@@ -641,7 +645,7 @@ impl XsdCompiler<'_> {
         let ver = if is_derivation {
             Self::pick_version(&self.active_derivation, ns, local, versions_len).ok_or_else(
                 || {
-                    xsd_inv(
+                    SchemaError::invalid(
                         local,
                         format!("cyclic type derivation involving `{{{ns}}}{local}`"),
                     )
@@ -721,20 +725,16 @@ impl XsdCompiler<'_> {
             self.push_builtin(name, WhiteSpaceMode::Collapse, SchemaType::STRING, Some(f))?
         } else {
             match name {
-                "string" => {
-                    self.push_builtin(name, WhiteSpaceMode::Preserve, SchemaType::STRING, None)?
-                }
-                "normalizedString" => {
-                    self.push_builtin(name, WhiteSpaceMode::Replace, SchemaType::STRING, None)?
-                }
-                "token" => {
-                    self.push_builtin(name, WhiteSpaceMode::Collapse, SchemaType::STRING, None)?
-                }
-                "boolean" => {
-                    self.push_builtin(name, WhiteSpaceMode::Collapse, SchemaType::BOOL, None)?
-                }
-                "decimal" | "float" | "double" => {
-                    self.push_builtin(name, WhiteSpaceMode::Collapse, SchemaType::JSON_NUM, None)?
+                "string" | "normalizedString" | "token" | "boolean" | "decimal" | "float"
+                | "double" => {
+                    let (ws, ty) = match name {
+                        "string" => (WhiteSpaceMode::Preserve, SchemaType::STRING),
+                        "normalizedString" => (WhiteSpaceMode::Replace, SchemaType::STRING),
+                        "token" => (WhiteSpaceMode::Collapse, SchemaType::STRING),
+                        "boolean" => (WhiteSpaceMode::Collapse, SchemaType::BOOL),
+                        _ => (WhiteSpaceMode::Collapse, SchemaType::JSON_NUM),
+                    };
+                    self.push_builtin(name, ws, ty, None)?
                 }
                 "hexBinary" | "base64Binary" => {
                     let encoding = if name == "hexBinary" {
@@ -944,50 +944,38 @@ impl XsdCompiler<'_> {
                         _ => inherited_ws,
                     };
                 }
-                "minInclusive" | "minExclusive" => {
-                    if let Some(d) = Decimal128::from_str_exact(val) {
-                        num.min = Some(d);
-                        num.min_exclusive = f.local == "minExclusive";
-                        has_num = true;
-                    }
+                "minInclusive" | "minExclusive" if Decimal128::from_str_exact(val).is_some() => {
+                    (num.min, num.min_exclusive, has_num) = (
+                        Decimal128::from_str_exact(val),
+                        f.local == "minExclusive",
+                        true,
+                    );
                 }
-                "maxInclusive" | "maxExclusive" => {
-                    if let Some(d) = Decimal128::from_str_exact(val) {
-                        num.max = Some(d);
-                        num.max_exclusive = f.local == "maxExclusive";
-                        has_num = true;
-                    }
+                "maxInclusive" | "maxExclusive" if Decimal128::from_str_exact(val).is_some() => {
+                    (num.max, num.max_exclusive, has_num) = (
+                        Decimal128::from_str_exact(val),
+                        f.local == "maxExclusive",
+                        true,
+                    );
                 }
-                "totalDigits" => {
-                    if let Ok(d) = val.parse::<u8>() {
-                        num.max_total_digits = Some(d);
-                        has_num = true;
+                "totalDigits" | "fractionDigits" if val.parse::<u8>().is_ok() => {
+                    let d = val.parse::<u8>().ok();
+                    if f.local == "totalDigits" {
+                        num.max_total_digits = d;
+                    } else {
+                        num.max_fraction_digits = d;
                     }
+                    has_num = true;
                 }
-                "fractionDigits" => {
-                    if let Ok(d) = val.parse::<u8>() {
-                        num.max_fraction_digits = Some(d);
-                        has_num = true;
-                    }
-                }
-                "length" => {
-                    if let Ok(n) = val.parse::<u32>() {
+                "length" | "minLength" | "maxLength" if val.parse::<u32>().is_ok() => {
+                    let n = val.parse::<u32>().unwrap();
+                    if f.local != "maxLength" {
                         min_len = min_len.max(n);
+                    }
+                    if f.local != "minLength" {
                         max_len = Some(max_len.map_or(n, |c| c.min(n)));
-                        has_len = true;
                     }
-                }
-                "minLength" => {
-                    if let Ok(n) = val.parse::<u32>() {
-                        min_len = min_len.max(n);
-                        has_len = true;
-                    }
-                }
-                "maxLength" => {
-                    if let Ok(n) = val.parse::<u32>() {
-                        max_len = Some(max_len.map_or(n, |c| c.min(n)));
-                        has_len = true;
-                    }
+                    has_len = true;
                 }
                 "pattern" => patterns.push(String::from(val)),
                 "enumeration" => {
@@ -1091,7 +1079,6 @@ impl XsdCompiler<'_> {
     ) -> Result<SchemaNodeId, SchemaError> {
         self.check_node_budget()?;
         let mut spec = XsdComplexSpec {
-            target_ns: (!unit.target_ns.is_empty()).then(|| self.doc.intern(&unit.target_ns)),
             is_mixed: cx.attr("mixed") == Some("true"),
             ..XsdComplexSpec::default()
         };
@@ -1102,7 +1089,6 @@ impl XsdCompiler<'_> {
                 if let Some(bqn) = ext.attr("base") {
                     let (bns, bloc) = ext.resolve_qname(bqn)?;
                     let bid = self.resolve_type_qname(&bns, &bloc, true, depth + 1)?;
-                    spec.base_type = Some(bid);
                     spec.content_target = bid.0;
                 }
                 self.collect_attrs(unit, ext, &mut spec, depth + 1)?;
@@ -1120,7 +1106,6 @@ impl XsdCompiler<'_> {
                 if let Some(bqn) = body.attr("base") {
                     let (bns, bloc) = body.resolve_qname(bqn)?;
                     let bid = self.resolve_type_qname(&bns, &bloc, true, depth + 1)?;
-                    spec.base_type = Some(bid);
                     if body.is_xsd("extension") {
                         if let super::Constraint::XsdComplex(bcx) = self.doc.constraint(bid) {
                             spec.attrs.extend(bcx.attrs.iter().copied());
@@ -1215,20 +1200,12 @@ impl XsdCompiler<'_> {
             } else if ch.is_xsd("attributeGroup")
                 && let Some(rqn) = ch.attr("ref")
             {
-                let (gns, gloc) = ch.resolve_qname(rqn)?;
-                let gkey = (gns.clone(), gloc.clone());
-                let Some(versions) = self.cat.global_attr_groups.get(&gkey) else {
-                    return Err(SchemaError::UnresolvedRef {
-                        uri: format!("{{{gns}}}{gloc}"),
-                    });
-                };
-                let ver = Self::pick_version(&self.active_attr_groups, &gns, &gloc, versions.len())
-                    .ok_or_else(|| SchemaError::CyclicInclude {
-                        uri: format!("{{{gns}}}{gloc}"),
-                    })?;
-                let vkey = (gns, gloc, ver);
-                let (gu, ge) = versions[ver].clone();
-                self.active_attr_groups.insert(vkey.clone());
+                let (vkey, gu, ge) = Self::enter_versioned(
+                    &self.cat.global_attr_groups,
+                    &mut self.active_attr_groups,
+                    ch,
+                    rqn,
+                )?;
                 let res = self.collect_attrs(&gu, &ge, spec, depth + 1);
                 self.active_attr_groups.remove(&vkey);
                 res?;
@@ -1249,7 +1226,6 @@ impl XsdCompiler<'_> {
             Some("prohibited") => XsdAttrUseKind::Prohibited,
             _ => XsdAttrUseKind::Optional,
         };
-        let default_val = attr.attr("default").map(|s| self.doc.intern(s));
         let fixed_val = attr.attr("fixed").map(|s| self.doc.intern(s));
         let (qname, ty) = if let Some(rqn) = attr.attr("ref") {
             let (ans, aloc) = attr.resolve_qname(rqn)?;
@@ -1281,7 +1257,6 @@ impl XsdCompiler<'_> {
             qname,
             ty,
             use_kind,
-            default_val,
             fixed_val,
         })
     }
@@ -1335,7 +1310,7 @@ impl XsdCompiler<'_> {
             parse_max_occurs(elem.attr("maxOccurs"))?,
         );
         if max.is_some_and(|m| m < min) {
-            return Err(xsd_inv(
+            return Err(SchemaError::invalid(
                 &elem.local,
                 format!("maxOccurs < minOccurs ({min})"),
             ));
@@ -1365,26 +1340,16 @@ impl XsdCompiler<'_> {
         } else if elem.is_xsd("group") {
             let rqn = elem
                 .attr("ref")
-                .ok_or_else(|| xsd_inv("xs:group", "local xs:group requires `ref`"))?;
-            let (gns, gloc) = elem.resolve_qname(rqn)?;
-            let gkey = (gns.clone(), gloc.clone());
-            let Some(versions) = self.cat.global_groups.get(&gkey) else {
-                return Err(SchemaError::UnresolvedRef {
-                    uri: format!("{{{gns}}}{gloc}"),
-                });
-            };
-            let ver = Self::pick_version(&self.active_groups, &gns, &gloc, versions.len())
-                .ok_or_else(|| SchemaError::CyclicInclude {
-                    uri: format!("{{{gns}}}{gloc}"),
-                })?;
-            let vkey = (gns, gloc.clone(), ver);
-            let (gu, ge) = versions[ver].clone();
+                .ok_or_else(|| SchemaError::invalid("xs:group", "local xs:group requires `ref`"))?;
+            let (vkey, gu, ge) =
+                Self::enter_versioned(&self.cat.global_groups, &mut self.active_groups, elem, rqn)?;
             let inner = ge
                 .children
                 .iter()
                 .find(|c| c.is_xsd("sequence") || c.is_xsd("choice") || c.is_xsd("all"))
-                .ok_or_else(|| xsd_inv(&gloc, "global xs:group missing model group"))?;
-            self.active_groups.insert(vkey.clone());
+                .ok_or_else(|| {
+                    SchemaError::invalid(&vkey.1, "global xs:group missing model group")
+                })?;
             let res = self.parse_particle(&gu, inner, depth + 1);
             self.active_groups.remove(&vkey);
             let ip = res?;
@@ -1414,7 +1379,10 @@ impl XsdCompiler<'_> {
                     continue;
                 };
                 if item.max.is_none_or(|m| m > 1) {
-                    return Err(xsd_inv(owner, "XSD 1.0 xs:all requires maxOccurs <= 1"));
+                    return Err(SchemaError::invalid(
+                        owner,
+                        "XSD 1.0 xs:all requires maxOccurs <= 1",
+                    ));
                 }
                 if !seen.insert(qname) {
                     return Err(SchemaError::UpaViolation {
@@ -1570,7 +1538,7 @@ fn transition_enabled(
         match op {
             CounterOp::Inc => c != CC_AT_MAX,
             CounterOp::CheckRange => b.min == 0 || !matches!(c, CC_LOW | CC_AT_MIN_M1),
-            CounterOp::Reset | CounterOp::None => true,
+            CounterOp::Reset => true,
         }
     })
 }
@@ -1590,7 +1558,6 @@ fn step_counter_classes(
                 next.push(ns);
             };
             match op {
-                CounterOp::None => next.push(st),
                 CounterOp::Reset => push(match (b.min, b.max) {
                     (_, Some(1)) => CC_AT_MAX,
                     (0 | 1, Some(2)) => CC_AT_MAX_M1,
@@ -1744,7 +1711,7 @@ impl GlushkovBuilder {
                 acc
             }
             ParticleKind::All(_) => {
-                return Err(xsd_inv(
+                return Err(SchemaError::invalid(
                     "xs:all",
                     "XSD 1.0 forbids nested xs:all inside sequence/choice",
                 ));
@@ -1788,7 +1755,7 @@ fn parse_min_occurs(v: Option<&str>) -> Result<u32, SchemaError> {
     v.map_or(Ok(1), |s| {
         s.trim()
             .parse::<u32>()
-            .map_err(|_| xsd_inv("minOccurs", format!("invalid minOccurs `{s}`")))
+            .map_err(|_| SchemaError::invalid("minOccurs", format!("invalid minOccurs `{s}`")))
     })
 }
 fn parse_max_occurs(v: Option<&str>) -> Result<Option<u32>, SchemaError> {
@@ -1799,19 +1766,8 @@ fn parse_max_occurs(v: Option<&str>) -> Result<Option<u32>, SchemaError> {
             .trim()
             .parse::<u32>()
             .map(Some)
-            .map_err(|_| xsd_inv("maxOccurs", format!("invalid maxOccurs `{s}`"))),
+            .map_err(|_| SchemaError::invalid("maxOccurs", format!("invalid maxOccurs `{s}`"))),
     }
-}
-fn parse_block_flags(v: Option<&str>) -> u8 {
-    v.unwrap_or("")
-        .split_whitespace()
-        .fold(0u8, |acc, t| match t {
-            "#all" => acc | 0b111,
-            "extension" => acc | 1,
-            "restriction" => acc | 2,
-            "substitution" => acc | 4,
-            _ => acc,
-        })
 }
 #[cfg(test)]
 mod tests {

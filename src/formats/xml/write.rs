@@ -821,10 +821,11 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
                 attrs.push((cur, cur + 1));
                 cur += 2;
             }
-            attrs.sort_by(|&(ka, _), &(kb, _)| {
+            attrs.sort_unstable_by(|&(ka, _), &(kb, _)| {
                 self.tape
                     .raw_bytes(nodes[ka])
                     .cmp(&self.tape.raw_bytes(nodes[kb]))
+                    .then_with(|| ka.cmp(&kb))
             });
             for (k_idx, v_idx) in attrs {
                 self.emit_element_attr(
@@ -1008,9 +1009,10 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
                 } else {
                     let mut pairs = collect_obj_pairs(self.tape, idx, end);
                     let (tape, s1, s2) = (self.tape, &mut self.scratch, &mut self.scratch2);
-                    pairs.sort_by(|&(ka, _), &(kb, _)| {
+                    pairs.sort_unstable_by(|&(ka, _), &(kb, _)| {
                         decode_tape_str(tape, nodes[ka], s1)
                             .cmp(decode_tape_str(tape, nodes[kb], s2))
+                            .then_with(|| ka.cmp(&kb))
                     });
                     for (ki, vi) in pairs {
                         self.emit_obj_field(ki, vi, depth + 1)?;
@@ -1223,7 +1225,9 @@ fn write_scalar_xml(
                 }
             } else {
                 let mut order: Vec<usize> = (0..fields.len()).collect();
-                order.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
+                order.sort_unstable_by(|&a, &b| {
+                    fields[a].0.cmp(&fields[b].0).then_with(|| a.cmp(&b))
+                });
                 for idx in order {
                     s.push_indent_noflush(depth + 1);
                     write_scalar_xml(

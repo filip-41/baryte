@@ -1,7 +1,7 @@
 //! High-performance multi-format data engine, lossless CST editor, and vectorized query library.
 //!
 //! `stury` provides:
-//! - **Unified top-level facade** (`stury::*`, re-exported from [`api`]): `sniff`, `validate`,
+//! - **Unified top-level facade** (`stury::*`): `sniff`, `validate`,
 //!   `convert`, `edit`, and `diff` across all enabled formats.
 //! - **Core data formats**: **JSON / NDJSON / JSONC / JSON5 / RFC 7464** (`formats::json`),
 //!   **CSV / TSV** (`formats::csv`), **Apache Parquet** (`formats::parquet`, with Page Index,
@@ -9,7 +9,7 @@
 //!   IPC** (`formats::arrow`), **CBOR** (`formats::cbor`), **MessagePack** (`formats::msgpack`),
 //!   and non-draining format/encoding sniffer (`formats::detect`).
 //! - **Markup, config & spreadsheet formats**: **YAML** (`formats::yaml`), **XML**
-//!   (`formats::xml`), **HTML5** (`formats::html`, including streaming rewriter), **TOML 1.0/1.1**
+//!   (`formats::xml`), **HTML5** (`formats::html`, with streaming serializer), **TOML 1.0/1.1**
 //!   (`formats::toml`), **HCL** (`formats::hcl`), **INI** (`formats::ini`), **Dotenv**
 //!   (`formats::dotenv`), **Java `.properties`** (`formats::properties`), **Lua tables**
 //!   (`formats::lua`), and **Excel/ODS workbooks** (`formats::sheet`, streaming reader, formula
@@ -144,7 +144,7 @@ compile_error!("stury requires a little-endian target");
 
 extern crate alloc;
 
-pub mod api;
+mod api;
 #[cfg(any(
     feature = "query-core",
     feature = "query-nav",

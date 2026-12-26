@@ -52,6 +52,33 @@ fn check_arena_cap(arena_len: usize, add_len: usize) -> Result<u32, EngineError>
     Ok(arena_len as u32)
 }
 
+struct PartialMergeInput<'a> {
+    len: usize,
+    sel: Option<&'a [u32]>,
+    hashes: &'a [u64],
+}
+
+#[inline]
+fn prepare_partial_merge<'a>(
+    batch: &'a VectorBatch<'_>,
+    group_ids: &mut Vec<u32>,
+) -> Option<PartialMergeInput<'a>> {
+    let len = batch.len();
+    if len == 0 {
+        return None;
+    }
+    group_ids.clear();
+    group_ids.reserve(len);
+    let ColumnData::FlatU64(hashes) = &batch.columns[0].data else {
+        unreachable!("partial batch column 0 must be FlatU64 hashes");
+    };
+    Some(PartialMergeInput {
+        len,
+        sel: batch.sel.as_deref(),
+        hashes: hashes.as_slice(),
+    })
+}
+
 #[inline]
 fn intern_arena_view(bytes: &[u8], arena: &mut Vec<u8>) -> Result<StringView, EngineError> {
     if let Some(inline) = StringView::try_new_inline(bytes) {
@@ -249,15 +276,13 @@ impl Int64AggTable {
         batch: &VectorBatch<'_>,
         group_ids: &mut Vec<u32>,
     ) -> Result<(), EngineError> {
-        let n = batch.len();
-        if n == 0 {
+        let Some(PartialMergeInput {
+            len: n,
+            sel,
+            hashes,
+        }) = prepare_partial_merge(batch, group_ids)
+        else {
             return Ok(());
-        }
-        group_ids.clear();
-        group_ids.reserve(n);
-        let sel = batch.sel.as_deref();
-        let ColumnData::FlatU64(hashes) = &batch.columns[0].data else {
-            unreachable!("partial batch column 0 must be FlatU64 hashes");
         };
         let key_col = &batch.columns[1];
         for i in 0..n {
@@ -1147,15 +1172,13 @@ impl GeneralAggTable {
         batch: &VectorBatch<'_>,
         group_ids: &mut Vec<u32>,
     ) -> Result<(), EngineError> {
-        let n = batch.len();
-        if n == 0 {
+        let Some(PartialMergeInput {
+            len: n,
+            sel,
+            hashes,
+        }) = prepare_partial_merge(batch, group_ids)
+        else {
             return Ok(());
-        }
-        group_ids.clear();
-        group_ids.reserve(n);
-        let sel = batch.sel.as_deref();
-        let ColumnData::FlatU64(hashes) = &batch.columns[0].data else {
-            unreachable!("partial batch column 0 must be FlatU64 hashes");
         };
         let n_keys = self.key_types.len();
         for i in 0..n {
@@ -1715,15 +1738,13 @@ impl StringAggTable {
         batch: &VectorBatch<'_>,
         group_ids: &mut Vec<u32>,
     ) -> Result<(), EngineError> {
-        let n = batch.len();
-        if n == 0 {
+        let Some(PartialMergeInput {
+            len: n,
+            sel,
+            hashes,
+        }) = prepare_partial_merge(batch, group_ids)
+        else {
             return Ok(());
-        }
-        group_ids.clear();
-        group_ids.reserve(n);
-        let sel = batch.sel.as_deref();
-        let ColumnData::FlatU64(hashes) = &batch.columns[0].data else {
-            unreachable!("partial batch column 0 must be FlatU64 hashes");
         };
         let key_col = &batch.columns[1];
         if sel.is_none()

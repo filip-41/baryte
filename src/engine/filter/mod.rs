@@ -1939,10 +1939,10 @@ enum CaseNumArm<'a, 'src, T: Copy> {
 fn read_num_arm<T: Copy>(
     arm: &CaseNumArm<'_, '_, T>,
     row: usize,
-    from_i32: impl Fn(i32) -> T,
-    from_i64: impl Fn(i64) -> T,
-    from_u64: impl Fn(u64) -> T,
-    read_leaf: impl Fn(&ColumnVector<'_>, usize) -> Option<T>,
+    from_i32: fn(i32) -> T,
+    from_i64: fn(i64) -> T,
+    from_u64: fn(u64) -> T,
+    read_leaf: fn(&ColumnVector<'_>, usize) -> Option<T>,
 ) -> (Option<T>, bool) {
     macro_rules! read_flat {
         ($vals:expr, $col:expr, $all_valid:expr, $conv:expr) => {
@@ -1998,10 +1998,10 @@ fn gather_case_num<'src, T: Copy + Default>(
     branch_idx: &[u8],
     allow_two_arm_fast: bool,
     wrap: fn(Vec<T>) -> ColumnData<'src>,
-    from_i32: impl Fn(i32) -> T,
-    from_i64: impl Fn(i64) -> T,
-    from_u64: impl Fn(u64) -> T,
-    read_leaf: impl Fn(&ColumnVector<'_>, usize) -> Option<T>,
+    from_i32: fn(i32) -> T,
+    from_i64: fn(i64) -> T,
+    from_u64: fn(u64) -> T,
+    read_leaf: fn(&ColumnVector<'_>, usize) -> Option<T>,
 ) -> ColumnVector<'src> {
     let len = branch_idx.len();
     // Ultra-fast 1-arm PIVOT / CASE WHEN c THEN a END (implicit NULL else) path.
@@ -2128,8 +2128,7 @@ fn gather_case_num<'src, T: Copy + Default>(
             out.push(T::default());
             continue;
         }
-        let (val, is_abs) =
-            read_num_arm(&arms[idx], row, &from_i32, &from_i64, &from_u64, &read_leaf);
+        let (val, is_abs) = read_num_arm(&arms[idx], row, from_i32, from_i64, from_u64, read_leaf);
         match val {
             Some(v) => out.push(v),
             None => {

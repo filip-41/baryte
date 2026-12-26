@@ -216,7 +216,7 @@ pub(crate) fn extract_min_max(
     (None, None)
 }
 
-fn rg_col_stats<'a>(
+pub(crate) fn rg_col_stats<'a>(
     rg: &'a RowGroup,
     file_schema: &'a [ColumnMeta],
     projection: &[usize],

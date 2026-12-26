@@ -11,7 +11,7 @@ use super::super::ValidityBitmap;
 use super::super::hash::hash_numeric_i64;
 
 #[inline(always)]
-fn prefetch_read<T>(ptr: *const T) {
+pub(crate) fn prefetch_read<T>(ptr: *const T) {
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     // SAFETY: `prfm pldl1keep` is a non-faulting read prefetch hint with no side effects.
     unsafe {
@@ -404,53 +404,23 @@ impl Sbbf256 {
             let scratch_init: &[u64] =
                 unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u64>(), tile_len) };
             let ranges_ref = &worker_ranges[..num_chunks];
-            let block_slots: Vec<SbbfBlockSlot<'_>> = blocks.spare_capacity_mut()[..num_blocks]
-                .chunks_exact_mut(blocks_per_part)
-                .map(|s| SyncLock::new(Some(s)))
-                .collect();
-            debug_assert_eq!(block_slots.len(), num_parts);
-            let next_part = AtomicUsize::new(0);
-            let done_parts = AtomicUsize::new(0);
-            let p_workers = ex.parallelism().min(num_parts).max(1);
-            ex.run_parallel(p_workers, &|_, _| loop {
-                if next_part.load(AtomicOrdering::Relaxed) >= num_parts {
-                    break;
-                }
-                let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
-                if p >= num_parts {
-                    break;
-                }
-                let Some(my_uninit) = block_slots[p].with(Option::take) else {
-                    continue;
-                };
-                let block_base = p * blocks_per_part;
-                if first_tile {
-                    for slot in my_uninit.iter_mut() {
-                        slot.write([0u32; 8]);
-                    }
-                }
-                // SAFETY: Every slot in `my_uninit` is initialized on `first_tile` before use.
-                let my_blocks: &mut [[u32; 8]] = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        my_uninit.as_mut_ptr().cast::<[u32; 8]>(),
-                        blocks_per_part,
-                    )
-                };
-                Self::insert_partition_ranges(
-                    my_blocks,
-                    shift,
-                    block_base,
-                    scratch_init,
-                    ranges_ref,
-                    p,
-                );
-                done_parts.fetch_add(1, AtomicOrdering::Release);
-            });
-            drop(block_slots);
-            assert_eq!(
-                done_parts.load(AtomicOrdering::Acquire),
+            Self::run_parallel_parts(
+                &mut blocks,
+                num_blocks,
                 num_parts,
-                "Executor::run_parallel did not process all SBBF partitions"
+                blocks_per_part,
+                first_tile,
+                ex,
+                |p, my_blocks, block_base| {
+                    Self::insert_partition_ranges(
+                        my_blocks,
+                        shift,
+                        block_base,
+                        scratch_init,
+                        ranges_ref,
+                        p,
+                    );
+                },
             );
 
             first_tile = false;
@@ -460,6 +430,58 @@ impl Sbbf256 {
         // SAFETY: Every partition `0..num_parts` initialized all `blocks_per_part` elements on `first_tile`.
         unsafe { blocks.set_len(num_blocks) };
         Self::from_blocks_inner(blocks)
+    }
+
+    fn run_parallel_parts(
+        blocks: &mut Vec<[u32; 8]>,
+        num_blocks: usize,
+        num_parts: usize,
+        blocks_per_part: usize,
+        zero_init: bool,
+        ex: &dyn Executor,
+        f: impl Fn(usize, &mut [[u32; 8]], usize) + Sync,
+    ) {
+        let block_slots: Vec<SbbfBlockSlot<'_>> = blocks.spare_capacity_mut()[..num_blocks]
+            .chunks_exact_mut(blocks_per_part)
+            .map(|s| SyncLock::new(Some(s)))
+            .collect();
+        debug_assert_eq!(block_slots.len(), num_parts);
+        let next_part = AtomicUsize::new(0);
+        let done_parts = AtomicUsize::new(0);
+        let p_workers = ex.parallelism().min(num_parts).max(1);
+        ex.run_parallel(p_workers, &|_, _| loop {
+            if next_part.load(AtomicOrdering::Relaxed) >= num_parts {
+                break;
+            }
+            let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
+            if p >= num_parts {
+                break;
+            }
+            let Some(my_uninit) = block_slots[p].with(Option::take) else {
+                continue;
+            };
+            let block_base = p * blocks_per_part;
+            if zero_init {
+                for slot in my_uninit.iter_mut() {
+                    slot.write([0u32; 8]);
+                }
+            }
+            // SAFETY: Every slot in `my_uninit` is initialized on first pass before use.
+            let my_blocks: &mut [[u32; 8]] = unsafe {
+                core::slice::from_raw_parts_mut(
+                    my_uninit.as_mut_ptr().cast::<[u32; 8]>(),
+                    blocks_per_part,
+                )
+            };
+            f(p, my_blocks, block_base);
+            done_parts.fetch_add(1, AtomicOrdering::Release);
+        });
+        drop(block_slots);
+        assert_eq!(
+            done_parts.load(AtomicOrdering::Acquire),
+            num_parts,
+            "Executor::run_parallel did not process all SBBF partitions"
+        );
     }
 
     #[inline]
@@ -535,53 +557,24 @@ impl Sbbf256 {
                 let shards_per_part = num_shards / num_parts;
                 let blocks_per_part = num_blocks / num_parts;
                 let mut blocks: Vec<[u32; 8]> = Vec::with_capacity(num_blocks);
-                let block_slots: Vec<SbbfBlockSlot<'_>> = blocks.spare_capacity_mut()[..num_blocks]
-                    .chunks_exact_mut(blocks_per_part)
-                    .map(|s| SyncLock::new(Some(s)))
-                    .collect();
-                debug_assert_eq!(block_slots.len(), num_parts);
-                let next_part = AtomicUsize::new(0);
-                let done_parts = AtomicUsize::new(0);
-                let workers = ex.parallelism().min(num_parts).max(1);
-                ex.run_parallel(workers, &|_, _| loop {
-                    if next_part.load(AtomicOrdering::Relaxed) >= num_parts {
-                        break;
-                    }
-                    let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
-                    if p >= num_parts {
-                        break;
-                    }
-                    let Some(my_uninit) = block_slots[p].with(Option::take) else {
-                        continue;
-                    };
-                    let block_base = p * blocks_per_part;
-                    for slot in my_uninit.iter_mut() {
-                        slot.write([0u32; 8]);
-                    }
-                    // SAFETY: Every slot in `my_uninit` was initialized to `[0u32; 8]` above.
-                    let my_blocks: &mut [[u32; 8]] = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            my_uninit.as_mut_ptr().cast::<[u32; 8]>(),
-                            blocks_per_part,
-                        )
-                    };
-                    let s_lo = p * shards_per_part;
-                    let s_hi = s_lo + shards_per_part;
-                    Self::insert_radix_shards(
-                        my_blocks,
-                        shift,
-                        block_base,
-                        worker_shards,
-                        s_lo,
-                        s_hi,
-                    );
-                    done_parts.fetch_add(1, AtomicOrdering::Release);
-                });
-                drop(block_slots);
-                assert_eq!(
-                    done_parts.load(AtomicOrdering::Acquire),
+                Self::run_parallel_parts(
+                    &mut blocks,
+                    num_blocks,
                     num_parts,
-                    "Executor::run_parallel did not process all SBBF partitions"
+                    blocks_per_part,
+                    true,
+                    ex,
+                    |p, my_blocks, block_base| {
+                        let s_lo = p * shards_per_part;
+                        Self::insert_radix_shards(
+                            my_blocks,
+                            shift,
+                            block_base,
+                            worker_shards,
+                            s_lo,
+                            s_lo + shards_per_part,
+                        );
+                    },
                 );
                 // SAFETY: Every partition `0..num_parts` initialized all `blocks_per_part` elements.
                 unsafe { blocks.set_len(num_blocks) };

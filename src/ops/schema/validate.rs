@@ -31,7 +31,7 @@ use regex_automata::{Anchored, Input};
 
 use crate::formats::json::{self, ParseOptions};
 use crate::model::diag::{SqCheckResult, SqFinding, SqLoc, SqSeverity};
-#[cfg(any(feature = "schema-tools", feature = "__columnar"))]
+#[cfg(feature = "__columnar")]
 use crate::model::write::write_json_escaped_str;
 use crate::model::{
     DemandSink, Node, NodeKind as TapeKind, NodeRole as TapeRole, ParseErrorKind, SinkAction,
@@ -63,11 +63,11 @@ use crate::model::columnar::{
 use crate::model::write::{JsonSink, write_col_row_json};
 
 /// Default maximum diagnostic errors recorded before stopping.
-pub const DEFAULT_MAX_ERRORS: usize = 64;
+const DEFAULT_MAX_ERRORS: usize = 64;
 /// Default maximum evaluation steps permitted per validation call.
-pub const DEFAULT_MAX_STEPS: usize = 10_000_000;
+const DEFAULT_MAX_STEPS: usize = 10_000_000;
 /// Default maximum instance nesting depth.
-pub const DEFAULT_MAX_DEPTH: usize = 256;
+const DEFAULT_MAX_DEPTH: usize = 256;
 const MAX_DYN_SCOPE_DEPTH: usize = 128;
 
 /// Configuration options controlling schema validation execution and resource limits.
@@ -243,6 +243,14 @@ impl Diag {
             fmt,
             ..Self::default()
         }
+    }
+    fn sub_opts(&self, opts: &Opts, steps_used: Option<usize>) -> Opts {
+        let mut so = opts.clone();
+        so.max_errors = self.max_errors.saturating_sub(self.result.error_count);
+        if let Some(s) = steps_used {
+            so.max_steps = opts.max_steps.saturating_sub(s);
+        }
+        so
     }
     fn at_limit(&self) -> bool {
         if self.silent {
@@ -761,12 +769,7 @@ impl T1Sink<'_> {
                 return;
             }
         };
-        let mut so = self.opts.clone();
-        so.max_errors = self
-            .diag
-            .max_errors
-            .saturating_sub(self.diag.result.error_count);
-        so.max_steps = self.opts.max_steps.saturating_sub(self.stats.steps);
+        let so = self.diag.sub_opts(self.opts, Some(self.stats.steps));
         let pfx = self.fmt_path();
         let rep = validate_tape_node(self.doc, sid, &tape, 0, &so, self.scratch, s0, &pfx);
         self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps);
@@ -1231,7 +1234,7 @@ impl ScalarCtx<'_> {
             }
         }
         if self.opts.assert_format.unwrap_or(spec.assert_format)
-            && let Some(fmt) = spec.format.and_then(decode_string_format)
+            && let Some(fmt) = spec.format.and_then(StringFormat::from_u16)
             && !validate_format(fmt, s, self.doc.dialect == super::SchemaDialect::Xsd10)
         {
             self.e("format", sid, sp);
@@ -1336,56 +1339,11 @@ pub(crate) fn regex_matches_str(
 }
 
 // RFC Format Validators
-pub(crate) fn decode_string_format(raw: u16) -> Option<StringFormat> {
-    use StringFormat as F;
-    const ALL: [F; 33] = [
-        F::None,
-        F::DateTime,
-        F::Date,
-        F::Time,
-        F::Duration,
-        F::Email,
-        F::IdnEmail,
-        F::Hostname,
-        F::IdnHostname,
-        F::Ipv4,
-        F::Ipv6,
-        F::Uri,
-        F::UriReference,
-        F::Iri,
-        F::IriReference,
-        F::Uuid,
-        F::UriTemplate,
-        F::JsonPointer,
-        F::RelativeJsonPointer,
-        F::Regex,
-        F::AnyUri,
-        F::QName,
-        F::HexBinary,
-        F::Base64Binary,
-        F::GYear,
-        F::GYearMonth,
-        F::GMonthDay,
-        F::GDay,
-        F::GMonth,
-        F::Language,
-        F::XmlName,
-        F::XmlNCName,
-        F::XmlNMToken,
-    ];
-    ALL.get(usize::from(raw)).copied()
-}
 pub(crate) fn validate_format(fmt: StringFormat, s: &str, xsd: bool) -> bool {
     use StringFormat as F;
     let p2 =
         |b: &[u8], lo, hi| b.len() == 2 && parse_u32(b).is_some_and(|v| (lo..=hi).contains(&v));
-    let gy = |b: &str| {
-        let d = b.strip_prefix('-').unwrap_or(b);
-        d.len() >= 4
-            && d.bytes().all(|c| c.is_ascii_digit())
-            && !(d.len() > 4 && d.starts_with('0'))
-            && !d.bytes().all(|c| c == b'0')
-    };
+    let gy = valid_xsd_year;
     let tz_body = || strip_tz(s, false, true).map(|(b, _)| b);
     match fmt {
         F::None | F::Unknown => true,
@@ -1498,36 +1456,36 @@ fn strip_tz(s: &str, req: bool, xsd: bool) -> Option<(&str, i32)> {
     }
     (!req).then_some((s, 0))
 }
+fn valid_xsd_year(b: &str) -> bool {
+    let d = b.strip_prefix('-').unwrap_or(b);
+    d.len() >= 4
+        && d.bytes().all(|c| c.is_ascii_digit())
+        && !(d.len() > 4 && d.starts_with('0'))
+        && !d.bytes().all(|c| c == b'0')
+}
 fn valid_date(s: &str, xsd: bool) -> bool {
-    let body = if xsd {
-        s.strip_prefix('-').unwrap_or(s)
-    } else {
-        s
+    let b = s.as_bytes();
+    let Some(y_end) = b.len().checked_sub(6) else {
+        return false;
     };
-    let b = body.as_bytes();
-    if b.len() < 10 {
+    if b.get(y_end) != Some(&b'-') || b.get(y_end + 3) != Some(&b'-') {
         return false;
     }
-    let y_end = b.len() - 6;
-    if b[y_end] != b'-' || b[y_end + 3] != b'-' {
+    let ys = &s[..y_end];
+    let ok_y = if xsd {
+        valid_xsd_year(ys)
+    } else {
+        ys.len() == 4 && ys.bytes().all(|c| c.is_ascii_digit())
+    };
+    if !ok_y {
         return false;
     }
-    let yb = &b[..y_end];
-    if xsd {
-        if yb.len() < 4
-            || !yb.iter().all(u8::is_ascii_digit)
-            || (yb.len() > 4 && yb[0] == b'0')
-            || yb.iter().all(|&c| c == b'0')
-        {
-            return false;
-        }
-    } else if yb.len() != 4 || !yb.iter().all(u8::is_ascii_digit) {
-        return false;
-    }
-    let y_mod400 = yb
-        .iter()
-        .fold(0i32, |a, &d| (a * 10 + i32::from(d - b'0')) % 400);
-    let y_eff = if s.starts_with('-') {
+    let y_mod400 = ys
+        .strip_prefix('-')
+        .unwrap_or(ys)
+        .bytes()
+        .fold(0i32, |a, d| (a * 10 + i32::from(d - b'0')) % 400);
+    let y_eff = if ys.starts_with('-') {
         -y_mod400
     } else {
         y_mod400
@@ -1666,96 +1624,6 @@ fn valid_email(s: &str, uni: bool) -> bool {
     lok && dok
 }
 fn valid_uri(s: &str, rel: bool, uni: bool) -> bool {
-    if s.chars().any(|c| c.is_control() || c == ' ') {
-        return false;
-    }
-    let rest = if !rel {
-        let Some((sch, r)) = s.split_once(':') else {
-            return false;
-        };
-        let mut sb = sch.bytes();
-        if !sb.next().is_some_and(|b| b.is_ascii_alphabetic())
-            || !sb.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        {
-            return false;
-        }
-        r
-    } else if let Some((sch, r)) = s.split_once(':')
-        && !sch.is_empty()
-        && sch.as_bytes()[0].is_ascii_alphabetic()
-        && sch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        r
-    } else {
-        s
-    };
-    let (before_frag, frag) = match rest.split_once('#') {
-        Some((a, b)) => {
-            if b.contains('#') {
-                return false;
-            }
-            (a, Some(b))
-        }
-        None => (rest, None),
-    };
-    if frag.is_some_and(|f| f.contains(['[', ']'])) {
-        return false;
-    }
-    let (hier, query) = before_frag
-        .split_once('?')
-        .map_or((before_frag, None), |(h, q)| (h, Some(q)));
-    if query.is_some_and(|q| q.contains(['[', ']'])) {
-        return false;
-    }
-    if let Some(after_slashes) = hier.strip_prefix("//") {
-        let (auth, path) = after_slashes
-            .split_once('/')
-            .map_or((after_slashes, ""), |(a, p)| (a, p));
-        if path.contains(['[', ']']) {
-            return false;
-        }
-        let hostport = auth.rsplit_once('@').map_or(auth, |(_, hp)| hp);
-        if auth
-            .rsplit_once('@')
-            .is_some_and(|(u, _)| u.contains(['[', ']']))
-        {
-            return false;
-        }
-        if let Some(after_lb) = hostport.strip_prefix('[') {
-            let Some((lit, tail)) = after_lb.split_once(']') else {
-                return false;
-            };
-            if lit.contains(['[', ']'])
-                || tail.contains(['[', ']'])
-                || (!tail.is_empty()
-                    && !tail
-                        .strip_prefix(':')
-                        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())))
-            {
-                return false;
-            }
-            let ip_ok = if let Some(v) = lit.strip_prefix(['v', 'V']) {
-                v.split_once('.').is_some_and(|(hx, b)| {
-                    !hx.is_empty()
-                        && hx.bytes().all(|c| c.is_ascii_hexdigit())
-                        && !b.is_empty()
-                        && b.bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&c))
-                })
-            } else {
-                !lit.contains('%') && lit.parse::<Ipv6Addr>().is_ok()
-            };
-            if !ip_ok {
-                return false;
-            }
-        } else if hostport.contains(['[', ']']) {
-            return false;
-        }
-    } else if hier.contains(['[', ']']) {
-        return false;
-    }
     let (bs, mut i) = (s.as_bytes(), 0);
     while i < bs.len() {
         let b = bs[i];
@@ -1773,7 +1641,60 @@ fn valid_uri(s: &str, rel: bool, uni: bool) -> bool {
             i += 1;
         }
     }
-    true
+    if s.chars().any(char::is_control) {
+        return false;
+    }
+    let scheme_ok = |sch: &str| {
+        let mut sb = sch.bytes();
+        sb.next().is_some_and(|b| b.is_ascii_alphabetic())
+            && sb.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    };
+    let rest = match s.split_once(':') {
+        Some((sch, r)) if scheme_ok(sch) => r,
+        _ if !rel => return false,
+        _ => s,
+    };
+    let (before_frag, frag) = rest.split_once('#').map_or((rest, ""), |(a, b)| (a, b));
+    let (hier, query) = before_frag
+        .split_once('?')
+        .map_or((before_frag, ""), |(h, q)| (h, q));
+    if frag.contains(['#', '[', ']']) || query.contains(['[', ']']) {
+        return false;
+    }
+    let Some(after_slashes) = hier.strip_prefix("//") else {
+        return !hier.contains(['[', ']']);
+    };
+    let (auth, path) = after_slashes.split_once('/').unwrap_or((after_slashes, ""));
+    let (user, hostport) = auth.rsplit_once('@').unwrap_or(("", auth));
+    if path.contains(['[', ']']) || user.contains(['[', ']']) {
+        return false;
+    }
+    let Some(after_lb) = hostport.strip_prefix('[') else {
+        return !hostport.contains(['[', ']']);
+    };
+    let Some((lit, tail)) = after_lb.split_once(']') else {
+        return false;
+    };
+    if lit.contains(['[', ']'])
+        || tail.contains(['[', ']'])
+        || (!tail.is_empty()
+            && !tail
+                .strip_prefix(':')
+                .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return false;
+    }
+    if let Some(v) = lit.strip_prefix(['v', 'V']) {
+        v.split_once('.').is_some_and(|(hx, b)| {
+            !hx.is_empty()
+                && hx.bytes().all(|c| c.is_ascii_hexdigit())
+                && !b.is_empty()
+                && b.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&c))
+        })
+    } else {
+        !lit.contains('%') && lit.parse::<Ipv6Addr>().is_ok()
+    }
 }
 fn valid_uri_tpl(s: &str) -> bool {
     let (mut e, mut l) = (false, 0u32);
@@ -1821,17 +1742,6 @@ fn valid_xml_name(s: &str, col: bool) -> bool {
     ch.next().is_some_and(|c| xml_name_start(c, col))
         && ch.all(|c| (col || c != ':') && xml_name_ch(c))
 }
-#[cfg(feature = "schema-tools")]
-pub(crate) fn escape_json_str(s: &str) -> String {
-    let mut out = Vec::with_capacity(s.len() + 2);
-    write_json_escaped_str(s.as_bytes(), false, &mut out);
-    let inner = out
-        .strip_prefix(b"\"")
-        .and_then(|b| b.strip_suffix(b"\""))
-        .unwrap_or(&out);
-    String::from_utf8(inner.to_vec()).unwrap_or_default()
-}
-
 // Shared XSD 1.0 CountingAutomaton Stepper (used by validate & subsumption)
 
 #[cfg(feature = "fmt-xml")]
@@ -1892,7 +1802,6 @@ pub(crate) fn xsd_auto_step<'a>(
                 cs[i] = 0;
                 *ac &= !(1u16 << cid);
             }
-            CounterOp::None => {}
         }
     }
     Some((tr.to_pos, &tr.matcher))
@@ -1971,6 +1880,17 @@ fn validate_tape_node(
 }
 
 impl TapeVal<'_, '_> {
+    fn enter(&mut self, sid: Id, sp: Span, d: usize) -> bool {
+        if !self.step() {
+            return false;
+        }
+        if d > self.opts.max_depth {
+            self.diag.truncated = true;
+            self.diag.err("max-depth", sid, sp, "max depth exceeded");
+            return false;
+        }
+        true
+    }
     fn step(&mut self) -> bool {
         self.stats.steps += 1;
         if self.stats.steps > self.opts.max_steps {
@@ -2028,12 +1948,8 @@ impl TapeVal<'_, '_> {
         ok
     }
     fn eval(&mut self, sid: Id, idx: usize, d: usize, a: &mut Ann, defer: bool) -> bool {
-        if !self.step() {
+        if !self.enter(sid, self.span(idx), d) {
             return false;
-        }
-        if d > self.opts.max_depth {
-            self.diag.truncated = true;
-            return self.fail("max-depth", sid, idx, "max depth exceeded");
         }
         let Some(&node) = self.doc.node(sid) else {
             return false;
@@ -2848,14 +2764,7 @@ impl<'a> TapeVal<'a, '_> {
         }
     }
     fn eval_xsd_simple(&mut self, nid: Id, raw: &str, sp: Span, d: usize) -> bool {
-        if !self.step() {
-            return false;
-        }
-        if d > self.opts.max_depth {
-            self.diag.truncated = true;
-            if !self.diag.silent {
-                self.diag.err("max-depth", nid, sp, "max depth exceeded");
-            }
+        if !self.enter(nid, sp, d) {
             return false;
         }
         let sid = self.doc.deref_static(nid);
@@ -3007,34 +2916,27 @@ fn valid_xsd_float_lex(s: &str) -> bool {
         return true;
     }
     let b = s.as_bytes();
-    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
-    let m0 = i;
-    while b.get(i).is_some_and(u8::is_ascii_digit) {
-        i += 1;
-    }
-    let int_d = i - m0;
-    let mut frac_d = 0;
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        let f0 = i;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
+    let digs = |i: &mut usize| -> usize {
+        let start = *i;
+        while b.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
         }
-        frac_d = i - f0;
-    }
+        *i - start
+    };
+    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let int_d = digs(&mut i);
+    let frac_d = if b.get(i) == Some(&b'.') {
+        i += 1;
+        digs(&mut i)
+    } else {
+        0
+    };
     if int_d == 0 && frac_d == 0 {
         return false;
     }
     if matches!(b.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(b.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        let e0 = i;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == e0 {
+        i += 1 + usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+        if digs(&mut i) == 0 {
             return false;
         }
     }
@@ -3366,11 +3268,7 @@ impl BatchCtx<'_> {
         true
     }
     fn eval_row(&mut self, raw: &[u8], row: usize, sc: &mut Sc) {
-        let mut so = self.opts.clone();
-        so.max_errors = self
-            .diag
-            .max_errors
-            .saturating_sub(self.diag.result.error_count);
+        let so = self.diag.sub_opts(self.opts, None);
         let rep = validate_json_bytes(self.doc, raw, &so, sc);
         self.stats.steps += rep.stats.steps;
         self.diag.merge(rep, Some((row, None)));
@@ -3512,11 +3410,13 @@ impl BatchCtx<'_> {
             }
         }
         let (doc, ff, mut b) = (self.doc, Opts::fail_fast(), Vec::new());
-        if let ColumnData::Constant { value, .. } = &col.data {
-            let ok = value.is_absent()
-                || (value.is_null() && null_ok)
-                || (!value.is_null() && Self::eval_cell(doc, sid, col, 0, &ff, sc, &mut b).valid);
-            if !ok {
+        let mut cell_ok = |c: &Col<'_>, r: usize, sc: &mut Sc| {
+            c.is_absent(r)
+                || (c.is_null(r) && null_ok)
+                || (!c.is_null(r) && Self::eval_cell(doc, sid, c, r, &ff, sc, &mut b).valid)
+        };
+        if matches!(&col.data, ColumnData::Constant { .. }) {
+            if !cell_ok(col, 0, sc) {
                 self.for_rows(|s, r| s.diag.err_row(r, Some(cn), "constraint", sid));
             }
             return;
@@ -3527,11 +3427,7 @@ impl BatchCtx<'_> {
             let (mut pass, mut all_ok) = (vec![0u64; values.len().div_ceil(64)], true);
             for c in 0..values.len() {
                 self.stats.steps += 1;
-                if values.is_absent(c)
-                    || (values.is_null(c) && null_ok)
-                    || (!values.is_null(c)
-                        && Self::eval_cell(doc, sid, values, c, &ff, sc, &mut b).valid)
-                {
+                if cell_ok(values, c, sc) {
                     pass[c >> 6] |= 1u64 << (c & 63);
                 } else {
                     all_ok = false;
@@ -3628,8 +3524,7 @@ impl BatchCtx<'_> {
                 }
             }
             s.stats.steps += 1;
-            let mut so = s.opts.clone();
-            so.max_errors = s.diag.max_errors.saturating_sub(s.diag.result.error_count);
+            let so = s.diag.sub_opts(s.opts, None);
             let rep = Self::eval_cell(s.doc, sid, col, r, &so, sc, &mut b);
             if !rep.valid {
                 s.diag.merge(rep, Some((r, Some(cn))));
@@ -3679,42 +3574,33 @@ impl BatchCtx<'_> {
                 .zip(ib(sp.max, -i128::from(sp.max_exclusive)))
                 .zip(mult_i128)
         };
+        macro_rules! flat_int {
+            ($vs:expr) => {
+                ibs().is_some_and(|((lo, hi), mul)| {
+                    run($vs.len(), &|i| {
+                        let v = i128::from($vs[i]);
+                        lo.is_some_and(|l| v < l)
+                            | hi.is_some_and(|h| v > h)
+                            | mul.is_some_and(|m| v % m != 0)
+                    })
+                })
+            };
+        }
         match &c.data {
             ColumnData::FlatI64(vs)
                 if ty.contains(SchemaType::LEX_INT) && c.logical_type == LogicalType::Int64 =>
             {
-                ibs().is_some_and(|((lo, hi), mul)| {
-                    run(vs.len(), &|i| {
-                        let v = i128::from(vs[i]);
-                        lo.is_some_and(|l| v < l)
-                            | hi.is_some_and(|h| v > h)
-                            | mul.is_some_and(|m| v % m != 0)
-                    })
-                })
+                flat_int!(vs)
             }
             ColumnData::FlatI32(vs)
                 if ty.contains(SchemaType::LEX_INT) && c.logical_type == LogicalType::Int32 =>
             {
-                ibs().is_some_and(|((lo, hi), mul)| {
-                    run(vs.len(), &|i| {
-                        let v = i128::from(vs[i]);
-                        lo.is_some_and(|l| v < l)
-                            | hi.is_some_and(|h| v > h)
-                            | mul.is_some_and(|m| v % m != 0)
-                    })
-                })
+                flat_int!(vs)
             }
             ColumnData::FlatU64(vs)
                 if ty.contains(SchemaType::LEX_INT) && c.logical_type == LogicalType::UInt64 =>
             {
-                ibs().is_some_and(|((lo, hi), mul)| {
-                    run(vs.len(), &|i| {
-                        let v = i128::from(vs[i]);
-                        lo.is_some_and(|l| v < l)
-                            | hi.is_some_and(|h| v > h)
-                            | mul.is_some_and(|m| v % m != 0)
-                    })
-                })
+                flat_int!(vs)
             }
             ColumnData::FlatI128(vs)
                 if matches!(c.logical_type, LogicalType::Decimal { scale, .. } if (0..=38).contains(&scale))
