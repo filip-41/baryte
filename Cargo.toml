@@ -50,6 +50,7 @@ default = [
     "query-nav",
     "query-peg",
     "query-core",
+    "schema",
     "io-gzip",
     "io-zstd",
     "io-zstd-c",
@@ -71,6 +72,7 @@ cli = [
     "fmt-config",
     "fmt-binary",
     "query-core",
+    "schema",
     "io-gzip",
     "io-zstd",
     "dep:lexopt",
@@ -78,6 +80,7 @@ cli = [
 cst = []
 __columnar = []
 __sketches = ["dep:libm"]
+__regex = ["dep:regex-automata"]
 io-gzip = ["dep:miniz_oxide", "dep:zlib-rs"]
 io-zstd = ["dep:ruzstd"]
 io-zstd-c = ["std", "io-zstd", "dep:zstd"]
@@ -93,9 +96,12 @@ fmt-xml = ["cst"]
 fmt-html = ["cst"]
 fmt-config = ["cst"]
 fmt-binary = []
-query-nav = ["dep:regex-automata"]
-query-peg = ["__columnar", "dep:regex-automata"]
+query-nav = ["__regex"]
+query-peg = ["__columnar", "__regex"]
 query-core = ["__columnar", "__sketches", "query-peg", "query-nav", "dep:base64"]
+schema-validate = ["__regex", "__sketches", "fmt-json"]
+schema-tools = ["schema-validate"]
+schema = ["schema-validate", "schema-tools"]
 
 [dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
