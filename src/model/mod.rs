@@ -7,6 +7,7 @@ pub mod columnar;
 #[cfg(feature = "cst")]
 pub mod cst;
 pub mod diag;
+pub(crate) mod dtoa;
 #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
 pub mod facts;
 pub mod format;

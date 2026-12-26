@@ -9,7 +9,7 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use crate::host::{ByteWrite, IoError};
 #[cfg(any(
@@ -234,7 +234,7 @@ const DIGIT_PAIRS: &[u8; 200] = b"\
     8081828384858687888990919293949596979899";
 
 #[inline(always)]
-fn put_pair(n: usize, dst: &mut [u8], pos: usize) {
+pub(super) fn put_pair(n: usize, dst: &mut [u8], pos: usize) {
     let idx = n * 2;
     dst[pos] = DIGIT_PAIRS[idx];
     dst[pos + 1] = DIGIT_PAIRS[idx + 1];
@@ -345,6 +345,12 @@ pub(crate) trait AsciiSink {
     fn push_ascii(&mut self, b: u8);
     fn extend_ascii(&mut self, s: &[u8]);
     fn reserve_extra(&mut self, additional: usize);
+    /// Appends `buf[..len]` (`len <= 32`) using a fixed-size copy when supported so LLVM emits
+    /// inline SIMD stores instead of an external `memcpy` call.
+    #[inline(always)]
+    fn extend_short_32(&mut self, buf: &[u8; 32], len: usize) {
+        self.extend_ascii(&buf[..len]);
+    }
 }
 
 impl AsciiSink for Vec<u8> {
@@ -359,6 +365,12 @@ impl AsciiSink for Vec<u8> {
     #[inline(always)]
     fn reserve_extra(&mut self, additional: usize) {
         self.reserve(additional);
+    }
+    #[inline(always)]
+    fn extend_short_32(&mut self, buf: &[u8; 32], len: usize) {
+        let old = self.len();
+        self.extend_from_slice(buf);
+        self.truncate(old + len);
     }
 }
 
@@ -436,21 +448,6 @@ impl<const N: usize> StackFmtBuf<N> {
     #[inline(always)]
     fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len]
-    }
-}
-
-impl<const N: usize> fmt::Write for StackFmtBuf<N> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let b = s.as_bytes();
-        let take = b.len().min(N.saturating_sub(self.len));
-        self.buf[self.len..self.len + take].copy_from_slice(&b[..take]);
-        self.len += take;
-        if take == b.len() {
-            Ok(())
-        } else {
-            Err(fmt::Error)
-        }
     }
 }
 
@@ -615,101 +612,16 @@ pub fn format_decimal128(value: i128, scale: i8, out: &mut String) {
     write_decimal128_bytes(value, scale, out);
 }
 
-#[inline]
-fn try_format_short_decimal_buf(f: f64, abs: f64, out: &mut StackFmtBuf<48>) -> bool {
-    let scaled = (abs * 1_000_000.0 + 0.5) as u64;
-    if (scaled as f64) / 1_000_000.0 != abs {
-        return false;
-    }
-    if f.is_sign_negative() {
-        out.push(b'-');
-    }
-    let int_p = scaled / 1_000_000;
-    let frac_p = (scaled - int_p * 1_000_000) as u32;
-    let mut b20 = [0u8; 20];
-    out.ext(format_u64_buf(int_p, &mut b20));
-    if frac_p != 0 {
-        let mut d8 = [0u8; 8];
-        put_8digits_jeaiii(frac_p, &mut d8, 0);
-        let mut end = 8usize;
-        while end > 2 && d8[end - 1] == b'0' {
-            end -= 1;
-        }
-        d8[1] = b'.';
-        out.ext(&d8[1..end]);
-    }
-    true
-}
-
-#[inline(never)]
-fn format_f64_json_buf(f: f64, out: &mut StackFmtBuf<48>) {
-    if !f.is_finite() {
-        out.ext(b"null");
-    } else if f == 0.0 {
-        out.push(b'0');
-    } else {
-        let abs = f.abs();
-        if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
-            let v = f as i64;
-            if v < 0 {
-                out.push(b'-');
-            }
-            let mut b20 = [0u8; 20];
-            out.ext(format_u64_buf(v.unsigned_abs(), &mut b20));
-        } else if (1e-4..1e9).contains(&abs) && try_format_short_decimal_buf(f, abs, out) {
-        } else if !(1e-4..1e21).contains(&abs) {
-            let mut tmp = StackFmtBuf::<40>::new();
-            let _ = write!(tmp, "{f:e}");
-            let b = tmp.as_slice();
-            if let Some(ep) = b.iter().position(|&c| c == b'e') {
-                out.ext(&b[..=ep]);
-                if b.get(ep + 1).is_some_and(|&c| c != b'-') {
-                    out.push(b'+');
-                }
-                out.ext(&b[ep + 1..]);
-            } else {
-                out.ext(b);
-            }
-        } else {
-            let _ = write!(out, "{f}");
-        }
-    }
-}
-
 /// Appends an IEEE-754 `f64` in canonical JSON/jq notation (zero heap alloc).
-#[inline]
+#[inline(always)]
 pub(crate) fn write_f64_json_bytes<S: AsciiSink>(f: f64, out: &mut S) {
-    let mut sb = StackFmtBuf::<48>::new();
-    format_f64_json_buf(f, &mut sb);
-    out.extend_ascii(sb.as_slice());
+    super::dtoa::write_f64_json(f, out);
 }
 
 /// Appends a finite `f64` matching Rust's `Display` (`{f}`) directly into `out` (zero heap alloc).
-#[inline(never)]
+#[inline]
 pub(crate) fn write_f64_display_bytes(f: f64, out: &mut Vec<u8>) {
-    if f == 0.0 {
-        out.extend_from_slice(if f.is_sign_negative() { b"-0" } else { b"0" });
-        return;
-    }
-    let abs = f.abs();
-    if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
-        write_i64_bytes(f as i64, out);
-        return;
-    }
-    let mut sb = StackFmtBuf::<48>::new();
-    if (1e-6..1e9).contains(&abs) && try_format_short_decimal_buf(f, abs, &mut sb) {
-        out.extend_from_slice(sb.as_slice());
-        return;
-    }
-    struct VecFmt<'a>(&'a mut Vec<u8>);
-    impl fmt::Write for VecFmt<'_> {
-        #[inline]
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.0.extend_from_slice(s.as_bytes());
-            Ok(())
-        }
-    }
-    let _ = write!(VecFmt(out), "{f}");
+    super::dtoa::write_f64_display(f, out);
 }
 
 /// Formats an IEEE-754 `f64` in canonical JSON/jq notation (`null` for non-finite values).
@@ -3254,8 +3166,11 @@ pub(crate) fn transcode_to_ndjson_parallel<E: Send + From<IoError>>(
             .iter()
             .map(|_| crate::host::SyncLock::new(None))
             .collect();
-        exec.run_parallel(wave.len(), &|tid, _| {
-            if !cancel.is_cancelled() {
+        exec.run_parallel(wave.len(), &|wid, active| {
+            for tid in (wid..wave.len()).step_by(active.max(1)) {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let (s, e) = wave[tid];
                 let mut buf = Vec::with_capacity(e - s + ((e - s) >> 2));
                 let res = stream_fn(&src[s..e], &mut buf).map(|_| buf);
