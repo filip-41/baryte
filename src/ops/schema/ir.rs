@@ -3059,6 +3059,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Safe-Rust 35k/65k limit-cap scale test; runs natively & under ASan.
     fn sort_and_pack_tables_caps_pool_and_property_slots_p0_5() {
         // Pool cap test: 2048 required keys (32 words) * 35_000 dep_required entries > 1M words cap.
         let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);

@@ -1888,12 +1888,12 @@ fn sort_dense_indices_parallel_with_threshold(
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
     use super::super::cmp_multi_keys;
     use super::*;
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, LogicalType, StringView, ValidityBitmap,
     };
+    use alloc::string::String;
 
     struct StridedFallbackExecutor {
         reported: usize,

@@ -1485,26 +1485,38 @@ mod tests {
         let mut corpus = Vec::new();
         // Leading empty lines + CRLF lines + boundary lines around 64 KiB + 150 KiB mega-line.
         corpus.extend_from_slice(b"\n\r\nmatch-0\r\nplain\n");
-        while corpus.len() < CompiledRegex::READ_AT_CHUNK_BYTES - 10 {
+        let filler_target = if cfg!(miri) {
+            256
+        } else {
+            CompiledRegex::READ_AT_CHUNK_BYTES - 10
+        };
+        while corpus.len() < filler_target {
             corpus.extend_from_slice(b"filler-line-without-hit\n");
         }
         corpus.extend_from_slice(b"boundary-match-1\n");
         corpus.extend_from_slice(b"boundary-match-2\r\n");
         // Mega line > 2 * 64 KiB with hit near the end (spans multiple 64 KiB chunks).
-        corpus.resize(
-            corpus.len() + CompiledRegex::READ_AT_CHUNK_BYTES * 2 + 5000,
-            b'x',
-        );
+        let mega_pad = if cfg!(miri) {
+            128
+        } else {
+            CompiledRegex::READ_AT_CHUNK_BYTES * 2 + 5000
+        };
+        corpus.resize(corpus.len() + mega_pad, b'x');
         corpus.extend_from_slice(b"mega-match-3\n");
         // Another hit immediately after the mega line, plus trailing line without '\n'.
         corpus.extend_from_slice(b"after-mega-match-4\ntail-match-5");
 
         let reader = NonSliceReadAt {
             data: corpus.clone(),
-            max_step: 4093,
+            max_step: if cfg!(miri) { 61 } else { 4093 },
         };
         let exec = SimParallelExec(4);
-        for pat in [r"match-[0-9]", r"^$", r"a*", r"match-[0-9]\r?$"] {
+        let pats: &[&str] = if cfg!(miri) {
+            &[r"match-[0-9]", r"^$"]
+        } else {
+            &[r"match-[0-9]", r"^$", r"a*", r"match-[0-9]\r?$"]
+        };
+        for &pat in pats {
             let re = CompiledRegex::compile(pat, &RegexOptions::default()).unwrap();
             let mut sc_mem = re.new_scratch();
             let mut sc_ra = re.new_scratch();
