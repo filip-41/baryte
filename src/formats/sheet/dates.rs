@@ -19,16 +19,8 @@ pub(crate) const SECS_PER_DAY: f64 = 86_400.0;
 /// `1970-01-01`.
 #[inline]
 #[must_use]
-pub const fn days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
-    if m <= 2 {
-        y -= 1;
-    }
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+pub const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    crate::model::write::days_from_civil_i64(y, m, d)
 }
 
 /// Converts days since `1970-01-01` to proleptic Gregorian `(year, month 1..=12, day 1..=31)`.

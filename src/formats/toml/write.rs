@@ -15,15 +15,15 @@ use crate::model::cst::helpers::{
 use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatWriter, WriteError as WE, WriteOptions, WriteReport, present_facts, write_date32_bytes,
-    write_i64_bytes, write_u64_bytes,
+    FormatWriter, WriteError as WE, WriteOptions, WriteReport, emit_comments_with, present_facts,
+    write_date32_bytes, write_i64_bytes, write_u64_bytes,
 };
 use crate::model::{NodeKind as NK, TreeTape};
 
 use super::TomlSpec;
 use super::scalar::{
-    can_single_quote, is_plain_toml_ascii, is_valid_bare_key, parse_toml_datetime,
-    parse_toml_number, write_toml_basic_string, write_toml_f64,
+    can_single_quote, is_valid_bare_key, parse_toml_datetime, parse_toml_number,
+    write_toml_basic_string, write_toml_f64,
 };
 
 /// Streaming TOML writer implementing [`FormatWriter`].
@@ -158,63 +158,33 @@ impl<'a> TomlEmitCtx<'a> {
         }
     }
 
-    fn push_sanitized_comment_line(&mut self, line: &[u8], force_hash: bool) {
-        if force_hash || !line.starts_with(b"#") {
-            self.out.extend_from_slice(b"# ");
-        }
-        for &b in line {
-            self.out.push(if b < 0x80 && !is_plain_toml_ascii(b) {
-                b' '
-            } else {
-                b
-            });
+    fn emit_comments_inner(&mut self, i: usize, ind: usize, inline: bool) {
+        let (opts, out) = (self.opts, &mut *self.out);
+        let wrote = emit_comments_with(
+            self.tape,
+            self.facts,
+            i,
+            b"# ",
+            &[b"#"],
+            inline,
+            |o| {
+                if !opts.compact {
+                    push_write_indent(o, ind, opts, 0);
+                }
+            },
+            out,
+        );
+        if !inline && wrote {
+            self.wrote = true;
         }
     }
 
     fn emit_comments(&mut self, i: usize, ind: usize) {
-        let Some(f) = self.facts else { return };
-        let Ok(ni) = u32::try_from(i) else { return };
-        let src = self.tape.src();
-        for e in f.facts_for(ni) {
-            if let FactKind::Comment(sp) = e.kind
-                && let Some(raw) = f.resolve_span(sp, src)
-                && !raw.is_empty()
-            {
-                for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    self.push_indent(ind);
-                    self.push_sanitized_comment_line(line, li > 0);
-                    self.out.push(b'\n');
-                    self.wrote = true;
-                }
-            }
-        }
+        self.emit_comments_inner(i, ind, false);
     }
 
     fn emit_inline_comments(&mut self, i: usize, ind: usize) {
-        let Some(f) = self.facts else { return };
-        let Ok(ni) = u32::try_from(i) else { return };
-        let src = self.tape.src();
-        let mut first = true;
-        for e in f.facts_for(ni) {
-            if let FactKind::Comment(sp) = e.kind
-                && let Some(raw) = f.resolve_span(sp, src)
-                && !raw.is_empty()
-            {
-                for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    if first {
-                        self.out.push(b' ');
-                        self.push_sanitized_comment_line(line, li > 0);
-                        first = false;
-                    } else {
-                        self.out.push(b'\n');
-                        self.push_indent(ind);
-                        self.push_sanitized_comment_line(line, li > 0);
-                    }
-                }
-            }
-        }
+        self.emit_comments_inner(i, ind, true);
     }
 
     fn is_aot(&self, ai: usize) -> bool {

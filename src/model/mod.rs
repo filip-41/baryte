@@ -1,6 +1,8 @@
 //! Core data model: preorder tape nodes, streaming sinks, parse errors, JSON string decoding,
 //! and Arrow-compatible columnar vectors.
 
+#[cfg(feature = "fmt-binary")]
+pub(crate) mod binary_codec;
 pub mod columnar;
 #[cfg(feature = "cst")]
 pub mod cst;

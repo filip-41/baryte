@@ -24,7 +24,7 @@ pub use crate::model::write::write_json_escaped_str;
 use crate::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 #[cfg(feature = "__columnar")]
 use crate::model::write::{
-    C_FIELD, C_OBJ, FormatBatchWriter, write_col_row_json, write_scalar_json,
+    BatchColLayout, C_FIELD, C_OBJ, FormatBatchWriter, write_col_row_json, write_scalar_json,
 };
 
 fn init_json_opts(
@@ -309,8 +309,7 @@ pub struct JsonBatchWriter {
     format: FormatId,
     opts: WriteOptions,
     palette: Option<ColorPalette>,
-    col_names: Vec<String>,
-    col_order: Vec<usize>,
+    cols: BatchColLayout,
     col_prefixes: Vec<Vec<u8>>,
     bytes_written: u64,
 }
@@ -324,42 +323,21 @@ impl JsonBatchWriter {
             format,
             opts,
             palette,
-            col_names: Vec::new(),
-            col_order: Vec::new(),
+            cols: BatchColLayout::default(),
             col_prefixes: Vec::new(),
             bytes_written: 0,
         })
     }
 
     fn ensure_cols(&mut self, column_names: &[&str], ncols: usize) {
-        let mut rebuilt = false;
-        if !column_names.is_empty() {
-            self.col_names.clear();
-            self.col_order.clear();
-            rebuilt = true;
-        }
-        if self.col_names.len() < ncols {
-            for i in self.col_names.len()..ncols {
-                let name = column_names
-                    .get(i)
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| alloc::format!("col_{i}"), |&s| String::from(s));
-                self.col_names.push(name);
-                self.col_order.push(i);
-            }
-            if self.opts.sort_keys {
-                self.col_order.sort_by(|&a, &b| {
-                    self.col_names[a]
-                        .as_bytes()
-                        .cmp(self.col_names[b].as_bytes())
-                });
-            }
-            rebuilt = true;
-        }
+        let rebuilt = self
+            .cols
+            .ensure_validated(column_names, ncols, self.opts.sort_keys, |_| Ok(()))
+            .unwrap_or(false);
         if rebuilt {
             self.col_prefixes.clear();
-            self.col_prefixes.reserve(self.col_order.len());
-            for (pos, &ci) in self.col_order.iter().enumerate() {
+            self.col_prefixes.reserve(self.cols.order.len());
+            for (pos, &ci) in self.cols.order.iter().enumerate() {
                 let mut bytes = Vec::new();
                 {
                     let mut tmp =
@@ -367,7 +345,7 @@ impl JsonBatchWriter {
                     let colon = tmp.colon();
                     let _ = tmp.push_colored(C_OBJ, if pos == 0 { b"{" } else { b"," });
                     let _ = tmp.push_indent(1);
-                    let _ = tmp.push_json_str(self.col_names[ci].as_bytes(), C_FIELD);
+                    let _ = tmp.push_json_str(self.cols.names[ci].as_bytes(), C_FIELD);
                     let _ = tmp.push_colored(C_OBJ, colon);
                     let _ = tmp.flush_buf();
                 }
@@ -413,8 +391,8 @@ impl FormatBatchWriter for JsonBatchWriter {
             }
             if ncols == 0 {
                 sink.push_colored(C_OBJ, b"{}")?;
-            } else if self.col_order.len() == ncols {
-                for (pos, &ci) in self.col_order.iter().enumerate() {
+            } else if self.cols.order.len() == ncols {
+                for (pos, &ci) in self.cols.order.iter().enumerate() {
                     sink.push_bytes(&self.col_prefixes[pos])?;
                     write_col_row_json(&batch.columns[ci], phys, 1, &mut sink)?;
                 }
@@ -423,7 +401,7 @@ impl FormatBatchWriter for JsonBatchWriter {
             } else {
                 sink.push_colored(C_OBJ, b"{")?;
                 let mut first = true;
-                for &ci in &self.col_order {
+                for &ci in &self.cols.order {
                     if ci >= ncols {
                         continue;
                     }
@@ -432,7 +410,7 @@ impl FormatBatchWriter for JsonBatchWriter {
                     }
                     first = false;
                     sink.push_indent(1)?;
-                    sink.push_json_str(self.col_names[ci].as_bytes(), C_FIELD)?;
+                    sink.push_json_str(self.cols.names[ci].as_bytes(), C_FIELD)?;
                     sink.push_colored(C_OBJ, colon)?;
                     write_col_row_json(&batch.columns[ci], phys, 1, &mut sink)?;
                 }

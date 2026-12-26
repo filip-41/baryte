@@ -12,8 +12,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::IoError;
+use crate::model::binary_codec::{epoch_to_timestamp64, impl_binary_error};
 use crate::model::facts::TreeFacts;
-use crate::model::{ParseError, SourceError, SourceErrorKind, TreeTape};
+use crate::model::{ParseError, TreeTape};
 
 pub use decode::{
     parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
@@ -115,41 +116,11 @@ impl fmt::Display for MsgPackError {
     }
 }
 
-impl core::error::Error for MsgPackError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Parse(e) => Some(e),
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<ParseError> for MsgPackError {
-    #[inline]
-    fn from(e: ParseError) -> Self {
-        Self::Parse(e)
-    }
-}
-impl From<IoError> for MsgPackError {
-    #[inline]
-    fn from(e: IoError) -> Self {
-        Self::Io(e)
-    }
-}
-impl From<MsgPackError> for SourceError {
-    fn from(err: MsgPackError) -> Self {
-        let kind = match &err {
-            MsgPackError::Io(e) => SourceErrorKind::Io(*e),
-            MsgPackError::Cancelled => SourceErrorKind::Cancelled,
-            MsgPackError::LimitExceeded(_) | MsgPackError::DepthExceeded(_) => {
-                SourceErrorKind::OutOfMemory
-            }
-            _ => SourceErrorKind::Corrupt,
-        };
-        Self::new("msgpack", kind, alloc::format!("{err}"))
-    }
-}
+impl_binary_error!(
+    MsgPackError,
+    "msgpack",
+    MsgPackError::LimitExceeded(_) | MsgPackError::DepthExceeded(_)
+);
 
 /// Decodes a MessagePack Timestamp (`ext -1`) payload (4, 8, or 12 big-endian bytes) into
 /// `(epoch_seconds, nanoseconds)` while validating `nsec <= 999_999_999`.
@@ -195,11 +166,5 @@ fn encode_timestamp(sec: i64, nsec: u32, out: &mut Vec<u8>) {
 /// Converts `(sec, nsec)` into `(ticks: i64, unit_code: u32, tz_id: u16)` for `Timestamp64`.
 #[inline]
 pub(crate) fn timestamp_to_node_parts(sec: i64, nsec: u32) -> (i64, u32, u16) {
-    if let Ok(ns) = i64::try_from(i128::from(sec) * 1_000_000_000 + i128::from(nsec)) {
-        (ns, 3, 1)
-    } else if let Ok(us) = i64::try_from(i128::from(sec) * 1_000_000 + i128::from(nsec / 1_000)) {
-        (us, 2, 1)
-    } else {
-        (sec, 0, 1)
-    }
+    epoch_to_timestamp64(i128::from(sec), nsec).unwrap_or((sec, 0, 1))
 }

@@ -6,16 +6,15 @@ use alloc::{string::String, vec, vec::Vec};
 
 use super::parse::is_ini_number;
 use crate::model::NodeKind;
-use crate::model::TreeTape;
 use crate::model::cst::helpers::{
     LINEAR_NAME_LIMIT, NameIndex, decode_tape_str, define_config_writer, finish_buf_write,
     format_kv_tape_scalar, is_hws,
 };
 use crate::model::cst::tree::token_flags as TF;
-use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
+use crate::model::facts::{FactMask, FactStyle};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    WriteError, present_facts, write_f64_json_bytes, write_quoted_escaped_str,
+    WriteError, emit_comments_with, present_facts, write_f64_json_bytes, write_quoted_escaped_str,
 };
 
 pub(crate) fn is_valid_ini_name(name: &str, is_section: bool) -> bool {
@@ -78,76 +77,6 @@ pub(crate) fn fmt_ini_str_body(s: &str, style: Option<FactStyle>, ascii: bool) -
     } else {
         o.extend_from_slice(b);
         (0, o)
-    }
-}
-
-fn push_ini_comment_line(line: &[u8], force_prefix: bool, out: &mut Vec<u8>) {
-    if force_prefix || !line.starts_with(b"#") && !line.starts_with(b";") {
-        out.extend_from_slice(b"# ");
-    }
-    for &b in line {
-        out.push(if (b < 0x20 && b != b'\t') || b == 0x7F {
-            b' '
-        } else {
-            b
-        });
-    }
-}
-
-fn emit_ini_comments(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    idx: usize,
-    ind: &[u8],
-    out: &mut Vec<u8>,
-) {
-    let Some(f) = facts else { return };
-    let Ok(ni) = u32::try_from(idx) else { return };
-    let src = tape.src();
-    for e in f.facts_for(ni) {
-        if let FactKind::Comment(sp) = e.kind
-            && let Some(raw) = f.resolve_span(sp, src)
-            && !raw.is_empty()
-        {
-            for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                out.extend_from_slice(ind);
-                push_ini_comment_line(line, li > 0, out);
-                out.push(b'\n');
-            }
-        }
-    }
-}
-
-fn emit_ini_inline_comments(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    idx: usize,
-    ind: &[u8],
-    out: &mut Vec<u8>,
-) {
-    let Some(f) = facts else { return };
-    let Ok(ni) = u32::try_from(idx) else { return };
-    let src = tape.src();
-    let mut first = true;
-    for e in f.facts_for(ni) {
-        if let FactKind::Comment(sp) = e.kind
-            && let Some(raw) = f.resolve_span(sp, src)
-            && !raw.is_empty()
-        {
-            for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                if first {
-                    out.push(b' ');
-                    push_ini_comment_line(line, li > 0, out);
-                    first = false;
-                } else {
-                    out.push(b'\n');
-                    out.extend_from_slice(ind);
-                    push_ini_comment_line(line, li > 0, out);
-                }
-            }
-        }
     }
 }
 
@@ -265,14 +194,41 @@ define_config_writer!(
             vec![b' '; usize::from(w.opts.indent)]
         };
         let mut buf = Vec::new();
-        emit_ini_comments(tape, facts, 0, &[], &mut buf);
+        emit_comments_with(
+            tape,
+            facts,
+            0,
+            b"# ",
+            &[b"#", b";"],
+            false,
+            |_| {},
+            &mut buf,
+        );
         let emit_kv = |buf: &mut Vec<u8>, ind: &[u8], k: &str, ki: usize, vi: usize, v: &[u8]| {
-            emit_ini_comments(tape, facts, ki, ind, buf);
+            emit_comments_with(
+                tape,
+                facts,
+                ki,
+                b"# ",
+                &[b"#", b";"],
+                false,
+                |o| o.extend_from_slice(ind),
+                buf,
+            );
             buf.extend_from_slice(ind);
             buf.extend_from_slice(k.as_bytes());
             buf.extend_from_slice(if v.is_empty() { b" =" } else { b" = " });
             buf.extend_from_slice(v);
-            emit_ini_inline_comments(tape, facts, vi, ind, buf);
+            emit_comments_with(
+                tape,
+                facts,
+                vi,
+                b"# ",
+                &[b"#", b";"],
+                true,
+                |o| o.extend_from_slice(ind),
+                buf,
+            );
             buf.push(b'\n');
         };
         for (k, ki, vi, v) in &scalars {
@@ -282,8 +238,26 @@ define_config_writer!(
             if !buf.is_empty() {
                 buf.push(b'\n');
             }
-            emit_ini_comments(tape, facts, ski, &[], &mut buf);
-            emit_ini_comments(tape, facts, svi, &[], &mut buf);
+            emit_comments_with(
+                tape,
+                facts,
+                ski,
+                b"# ",
+                &[b"#", b";"],
+                false,
+                |_| {},
+                &mut buf,
+            );
+            emit_comments_with(
+                tape,
+                facts,
+                svi,
+                b"# ",
+                &[b"#", b";"],
+                false,
+                |_| {},
+                &mut buf,
+            );
             buf.push(b'[');
             buf.extend_from_slice(sn.as_bytes());
             buf.extend_from_slice(b"]\n");

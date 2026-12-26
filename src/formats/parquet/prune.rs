@@ -7,12 +7,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[cfg(test)]
 use crate::host::ReadAt;
 use crate::model::columnar::{
     CmpOp, DynamicFilter, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
     eval_between_is_tautology, eval_stats_may_match,
 };
 
+#[cfg(test)]
 use super::ParquetError;
 use super::encoding::decode_be_decimal_i128;
 use super::thrift::{
@@ -787,75 +789,6 @@ pub(crate) fn column_bloom_may_match_slice(
     true
 }
 
-/// Evaluates a column chunk's Parquet SBBF over [`ReadAt`] by validating the tiny Thrift
-/// `BloomFilterHeader` before probing individual 32-byte SBBF blocks (zero full-bloom downloads).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn column_bloom_may_match_read_at(
-    reader: &dyn ReadAt,
-    col_md: &ColumnMetaData,
-    col: &ColumnMeta,
-    col_preds: &[&ScanPredicate],
-    col_dyn_filters: &[&DynamicFilter],
-) -> Result<bool, ParquetError> {
-    if let Some(full) = reader.as_slice() {
-        return Ok(column_bloom_may_match_slice(
-            full,
-            col_md,
-            col,
-            col_preds,
-            col_dyn_filters,
-        ));
-    }
-    let Some(raw_off) = col_md.bloom_filter_offset else {
-        return Ok(true);
-    };
-    let Ok(bloom_off) = u64::try_from(raw_off) else {
-        return Ok(true);
-    };
-    let Some(plan) = build_bloom_probe_plan(col, col_preds, col_dyn_filters) else {
-        return Ok(true);
-    };
-    let groups = match plan {
-        BloomProbePlan::AlwaysFalse => return Ok(false),
-        BloomProbePlan::Groups(g) => g,
-    };
-
-    let avail = reader.len().saturating_sub(bloom_off).min(64) as usize;
-    if avail < 10 {
-        return Ok(true);
-    }
-    let mut hdr_buf = [0u8; 64];
-    reader.read_exact_at(bloom_off, &mut hdr_buf[..avail])?;
-    let Some((bitset_off, num_blocks)) =
-        resolve_sbbf_layout_from_header(&hdr_buf[..avail], bloom_off, col_md.bloom_filter_length)
-    else {
-        return Ok(true);
-    };
-    let Some(bitset_end) = bitset_off.checked_add(num_blocks.saturating_mul(32)) else {
-        return Ok(true);
-    };
-    if bitset_end > reader.len() {
-        return Ok(true);
-    }
-
-    let mut blk = [0u8; 32];
-    for group in &groups {
-        let mut group_hit = false;
-        for &h in group {
-            let off = sbbf_block_offset(bitset_off, num_blocks, h);
-            reader.read_exact_at(off, &mut blk)?;
-            if sbbf_block_contains(&blk, h) {
-                group_hit = true;
-                break;
-            }
-        }
-        if !group_hit {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,6 +797,76 @@ mod tests {
     };
     use crate::model::columnar::CmpOp;
     use alloc::vec;
+
+    /// Evaluates a column chunk's Parquet SBBF over [`ReadAt`] by validating the tiny Thrift
+    /// `BloomFilterHeader` before probing individual 32-byte SBBF blocks (zero full-bloom downloads).
+    fn column_bloom_may_match_read_at(
+        reader: &dyn ReadAt,
+        col_md: &ColumnMetaData,
+        col: &ColumnMeta,
+        col_preds: &[&ScanPredicate],
+        col_dyn_filters: &[&DynamicFilter],
+    ) -> Result<bool, ParquetError> {
+        if let Some(full) = reader.as_slice() {
+            return Ok(column_bloom_may_match_slice(
+                full,
+                col_md,
+                col,
+                col_preds,
+                col_dyn_filters,
+            ));
+        }
+        let Some(raw_off) = col_md.bloom_filter_offset else {
+            return Ok(true);
+        };
+        let Ok(bloom_off) = u64::try_from(raw_off) else {
+            return Ok(true);
+        };
+        let Some(plan) = build_bloom_probe_plan(col, col_preds, col_dyn_filters) else {
+            return Ok(true);
+        };
+        let groups = match plan {
+            BloomProbePlan::AlwaysFalse => return Ok(false),
+            BloomProbePlan::Groups(g) => g,
+        };
+
+        let avail = reader.len().saturating_sub(bloom_off).min(64) as usize;
+        if avail < 10 {
+            return Ok(true);
+        }
+        let mut hdr_buf = [0u8; 64];
+        reader.read_exact_at(bloom_off, &mut hdr_buf[..avail])?;
+        let Some((bitset_off, num_blocks)) = resolve_sbbf_layout_from_header(
+            &hdr_buf[..avail],
+            bloom_off,
+            col_md.bloom_filter_length,
+        ) else {
+            return Ok(true);
+        };
+        let Some(bitset_end) = bitset_off.checked_add(num_blocks.saturating_mul(32)) else {
+            return Ok(true);
+        };
+        if bitset_end > reader.len() {
+            return Ok(true);
+        }
+
+        let mut blk = [0u8; 32];
+        for group in &groups {
+            let mut group_hit = false;
+            for &h in group {
+                let off = sbbf_block_offset(bitset_off, num_blocks, h);
+                reader.read_exact_at(off, &mut blk)?;
+                if sbbf_block_contains(&blk, h) {
+                    group_hit = true;
+                    break;
+                }
+            }
+            if !group_hit {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 
     fn i64_col() -> ColumnMeta {
         ColumnMeta {

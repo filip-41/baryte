@@ -288,24 +288,6 @@ pub(crate) fn for_each_json(
     Ok(None)
 }
 
-fn is_truncated_rs_number(seg: &[u8]) -> Option<usize> {
-    if seg
-        .last()
-        .is_some_and(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        && let Some(fi) = seg
-            .iter()
-            .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        && (seg[fi] == b'-' || seg[fi].is_ascii_digit())
-        && seg[fi..]
-            .iter()
-            .all(|&b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
-    {
-        Some(fi)
-    } else {
-        None
-    }
-}
-
 /// Streaming RFC 7464 (`0x1E` record-separator) reader operating in O(record) memory.
 ///
 /// Callback receives `(record_idx_1based, start_line_1based, record_bytes)`.
@@ -319,10 +301,8 @@ pub(crate) fn for_each_rs_stream(
     mut cb: impl FnMut(usize, usize, &[u8]) -> OptExit,
 ) -> OptExit {
     let cap = mem.unwrap_or(usize::MAX);
-    // Buffer up to 3 initial bytes so a UTF-8 BOM split across tiny chunks is detected cleanly.
     let mut std_r = ByteReadToStd(r);
-    let mut bom_buf = [0u8; 3];
-    let mut bom_len = 0usize;
+    let (mut bom_buf, mut bom_len) = ([0u8; 3], 0usize);
     while bom_len < 3 {
         match std_r.read(&mut bom_buf[bom_len..]) {
             Ok(0) => break,
@@ -337,14 +317,11 @@ pub(crate) fn for_each_rs_stream(
         0
     };
     let mut br = BufReader::new(io::Cursor::new(bom_buf[bom_skip..bom_len].to_vec()).chain(std_r));
-    let mut rec = Vec::new();
-    let mut started = false;
-    let mut rec_idx = 0usize;
-    let mut cur_line = 1usize;
-    let mut rec_start_line = 1usize;
+    let (mut rec, mut started, mut rec_idx, mut cur_line, mut rec_start_line) =
+        (Vec::new(), false, 0usize, 1usize, 1usize);
 
     let mut flush_rec = |rec: &mut Vec<u8>, start_line: usize| -> OptExit {
-        if let Some(fi) = is_truncated_rs_number(rec) {
+        if let Some(fi) = stury::formats::dispatch::is_truncated_rs_number(rec) {
             if skip_corrupt {
                 let _ = writeln!(
                     io::stderr().lock(),
@@ -374,85 +351,53 @@ pub(crate) fn for_each_rs_stream(
     };
 
     loop {
-        let av = br
+        let slice = br
             .fill_buf()
             .map_err(|e| map_stream_err(nm, IoError::from(e)))?;
-        if av.is_empty() {
+        if slice.is_empty() {
             break;
         }
-        let slice = av;
-
+        let rs_pos = memchr::memchr(0x1E, slice);
+        let chunk = rs_pos.map_or(slice, |p| &slice[..p]);
+        let consume = rs_pos.map_or(slice.len(), |p| p + 1);
         if !started {
-            if let Some(pos) = memchr::memchr(0x1E, slice) {
-                let prefix = &slice[..pos];
-                if let Some(bad) = prefix
-                    .iter()
-                    .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                {
-                    let (l, c) = line_col(prefix, bad);
-                    return Err(E::parse_with_snippet(
-                        format!(
-                            "stury: {nm}:{}:{c}: parse error: RFC 7464 must start with 0x1E",
-                            cur_line + l - 1
-                        ),
-                        prefix,
-                        bad,
-                    ));
-                }
-                cur_line += memchr::memchr_iter(b'\n', prefix).count();
-                started = true;
-                rec_start_line = cur_line;
-                br.consume(pos + 1);
-                continue;
-            }
-            if let Some(bad) = slice
+            if let Some(bad) = chunk
                 .iter()
                 .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
             {
-                let (l, c) = line_col(slice, bad);
+                let (l, c) = line_col(chunk, bad);
                 return Err(E::parse_with_snippet(
                     format!(
                         "stury: {nm}:{}:{c}: parse error: RFC 7464 must start with 0x1E",
                         cur_line + l - 1
                     ),
-                    slice,
+                    chunk,
                     bad,
                 ));
             }
-            cur_line += memchr::memchr_iter(b'\n', slice).count();
-            let n = slice.len();
-            br.consume(n);
+            cur_line += memchr::memchr_iter(b'\n', chunk).count();
+            if rs_pos.is_some() {
+                (started, rec_start_line) = (true, cur_line);
+            }
+            br.consume(consume);
             continue;
         }
-
-        if let Some(pos) = memchr::memchr(0x1E, slice) {
-            if rec.len().saturating_add(pos) > cap {
-                return Err(E::rt_at(
-                    nm,
-                    format!("RFC 7464 record exceeds --max-memory ({cap} bytes)"),
-                ));
-            }
-            rec.extend_from_slice(&slice[..pos]);
-            cur_line += memchr::memchr_iter(b'\n', &slice[..pos]).count();
-            br.consume(pos + 1);
+        if rec.len().saturating_add(chunk.len()) > cap {
+            return Err(E::rt_at(
+                nm,
+                format!("RFC 7464 record exceeds --max-memory ({cap} bytes)"),
+            ));
+        }
+        rec.extend_from_slice(chunk);
+        cur_line += memchr::memchr_iter(b'\n', chunk).count();
+        br.consume(consume);
+        if rs_pos.is_some() {
             if let Some(ex) = flush_rec(&mut rec, rec_start_line)? {
                 return Ok(Some(ex));
             }
             rec_start_line = cur_line;
-        } else {
-            if rec.len().saturating_add(slice.len()) > cap {
-                return Err(E::rt_at(
-                    nm,
-                    format!("RFC 7464 record exceeds --max-memory ({cap} bytes)"),
-                ));
-            }
-            rec.extend_from_slice(slice);
-            cur_line += memchr::memchr_iter(b'\n', slice).count();
-            let n = slice.len();
-            br.consume(n);
         }
     }
-
     if started && !rec.is_empty() {
         return flush_rec(&mut rec, rec_start_line);
     }

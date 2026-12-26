@@ -465,8 +465,8 @@ impl IndentedBlock {
     }
 
     /// Returns `true` if `subtree`'s first token begins on a new line.
+    #[cfg(test)]
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) fn subtree_starts_at_line_start(tree: &CstTree, mut cur: NodeId) -> bool {
         while !tree.parent_of(cur).is_none() {
             let parent = tree.parent_of(cur);

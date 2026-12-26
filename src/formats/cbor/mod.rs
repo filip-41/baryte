@@ -12,8 +12,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::IoError;
+use crate::model::binary_codec::{epoch_to_timestamp64, impl_binary_error};
 use crate::model::facts::TreeFacts;
-use crate::model::{ParseError, SourceError, SourceErrorKind, TreeTape};
+use crate::model::{ParseError, TreeTape};
 
 pub use decode::{
     parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
@@ -135,42 +136,14 @@ impl fmt::Display for CborError {
     }
 }
 
-impl core::error::Error for CborError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Parse(e) => Some(e),
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<ParseError> for CborError {
-    #[inline]
-    fn from(e: ParseError) -> Self {
-        Self::Parse(e)
-    }
-}
-impl From<IoError> for CborError {
-    #[inline]
-    fn from(e: IoError) -> Self {
-        Self::Io(e)
-    }
-}
-impl From<CborError> for SourceError {
-    fn from(err: CborError) -> Self {
-        let kind = match &err {
-            CborError::Io(e) => SourceErrorKind::Io(*e),
-            CborError::Cancelled => SourceErrorKind::Cancelled,
-            CborError::LimitExceeded(_)
-            | CborError::DepthExceeded(_)
-            | CborError::TagChainExceeded(_)
-            | CborError::ExcessiveEmptyChunks(_) => SourceErrorKind::OutOfMemory,
-            _ => SourceErrorKind::Corrupt,
-        };
-        Self::new("cbor", kind, alloc::format!("{err}"))
-    }
-}
+impl_binary_error!(
+    CborError,
+    "cbor",
+    CborError::LimitExceeded(_)
+        | CborError::DepthExceeded(_)
+        | CborError::TagChainExceeded(_)
+        | CborError::ExcessiveEmptyChunks(_)
+);
 
 /// Exact IEEE-754 `binary16` (`u16` bits) to `binary64` (`u64` bits) conversion.
 #[doc(hidden)]
@@ -254,17 +227,6 @@ pub fn encode_cbor_float_deterministic(val: f64, out: &mut Vec<u8>) {
     }
 }
 
-#[inline]
-const fn days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
-    if m <= 2 {
-        y -= 1;
-    }
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + (d as u64) - 1;
-    era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468
-}
-
 /// Parses a strict RFC 3339 / RFC 8949 §3.4.1 date-time string into `(ticks, unit_code, tz_id)`.
 pub(crate) fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
     let dig = |s: &[u8]| {
@@ -318,25 +280,12 @@ pub(crate) fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
     } else {
         (i64::from(s), nanos)
     };
-    let sec = i128::from(days_from_civil(y, mo, d)) * 86_400
+    let sec = i128::from(crate::model::write::days_from_civil_i64(y, mo, d)) * 86_400
         + i128::from(h) * 3600
         + i128::from(mi) * 60
         + i128::from(adj_s)
         - i128::from(tz_off);
     epoch_to_timestamp64(sec, adj_ns)
-}
-
-/// Converts `(epoch_secs, nanos)` into `(ticks: i64, unit_code: u32, tz_id: u16)` for `Timestamp64`.
-#[inline]
-pub(crate) fn epoch_to_timestamp64(sec: i128, nsec: u32) -> Option<(i64, u32, u16)> {
-    let try_scale = |mul: i128, add: u32, u: u32| {
-        i64::try_from(sec.checked_mul(mul)?.checked_add(i128::from(add))?)
-            .ok()
-            .map(|v| (v, u, 1))
-    };
-    try_scale(1_000_000_000, nsec, 3)
-        .or_else(|| try_scale(1_000_000, nsec / 1_000, 2))
-        .or_else(|| i64::try_from(sec).ok().map(|s| (s, 0, 1)))
 }
 
 /// Formats an unsigned big-endian byte slice (optionally negated as `-1 - mag` for CBOR Tag 3).
