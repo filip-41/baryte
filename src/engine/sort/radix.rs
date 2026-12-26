@@ -71,7 +71,7 @@ impl RowAddrCodec {
             return None;
         }
         let row_bits = max_raw_len.next_power_of_two().trailing_zeros().max(1);
-        if (batches.len() as u64).checked_shl(row_bits)? > u64::from(u32::MAX) + 1 {
+        if (batches.len() as u64).checked_mul(1u64 << row_bits)? > u64::from(u32::MAX) + 1 {
             return None;
         }
         Some((
@@ -2090,7 +2090,7 @@ mod tests {
             let mut u64s = Vec::with_capacity(n);
             let mut i128s = Vec::with_capacity(n);
             for i in 0..n {
-                if i % 19 == 0 {
+                if i.is_multiple_of(19) {
                     bm.set_null(i);
                 }
                 i64s.push(((n - i) * 7 % 41) as i64);
@@ -2369,7 +2369,7 @@ mod tests {
             .map(|bi| {
                 let ks: Vec<u16> = (0..4).map(|i| ((bi as usize + i) % 8) as u16).collect();
                 let keys_i: Vec<i64> = (0..4).map(|i| 100 - (bi as i64 * 4 + i as i64)).collect();
-                let d_dist = if bi % 2 == 0 {
+                let d_dist = if bi.is_multiple_of(2) {
                     Arc::clone(&d_a)
                 } else {
                     Arc::clone(&d_b)
@@ -2516,7 +2516,7 @@ mod tests {
         let mut views = Vec::with_capacity(n);
         let mut bm = ValidityBitmap::all_valid(n);
         for i in 0..n {
-            if i % 17 == 0 {
+            if i.is_multiple_of(17) {
                 bm.set_null(i);
                 views.push(StringView::EMPTY);
             } else {
@@ -2607,7 +2607,7 @@ mod tests {
             );
             for i in 0..len {
                 ids.push(gid);
-                hi_ids.push(if i % 5 == 0 {
+                hi_ids.push(if i.is_multiple_of(5) {
                     (next() % 50_000) as i64
                 } else {
                     42

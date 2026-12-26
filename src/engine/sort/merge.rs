@@ -206,7 +206,8 @@ fn try_pack_dict_u16_flat<'a>(
     if codec.row_bits == 0 || batches.len() <= 16 {
         return None;
     }
-    let slots = batches.len().checked_shl(codec.row_bits)?;
+    let stride = 1usize.checked_shl(codec.row_bits)?;
+    let slots = batches.len().checked_mul(stride)?;
     if slots > total_rows.saturating_mul(2).max(4096) {
         return None;
     }
@@ -827,8 +828,30 @@ fn gather_sorted_into_sink(
             wave_bytes = wave_bytes.saturating_add(bytes);
             ready.push((b, bytes));
         }
-        if let Some(res) = wave_res.as_mut() {
-            res.set_usage(wave_bytes)?;
+        if let Some(res) = wave_res.as_mut()
+            && res.set_usage(wave_bytes).is_err()
+        {
+            // Wave expanded beyond remaining budget headroom (e.g. dict-to-flat string expansion):
+            // drop the multi-chunk wave and stream remaining chunks serially 1-by-1 cleanly.
+            drop(ready);
+            let _ = res.set_usage(0);
+            for seq in wave_start..num_chunks {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                let lo = seq * BATCH_SIZE;
+                let hi = lo.saturating_add(BATCH_SIZE).min(total);
+                sink.push_batch(gather_sorted_chunk(
+                    batches,
+                    codec,
+                    sorted,
+                    &flat_schema,
+                    &plans,
+                    lo..hi,
+                    seq as u64,
+                )?)?;
+            }
+            return Ok(());
         }
         for (b, bytes) in ready {
             if let Some(res) = wave_res.as_mut() {
@@ -886,6 +909,7 @@ fn emit_identity_batches<'a>(
 
 /// Prepares in-memory [`SortedRows`] over `batches` (or a concatenated dense fallback) before
 /// emitting anything to `sink`, leaving `batches` intact on `OutOfMemory` for clean spill fallback.
+#[allow(clippy::type_complexity)]
 fn prepare_in_memory_sort(
     batches: &[VectorBatch<'_>],
     schema: &[LogicalType],
@@ -894,7 +918,14 @@ fn prepare_in_memory_sort(
     budget: Option<&BudgetPool>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
-) -> Result<Option<(Option<OwnedBatch>, RowAddrCodec, SortedRows)>, EngineError> {
+) -> Result<
+    Option<(
+        Option<(OwnedBatch, Option<MemoryReservation>)>,
+        RowAddrCodec,
+        SortedRows,
+    )>,
+    EngineError,
+> {
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
@@ -905,7 +936,7 @@ fn prepare_in_memory_sort(
         let sorted = sort_batches_rows(batches, codec, total_rows, keys, cmp_mode, budget, exec)?;
         return Ok(Some((None, codec, sorted)));
     }
-    let _comb_guard = budget
+    let comb_guard = budget
         .map(|p| p.reserve(estimate_input_bytes(batches, schema)))
         .transpose()?;
     let combined = concat_to_owned_batch_parallel(batches, schema, exec);
@@ -924,13 +955,17 @@ fn prepare_in_memory_sort(
         budget,
         exec,
     )?;
-    Ok(Some((Some(combined), RowAddrCodec::DENSE, sorted)))
+    Ok(Some((
+        Some((combined, comb_guard)),
+        RowAddrCodec::DENSE,
+        sorted,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_prepared_sort(
     batches: &[VectorBatch<'_>],
-    combined: Option<OwnedBatch>,
+    combined: Option<(OwnedBatch, Option<MemoryReservation>)>,
     codec: RowAddrCodec,
     sorted: &SortedRows,
     schema: &[LogicalType],
@@ -940,7 +975,7 @@ fn emit_prepared_sort(
     cancel: &dyn CancelToken,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    if let Some(comb) = combined {
+    if let Some((comb, _comb_guard)) = combined {
         return if matches!(sorted, SortedRows::Identity { .. }) {
             emit_identity_batches(core::iter::once(comb), schema, cancel, sink)
         } else {

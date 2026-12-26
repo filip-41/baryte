@@ -343,13 +343,13 @@ pub(crate) fn copy_non_null_row_checked(
                 }
                 (ColumnData::Constant { value, .. }, dst_data) => {
                     let before = str_arena.len();
-                    push_scalar_into_col_data(value, dst_data, str_arena);
+                    push_scalar_into_col_data_budgeted(value, dst_data, str_arena, None)?;
                     Ok(str_arena.len().saturating_sub(before))
                 }
                 (_, dst_data) => {
                     let before = str_arena.len();
                     let scalar = src.slice_row_typed_scalar(phys);
-                    push_scalar_into_col_data(&scalar, dst_data, str_arena);
+                    push_scalar_into_col_data_budgeted(&scalar, dst_data, str_arena, None)?;
                     Ok(str_arena.len().saturating_sub(before))
                 }
             }
