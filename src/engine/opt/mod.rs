@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::ir::{
-    AggOp, BinaryOp, ColId, EvalDialect, ExprArena, ExprId, ExprNode, ExprTypeInfo, JoinSpec,
+    AggOp, BinaryOp, ColId, EvalDialect, ExprArena, ExprId, ExprNode, ExprTypeError, JoinSpec,
     PlanArena, PlanId, PlanOp, ScanSourceId, SortKey, UnaryOp, WindowOp,
 };
 use crate::model::columnar::{LogicalType, PredicateOp, ScalarValue, ScanPredicate, TableStats};
@@ -103,43 +103,139 @@ pub struct OptimizedPlan {
 }
 
 /// Populates resolved [`ExprTypeInfo`] entries on `plan`'s [`ExprArena`] (and join residual
-/// arenas) for every reachable expression subtree.
+/// arenas) for every reachable expression subtree in `O(N)` time.
 pub(crate) fn typecheck_plan(plan: &mut PlanArena) {
-    fn tc(arena: &mut ExprArena, root: ExprId, schema: &[LogicalType], dialect: EvalDialect) {
-        let mut order = Vec::new();
-        arena.visit_expr(root, &mut |eid, _| order.push(eid));
-        for eid in order.into_iter().rev() {
-            let info = super::project::infer_expr_type_info(schema, arena, eid, dialect)
-                .unwrap_or_else(|_| {
-                    ExprTypeInfo::new(LogicalType::Variant, true, dialect != EvalDialect::Sql3vl)
-                });
-            arena.set_expr_type(eid, info);
+    fn tc_roots(
+        arena: &mut ExprArena,
+        roots: &[ExprId],
+        schema: &[LogicalType],
+        dialect: EvalDialect,
+        visited_gen: &mut Vec<u32>,
+        epoch: u32,
+        stack: &mut Vec<(ExprId, bool)>,
+    ) {
+        if roots.is_empty() {
+            return;
         }
+        arena.typecheck_exprs_with(
+            roots,
+            schema,
+            dialect,
+            visited_gen,
+            epoch,
+            stack,
+            &mut |a, builtin, arg_types, args| {
+                super::stdlib::infer_builtin_type(builtin, arg_types, a, args).map_err(
+                    |e| match e {
+                        EngineError::ColumnOutOfBounds { index, num_columns } => {
+                            ExprTypeError::ColumnOutOfBounds(index, num_columns)
+                        }
+                        EngineError::TypeMismatch(m) => ExprTypeError::TypeMismatch(m),
+                        EngineError::InvalidPlan(m) => ExprTypeError::InvalidPlan(m),
+                        _ => ExprTypeError::InvalidPlan("builtin type inference failed"),
+                    },
+                )
+            },
+            &mut super::stdlib::common_type,
+            &mut |op, lt, rt| {
+                super::filter::decimal_binop_type(op, lt, rt).map(|(p, s, _, _)| (p, s))
+            },
+        );
     }
     fn sc(p: &PlanArena, pid: PlanId) -> &[LogicalType] {
         p.node(pid).map_or(&[][..], |x| x.output_schema.as_slice())
     }
+    fn collect_reachable(plan: &PlanArena) -> Vec<PlanId> {
+        let Some(root) = plan.root() else {
+            return (0..plan.len()).map(|i| PlanId(i as u32)).collect();
+        };
+        let mut seen = alloc::vec![false; plan.len()];
+        let mut stack = alloc::vec![root];
+        let mut out = Vec::new();
+        let mut expr_stack = Vec::new();
+        while let Some(pid) = stack.pop() {
+            let idx = pid.0 as usize;
+            if idx >= seen.len() || seen[idx] {
+                continue;
+            }
+            seen[idx] = true;
+            out.push(pid);
+            let Some(node) = plan.node(pid) else {
+                continue;
+            };
+            node.op.for_each_child(|c| stack.push(c));
+            let _ =
+                node.op
+                    .try_visit_exprs(plan.exprs(), &mut |arena, root_e, _| -> Result<(), ()> {
+                        expr_stack.clear();
+                        expr_stack.push(root_e);
+                        while let Some(eid) = expr_stack.pop() {
+                            if let Some(ExprNode::Subquery(si)) = arena.node(eid)
+                                && let Some(sub) = arena.subquery(si)
+                            {
+                                stack.push(sub.plan_id);
+                            }
+                            arena.for_each_child(eid, |c| expr_stack.push(c));
+                        }
+                        Ok(())
+                    });
+        }
+        out
+    }
+
+    let reachable = collect_reachable(plan);
     plan.exprs_mut().clear_expr_types();
-    for i in 0..plan.len() {
-        let id = PlanId(i as u32);
+    let mut visited_gen = alloc::vec![0u32; plan.exprs().len()];
+    let mut epoch = 0u32;
+    let mut stack = Vec::new();
+    let mut res_visited = Vec::new();
+    let mut res_stack = Vec::new();
+
+    for id in reachable {
         let Some(node) = plan.node(id).cloned() else {
             continue;
         };
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            visited_gen.fill(0);
+            epoch = 1;
+        }
         match node.op {
             PlanOp::Filter { input, predicate } => {
                 let s = sc(plan, input).to_vec();
-                tc(plan.exprs_mut(), predicate, &s, node.dialect);
+                tc_roots(
+                    plan.exprs_mut(),
+                    &[predicate],
+                    &s,
+                    node.dialect,
+                    &mut visited_gen,
+                    epoch,
+                    &mut stack,
+                );
             }
             PlanOp::Project { input, exprs } => {
                 let s = sc(plan, input).to_vec();
-                for e in exprs {
-                    tc(plan.exprs_mut(), e, &s, node.dialect);
-                }
+                tc_roots(
+                    plan.exprs_mut(),
+                    &exprs,
+                    &s,
+                    node.dialect,
+                    &mut visited_gen,
+                    epoch,
+                    &mut stack,
+                );
             }
             PlanOp::Values { rows } => {
-                for e in rows.into_iter().flatten() {
-                    tc(plan.exprs_mut(), e, &[], node.dialect);
-                }
+                let flat: Vec<ExprId> = rows.into_iter().flatten().collect();
+                tc_roots(
+                    plan.exprs_mut(),
+                    &flat,
+                    &[],
+                    node.dialect,
+                    &mut visited_gen,
+                    epoch,
+                    &mut stack,
+                );
             }
             PlanOp::DependentJoin {
                 left,
@@ -148,7 +244,15 @@ pub(crate) fn typecheck_plan(plan: &mut PlanArena) {
                 ..
             } => {
                 let s = [sc(plan, left), sc(plan, right)].concat();
-                tc(plan.exprs_mut(), r, &s, node.dialect);
+                tc_roots(
+                    plan.exprs_mut(),
+                    &[r],
+                    &s,
+                    node.dialect,
+                    &mut visited_gen,
+                    epoch,
+                    &mut stack,
+                );
             }
             PlanOp::HashJoin { left, right, .. } | PlanOp::DelimJoin { left, right, .. } => {
                 let s = [sc(plan, left), sc(plan, right)].concat();
@@ -158,7 +262,16 @@ pub(crate) fn typecheck_plan(plan: &mut PlanArena) {
                     && let Some((ra, rid)) = &mut spec.residual
                 {
                     ra.clear_expr_types();
-                    tc(ra, *rid, &s, spec.dialect);
+                    res_visited.clear();
+                    tc_roots(
+                        ra,
+                        &[*rid],
+                        &s,
+                        spec.dialect,
+                        &mut res_visited,
+                        1,
+                        &mut res_stack,
+                    );
                 }
             }
             _ => {}

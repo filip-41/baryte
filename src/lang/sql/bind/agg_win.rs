@@ -57,7 +57,7 @@ pub(super) fn bind_standard_agg_op(
 }
 
 fn sum_output_type(arg_ty: &LogicalType) -> LogicalType {
-    match arg_ty {
+    match arg_ty.unwrap_dict() {
         LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64 => LogicalType::Decimal {
             precision: 38,
             scale: 0,
@@ -203,11 +203,26 @@ fn collect_win_calls(
             name,
             args,
             star,
+            distinct,
             null_treatment,
+            filter,
             over: Some(ov),
-            ..
         } = &e.kind
         {
+            if *distinct {
+                err = Some(sem(
+                    e.offset,
+                    "DISTINCT is not supported in window functions",
+                ));
+                return false;
+            }
+            if filter.is_some() {
+                err = Some(sem(
+                    e.offset,
+                    "FILTER clause is not supported on window functions",
+                ));
+                return false;
+            }
             let resolved = match resolve_window_clause(ov, named, e.offset) {
                 Ok(c) => c,
                 Err(er) => {
@@ -345,6 +360,10 @@ fn extract_const_i64(e: &SqlExpr) -> Option<i64> {
     match &e.kind {
         ExprKind::Lit(ScalarValue::Int64(i)) => Some(*i),
         ExprKind::Lit(ScalarValue::Int32(i)) => Some(i64::from(*i)),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            arg,
+        } => extract_const_i64(arg)?.checked_neg(),
         _ => None,
     }
 }
@@ -548,12 +567,19 @@ impl<'a> Binder<'a> {
             Vec::new(),
             Vec::with_capacity(group_exprs.len()),
         );
-        for (ge, gname, _, _) in &group_exprs {
+        for (ge, gname, _, col_idx) in &group_exprs {
             let (eid, ty) = self.bind_expr(ge, in_scope)?;
             gb_cols.push(pre_exprs.len());
             pre_exprs.push(eid);
             pre_cols.push(BoundCol::bare(gname.clone(), ty.clone()));
-            post_cols.push(BoundCol::bare(gname.clone(), ty));
+            let mut pc = BoundCol::bare(gname.clone(), ty);
+            if let Some(sc) = col_idx.and_then(|ci| in_scope.cols.get(ci))
+                && gname.eq_ignore_ascii_case(&sc.name)
+            {
+                pc.table = sc.table.clone();
+                pc.extra_tables = sc.extra_tables.clone();
+            }
+            post_cols.push(pc);
         }
 
         let mut agg_ops = Vec::with_capacity(agg_calls.len());
@@ -1060,24 +1086,42 @@ impl<'a> Binder<'a> {
     ) -> Result<(WindowOp, LogicalType), SqlError> {
         let lname = wc.name.to_ascii_lowercase();
         let nt = wc.null_treatment;
-        let arg1_usize = || {
-            usize::try_from(
-                wc.args
-                    .get(1)
-                    .and_then(extract_const_i64)
-                    .unwrap_or(1)
-                    .max(0),
-            )
-            .unwrap_or(usize::MAX)
-        };
-        if let Some(op) = match lname.as_str() {
-            "row_number" => Some(WindowOp::RowNumber),
-            "rank" => Some(WindowOp::Rank),
-            "dense_rank" => Some(WindowOp::DenseRank),
-            "count" if wc.star => Some(WindowOp::CountStar),
+        if let Some((op, ret_ty)) = match lname.as_str() {
+            "row_number" => Some((WindowOp::RowNumber, LogicalType::Int64)),
+            "rank" => Some((WindowOp::Rank, LogicalType::Int64)),
+            "dense_rank" => Some((WindowOp::DenseRank, LogicalType::Int64)),
+            "percent_rank" => Some((WindowOp::PercentRank, LogicalType::Float64)),
+            "cume_dist" => Some((WindowOp::CumeDist, LogicalType::Float64)),
             _ => None,
         } {
-            return Ok((op, LogicalType::Int64));
+            if !wc.args.is_empty() || wc.star {
+                return Err(sem(
+                    wc.offset,
+                    alloc::format!("window function '{}' takes no arguments", wc.name),
+                ));
+            }
+            return Ok((op, ret_ty));
+        }
+        if lname == "count" && wc.star {
+            return Ok((WindowOp::CountStar, LogicalType::Int64));
+        }
+        if !matches!(
+            lname.as_str(),
+            "count"
+                | "avg"
+                | "sum"
+                | "min"
+                | "max"
+                | "first_value"
+                | "last_value"
+                | "nth_value"
+                | "lag"
+                | "lead"
+        ) {
+            return Err(sem(
+                wc.offset,
+                alloc::format!("unsupported window function '{}'", wc.name),
+            ));
         }
         let arg = wc.args.first().ok_or_else(|| {
             sem(
@@ -1090,14 +1134,7 @@ impl<'a> Binder<'a> {
         Ok(match lname.as_str() {
             "count" => (WindowOp::Count(col), LogicalType::Int64),
             "avg" => (WindowOp::Avg(col), LogicalType::Float64),
-            "sum" => (
-                WindowOp::Sum(col),
-                if matches!(ty, LogicalType::Int32 | LogicalType::Int64) {
-                    LogicalType::Int64
-                } else {
-                    LogicalType::Float64
-                },
-            ),
+            "sum" => (WindowOp::Sum(col), sum_output_type(&ty)),
             "min" => (WindowOp::Min(col), ty),
             "max" => (WindowOp::Max(col), ty),
             "first_value" => (
@@ -1114,18 +1151,68 @@ impl<'a> Binder<'a> {
                 },
                 ty,
             ),
-            "nth_value" => (
-                WindowOp::NthValue {
-                    col,
-                    n: arg1_usize(),
-                    null_treatment: nt,
-                },
-                ty,
-            ),
+            "nth_value" => {
+                let arg1 = wc.args.get(1).ok_or_else(|| {
+                    sem(
+                        wc.offset,
+                        "window function 'nth_value' requires 2 arguments",
+                    )
+                })?;
+                let raw_n = extract_const_i64(arg1).ok_or_else(|| {
+                    sem(
+                        arg1.offset,
+                        "window function 'nth_value' position must be a constant integer",
+                    )
+                })?;
+                let n = if raw_n <= 0 {
+                    0
+                } else {
+                    usize::try_from(raw_n).unwrap_or(usize::MAX)
+                };
+                (
+                    WindowOp::NthValue {
+                        col,
+                        n,
+                        null_treatment: nt,
+                    },
+                    ty,
+                )
+            }
             "lag" | "lead" => {
-                let (offset, default) =
-                    (arg1_usize(), wc.args.get(2).and_then(extract_const_scalar));
-                let op = if lname == "lag" {
+                let mut is_lag = lname == "lag";
+                let offset = match wc.args.get(1) {
+                    None => 1usize,
+                    Some(arg1) => {
+                        let raw = extract_const_i64(arg1).ok_or_else(|| {
+                            sem(
+                                arg1.offset,
+                                alloc::format!(
+                                    "window function '{}' offset must be a constant integer",
+                                    wc.name
+                                ),
+                            )
+                        })?;
+                        if raw < 0 {
+                            is_lag = !is_lag;
+                            usize::try_from(raw.unsigned_abs()).unwrap_or(usize::MAX)
+                        } else {
+                            usize::try_from(raw).unwrap_or(usize::MAX)
+                        }
+                    }
+                };
+                let default = match wc.args.get(2) {
+                    None => None,
+                    Some(arg2) => Some(extract_const_scalar(arg2).ok_or_else(|| {
+                        sem(
+                            arg2.offset,
+                            alloc::format!(
+                                "window function '{}' default value must be a constant expression",
+                                wc.name
+                            ),
+                        )
+                    })?),
+                };
+                let op = if is_lag {
                     WindowOp::Lag {
                         col,
                         offset,
@@ -1142,12 +1229,7 @@ impl<'a> Binder<'a> {
                 };
                 (op, ty)
             }
-            _ => {
-                return Err(sem(
-                    wc.offset,
-                    alloc::format!("unsupported window function '{}'", wc.name),
-                ));
-            }
+            _ => unreachable!("checked above"),
         })
     }
 }

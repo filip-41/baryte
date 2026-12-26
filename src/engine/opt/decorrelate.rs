@@ -23,6 +23,18 @@ pub fn decorrelate_plan(plan: &mut PlanArena) -> Result<usize, EngineError> {
     let Some(root) = plan.root() else {
         return Ok(0);
     };
+    let has_subq_or_dep = plan
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.op, PlanOp::DependentJoin { .. }))
+        || plan
+            .exprs()
+            .nodes()
+            .iter()
+            .any(|e| matches!(e, ExprNode::Subquery(_) | ExprNode::OuterCol(..)));
+    if !has_subq_or_dep {
+        return Ok(0);
+    }
     let mut ctx = DecorrelateCtx {
         next_delim_id: 1,
         unnested_count: 0,

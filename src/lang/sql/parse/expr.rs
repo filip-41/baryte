@@ -595,6 +595,8 @@ impl<'a> Parser<'a> {
         } else if let Tok::Int(n) = self.cur().kind {
             self.pos += 1;
             (FrameBound::Preceding(n), FrameBound::Following(n))
+        } else if matches!(self.cur().kind, Tok::Float(_)) {
+            return Err(self.err_here("fractional float window frame bounds are not supported"));
         } else {
             return Err(self.err_here("expected integer or INTERVAL frame bound"));
         };

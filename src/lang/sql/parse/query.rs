@@ -15,9 +15,9 @@ use super::Parser;
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_stmt(&mut self) -> Result<Stmt, SqlError> {
-        self.enter()?;
+        self.enter_stmt()?;
         let res = self.parse_stmt_inner();
-        self.leave();
+        self.leave_stmt();
         res
     }
 

@@ -18,6 +18,13 @@ use crate::ir::{EvalDialect, PlanArena};
 use crate::lang::{CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH};
 use crate::model::columnar::LogicalType;
 
+/// Hard stack-safety ceiling enforced on [`SqlOptions::max_depth`] for parsing, binding, and
+/// CTE/plan chain depth.
+pub const MAX_SQL_DEPTH: usize = 256;
+
+/// Stack-safety ceiling on nested SQL statement/subquery recursion (`SELECT ... (SELECT ...)`).
+pub(crate) const MAX_SQL_STMT_DEPTH: usize = 24;
+
 /// Options controlling SQL parsing, resolution, and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlOptions {
@@ -265,7 +272,7 @@ pub fn compile_sql_with_cte_meta(
     options: &SqlOptions,
 ) -> Result<CompiledSqlWithCtes, SqlError> {
     let tokens = lex::tokenize(query)?;
-    let stmt = parse::parse_statement(&tokens, options.max_depth)?;
+    let stmt = parse::parse_statement(&tokens, options.max_depth.min(MAX_SQL_DEPTH))?;
     bind::bind_statement_with_ctes(&stmt, catalog, options)
 }
 
