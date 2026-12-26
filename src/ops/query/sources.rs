@@ -25,8 +25,29 @@ use crate::model::{NodeKind, SourceError, SourceErrorKind, TreeTape};
 
 use super::{col_name, make_batch, rows_to_batch};
 
+/// Text-search predicate hint extracted from a `Filter` directly above a `Scan`, enabling
+/// full-text / trigram indexes (e.g. `.dbsty/` `.sidx`) to pre-filter candidate rows while
+/// keeping exact `FilterOp` evaluation intact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextSearchHint {
+    /// SQL `LIKE` / `ILIKE` pattern (without a custom `ESCAPE` clause).
+    Like {
+        /// SQL `LIKE` pattern literal.
+        pattern: String,
+        /// `true` for `ILIKE`, `false` for `LIKE`.
+        case_insensitive: bool,
+    },
+    /// Case-sensitive substring containment (`contains(col, needle)`).
+    Contains(String),
+    /// Regular-expression match (`col =~ pat`).
+    Regex(String),
+    /// Full-text tokenized AND-match (`search(col, query)`).
+    FullText(String),
+}
+
 /// Optional scan hint passed to [`TableSource::open_source_with_hint`] so indexed storage engines
-/// (e.g. M4.2 `.dbsty/`) can exploit point lookups or limit pushdown without branching on format.
+/// (e.g. M4.2 `.dbsty/`) can exploit point lookups, text pre-filtering, or limit pushdown without
+/// branching on format.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct ScanHint {
@@ -34,6 +55,9 @@ pub struct ScanHint {
     pub limit: Option<usize>,
     /// Optional point-lookup candidate `(column_index, key_value)`.
     pub point_lookup: Option<(usize, ScalarValue)>,
+    /// Optional text-search pre-filter hints `(source_column_index, hint)` extracted from an
+    /// immediately enclosing `Filter`.
+    pub text_hints: Vec<(usize, TextSearchHint)>,
 }
 
 /// Optional indexed point-lookup hook returned by [`TableSource::row_lookup`].

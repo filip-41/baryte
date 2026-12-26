@@ -394,6 +394,8 @@ define_builtins! {
     Least = 94 => None : ["least"],
     /// Strict null-propagating string concatenation (`a || b || ...`) (`Utf8`).
     ConcatStrict = 95 => Utf8 : [],
+    /// Full-text tokenized case-folded AND-match (`search(text, query)`) (`Bool`).
+    Search = 96 => Bool : ["search"],
 }
 
 /// Binary operator for arithmetic, comparison, and boolean logic.
