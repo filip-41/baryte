@@ -2,16 +2,24 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use stury::engine::EngineError;
+use stury::engine::auto::{PegEngine, PegLimits, PegScratch, RegexCache};
+use stury::engine::vm::{
+    JqRunConfig, JqRuntimeHooks, JqSession, SqHostHook, ValueHandle, ValueTag, VmConstWatermark,
+    VmStore, handle_to_scalar,
+};
 use stury::host::{IoError, MonotonicClock, NeverCancel};
 use stury::lang::sq::{CompiledSq, SqProgramMode, SqWrapMode};
+use stury::model::TreeTape;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags as C, FormatId as F};
+use stury::model::write::WriteError;
 use stury::ops::query::{QueryEngine, QueryError, QueryPlan, SqRunOptions, SqSeverity};
 
 use super::RunExit;
@@ -245,6 +253,189 @@ fn explain_sq(o: &CliOptions, lbl: &str, c: &CompiledSq, plan: Option<&QueryPlan
     o.explain && !o.explain_analyze
 }
 
+struct CliSqHost {
+    max_steps: u64,
+    regex_cache: RegexCache,
+    peg_cache: BTreeMap<String, PegEngine>,
+    peg_scratch: PegScratch,
+}
+
+impl SqHostHook for CliSqHost {
+    fn max_steps(&self) -> u64 {
+        self.max_steps
+    }
+
+    fn regex_cache(&mut self) -> Option<&mut RegexCache> {
+        Some(&mut self.regex_cache)
+    }
+
+    fn eval_peg(
+        &mut self,
+        src: &str,
+        input: &[u8],
+        rule: Option<&str>,
+        partial: bool,
+        store: &mut VmStore<'_>,
+    ) -> Result<Option<(ValueHandle, usize)>, String> {
+        if !self.peg_cache.contains_key(src) {
+            if self.peg_cache.len() >= 16 {
+                self.peg_cache.clear();
+            }
+            let pprog =
+                stury::lang::peg::compile(src).map_err(|e| format!("PEG compile error: {e}"))?;
+            let eng = PegEngine::new(pprog).map_err(|e| format!("PEG engine error: {e}"))?;
+            self.peg_cache.insert(String::from(src), eng);
+        }
+        let (eng, lim) = (&self.peg_cache[src], PegLimits::default());
+        let tr = match rule {
+            Some(r) => eng.parse_to_tape_with_rule(input, r, partial, &lim, &mut self.peg_scratch),
+            None => eng.parse_to_tape(input, partial, &lim, &mut self.peg_scratch),
+        };
+        let Ok(tr) = tr else {
+            return Ok(None);
+        };
+        let vh = if !tr.tape.nodes().is_empty() {
+            store.from_scalar(&tr.tape.to_scalar(0))
+        } else {
+            store.alloc_owned_str(&input[..tr.end_pos])
+        };
+        Ok(Some((vh, tr.end_pos)))
+    }
+}
+
+struct SqSessionRunner {
+    sess: JqSession<'static>,
+    store: Option<VmStore<'static>>,
+    wm: Option<VmConstWatermark>,
+    host: CliSqHost,
+    cfg: JqRunConfig,
+}
+
+impl SqSessionRunner {
+    fn try_new(c: &CompiledSq, ro: &SqRunOptions<'_>) -> Option<Self> {
+        if c.uses_facts {
+            return None;
+        }
+        let prog = c.bytecode.as_ref()?;
+        if prog.globals.iter().any(|g| g == "sources" || g == "args") {
+            return None;
+        }
+        if prog.code.iter().any(|ins| {
+            ins.op == stury::ir::Op::Embed
+                || matches!(
+                    prog.builtin_name(*ins),
+                    Some(
+                        "__sq_eval_window"
+                            | "__sq_emit_intent"
+                            | "__sq_begin_doc_update"
+                            | "__sq_finish_doc_update"
+                            | "loc"
+                            | "raw"
+                            | "source_format"
+                    )
+                )
+        }) {
+            return None;
+        }
+        let cfg = JqRunConfig {
+            max_steps: ro.max_steps.max(1),
+            max_mem_bytes: ro.max_mem_bytes,
+            max_call_depth: ro.max_call_depth.max(4),
+            ..JqRunConfig::default()
+        };
+        Some(Self {
+            sess: JqSession::from_owned(Arc::new(prog.clone())),
+            store: Some(VmStore::new(b"")),
+            wm: None,
+            host: CliSqHost {
+                max_steps: ro.max_steps.max(1),
+                regex_cache: RegexCache::new(32),
+                peg_cache: BTreeMap::new(),
+                peg_scratch: PegScratch::new(),
+            },
+            cfg,
+        })
+    }
+
+    fn prepare_store(&mut self) -> &mut VmStore<'static> {
+        let st = self.store.as_mut().expect("SqSessionRunner store missing");
+        let wm = match self.wm {
+            Some(wm) if st.reset_row_keeping_consts(wm) => wm,
+            _ => self.sess.prepare(st),
+        };
+        self.wm = Some(wm);
+        st
+    }
+
+    fn eval_in_store(
+        &mut self,
+        eng: &QueryEngine,
+        h: ValueHandle,
+        extra: Vec<ValueHandle>,
+        st: &mut VmStore<'_>,
+        ro: &SqRunOptions<'_>,
+    ) -> Result<Vec<ScalarValue>, QueryError> {
+        let extra_inputs = if extra.is_empty() { vec![h] } else { extra };
+        let mut hooks = JqRuntimeHooks {
+            extra_inputs,
+            clock: ro.clock,
+            cancel: ro.cancel,
+            json_parse: Some(QueryEngine::json_parse_hook()),
+            sq_host: Some(&mut self.host),
+            ..JqRuntimeHooks::default()
+        };
+        let mut vals = Vec::new();
+        let oc = eng.eval_jq_stream(&mut self.sess, h, st, self.cfg, &mut hooks, 64, |vh, s| {
+            if vh.tag() != ValueTag::Absent {
+                vals.push(handle_to_scalar(vh, s));
+            }
+            Ok::<(), WriteError>(())
+        });
+        if let Some(err) = oc.error {
+            return Err(QueryError::SqRuntime(err.message));
+        }
+        Ok(vals)
+    }
+
+    fn eval_owned(
+        &mut self,
+        eng: &QueryEngine,
+        build: impl FnOnce(&mut VmStore<'static>) -> (ValueHandle, Vec<ValueHandle>),
+        ro: &SqRunOptions<'_>,
+    ) -> Result<Vec<ScalarValue>, QueryError> {
+        let _ = self.prepare_store();
+        let mut st = self.store.take().expect("SqSessionRunner store missing");
+        let (h, extra) = build(&mut st);
+        let res = self.eval_in_store(eng, h, extra, &mut st, ro);
+        self.store = Some(st);
+        res
+    }
+
+    fn eval_tape(
+        &mut self,
+        eng: &QueryEngine,
+        src: &[u8],
+        tape: &TreeTape<'_>,
+        ro: &SqRunOptions<'_>,
+    ) -> Result<Vec<ScalarValue>, QueryError> {
+        let _ = self.prepare_store();
+        let st_owned = self.store.take().expect("SqSessionRunner store missing");
+        let mut st = st_owned.detach_and_rebind_with_visitor(src, |v| {
+            self.sess.visit_cached_roots(v);
+        });
+        let h = ValueHandle::from_tree_node(st.attach_tape(tape), 0);
+        let res = self.eval_in_store(eng, h, Vec::new(), &mut st, ro);
+        let kept = self.wm.is_some_and(|wm| st.reset_row_keeping_consts(wm));
+        if !kept {
+            self.wm = None;
+        }
+        self.store = Some(st.detach_and_rebind_with_visitor(b"", |v| {
+            self.sess.visit_cached_roots(v);
+        }));
+        res
+    }
+}
+
 pub(crate) fn run_sq(o: &CliOptions) -> Res {
     let (flt, lbl) = resolve_filter(o)?;
     let prep = match SqPrep::compile(o, &flt, &lbl, SqWrapMode::Query, true)? {
@@ -310,6 +501,7 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
     let (mut docs, mut em, mut tr) = (0u64, 0u64, None);
     let sr: Vec<&str> = prep.paths.iter().map(String::as_str).collect();
     let ro = sq_ro(o, &lbl, &sr, &SqLoader, &prep.clock);
+    let mut sq_runner = SqSessionRunner::try_new(&prep.c, &ro);
     let mut emit_v = |res: Result<Vec<ScalarValue>, QueryError>| -> OptExit {
         let vs = match res {
             Ok(v) => v,
@@ -319,7 +511,21 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
             .map(|()| None)
             .or_else(|e| map_write_err(e).map(Some))
     };
-    let eval_sc = |v: ScalarValue, extra: &[ScalarValue], r: &SqRunOptions<'_>| {
+    let eval_sc = |runner: &mut Option<SqSessionRunner>,
+                   v: ScalarValue,
+                   extra: &[ScalarValue],
+                   r: &SqRunOptions<'_>| {
+        if let Some(runner) = runner.as_mut() {
+            return runner.eval_owned(
+                &prep.eng,
+                |st| {
+                    let h = st.from_scalar(&v);
+                    let ex = extra.iter().map(|sv| st.from_scalar(sv)).collect();
+                    (h, ex)
+                },
+                r,
+            );
+        }
         let mut r2 = r.clone();
         if !extra.is_empty() {
             r2.extra_inputs = extra.to_vec();
@@ -341,13 +547,18 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
     });
     if o.null_input && !uses_in {
         docs = 1;
-        if let Some(ex) = emit_v(eval_sc(ScalarValue::Null, &[], &ro))? {
+        if let Some(ex) = emit_v(eval_sc(&mut sq_runner, ScalarValue::Null, &[], &ro))? {
             return Ok(ex);
         }
     } else if uses_in && !(o.raw_input && o.slurp) {
         let all = collect_inputs(o, &prep.exec, prep.pt.as_ref())?;
         docs = all.len() as u64;
-        if let Some(ex) = emit_v(eval_sc(ScalarValue::List(all.clone()), &all, &ro))? {
+        if let Some(ex) = emit_v(eval_sc(
+            &mut sq_runner,
+            ScalarValue::List(all.clone()),
+            &all,
+            &ro,
+        ))? {
             return Ok(ex);
         }
     } else if let Some(ex) = drive_inputs(o, &prep.exec, prep.pt.as_ref(), iters, |it, ctx| {
@@ -355,28 +566,38 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
         dr.compile.file_name = ctx.0;
         docs += 1;
         let res = match it {
-            Item::Raw(s) => eval_sc(ScalarValue::Utf8(s.into()), &[], &dr),
-            Item::Json(s, t) => prep
-                .eng
-                .eval_compiled_sq_tape(
-                    &prep.c,
-                    &s[..(t.root_close() as usize).max(1).min(s.len())],
-                    t,
-                    F::Json,
-                    &dr,
-                )
-                .map(|x| x.values),
+            Item::Raw(s) => {
+                if let Some(ref mut runner) = sq_runner {
+                    runner.eval_owned(
+                        &prep.eng,
+                        |st| (st.alloc_owned_str(s.as_bytes()), Vec::new()),
+                        &dr,
+                    )
+                } else {
+                    eval_sc(&mut sq_runner, ScalarValue::Utf8(s.into()), &[], &dr)
+                }
+            }
+            Item::Json(s, t) => {
+                let slice = &s[..(t.root_close() as usize).max(1).min(s.len())];
+                if let Some(ref mut runner) = sq_runner {
+                    runner.eval_tape(&prep.eng, slice, t, &dr)
+                } else {
+                    prep.eng
+                        .eval_compiled_sq_tape(&prep.c, slice, t, F::Json, &dr)
+                        .map(|x| x.values)
+                }
+            }
             Item::Scalar(sc) => {
                 let ex = match &sc {
                     ScalarValue::List(v) if o.slurp => v.as_slice(),
                     _ => &[],
                 };
-                eval_sc(sc.clone(), ex, &dr)
+                eval_sc(&mut sq_runner, sc.clone(), ex, &dr)
             }
             Item::Table(t) => {
                 let mut rows = Vec::new();
                 scan_table_to_scalar_rows(t.as_ref(), prep.exec.select(None), ctx.0, &mut rows)?;
-                eval_sc(ScalarValue::List(rows), &[], &dr)
+                eval_sc(&mut sq_runner, ScalarValue::List(rows), &[], &dr)
             }
             Item::Doc(raw, f) => {
                 let ro = read_opts_from_cli(o);
@@ -393,7 +614,7 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
                     );
                 }
                 return for_each_doc(raw, f, ctx.0, &ro, |t| {
-                    emit_v(eval_sc(t.to_scalar(0), &[], &dr))
+                    emit_v(eval_sc(&mut sq_runner, t.to_scalar(0), &[], &dr))
                 });
             }
         };

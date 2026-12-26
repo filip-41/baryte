@@ -10,7 +10,7 @@ use std::path::Path;
 use stury::formats::json as fjson;
 use stury::lang::did_you_mean;
 use stury::model::columnar::ScalarValue;
-use stury::model::cst::SyntaxKind as SK;
+use stury::model::cst::{SourceEncoding, SyntaxKind as SK};
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::ops::diff::{DiffOp, apply_patch_to_session, parse_json_patch};
 use stury::ops::edit::{
@@ -457,8 +457,21 @@ pub(crate) fn run_cst_edit_loop(
                 CliFactsPolicy::Preserve | CliFactsPolicy::Drop => {}
             }
         }
-        let bytes = commit.render_original_encoding();
-        let dirty = bytes != raw;
+        let utf8_no_bom = matches!(commit.encoding, SourceEncoding::Utf8 { has_bom: false });
+        let encoded;
+        let bytes: &[u8] = if utf8_no_bom {
+            &commit.bytes
+        } else {
+            encoded = commit.render_original_encoding();
+            &encoded
+        };
+        if !o.check && !o.diff_preview && !o.in_place {
+            if let Some(ex) = emit_bytes(o, fp, bytes, &mut out)? {
+                return Ok((ex, docs, dirty_any));
+            }
+            continue;
+        }
+        let dirty = bytes != raw.as_slice();
         if o.check {
             if dirty {
                 let _ = writeln!(io::stderr().lock(), "would modify: {nm}");
@@ -467,14 +480,12 @@ pub(crate) fn run_cst_edit_loop(
         } else if o.diff_preview {
             dirty_any |= dirty;
             if dirty {
-                let udiff = format_unified_diff(&nm, &raw, &bytes, diff_color);
+                let udiff = format_unified_diff(&nm, &raw, bytes, diff_color);
                 if let Some(ex) = emit_bytes(o, fp, udiff.as_bytes(), &mut out)? {
                     return Ok((ex, docs, dirty_any));
                 }
             }
-        } else if (!o.in_place || dirty)
-            && let Some(ex) = emit_bytes(o, fp, &bytes, &mut out)?
-        {
+        } else if dirty && let Some(ex) = emit_bytes(o, fp, bytes, &mut out)? {
             return Ok((ex, docs, dirty_any));
         }
     }

@@ -8,8 +8,8 @@ pub(crate) mod regex;
 
 pub use peg::{
     CapEventKind, CapSlot, PACKRAT_TABLE_BYTES, PegBatchOptions, PegBatchSource, PegEngine,
-    PegError, PegFailure, PegLimits, PegMatch, PegScratch, PegStatus, PegTapeResult, SourceLoc,
-    offset_to_line_col,
+    PegError, PegFailure, PegLimits, PegMatch, PegReadAtMorsel, PegReadAtSource,
+    PegReadAtWorkerState, PegScratch, PegStatus, PegTapeResult, SourceLoc, offset_to_line_col,
 };
 #[allow(unused_imports)]
 pub(crate) use peg::{PACKRAT_SLOTS_PER_POS, PACKRAT_WINDOW_BYTES};
