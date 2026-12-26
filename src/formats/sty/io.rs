@@ -15,10 +15,10 @@ use crate::host::{ByteWrite, CancelToken, Executor, NeverCancel, ReadAt, SyncLoc
 use crate::io::compress::{BlockDecompressor, compress_block};
 use crate::model::SourceError;
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, CmpOp, ColumnData,
-    ColumnPredicate, ColumnVector, DictKeys, DynamicFilter, DynamicFilterSlot, LogicalType,
-    MorselSource, NumericDriftMode, OwnedBatch, PredicateOp, PruningStats, ScanPredicate,
-    SelectivityGate, StringView, ValidityBitmap, VariantColumn, VectorBatch, append_or_promote,
+    BATCH_SIZE, BudgetAccount, BufIdxRemap, BufferBacking, CmpOp, ColumnData, ColumnPredicate,
+    ColumnVector, DictKeys, DynamicFilter, DynamicFilterSlot, LogicalType, MorselSource,
+    NumericDriftMode, OwnedBatch, PredicateOp, PruningStats, ScanPredicate, SelectivityGate,
+    StringView, ValidityBitmap, VariantColumn, VectorBatch, append_or_promote,
     apply_dynamic_filters_to_batch, eval_column_predicate,
 };
 use crate::model::format::FormatId;
@@ -535,42 +535,28 @@ fn encode_stripe_from_cols(
                 UltraLogLog::with_precision(ULL_P)
             }
         });
-        let sbbf_blob = if !hashable {
+        let sbbf_pair = if !hashable {
             None
         } else if let Some(dvals) = dict_vals.as_deref() {
             let mut sbbf = sbbf_worthy.then(|| build_sbbf_parquet(dvals.len()));
             let ndv = hash_dict_slices_into(dvals, ull.as_mut(), sbbf.as_mut());
-            if let Some(mut f) = sbbf
-                && ndv > 0
-            {
-                Some(finish_sbbf_parquet(&mut f, ndv)?)
-            } else {
-                None
-            }
+            sbbf.zip((ndv > 0).then_some(ndv))
         } else if let Some((ndv, sbbf)) =
             try_hash_small_int_domain(col, &chunk_zone, ull.as_mut(), sbbf_worthy)
         {
-            if let Some(mut f) = sbbf
-                && ndv > 0
-            {
-                Some(finish_sbbf_parquet(&mut f, ndv)?)
-            } else {
-                None
-            }
+            sbbf.zip((ndv > 0).then_some(ndv))
         } else {
             let mut sbbf = sbbf_worthy.then(|| build_sbbf_parquet(col.len().min(65_536)));
             let hashed = hash_column_into(col, ull.as_mut(), sbbf.as_mut());
-            if let Some(mut f) = sbbf
-                && hashed > 0
-            {
-                let est = ull
-                    .as_ref()
-                    .map_or(hashed, |u| (ull_ndv_u32(u) as usize).max(1));
-                Some(finish_sbbf_parquet(&mut f, est.min(hashed))?)
-            } else {
-                None
-            }
+            let ndv = ull
+                .as_ref()
+                .map_or(hashed, |u| (ull_ndv_u32(u) as usize).max(1))
+                .min(hashed);
+            sbbf.zip((hashed > 0).then_some(ndv))
         };
+        let sbbf_blob = sbbf_pair
+            .map(|(mut f, ndv)| finish_sbbf_parquet(&mut f, ndv))
+            .transpose()?;
         total_raw = total_raw.saturating_add(uncomp_sum);
         chunks.push(EncodedChunkRel {
             physical_col_id: phys_id,
@@ -596,23 +582,6 @@ fn encode_stripe_from_cols(
     })
 }
 
-fn encode_stripe_from_batch(
-    batch: &OwnedBatch,
-    top_col_ids: &[u32],
-    schema: &[LogicalType],
-    opts: &StyWriteOptions,
-    scratch: &mut EncodeScratch,
-) -> Result<EncodedStripe, StyError> {
-    encode_stripe_from_cols(
-        &batch.columns,
-        batch.raw_len,
-        top_col_ids,
-        schema,
-        opts,
-        scratch,
-    )
-}
-
 fn patch_stripe_ordinal(stripe: &mut EncodedStripe, ord: u32) {
     let mut patch = |off: u64, hdr: &mut StyPageFrameHeader| {
         hdr.stripe_ordinal = ord;
@@ -635,7 +604,11 @@ fn patch_stripe_ordinal(stripe: &mut EncodedStripe, ord: u32) {
 
 #[inline]
 fn dict_values_same(dv: &ColumnVector<'static>, sv: &ColumnVector<'_>) -> bool {
-    if dv.len() != sv.len() || !dv.is_fast_all_valid() || !sv.is_fast_all_valid() {
+    if dv.logical_type != sv.logical_type
+        || dv.len() != sv.len()
+        || !dv.is_fast_all_valid()
+        || !sv.is_fast_all_valid()
+    {
         return false;
     }
     match (&dv.data, &sv.data) {
@@ -657,6 +630,29 @@ fn dict_values_same(dv: &ColumnVector<'static>, sv: &ColumnVector<'_>) -> bool {
         }
         _ => false,
     }
+}
+
+fn append_col_fallback(
+    dst: &mut ColumnVector<'static>,
+    src: &ColumnVector<'static>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+) {
+    let mixed_dict = matches!(dst.data, ColumnData::Dictionary { .. })
+        != matches!(src.data, ColumnData::Dictionary { .. });
+    if mixed_dict {
+        if matches!(dst.data, ColumnData::Dictionary { .. })
+            && let Ok(flat) = flatten_dict_slice(dst, 0, dst.len())
+        {
+            *dst = flat;
+        }
+        if matches!(src.data, ColumnData::Dictionary { .. })
+            && let Ok(flat) = flatten_dict_slice(src, 0, src.len())
+        {
+            append_or_promote(dst, &flat, NumericDriftMode::Sql3vl, budget);
+            return;
+        }
+    }
+    append_or_promote(dst, src, NumericDriftMode::Sql3vl, budget);
 }
 
 #[derive(Default)]
@@ -688,7 +684,16 @@ impl StripeAccum {
 
     fn append_col_fast(&mut self, ci: usize, src: &ColumnVector<'_>) -> Option<usize> {
         let dst = &mut self.cols[ci];
-        if !dst.is_fast_all_valid()
+        let same_type = dst.logical_type == src.logical_type
+            || matches!(
+                (&dst.logical_type, &src.logical_type),
+                (
+                    LogicalType::Dict { value_type: a, .. },
+                    LogicalType::Dict { value_type: b, .. }
+                ) if a == b
+            );
+        if !same_type
+            || !dst.is_fast_all_valid()
             || dst.has_absent()
             || !src.is_fast_all_valid()
             || src.has_absent()
@@ -723,6 +728,9 @@ impl StripeAccum {
                     DictKeys::U32(v) => v.len() * 4,
                 };
                 dk.extend_from(sk);
+                if let LogicalType::Dict { key_bits, .. } = &mut dst.logical_type {
+                    *key_bits = dk.key_bits();
+                }
                 Some(add)
             }
             (
@@ -739,76 +747,64 @@ impl StripeAccum {
                     dv.extend_from_slice(sv);
                     return Some(sv.len() * 16);
                 }
+                let live_bytes = sv.iter().fold(0usize, |a, v| {
+                    a.saturating_add(if v.is_inline() { 0 } else { v.len() })
+                });
+                let add_bytes = sv.len().saturating_mul(16).saturating_add(live_bytes);
                 if self.str_bufs[ci].is_empty()
+                    && db.len() < 64
                     && sb
                         .as_slice()
                         .iter()
                         .all(|b| matches!(b, BufferBacking::Owned { .. }))
                 {
-                    let mut map = Vec::with_capacity(sb.len());
-                    let mut identity = true;
-                    for (i, b) in sb.as_slice().iter().enumerate() {
-                        let (ptr, len) = (b.as_slice().as_ptr(), b.len());
-                        let dst_idx = if let Some(pos) = db
-                            .as_slice()
-                            .iter()
-                            .position(|e| e.as_slice().as_ptr() == ptr && e.len() == len)
-                        {
-                            pos as u32
-                        } else if let BufferBacking::Owned { buf, offset, len } = b {
-                            db.push(BufferBacking::Owned {
-                                buf: Arc::clone(buf),
-                                offset: *offset,
-                                len: *len,
-                            })
+                    let (sb_sl, db_sl) = (sb.as_slice(), db.as_slice());
+                    let same = |a: &BufferBacking<'_>, b: &BufferBacking<'_>| {
+                        a.as_slice().as_ptr() == b.as_slice().as_ptr() && a.len() == b.len()
+                    };
+                    let (mut newly_pinned, mut new_bufs, mut identity) = (0usize, 0usize, true);
+                    let mut remap = BufIdxRemap::new();
+                    for (i, b) in sb_sl.iter().enumerate() {
+                        let dst_idx = if let Some(p) = db_sl.iter().position(|e| same(e, b)) {
+                            p as u32
+                        } else if let Some(p) = sb_sl[..i].iter().position(|e| same(e, b)) {
+                            remap.get(p as u32)
                         } else {
-                            unreachable!()
+                            let idx = (db_sl.len() + new_bufs) as u32;
+                            new_bufs += 1;
+                            newly_pinned = newly_pinned.saturating_add(b.len());
+                            idx
                         };
-                        if dst_idx as usize != i {
-                            identity = false;
-                        }
-                        map.push(dst_idx);
+                        identity &= dst_idx as usize == i;
+                        remap.push(dst_idx);
                     }
-                    let mut add_bytes = sv.len() * 16;
-                    if identity {
-                        dv.extend_from_slice(sv);
-                        for v in sv {
-                            if !v.is_inline() {
-                                add_bytes = add_bytes.saturating_add(v.len());
+                    if db_sl.len() + new_bufs <= 64 && newly_pinned <= add_bytes.saturating_mul(4) {
+                        for (i, b) in sb_sl.iter().enumerate() {
+                            if remap.get(i as u32) as usize >= db.len() {
+                                let _ = db.push(b.clone().into_owned());
                             }
                         }
-                    } else {
-                        dv.reserve(sv.len());
-                        for &v in sv {
-                            if v.is_inline() {
-                                dv.push(v);
-                            } else {
-                                add_bytes = add_bytes.saturating_add(v.len());
-                                let bidx = map[v.buf_idx().unwrap_or(0) as usize];
-                                dv.push(v.with_loc(bidx, v.offset().unwrap_or(0)));
-                            }
+                        if identity {
+                            dv.extend_from_slice(sv);
+                        } else {
+                            dv.reserve(sv.len());
+                            dv.extend(sv.iter().map(|&v| remap.remap_view(v)));
                         }
+                        return Some(add_bytes.max(newly_pinned));
                     }
-                    return Some(add_bytes);
-                }
-                if !db.is_empty() {
-                    return None;
                 }
                 let sbuf = &mut self.str_bufs[ci];
-                let mut add_bytes = 0usize;
-                for v in sv {
-                    if !v.is_inline() {
-                        add_bytes = add_bytes.saturating_add(v.len());
-                    }
-                }
-                if sbuf.len().saturating_add(add_bytes) > i32::MAX as usize {
+                if db.len() > i32::MAX as usize
+                    || sbuf.len().saturating_add(live_bytes) > i32::MAX as usize
+                {
                     return None;
                 }
-                if sbuf.is_empty() && self.str_prev_bytes[ci] > add_bytes {
-                    sbuf.reserve(self.str_prev_bytes[ci]);
+                let dst_bidx = db.len() as u32;
+                sbuf.reserve(if sbuf.is_empty() {
+                    live_bytes.max(self.str_prev_bytes[ci])
                 } else {
-                    sbuf.reserve(add_bytes);
-                }
+                    live_bytes
+                });
                 dv.reserve(sv.len());
                 let sbs = sb.as_slice();
                 for &v in sv {
@@ -818,10 +814,10 @@ impl StripeAccum {
                         let b = v.as_bytes(sbs);
                         let off = sbuf.len() as u32;
                         sbuf.extend_from_slice(b);
-                        dv.push(StringView::new_outline(b, 0, off));
+                        dv.push(StringView::new_outline(b, dst_bidx, off));
                     }
                 }
-                Some(sv.len() * 16 + add_bytes)
+                Some(add_bytes)
             }
             _ => None,
         }
@@ -835,13 +831,21 @@ impl StripeAccum {
         let dense_src = batch.sel.is_none();
         if self.cols.is_empty() {
             let nc = batch.columns.len();
-            self.cols = Vec::with_capacity(nc);
-            self.str_bufs = (0..nc).map(|_| Vec::new()).collect();
+            self.str_bufs = vec![Vec::new(); nc];
             self.str_prev_bytes = vec![0; nc];
-            for col in &batch.columns {
-                self.cols
-                    .push(ColumnVector::new_empty(col.logical_type.clone(), n));
-            }
+            self.cols = batch
+                .columns
+                .iter()
+                .map(|c| {
+                    let cap =
+                        if c.is_flat_fixed() || matches!(c.data, ColumnData::StringView { .. }) {
+                            n
+                        } else {
+                            0
+                        };
+                    ColumnVector::new_empty(c.logical_type.clone(), cap)
+                })
+                .collect();
         }
         let mut bb = 0usize;
         let compacted_batch = (!dense_src).then(|| {
@@ -863,35 +867,9 @@ impl StripeAccum {
                 *dst = src.clone().into_owned();
             } else {
                 let owned = src.clone().into_owned();
-                let mixed_dict = matches!(dst.data, ColumnData::Dictionary { .. })
-                    != matches!(owned.data, ColumnData::Dictionary { .. });
-                if mixed_dict {
-                    if matches!(dst.data, ColumnData::Dictionary { .. })
-                        && let Ok(flat) = flatten_dict_slice(dst, 0, dst.len())
-                    {
-                        *dst = flat;
-                    }
-                    let rhs = if matches!(owned.data, ColumnData::Dictionary { .. })
-                        && let Ok(flat) = flatten_dict_slice(&owned, 0, owned.len())
-                    {
-                        flat
-                    } else {
-                        owned
-                    };
-                    append_or_promote(dst, &rhs, NumericDriftMode::Sql3vl, None);
-                } else {
-                    append_or_promote(dst, &owned, NumericDriftMode::Sql3vl, None);
-                }
+                append_col_fallback(dst, &owned, None);
             }
-            let est = match &src.data {
-                ColumnData::StringView { views, .. } => {
-                    views.iter().fold(views.len() * 16, |a, sv| {
-                        a + if sv.is_inline() { 0 } else { sv.len() }
-                    })
-                }
-                _ => src.estimated_bytes(),
-            };
-            bb = bb.saturating_add(est);
+            bb = bb.saturating_add(src.estimated_bytes());
         }
         self.rows = self.rows.saturating_add(n);
         self.bytes = self.bytes.saturating_add(bb.max(n.saturating_mul(8)));
@@ -912,20 +890,7 @@ impl StripeAccum {
         let rows = self.rows;
         let res = encode_stripe_from_cols(&self.cols, rows, top_col_ids, schema, opts, scratch);
         for (ci, col) in self.cols.iter_mut().enumerate() {
-            if matches!(col.data, ColumnData::StringView { .. }) {
-                col.clear_for_reuse();
-                if let ColumnData::StringView { buffers, .. } = &mut col.data {
-                    *buffers = BufferBackingList::Empty;
-                }
-            } else if matches!(
-                col.data,
-                ColumnData::FlatBool(_)
-                    | ColumnData::FlatI32(_)
-                    | ColumnData::FlatI64(_)
-                    | ColumnData::FlatU64(_)
-                    | ColumnData::FlatI128(_)
-                    | ColumnData::FlatF64(_)
-            ) {
+            if col.is_flat_fixed() || matches!(col.data, ColumnData::StringView { .. }) {
                 col.clear_for_reuse();
             } else {
                 *col = ColumnVector::new_empty(schema[ci].clone(), 0);
@@ -935,18 +900,16 @@ impl StripeAccum {
         res.map(Some)
     }
 
-    fn take_merged(&mut self, schema: &[LogicalType]) -> Result<Option<OwnedBatch>, StyError> {
+    fn take_merged(&mut self) -> Option<OwnedBatch> {
         if self.rows == 0 {
-            return Ok(None);
+            return None;
         }
         self.flush_all_str_bufs();
-        let rows = self.rows;
-        let cols = core::mem::take(&mut self.cols);
+        let (rows, cols) = (self.rows, core::mem::take(&mut self.cols));
         self.str_bufs.clear();
         self.str_prev_bytes.clear();
         (self.rows, self.bytes) = (0, 0);
-        let _ = schema;
-        Ok(Some(VectorBatch::dense(cols, rows, 0)))
+        Some(VectorBatch::dense(cols, rows, 0))
     }
 }
 
@@ -1546,7 +1509,14 @@ fn commit_wave(
             if cancel.is_cancelled() {
                 return Err(StyError::Cancelled);
             }
-            let enc = encode_stripe_from_batch(&sb, top_ids, schema, opts, &mut scratch)?;
+            let enc = encode_stripe_from_cols(
+                &sb.columns,
+                sb.raw_len,
+                top_ids,
+                schema,
+                opts,
+                &mut scratch,
+            )?;
             writer.commit_encoded_stripe(enc, out)?;
         }
         return Ok(());
@@ -1565,7 +1535,14 @@ fn commit_wave(
             if idx >= wave.len() {
                 break;
             }
-            let res = encode_stripe_from_batch(&wave[idx], top_ids, schema, opts, &mut scratch);
+            let res = encode_stripe_from_cols(
+                &wave[idx].columns,
+                wave[idx].raw_len,
+                top_ids,
+                schema,
+                opts,
+                &mut scratch,
+            );
             if res.is_err() {
                 stopped.store(true, Ordering::Release);
             }
@@ -1607,6 +1584,19 @@ pub fn write_sty_batches(
     let top_ids = writer.top_col_ids.clone();
     let workers = exec.parallelism().clamp(1, 16);
     let (mut wave, mut accum) = (Vec::with_capacity(workers), StripeAccum::default());
+    let mut flush_wave = |wave: &mut Vec<OwnedBatch>, out: &mut Vec<u8>| {
+        commit_wave(
+            wave,
+            &mut writer,
+            &top_ids,
+            schema,
+            &opts,
+            workers,
+            exec,
+            cancel,
+            out,
+        )
+    };
     for b in batches {
         if cancel.is_cancelled() {
             return Err(StyError::Cancelled);
@@ -1615,38 +1605,18 @@ pub fn write_sty_batches(
             return Err(StyError::InvalidArgument("batch cols mismatch"));
         }
         if accum.push(b, &opts)
-            && let Some(m) = accum.take_merged(schema)?
+            && let Some(m) = accum.take_merged()
         {
             wave.push(m);
             if wave.len() >= workers {
-                commit_wave(
-                    &mut wave,
-                    &mut writer,
-                    &top_ids,
-                    schema,
-                    &opts,
-                    workers,
-                    exec,
-                    cancel,
-                    &mut out,
-                )?;
+                flush_wave(&mut wave, &mut out)?;
             }
         }
     }
-    if let Some(m) = accum.take_merged(schema)? {
+    if let Some(m) = accum.take_merged() {
         wave.push(m);
     }
-    commit_wave(
-        &mut wave,
-        &mut writer,
-        &top_ids,
-        schema,
-        &opts,
-        workers,
-        exec,
-        cancel,
-        &mut out,
-    )?;
+    flush_wave(&mut wave, &mut out)?;
     let _ = writer.finish_inner(&mut out)?;
     Ok(out)
 }
@@ -1885,7 +1855,7 @@ impl StyReader {
             .ok_or(StyError::InvalidArgument("stripe_idx OOB"))?;
         let proj = resolve_projection(&self.meta, projection)?;
         let (mut state, cap, bud) = (
-            StyWorkerState::new(),
+            StyWorkerState::default(),
             opts.max_page_bytes.min(self.max_page_bytes),
             opts.budget.as_ref().or(self.budget.as_ref()),
         );
@@ -1950,7 +1920,7 @@ impl StyReader {
         let (cap, bud, mut state) = (
             opts.max_page_bytes.min(self.max_page_bytes),
             opts.budget.as_ref().or(self.budget.as_ref()),
-            StyWorkerState::new(),
+            StyWorkerState::default(),
         );
         let mut parts: Vec<Vec<ColumnVector<'static>>> =
             (0..proj.len()).map(|_| Vec::new()).collect();
@@ -1992,10 +1962,9 @@ impl StyReader {
         });
         let mut cols = try_vec(proj.len())?;
         for (pi, ps) in parts.into_iter().enumerate() {
-            let refs: Vec<_> = ps.iter().collect();
-            let mut c = concat_column_vectors(&refs, &self.meta.schema.types[proj[pi]], bud)?;
+            let mut c = concat_column_vectors(ps, &self.meta.schema.types[proj[pi]], bud);
             if let Some(ref p) = perm {
-                c = take_column_sel(&c, p);
+                c = pick_column(&c, RowPick::Sel(p));
             }
             cols.push(c);
         }
@@ -2101,6 +2070,7 @@ pub struct StyMorsel {
 
 /// Reusable worker-local scratch state for [`StyFileSource`].
 #[doc(hidden)]
+#[derive(Default)]
 pub struct StyWorkerState {
     decompressor: BlockDecompressor,
     io_buf: Vec<u8>,
@@ -2111,22 +2081,6 @@ pub struct StyWorkerState {
     dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
     dyn_always_false: bool,
     dyn_gates: Vec<SelectivityGate>,
-}
-
-impl StyWorkerState {
-    fn new() -> Self {
-        Self {
-            decompressor: BlockDecompressor::new(),
-            io_buf: Vec::new(),
-            decomp_buf: Vec::new(),
-            sel_scratch: Vec::new(),
-            dyn_gen: 0,
-            dyn_pred: None,
-            dyn_filters: None,
-            dyn_always_false: false,
-            dyn_gates: Vec::new(),
-        }
-    }
 }
 
 struct AtomicScanStats {
@@ -2355,14 +2309,14 @@ impl StyFileSource {
                             break;
                         }
                         if let Some(ref mut pcol) = morsel.loaded_cols[prev_pc] {
-                            *pcol = take_column_sel(pcol, &sel_prev);
+                            *pcol = pick_column(pcol, RowPick::Sel(&sel_prev));
                         }
                     }
                     sel_prev.iter().map(|&j| prev[j as usize]).collect()
                 } else {
                     sel_prev
                 };
-                morsel.loaded_cols[pc] = Some(take_column_sel(&col, &ls));
+                morsel.loaded_cols[pc] = Some(pick_column(&col, RowPick::Sel(&ls)));
                 surv = Some(next_surv);
             }
             for pi in 0..self.projection.len() {
@@ -2407,7 +2361,7 @@ impl StyFileSource {
                 morsel
                     .loaded_cols
                     .iter()
-                    .map(|c| slice_column_range(c.as_ref().unwrap(), start, end))
+                    .map(|c| pick_column(c.as_ref().unwrap(), RowPick::Range(start, end)))
                     .collect()
             };
             let seq = ((morsel.stripe_idx as u64) << 24) | u64::from(morsel.sub_batch);
@@ -2466,7 +2420,7 @@ impl MorselSource<'static> for StyFileSource {
     }
     #[inline]
     fn new_worker_state(&self) -> Self::WorkerState {
-        StyWorkerState::new()
+        StyWorkerState::default()
     }
     #[inline]
     fn next_batch(
@@ -2646,7 +2600,7 @@ fn read_column_chunk_pages(
             }
             local_sel.clear();
             local_sel.extend(psel.iter().map(|&r| r - p_lo));
-            decoded.push(take_column_sel(&col, &local_sel));
+            decoded.push(pick_column(&col, RowPick::Sel(&local_sel)));
         } else {
             if let Some((_, ref mut surv_out)) = page_preds {
                 surv_out.extend(p_lo..p_hi);
@@ -2654,14 +2608,7 @@ fn read_column_chunk_pages(
             decoded.push(col);
         }
     }
-    if decoded.is_empty() {
-        Ok(ColumnVector::new_empty(ty.clone(), 0))
-    } else if decoded.len() == 1 {
-        Ok(decoded.pop().unwrap())
-    } else {
-        let refs: Vec<_> = decoded.iter().collect();
-        concat_column_vectors(&refs, ty, budget)
-    }
+    Ok(concat_column_vectors(decoded, ty, budget))
 }
 
 fn stripe_may_match(
@@ -2770,27 +2717,18 @@ fn pick_column(col: &ColumnVector<'static>, pick: RowPick<'_>) -> ColumnVector<'
         ColumnData::Variant(vc) => {
             let mut sub = VariantColumn::with_capacity(n);
             sub.buffers = vc.buffers.clone();
+            sub.values = pick_vec(&vc.values, pick);
             if vc.metadata.is_shared() {
                 sub.metadata = vc.metadata.clone();
-            }
-            match pick {
-                RowPick::Range(s, e) => {
-                    if !vc.metadata.is_shared() {
-                        for (d, r) in (s..e).enumerate() {
-                            sub.metadata.push_row_meta(d, vc.metadata.meta_for_row(r));
-                        }
-                    }
-                    sub.values.extend_from_slice(&vc.values[s..e]);
-                }
-                RowPick::Sel(sel) => {
-                    if !vc.metadata.is_shared() {
-                        for (d, &r) in sel.iter().enumerate() {
-                            sub.metadata
-                                .push_row_meta(d, vc.metadata.meta_for_row(r as usize));
-                        }
-                    }
-                    sel.iter()
-                        .for_each(|&r| sub.values.push(vc.values[r as usize]));
+            } else {
+                match pick {
+                    RowPick::Range(s, e) => (s..e).enumerate().for_each(|(d, r)| {
+                        sub.metadata.push_row_meta(d, vc.metadata.meta_for_row(r));
+                    }),
+                    RowPick::Sel(sel) => sel.iter().enumerate().for_each(|(d, &r)| {
+                        sub.metadata
+                            .push_row_meta(d, vc.metadata.meta_for_row(r as usize));
+                    }),
                 }
             }
             ColumnData::Variant(Box::new(sub))
@@ -2844,18 +2782,6 @@ fn pick_column(col: &ColumnVector<'static>, pick: RowPick<'_>) -> ColumnVector<'
         (s.count_valid() > 0).then(|| Box::new(s))
     });
     ColumnVector::with_validity_and_absent(col.logical_type.clone(), data, val, abs)
-}
-
-fn slice_column_range(
-    col: &ColumnVector<'static>,
-    start: usize,
-    end: usize,
-) -> ColumnVector<'static> {
-    pick_column(col, RowPick::Range(start, end))
-}
-
-fn take_column_sel(col: &ColumnVector<'static>, sel: &[u32]) -> ColumnVector<'static> {
-    pick_column(col, RowPick::Sel(sel))
 }
 
 // ============================================================================
@@ -2964,34 +2890,16 @@ fn schema_has(schema: &[LogicalType], pred: fn(&LogicalType) -> bool) -> bool {
 }
 
 fn concat_column_vectors(
-    cols: &[&ColumnVector<'static>],
+    cols: Vec<ColumnVector<'static>>,
     ty: &LogicalType,
     budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<ColumnVector<'static>, StyError> {
-    if cols.is_empty() {
-        return Ok(ColumnVector::new_empty(ty.clone(), 0));
-    }
-    if cols.len() == 1 {
-        return Ok(cols[0].clone());
-    }
-    let mixed = cols
-        .iter()
-        .any(|c| matches!(c.data, ColumnData::Dictionary { .. }))
-        && cols
-            .iter()
-            .any(|c| !matches!(c.data, ColumnData::Dictionary { .. }));
-    let mut acc = if mixed && matches!(cols[0].data, ColumnData::Dictionary { .. }) {
-        flatten_dict_slice(cols[0], 0, cols[0].len())?
-    } else {
-        cols[0].clone()
+) -> ColumnVector<'static> {
+    let mut it = cols.into_iter();
+    let Some(mut acc) = it.next() else {
+        return ColumnVector::new_empty(ty.clone(), 0);
     };
-    for &c in &cols[1..] {
-        if mixed && matches!(c.data, ColumnData::Dictionary { .. }) {
-            let flat = flatten_dict_slice(c, 0, c.len())?;
-            append_or_promote(&mut acc, &flat, NumericDriftMode::Sql3vl, budget);
-        } else {
-            append_or_promote(&mut acc, c, NumericDriftMode::Sql3vl, budget);
-        }
+    for c in it {
+        append_col_fallback(&mut acc, &c, budget);
     }
-    Ok(acc)
+    acc
 }

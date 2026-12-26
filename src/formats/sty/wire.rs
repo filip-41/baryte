@@ -477,13 +477,14 @@ pub(crate) fn decode_le_vec<T, const N: usize>(
     Ok(out)
 }
 
-pub(crate) fn encode_varbytes_table(
-    slices: &[&[u8]],
+#[inline]
+pub(crate) fn encode_varbytes_table_by<'a>(
+    count: usize,
+    get: impl Fn(usize) -> &'a [u8],
     align_data: bool,
     out: &mut Vec<u8>,
 ) -> Result<(u32, u32), StyError> {
-    let off_b = slices
-        .len()
+    let off_b = count
         .checked_add(1)
         .and_then(|n| n.checked_mul(4))
         .ok_or(StyError::AddressSpaceOverflow)?;
@@ -492,9 +493,8 @@ pub(crate) fn encode_varbytes_table(
     } else {
         off_b
     };
-    let pay_len = slices
-        .iter()
-        .try_fold(0usize, |a, s| a.checked_add(s.len()))
+    let pay_len = (0..count)
+        .try_fold(0usize, |a, i| a.checked_add(get(i).len()))
         .ok_or(StyError::AddressSpaceOverflow)?;
     let total = data_off
         .checked_add(pay_len)
@@ -503,19 +503,29 @@ pub(crate) fn encode_varbytes_table(
     try_reserve_bytes(out, total)?;
     let mut cur = 0u32;
     push_le!(out, 0u32);
-    for s in slices {
-        let len = u32::try_from(s.len()).map_err(|_| StyError::CorruptFormat("varbytes len"))?;
+    for i in 0..count {
+        let len =
+            u32::try_from(get(i).len()).map_err(|_| StyError::CorruptFormat("varbytes len"))?;
         cur = cur
             .checked_add(len)
             .ok_or(StyError::CorruptFormat("varbytes off"))?;
         push_le!(out, cur);
     }
     out.resize(start + data_off, 0);
-    slices.iter().for_each(|s| out.extend_from_slice(s));
+    (0..count).for_each(|i| out.extend_from_slice(get(i)));
     Ok((
         u32::try_from(data_off).map_err(|_| StyError::CorruptFormat("aux_off"))?,
         u32::try_from(total).map_err(|_| StyError::CorruptFormat("varbytes total"))?,
     ))
+}
+
+#[inline]
+pub(crate) fn encode_varbytes_table(
+    slices: &[&[u8]],
+    align_data: bool,
+    out: &mut Vec<u8>,
+) -> Result<(u32, u32), StyError> {
+    encode_varbytes_table_by(slices.len(), |i| slices[i], align_data, out)
 }
 
 pub(crate) fn decode_varbytes_table(

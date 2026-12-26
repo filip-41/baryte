@@ -576,44 +576,42 @@ struct ShredScratch {
 }
 
 impl ShredScratch {
+    #[inline(always)]
+    fn with_buf<T, R>(
+        &mut self,
+        depth: usize,
+        pick: fn(&mut Self) -> &mut Vec<Vec<T>>,
+        f: impl FnOnce(&mut Self, &mut Vec<u8>, &mut Vec<T>) -> Result<R, StyError>,
+    ) -> Result<R, StyError> {
+        if self.arenas.len() <= depth {
+            self.arenas.resize_with(depth + 1, Vec::new);
+            self.entries.resize_with(depth + 1, Vec::new);
+            self.spans.resize_with(depth + 1, Vec::new);
+        }
+        let mut arena = core::mem::take(&mut self.arenas[depth]);
+        let mut buf = core::mem::take(&mut pick(self)[depth]);
+        arena.clear();
+        buf.clear();
+        let r = f(self, &mut arena, &mut buf);
+        self.arenas[depth] = arena;
+        pick(self)[depth] = buf;
+        r
+    }
+    #[inline(always)]
     fn with_entries<R>(
         &mut self,
         depth: usize,
         f: impl FnOnce(&mut Self, &mut Vec<u8>, &mut Vec<(u32, usize, usize)>) -> Result<R, StyError>,
     ) -> Result<R, StyError> {
-        if self.arenas.len() <= depth {
-            self.arenas.resize_with(depth + 1, Vec::new);
-            self.entries.resize_with(depth + 1, Vec::new);
-            self.spans.resize_with(depth + 1, Vec::new);
-        }
-        let mut arena = core::mem::take(&mut self.arenas[depth]);
-        let mut entries = core::mem::take(&mut self.entries[depth]);
-        arena.clear();
-        entries.clear();
-        let r = f(self, &mut arena, &mut entries);
-        self.arenas[depth] = arena;
-        self.entries[depth] = entries;
-        r
+        self.with_buf(depth, |s| &mut s.entries, f)
     }
-
+    #[inline(always)]
     fn with_spans<R>(
         &mut self,
         depth: usize,
         f: impl FnOnce(&mut Self, &mut Vec<u8>, &mut Vec<(usize, usize)>) -> Result<R, StyError>,
     ) -> Result<R, StyError> {
-        if self.arenas.len() <= depth {
-            self.arenas.resize_with(depth + 1, Vec::new);
-            self.entries.resize_with(depth + 1, Vec::new);
-            self.spans.resize_with(depth + 1, Vec::new);
-        }
-        let mut arena = core::mem::take(&mut self.arenas[depth]);
-        let mut spans = core::mem::take(&mut self.spans[depth]);
-        arena.clear();
-        spans.clear();
-        let r = f(self, &mut arena, &mut spans);
-        self.arenas[depth] = arena;
-        self.spans[depth] = spans;
-        r
+        self.with_buf(depth, |s| &mut s.spans, f)
     }
 }
 
