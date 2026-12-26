@@ -434,10 +434,22 @@ impl MorselSource<'static> for OwnedBatchMorselSource {
 }
 
 #[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
-struct RowCountMorselSource {
+pub(crate) struct RowCountMorselSource {
     format: &'static str,
     row_count: u64,
     next_chunk: core::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
+impl RowCountMorselSource {
+    #[inline]
+    pub(crate) const fn new(format: &'static str, row_count: u64) -> Self {
+        Self {
+            format,
+            row_count,
+            next_chunk: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 #[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]

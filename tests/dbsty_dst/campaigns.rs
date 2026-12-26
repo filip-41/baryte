@@ -450,7 +450,7 @@ pub fn run_exhaustive_crash_prefix_sweep() -> (u64, u64, usize) {
 // ============================================================================
 
 struct PinnedSnapshot {
-    tx: ReadTx,
+    tx: Arc<ReadTx>,
     seq: CommitSeq,
 }
 
@@ -710,9 +710,10 @@ fn run_single_vopr_seed(seed_idx: u64) -> (u64, u64) {
             // 55..=66: Pin or verify & drop a ReadTx snapshot
             55..=66 => {
                 if pinned.len() < 3 && rng.chance_ppm(650_000) {
-                    let rtx = db
-                        .begin_read()
-                        .unwrap_or_else(|e| panic!("[{step_ctx}] begin_read failed: {e}"));
+                    let rtx = Arc::new(
+                        db.begin_read()
+                            .unwrap_or_else(|e| panic!("[{step_ctx}] begin_read failed: {e}")),
+                    );
                     let seq = rtx.read_seq();
                     oracle.assert_snapshot_matches(&rtx, seq, &step_ctx);
                     pinned.push(PinnedSnapshot { tx: rtx, seq });
@@ -849,7 +850,7 @@ fn run_single_vopr_seed(seed_idx: u64) -> (u64, u64) {
     oracle.mark_durable_up_to(oracle.head_seq());
     ShadowOracle::assert_zero_leaks(&db, &vfs, true, &ctx_base);
 
-    let final_rtx = db.begin_read().unwrap();
+    let final_rtx = Arc::new(db.begin_read().unwrap());
     oracle.assert_snapshot_matches(&final_rtx, oracle.head_seq(), &ctx_base);
     drop(final_rtx);
 
@@ -1127,6 +1128,27 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
                 "VLOG bit-rot at {off} must be caught by get(), got {:?}",
                 gres
             );
+            drop(rtx);
+            drop(ro);
+
+            // P0-1 regression: RW open MUST reject committed VLog bit-rot and NEVER truncate it!
+            let orig_len = vv.durable_bytes(&vlog_name).unwrap().len();
+            let mut rw_opts = opts.clone();
+            rw_opts.create_if_missing = false;
+            let rw_res = DbEngine::open(Arc::clone(&vv) as Arc<dyn StoreVfs>, rw_opts);
+            assert!(
+                matches!(
+                    rw_res,
+                    Err(DbError::ChecksumMismatch(_) | DbError::CorruptVLog(_))
+                ),
+                "RW open must reject committed VLOG bit-rot at {off}, got {:?}",
+                rw_res.err()
+            );
+            assert_eq!(
+                vv.durable_bytes(&vlog_name).unwrap().len(),
+                orig_len,
+                "RW open must NOT truncate VLOG file on committed interior bit-rot"
+            );
             cases_checked += 1;
         }
     }
@@ -1222,7 +1244,7 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
     .unwrap();
 
     // 1. Pin ReadTx at seq 1 (referencing `v1_blob` in VLog #1).
-    let pinned_snap1 = db.begin_read().unwrap();
+    let pinned_snap1 = Arc::new(db.begin_read().unwrap());
     assert_eq!(pinned_snap1.read_seq(), 1);
     oracle.assert_snapshot_matches(&pinned_snap1, 1, "mvcc_pin1_initial");
 
@@ -1351,7 +1373,7 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
         None,
     )
     .unwrap();
-    let mid_ddl_snap = db.begin_read().unwrap();
+    let mid_ddl_snap = Arc::new(db.begin_read().unwrap());
     let mid_ddl_seq = mid_ddl_snap.read_seq();
     oracle.assert_snapshot_matches(&mid_ddl_snap, mid_ddl_seq, "mvcc_mid_ddl_visible");
     exec_tracked_write(
@@ -1376,7 +1398,7 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
     oracle.mark_durable_up_to(oracle.head_seq());
     ShadowOracle::assert_zero_leaks(&db, &vfs, true, "mvcc_final_clean");
 
-    let final_rtx = db.begin_read().unwrap();
+    let final_rtx = Arc::new(db.begin_read().unwrap());
     oracle.assert_snapshot_matches(&final_rtx, oracle.head_seq(), "mvcc_final_read");
     drop(final_rtx);
 
@@ -1390,4 +1412,426 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
     .unwrap();
     oracle.verify_and_adopt_recovery(&ro, "mvcc_final_ro");
     ShadowOracle::assert_zero_leaks(&ro, &vfs, true, "mvcc_final_ro_leaks");
+}
+
+// ============================================================================
+// Campaign 5: Targeted P0/P1 ACID, Fault, Rollover & Security Regressions
+// ============================================================================
+
+/// Covers every VOPR blind spot identified in audit `#756`:
+/// 1. `DropTable` + flush + reopen + `compact_all()` (purges dropped table & still compacts higher tids).
+/// 2. `ENOSPC` during `flush_and_checkpoint()` and `compact_all()` (clean abort, no desync/orphans).
+/// 3. `FsyncGate` on `CURRENT`, `MANIFEST-`, `INDEX-`, `VLOG-`, `WAL-`, and `SyncDir`.
+/// 4. `Immediate` <-> `Buffered` durability mode switching across reopens.
+/// 5. `DbTableSource` snapshot-pinned-before-flush `ExactEmpty` regression.
+/// 6. Aggressive `MANIFEST` & `VLOG` rollover under power-loss crashes.
+pub fn run_p0_p1_acid_and_fault_regressions() {
+    // 1. DropTable + flush + reopen + compact_all() must purge dropped table & compact higher tid.
+    {
+        let vfs = Arc::new(SimVfs::new(0xD801_0001));
+        let opts = compact_opts(0xD801_0001, Durability::Immediate);
+        let mut oracle = ShadowOracle::new();
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![
+                ModelOp::CreateTable {
+                    name: String::from("dropped_tbl"),
+                    columns: blobs_cols(),
+                    pk_cols: vec![0],
+                },
+                ModelOp::CreateTable {
+                    name: String::from("live_tbl"),
+                    columns: users_cols(),
+                    pk_cols: vec![0],
+                },
+                ModelOp::Put {
+                    table: String::from("dropped_tbl"),
+                    row: blob_row(1, "v", &large_payload("drop_me", 900)),
+                },
+                ModelOp::Put {
+                    table: String::from("dropped_tbl"),
+                    row: blob_row(2, "s", "inline"),
+                },
+                ModelOp::Put {
+                    table: String::from("live_tbl"),
+                    row: user_row(1, Some("keep1"), Some(1.0)),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        db.flush_and_checkpoint().unwrap();
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![
+                ModelOp::Put {
+                    table: String::from("live_tbl"),
+                    row: user_row(2, Some("keep2"), Some(2.0)),
+                },
+                ModelOp::DropTable {
+                    name: String::from("dropped_tbl"),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        db.flush_and_checkpoint().unwrap();
+        oracle.mark_durable_up_to(oracle.head_seq());
+        db.close().unwrap();
+        drop(db);
+
+        let mut ropts = opts.clone();
+        ropts.create_if_missing = false;
+        let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts).unwrap();
+        oracle.verify_and_adopt_recovery(&db2, "drop_reopen");
+        db2.compact_all().unwrap();
+        assert_eq!(db2.status().live_sty_segments, 1);
+        assert_eq!(db2.status().live_vlog_segments, 0);
+        ShadowOracle::assert_zero_leaks(&db2, &vfs, true, "drop_reopen_compact");
+        db2.close().unwrap();
+    }
+
+    // 2. ENOSPC during flush_and_checkpoint() and compact_all() -> clean abort, Ready, zero desync.
+    {
+        let vfs = Arc::new(SimVfs::new(0xD801_0002));
+        let opts = compact_opts(0xD801_0002, Durability::Immediate);
+        let mut oracle = ShadowOracle::new();
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![
+                ModelOp::CreateTable {
+                    name: String::from("t"),
+                    columns: users_cols(),
+                    pk_cols: vec![0],
+                },
+                ModelOp::Put {
+                    table: String::from("t"),
+                    row: user_row(1, Some("a"), Some(1.0)),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        // Trigger ENOSPC during flush_and_checkpoint().
+        let cur = vfs.total_volatile_bytes();
+        vfs.set_byte_quota(Some(cur + 64));
+        assert!(matches!(
+            db.flush_and_checkpoint(),
+            Err(DbError::Io(IoError::StorageFull))
+        ));
+        vfs.clear_faults();
+        assert_eq!(db.state(), EngineState::Ready);
+        db.flush_and_checkpoint().unwrap();
+        oracle.mark_durable_up_to(oracle.head_seq());
+
+        // Second segment so compact_all() has real merge work, then fail compact_all() with ENOSPC.
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![ModelOp::Put {
+                table: String::from("t"),
+                row: user_row(2, Some("b"), Some(2.0)),
+            }],
+            None,
+        )
+        .unwrap();
+        db.flush_and_checkpoint().unwrap();
+        oracle.mark_durable_up_to(oracle.head_seq());
+
+        let cur2 = vfs.total_volatile_bytes();
+        vfs.set_byte_quota(Some(cur2 + 64));
+        assert!(matches!(
+            db.compact_all(),
+            Err(DbError::Io(IoError::StorageFull))
+        ));
+        vfs.clear_faults();
+        assert_eq!(db.state(), EngineState::Ready);
+        db.compact_all().unwrap();
+        ShadowOracle::assert_zero_leaks(&db, &vfs, true, "enospc_flush_compact_recovered");
+        db.close().unwrap();
+    }
+
+    // 3. FsyncGate on CURRENT, MANIFEST-, INDEX-, VLOG-, and SyncDir -> ALL must poison engine!
+    for (idx, (op_kind, prefix, trigger_action)) in [
+        (OpKind::SyncData, Some("CURRENT"), "flush"),
+        (OpKind::SyncData, Some("MANIFEST-"), "flush"),
+        (OpKind::SyncData, Some("INDEX-"), "flush"),
+        (OpKind::SyncData, Some("VLOG-"), "vlog_put"),
+        (OpKind::SyncDir, None, "flush"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seed = 0xD801_0100 + idx as u64;
+        let vfs = Arc::new(SimVfs::new(seed));
+        let opts = compact_opts(seed, Durability::Immediate);
+        let mut oracle = ShadowOracle::new();
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![
+                ModelOp::CreateTable {
+                    name: String::from("t"),
+                    columns: blobs_cols(),
+                    pk_cols: vec![0],
+                },
+                ModelOp::Put {
+                    table: String::from("t"),
+                    row: blob_row(1, "init", "small"),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        let mut rule = FaultRule::next_matching(op_kind, 1, InjectedFault::FsyncGate);
+        if let Some(p) = prefix {
+            rule = rule.with_file_prefix(p);
+        }
+        vfs.push_fault_rule(rule);
+
+        let res = if trigger_action == "vlog_put" {
+            exec_tracked_write(
+                &db,
+                &mut oracle,
+                Durability::Immediate,
+                vec![ModelOp::Put {
+                    table: String::from("t"),
+                    row: blob_row(2, "big", &large_payload("fsync_vlog", 1000)),
+                }],
+                None,
+            )
+            .map(|_| ())
+            .map_err(|e| match e {
+                TxError::IoPoisoned => DbError::IoPoisoned,
+                TxError::Db(d) => d,
+                _ => DbError::InvalidArgument("other"),
+            })
+        } else {
+            db.flush_and_checkpoint().map(|_| ())
+        };
+        assert_eq!(
+            res,
+            Err(DbError::IoPoisoned),
+            "FsyncGate on ({op_kind:?}, {prefix:?}) must return IoPoisoned"
+        );
+        assert_eq!(db.state(), EngineState::IoPoisoned);
+        drop(db);
+
+        let ctx = format!("fsyncgate_{op_kind:?}_{prefix:?}");
+        let db2 = reopen_after_fault_or_crash(&vfs, &opts, &mut oracle, &ctx);
+        db2.close().unwrap();
+    }
+
+    // 4. Immediate <-> Buffered reopen switching:
+    //    (a) Immediate -> reopen Buffered -> ReorderSubset crash -> recovers cleanly.
+    //    (b) Buffered -> reopen Immediate -> interior WAL bit-rot -> CorruptWalInterior.
+    {
+        let vfs = Arc::new(SimVfs::new(0xD801_0200));
+        let imm = compact_opts(0xD801_0200, Durability::Immediate);
+        let mut oracle = ShadowOracle::new();
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, imm.clone()).unwrap();
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![
+                ModelOp::CreateTable {
+                    name: String::from("t"),
+                    columns: users_cols(),
+                    pk_cols: vec![0],
+                },
+                ModelOp::Put {
+                    table: String::from("t"),
+                    row: user_row(1, Some("imm"), Some(1.0)),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let mut buf_opts = compact_opts(0xD801_0200, Durability::Buffered);
+        buf_opts.create_if_missing = false;
+        let db_buf =
+            DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, buf_opts.clone()).unwrap();
+        exec_tracked_write(
+            &db_buf,
+            &mut oracle,
+            Durability::Buffered,
+            vec![ModelOp::Put {
+                table: String::from("t"),
+                row: user_row(2, Some("buf1"), Some(2.0)),
+            }],
+            None,
+        )
+        .unwrap();
+        exec_tracked_write(
+            &db_buf,
+            &mut oracle,
+            Durability::Buffered,
+            vec![ModelOp::Put {
+                table: String::from("t"),
+                row: user_row(3, Some("buf2"), Some(3.0)),
+            }],
+            None,
+        )
+        .unwrap();
+        vfs.simulate_power_loss_with_policy(0x9999, CrashPolicy::ReorderSubset);
+        drop(db_buf);
+
+        let mut imm_reopen = imm.clone();
+        imm_reopen.create_if_missing = false;
+        let db_imm = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, imm_reopen).unwrap();
+        oracle.verify_and_adopt_recovery(&db_imm, "buffered_to_immediate_reopen");
+        // Write 2 Immediate WAL records and verify interior corruption is NOW strictly rejected!
+        exec_tracked_write(
+            &db_imm,
+            &mut oracle,
+            Durability::Immediate,
+            vec![ModelOp::Put {
+                table: String::from("t"),
+                row: user_row(10, Some("strict1"), Some(10.0)),
+            }],
+            None,
+        )
+        .unwrap();
+        exec_tracked_write(
+            &db_imm,
+            &mut oracle,
+            Durability::Immediate,
+            vec![ModelOp::Put {
+                table: String::from("t"),
+                row: user_row(11, Some("strict2"), Some(11.0)),
+            }],
+            None,
+        )
+        .unwrap();
+        drop(db_imm);
+
+        let wal = vfs
+            .durable_file_names()
+            .into_iter()
+            .filter(|n| n.starts_with("WAL-"))
+            .max()
+            .unwrap();
+        vfs.corrupt_file_bit(&wal, 20, 0x01).unwrap();
+        assert!(matches!(
+            DbEngine::open_read_only(
+                Arc::clone(&vfs) as Arc<dyn StoreVfs>,
+                DbOptions::read_only()
+            ),
+            Err(DbError::CorruptWalInterior(_))
+        ));
+    }
+
+    // 5. DbTableSource snapshot-pinned-before-flush ExactEmpty regression (P0-7).
+    {
+        let vfs = Arc::new(SimVfs::new(0xD801_0300));
+        let opts = compact_opts(0xD801_0300, Durability::Immediate);
+        let mut oracle = ShadowOracle::new();
+        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![
+                ModelOp::CreateTable {
+                    name: String::from("t"),
+                    columns: users_cols(),
+                    pk_cols: vec![0],
+                },
+                ModelOp::Put {
+                    table: String::from("t"),
+                    row: user_row(1, Some("pre_flush"), Some(1.0)),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        let pinned_before_flush = Arc::new(db.begin_read().unwrap());
+        db.flush_and_checkpoint().unwrap();
+        oracle.mark_durable_up_to(oracle.head_seq());
+        // Oracle Access Path E opens DbTableSource AFTER flush on the pre-flush ReadTx!
+        oracle.assert_snapshot_matches(&pinned_before_flush, 1, "pinned_before_flush_sql");
+        drop(pinned_before_flush);
+        db.close().unwrap();
+    }
+
+    // 6. Aggressive MANIFEST & VLOG rollover under TearAllUnsynced + DropAllUnsynced crashes!
+    for (pidx, policy) in [CrashPolicy::DropAllUnsynced, CrashPolicy::TearAllUnsynced]
+        .into_iter()
+        .enumerate()
+    {
+        let seed = 0xD801_0400 + pidx as u64;
+        let vfs = Arc::new(SimVfs::new(seed));
+        let mut opts = compact_opts(seed, Durability::Immediate);
+        opts.manifest_rollover_bytes = 256; // triggers MANIFEST rollover on every checkpoint!
+        opts.vlog_rollover_bytes = 2048; // triggers VLOG rollover every ~2 large rows!
+        let mut oracle = ShadowOracle::new();
+        let mut db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![ModelOp::CreateTable {
+                name: String::from("b"),
+                columns: blobs_cols(),
+                pk_cols: vec![0],
+            }],
+            None,
+        )
+        .unwrap();
+        for round in 0..6i64 {
+            exec_tracked_write(
+                &db,
+                &mut oracle,
+                Durability::Immediate,
+                vec![
+                    ModelOp::Put {
+                        table: String::from("b"),
+                        row: blob_row(round * 2, "r", &large_payload(&format!("v{round}a"), 1200)),
+                    },
+                    ModelOp::Put {
+                        table: String::from("b"),
+                        row: blob_row(
+                            round * 2 + 1,
+                            "r",
+                            &large_payload(&format!("v{round}b"), 1200),
+                        ),
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+            db.flush_and_checkpoint().unwrap();
+            oracle.mark_durable_up_to(oracle.head_seq());
+            if round % 2 == 1 {
+                vfs.simulate_power_loss_with_policy(seed ^ (round as u64), policy);
+                drop(db);
+                db = reopen_after_fault_or_crash(
+                    &vfs,
+                    &opts,
+                    &mut oracle,
+                    &format!("rollover_{policy:?}_r{round}"),
+                );
+            }
+        }
+        db.compact_all().unwrap();
+        ShadowOracle::assert_zero_leaks(&db, &vfs, true, "rollover_final");
+        db.close().unwrap();
+    }
 }

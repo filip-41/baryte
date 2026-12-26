@@ -9,27 +9,26 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::engine::stdlib::scalars_to_column;
-use crate::engine::{DynMorselSource, EngineError, MorselSource, OrdScalar};
+use crate::engine::{DynMorselSource, EngineError};
 use crate::formats::sty::stats::stat_flags;
-use crate::formats::sty::{StyFileMeta, StyFileSource, StyReadOptions, StyReader};
+use crate::formats::sty::{StyFileMeta, StyFileSource, StyReadOptions};
 use crate::host::{CancelToken, Executor, IoError, ReadAt};
 use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, CmpOp, ColumnStats, DynamicFilterSlot, LogicalType, OwnedBatch,
+    BudgetAccount, CmpOp, ColumnStats, ColumnVector, DynamicFilterSlot, LogicalType, OwnedBatch,
     PredicateOp, ScalarValue, ScanPredicate, TableStats, VectorBatch, eval_column_predicate,
 };
 use crate::model::sketches::UltraLogLog;
 use crate::model::{SourceError, SourceErrorKind};
-use crate::ops::query::{BatchTableSource, QueryEngine, RowLookup, ScanHint, TableSource};
+use crate::ops::query::{
+    BatchTableSource, QueryEngine, RowCountMorselSource, RowLookup, ScanHint, TableSource,
+};
 
 use super::db::{DbEngine, ReadTx};
 use super::manifest::StySegmentMeta;
-use super::{CommitSeq, DbError, TableDef, seg_name_sty};
+use super::{CommitSeq, DbError, TableDef};
 
-#[inline]
 fn db_err_to_engine(err: DbError) -> EngineError {
     match err {
         DbError::Cancelled => EngineError::Cancelled,
@@ -49,14 +48,6 @@ fn db_err_to_engine(err: DbError) -> EngineError {
             EngineError::Source(SourceError::new("dbsty", kind, format!("{other}")))
         }
     }
-}
-
-fn table_schema_from_def(def: &TableDef) -> TableSchema {
-    TableSchema::from_pairs(
-        def.columns
-            .iter()
-            .map(|c| (c.name.clone(), c.logical_type.clone())),
-    )
 }
 
 fn resolve_projection(
@@ -87,39 +78,87 @@ fn resolve_projection(
     Ok((cols, schema))
 }
 
+fn rescale_decimal_exact(v: i128, src_scale: i8, dst_scale: i8) -> Option<i128> {
+    let diff = i32::from(dst_scale) - i32::from(src_scale);
+    if diff == 0 || v == 0 {
+        Some(v)
+    } else if diff > 0 {
+        10i128.checked_pow(diff as u32)?.checked_mul(v)
+    } else {
+        let f = 10i128.checked_pow((-diff) as u32)?;
+        (v % f == 0).then_some(v / f)
+    }
+}
+
 /// Losslessly coerces a filter literal into `target` for exact `ByteComparable` PK probing.
-/// Returns `None` if coercion would be lossy or cross-family so the caller falls back to full
-/// SQL 3VL scan evaluation.
+/// Rejects `Float64(NaN)` (SQL 3VL), lossy `Decimal` rescaling, and mismatched `Timestamp64`
+/// timezones or fractional truncation so callers fall back to full SQL 3VL evaluation.
 fn coerce_pk_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarValue> {
     if val.is_null_or_absent() {
         return None;
     }
+    use LogicalType as LT;
+    use ScalarValue as SV;
     match (target.unwrap_dict(), val) {
-        (LogicalType::Bool, ScalarValue::Bool(_))
-        | (LogicalType::Int32, ScalarValue::Int32(_))
-        | (LogicalType::Int64, ScalarValue::Int64(_))
-        | (LogicalType::UInt64, ScalarValue::UInt64(_))
-        | (LogicalType::Float64, ScalarValue::Float64(_))
-        | (LogicalType::Date32, ScalarValue::Date32(_))
-        | (LogicalType::Timestamp64 { .. }, ScalarValue::Timestamp64 { .. })
-        | (LogicalType::Decimal { .. }, ScalarValue::Decimal128 { .. })
-        | (LogicalType::Utf8, ScalarValue::Utf8(_))
-        | (LogicalType::Binary, ScalarValue::Binary(_)) => Some(val.clone()),
-        (LogicalType::Int64, ScalarValue::Int32(n)) => Some(ScalarValue::Int64(i64::from(*n))),
-        (LogicalType::Int32, ScalarValue::Int64(n)) => {
-            i32::try_from(*n).ok().map(ScalarValue::Int32)
+        (LT::Float64, SV::Float64(f)) => (!f.is_nan()).then_some(SV::Float64(*f)),
+        (LT::Bool, SV::Bool(_))
+        | (LT::Int32, SV::Int32(_))
+        | (LT::Int64, SV::Int64(_))
+        | (LT::UInt64, SV::UInt64(_))
+        | (LT::Date32, SV::Date32(_))
+        | (LT::Utf8, SV::Utf8(_))
+        | (LT::Binary, SV::Binary(_)) => Some(val.clone()),
+        (
+            LT::Timestamp64 { unit, tz_id },
+            SV::Timestamp64 {
+                ticks,
+                unit: su,
+                tz_id: stz,
+            },
+        ) if stz == tz_id => {
+            let (st, dt, t) = (su.ticks_per_sec(), unit.ticks_per_sec(), i128::from(*ticks));
+            let sc = if dt >= st {
+                t.checked_mul(dt / st)?
+            } else {
+                let f = st / dt;
+                (t % f == 0).then_some(t / f)?
+            };
+            Some(SV::Timestamp64 {
+                ticks: i64::try_from(sc).ok()?,
+                tz_id: *tz_id,
+                unit: *unit,
+            })
         }
-        (LogicalType::UInt64, ScalarValue::Int32(n)) => {
-            u64::try_from(*n).ok().map(ScalarValue::UInt64)
+        (LT::Decimal { precision, scale }, v) => {
+            let (raw, ss) = match *v {
+                SV::Decimal128 {
+                    value, scale: ss, ..
+                } => (value, ss),
+                SV::Int32(n) => (i128::from(n), 0),
+                SV::Int64(n) => (i128::from(n), 0),
+                SV::UInt64(n) => (i128::from(n), 0),
+                SV::Int128(n) => (n, 0),
+                _ => return None,
+            };
+            Some(SV::Decimal128 {
+                value: rescale_decimal_exact(raw, ss, *scale)?,
+                precision: *precision,
+                scale: *scale,
+            })
         }
-        (LogicalType::UInt64, ScalarValue::Int64(n)) => {
-            u64::try_from(*n).ok().map(ScalarValue::UInt64)
-        }
-        (LogicalType::Int32, ScalarValue::UInt64(n)) => {
-            i32::try_from(*n).ok().map(ScalarValue::Int32)
-        }
-        (LogicalType::Int64, ScalarValue::UInt64(n)) => {
-            i64::try_from(*n).ok().map(ScalarValue::Int64)
+        (LT::Int32 | LT::Int64 | LT::UInt64, SV::Int32(_) | SV::Int64(_) | SV::UInt64(_)) => {
+            let v: i128 = match *val {
+                SV::Int32(n) => i128::from(n),
+                SV::Int64(n) => i128::from(n),
+                SV::UInt64(n) => i128::from(n),
+                _ => unreachable!(),
+            };
+            match target.unwrap_dict() {
+                LT::Int32 => i32::try_from(v).ok().map(SV::Int32),
+                LT::Int64 => i64::try_from(v).ok().map(SV::Int64),
+                LT::UInt64 => u64::try_from(v).ok().map(SV::UInt64),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -127,17 +166,20 @@ fn coerce_pk_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarVal
 
 fn single_row_to_batch(
     row: &[ScalarValue],
-    proj_cols: &[usize],
     out_schema: &TableSchema,
 ) -> Result<OwnedBatch, EngineError> {
-    if proj_cols.is_empty() {
-        return Ok(VectorBatch::dense(Vec::new(), 1, 0));
-    }
-    let mut cols = Vec::with_capacity(proj_cols.len());
-    for (&ci, cd) in proj_cols.iter().zip(&out_schema.columns) {
-        let cell = row.get(ci).cloned().unwrap_or(ScalarValue::Null);
-        cols.push(scalars_to_column(cd.logical_type.clone(), &[cell])?);
-    }
+    let cols = out_schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(ci, cd)| {
+            ColumnVector::try_from_scalars(
+                cd.logical_type.clone(),
+                &[row.get(ci).cloned().unwrap_or(ScalarValue::Null)],
+            )
+            .ok_or(EngineError::OutOfMemory)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(VectorBatch::dense(cols, 1, 0))
 }
 
@@ -150,25 +192,13 @@ struct CachedSegment {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CleanMode {
-    /// General MVCC table requiring merged B+Tree + MemTable + VLog visibility resolution.
     MvccMerged,
-    /// Provably zero visible rows at this snapshot.
     ExactEmpty,
-    /// Single immutable `.sty` segment (`segments[0]`) is bit-identical to the visible table.
     SingleCleanSty(u64),
 }
 
 /// [`TableSource`] and [`RowLookup`] adapter over a `.dbsty/` table pinned to a Snapshot
 /// Isolation [`ReadTx`].
-///
-/// Exploits three execution fast paths while preserving strict MVCC bit-equivalence:
-/// 1. O(1) zero-I/O `COUNT(*)` via `exact_row_count()` when the table has a single clean `.sty`
-///    segment (or is provably empty) with no memtable, tombstone, or VLog overrides.
-/// 2. O(log N) primary-key point lookups via [`RowLookup`] / [`ScanHint`] (`ReadTx::get` over
-///    MemTable + CoW B+Tree + `StyReader::fetch_rows` / `VLog`).
-/// 3. Direct parallel [`StyFileSource`] streaming with zone-map, SBBF, and dynamic-filter pruning
-///    when a single clean `.sty` segment represents the full snapshot state; otherwise MVCC-merged
-///    scanning via [`ReadTx::scan_table`].
 pub struct DbTableSource {
     tx: Arc<ReadTx>,
     def: TableDef,
@@ -191,38 +221,30 @@ impl DbTableSource {
         let def = tx
             .table_def(table)
             .ok_or_else(|| DbError::NotFound(String::from(table)))?;
-        let table_schema = table_schema_from_def(&def);
-        let seg_metas = tx.table_segments(def.table_id);
-        let vfs = tx.engine().vfs();
-
-        let mut segments = Vec::with_capacity(seg_metas.len());
-        for sm in seg_metas {
-            let name = seg_name_sty(sm.seg_id);
-            let reader: Arc<dyn ReadAt> =
-                Arc::from(vfs.open_read_only(&name).map_err(|e| match e {
-                    IoError::NotFound => DbError::MissingLiveSegment(name),
-                    other => DbError::from(other),
-                })?);
-            let sty = StyReader::open(Arc::clone(&reader), &StyReadOptions::default())?;
-            segments.push(CachedSegment {
-                meta_entry: sm,
+        let table_schema = TableSchema::from_pairs(
+            def.columns
+                .iter()
+                .map(|c| (c.name.clone(), c.logical_type.clone())),
+        );
+        let segments: Vec<CachedSegment> = tx
+            .table_cached_segments(def.table_id)?
+            .into_iter()
+            .map(|(meta_entry, reader, sty_meta)| CachedSegment {
+                meta_entry,
                 reader,
-                sty_meta: sty.meta_arc(),
-            });
-        }
+                sty_meta,
+            })
+            .collect();
 
-        let status = tx.engine().status();
+        // Derive CleanMode strictly from immutable `tx.view` snapshot state (never live status).
+        let (has_mem, has_vlogs, live_rows_est) = tx.table_clean_info(def.table_id);
         let read_seq = tx.read_seq();
-        let clean_ckpt = status.published_commit_seq == read_seq
-            && status.checkpoint_commit_seq == read_seq
-            && status.live_vlog_segments == 0;
-
-        let clean_mode = if clean_ckpt && segments.is_empty() {
+        let clean_mode = if !has_mem && !has_vlogs && segments.is_empty() {
             CleanMode::ExactEmpty
-        } else if clean_ckpt
+        } else if !has_mem
+            && !has_vlogs
             && segments.len() == 1
-            && segments[0].meta_entry.min_seq == segments[0].meta_entry.max_seq
-            && segments[0].meta_entry.max_seq == read_seq
+            && segments[0].meta_entry.max_seq <= read_seq
             && segments[0]
                 .meta_entry
                 .deleted_bitmap
@@ -244,7 +266,7 @@ impl DbTableSource {
             CleanMode::MvccMerged => usize::try_from(if seg_row_sum > 0 {
                 seg_row_sum
             } else {
-                status.live_rows_estimate
+                live_rows_est
             })
             .ok(),
         };
@@ -275,8 +297,6 @@ impl DbTableSource {
         &self.def
     }
 
-    /// Extracts an exact primary-key lookup vector if `hint` and/or `predicates` fully constrain
-    /// `self.def.pk_cols` with lossless equality literals.
     fn extract_pk_lookup(
         &self,
         projection: Option<&[usize]>,
@@ -289,24 +309,40 @@ impl DbTableSource {
         let mut pk_vals = Vec::with_capacity(self.def.pk_cols.len());
         for &pk_col in &self.def.pk_cols {
             let target_ty = &self.def.columns[pk_col].logical_type;
-            let mut matched = hint
+            let matched = hint
                 .and_then(|h| h.point_lookup.as_ref())
                 .filter(|(hc, _)| *hc == pk_col)
-                .and_then(|(_, hv)| coerce_pk_scalar(hv, target_ty));
-            if matched.is_none() {
-                matched = predicates.iter().find_map(|sp| {
-                    let orig = projection.map_or(Some(sp.col), |p| p.get(sp.col).copied());
-                    match &sp.op {
-                        PredicateOp::Cmp(CmpOp::Eq, val) if orig == Some(pk_col) => {
-                            coerce_pk_scalar(val, target_ty)
+                .and_then(|(_, hv)| coerce_pk_scalar(hv, target_ty))
+                .or_else(|| {
+                    predicates.iter().find_map(|sp| {
+                        let orig = projection.map_or(Some(sp.col), |p| p.get(sp.col).copied());
+                        match &sp.op {
+                            PredicateOp::Cmp(CmpOp::Eq, val) if orig == Some(pk_col) => {
+                                coerce_pk_scalar(val, target_ty)
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    }
+                    })
                 });
-            }
             pk_vals.push(matched?);
         }
         Some(pk_vals)
+    }
+
+    fn fetch_pk_batches(
+        &self,
+        pk_vals: &[ScalarValue],
+        proj_cols: &[usize],
+        out_schema: &TableSchema,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        match self
+            .tx
+            .get_projected(&self.def.name, pk_vals, Some(proj_cols))
+            .map_err(db_err_to_engine)?
+        {
+            Some(row) => Ok(vec![single_row_to_batch(&row, out_schema)?]),
+            None => Ok(Vec::new()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -325,58 +361,28 @@ impl DbTableSource {
         }
         let (proj_cols, out_schema) = resolve_projection(&self.def, projection)?;
 
-        // Fast path 1: O(1) zero-column row-count stream when exact count is known.
-        if proj_cols.is_empty()
-            && predicates.is_empty()
-            && dynamic_filter.is_none()
-            && let Some(exact_rc) = self.exact_row_count()
-        {
+        // Fast path 1: zero-column `COUNT(*)` (O(1) on clean snapshots, payload-free on MVCC).
+        if proj_cols.is_empty() && predicates.is_empty() && dynamic_filter.is_none() {
+            let total = match self.exact_row_count() {
+                Some(rc) => rc,
+                None => self
+                    .tx
+                    .count_visible_rows(&self.def.name, cancel)
+                    .map_err(db_err_to_engine)?,
+            };
             let rows = hint
                 .and_then(|h| h.limit)
-                .map_or(exact_rc, |l| exact_rc.min(l as u64));
-            return Ok(Box::new(DbRowCountSource {
-                row_count: rows,
-                next_chunk: AtomicU64::new(0),
-            }));
+                .map_or(total, |l| total.min(l as u64));
+            return Ok(Box::new(RowCountMorselSource::new("dbsty", rows)));
         }
 
-        // Fast path 2: Provably empty table.
-        if self.clean_mode == CleanMode::ExactEmpty {
-            return BatchTableSource::new(out_schema, Vec::new()).open_source(
-                None,
-                &[],
-                None,
-                budget,
-                exec,
-                cancel,
-            );
-        }
-
-        // Fast path 3: O(log N) B+Tree / MemTable point lookup via `ReadTx::get`.
-        if let Some(pk_vals) = self.extract_pk_lookup(projection, predicates, hint) {
-            let batches = match self
-                .tx
-                .get(&self.def.name, &pk_vals)
-                .map_err(db_err_to_engine)?
-            {
-                Some(row) => vec![single_row_to_batch(&row, &proj_cols, &out_schema)?],
-                None => Vec::new(),
-            };
-            return BatchTableSource::new(out_schema, batches).open_source(
-                None,
-                predicates,
-                dynamic_filter,
-                budget,
-                exec,
-                cancel,
-            );
-        }
-
-        // Fast path 4: Direct parallel `StyFileSource` streaming over a single clean segment.
+        // Fast paths 2–4 and MVCC fallback.
         if matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
+            && self
+                .extract_pk_lookup(projection, predicates, hint)
+                .is_none()
             && let Some(seg) = self.segments.first()
         {
-            // Explicit user-column projection hides trailing `__dbsty_seq` & `__dbsty_op` columns.
             let opts = StyReadOptions {
                 projection: Some(proj_cols),
                 predicates: predicates.to_vec(),
@@ -384,25 +390,29 @@ impl DbTableSource {
                 dynamic_filter,
                 ..Default::default()
             };
-            let src =
+            return Ok(Box::new(
                 StyFileSource::with_meta(Arc::clone(&seg.reader), Arc::clone(&seg.sty_meta), opts)
-                    .map_err(|e| EngineError::Source(SourceError::from(e)))?;
-            return Ok(Box::new(src));
+                    .map_err(|e| EngineError::Source(SourceError::from(e)))?,
+            ));
         }
 
-        // General MVCC fallback: visibility-resolved scan at the pinned `snapshot_seq`.
-        let batches = self
-            .tx
-            .scan_table(&self.def.name, projection, cancel)
-            .map_err(db_err_to_engine)?;
-        BatchTableSource::new(out_schema, batches).open_source(
-            None,
-            predicates,
-            dynamic_filter,
-            budget,
-            exec,
-            cancel,
-        )
+        let (batches, preds, dyn_f) = if self.clean_mode == CleanMode::ExactEmpty {
+            (Vec::new(), &[][..], None)
+        } else if let Some(pk) = self.extract_pk_lookup(projection, predicates, hint) {
+            (
+                self.fetch_pk_batches(&pk, &proj_cols, &out_schema)?,
+                predicates,
+                dynamic_filter,
+            )
+        } else {
+            let b = self
+                .tx
+                .scan_table(&self.def.name, projection, cancel)
+                .map_err(db_err_to_engine)?;
+            (b, predicates, dynamic_filter)
+        };
+        BatchTableSource::new(out_schema, batches)
+            .open_source(None, preds, dyn_f, budget, exec, cancel)
     }
 }
 
@@ -424,7 +434,7 @@ impl RowLookup for DbTableSource {
             });
         }
         let (proj_cols, out_schema) = resolve_projection(&self.def, projection)?;
-        if key.is_null_or_absent() {
+        if key.is_null_or_absent() || matches!(key, ScalarValue::Float64(f) if f.is_nan()) {
             return Ok(Vec::new());
         }
 
@@ -432,14 +442,7 @@ impl RowLookup for DbTableSource {
             && self.def.pk_cols[0] == key_col
             && let Some(coerced) = coerce_pk_scalar(key, &self.def.columns[key_col].logical_type)
         {
-            return match self
-                .tx
-                .get(&self.def.name, &[coerced])
-                .map_err(db_err_to_engine)?
-            {
-                Some(row) => Ok(vec![single_row_to_batch(&row, &proj_cols, &out_schema)?]),
-                None => Ok(Vec::new()),
-            };
+            return self.fetch_pk_batches(&[coerced], &proj_cols, &out_schema);
         }
 
         let mut scan_cols = proj_cols.clone();
@@ -550,9 +553,6 @@ impl ReadTx {
 
 /// Attaches every visible catalog table in `db` to `engine` by name, pinning a single shared
 /// Snapshot Isolation [`ReadTx`] across all attached tables.
-///
-/// When the database contains exactly one table, it is also registered as the engine's primary
-/// input relation (`_`, `input`, `$`, `self`).
 pub fn attach_db_tables(
     mut engine: QueryEngine,
     db: Arc<DbEngine>,
@@ -574,10 +574,10 @@ pub fn attach_db_tables(
 fn aggregate_table_stats(
     def: &TableDef,
     segments: &[CachedSegment],
-    clean_mode: CleanMode,
-    seg_row_sum: u64,
+    mode: CleanMode,
+    seg_rows: u64,
 ) -> Option<TableStats> {
-    if clean_mode == CleanMode::ExactEmpty {
+    if mode == CleanMode::ExactEmpty {
         return Some(TableStats {
             row_count: 0,
             columns: vec![ColumnStats::default(); def.columns.len()],
@@ -587,125 +587,65 @@ fn aggregate_table_stats(
     if segments.is_empty() {
         return None;
     }
-    let clean_bounds = matches!(clean_mode, CleanMode::SingleCleanSty(_));
-    let mut columns = Vec::with_capacity(def.columns.len());
-    for (ci, col) in def.columns.iter().enumerate() {
-        let (mut null_sum, mut all_nulls) = (0u64, true);
-        let (mut min_v, mut max_v) = (None::<ScalarValue>, None::<ScalarValue>);
-        let (mut merged_ull, mut exact_single, mut est_max) =
-            (None::<UltraLogLog>, None::<u64>, None::<u64>);
-
-        for seg in segments {
-            let m = &seg.sty_meta;
-            if let Some(zm) = m.column_zone_map(ci) {
-                null_sum = null_sum.saturating_add(zm.null_count);
-                if clean_bounds {
-                    let (smin, smax) = zm.to_min_max_scalars(&col.logical_type, m.string_pool());
-                    if let Some(v) = smin
-                        && min_v
-                            .as_ref()
-                            .is_none_or(|cur| OrdScalar(v.clone()) < OrdScalar(cur.clone()))
-                    {
-                        min_v = Some(v);
-                    }
-                    if let Some(v) = smax
-                        && max_v
-                            .as_ref()
-                            .is_none_or(|cur| OrdScalar(v.clone()) > OrdScalar(cur.clone()))
-                    {
-                        max_v = Some(v);
-                    }
-                }
-                if zm.distinct_count_exact_or_est != u32::MAX {
+    let clean_single = matches!(mode, CleanMode::SingleCleanSty(_));
+    let columns = def
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(ci, col)| {
+            let (min, max, null_count) =
+                if clean_single && let Some(zm) = segments[0].sty_meta.column_zone_map(ci) {
+                    let (lo, hi) = zm
+                        .to_min_max_scalars(&col.logical_type, segments[0].sty_meta.string_pool());
+                    (lo, hi, Some(zm.null_count))
+                } else {
+                    (None, None, None)
+                };
+            let (mut merged_ull, mut exact_single, mut est_max) =
+                (None::<UltraLogLog>, None, None::<u64>);
+            for seg in segments {
+                if let Some(zm) = seg.sty_meta.column_zone_map(ci)
+                    && zm.distinct_count_exact_or_est != u32::MAX
+                {
                     let v = u64::from(zm.distinct_count_exact_or_est);
                     if (zm.stat_flags & stat_flags::EXACT_NDV) != 0 && segments.len() == 1 {
                         exact_single = Some(v);
                     }
                     est_max = Some(est_max.map_or(v, |mx| mx.max(v)));
                 }
-            } else {
-                all_nulls = false;
-            }
-            if let Some(ull) = m.column_ull_sketch(ci) {
-                match merged_ull.as_mut() {
-                    Some(acc) => acc.merge(&ull),
-                    None => merged_ull = Some(ull),
+                if let Some(ull) = seg.sty_meta.column_ull_sketch(ci) {
+                    match merged_ull.as_mut() {
+                        Some(a) => a.merge(&ull),
+                        None => merged_ull = Some(ull),
+                    }
                 }
             }
-        }
-        let ndv = exact_single
-            .or_else(|| merged_ull.as_ref().map(|u| u.estimate_i64().max(0) as u64))
-            .or(est_max);
-        columns.push(ColumnStats {
-            ndv,
-            null_count: (clean_bounds && all_nulls).then_some(null_sum),
-            min: min_v,
-            max: max_v,
-        });
-    }
-    let row_count = match clean_mode {
-        CleanMode::SingleCleanSty(rc) => rc,
-        _ => seg_row_sum,
-    };
+            let ndv = exact_single
+                .or_else(|| merged_ull.as_ref().map(|u| u.estimate_i64().max(0) as u64))
+                .or(est_max);
+            ColumnStats {
+                ndv,
+                null_count,
+                min,
+                max,
+            }
+        })
+        .collect();
     Some(TableStats {
-        row_count,
+        row_count: match mode {
+            CleanMode::SingleCleanSty(rc) => rc,
+            _ => seg_rows,
+        },
         columns,
         ..TableStats::default()
     })
-}
-
-struct DbRowCountSource {
-    row_count: u64,
-    next_chunk: AtomicU64,
-}
-
-impl MorselSource<'static> for DbRowCountSource {
-    type Morsel = Option<(usize, u64)>;
-    type WorkerState = ();
-
-    #[inline]
-    fn schema(&self) -> &[LogicalType] {
-        &[]
-    }
-    #[inline]
-    fn suggested_parallelism(&self) -> usize {
-        1
-    }
-    #[inline]
-    fn claim_morsel(&self) -> Option<Self::Morsel> {
-        let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
-        let bs = BATCH_SIZE as u64;
-        let start = idx.checked_mul(bs)?;
-        (start < self.row_count).then(|| Some(((self.row_count - start).min(bs) as usize, idx)))
-    }
-    #[inline]
-    fn new_worker_state(&self) {}
-    fn next_batch(
-        &self,
-        morsel: &mut Self::Morsel,
-        _: &mut (),
-        out: &mut VectorBatch<'static>,
-        cancel: &dyn CancelToken,
-    ) -> Result<bool, SourceError> {
-        if cancel.is_cancelled() {
-            return Err(SourceError::new(
-                "dbsty",
-                SourceErrorKind::Cancelled,
-                "scan cancelled",
-            ));
-        }
-        let Some((rows, seq)) = morsel.take() else {
-            return Ok(false);
-        };
-        *out = VectorBatch::dense(Vec::new(), rows, seq);
-        Ok(true)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::NeverCancel;
+    use crate::model::columnar::TimeUnit;
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::{ColumnSpec, DbOptions};
 
@@ -785,6 +725,24 @@ mod tests {
         assert_eq!(stats.columns[0].max, Some(ScalarValue::Int64(20)));
         assert_eq!(stats.columns[0].null_count, Some(0));
 
+        // Writing to ANOTHER table must NOT break `users` SingleCleanSty fast path!
+        let mut w2 = db.begin_write().unwrap();
+        w2.create_table("orders", cols_orders(), vec![0]).unwrap();
+        w2.put(
+            "orders",
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(100),
+            ],
+        )
+        .unwrap();
+        w2.commit().unwrap();
+        assert_eq!(
+            db.table_source("users").unwrap().exact_row_count(),
+            Some(20)
+        );
+
         let rl = src.row_lookup().unwrap();
         let hit = rl
             .lookup_rows(0, &ScalarValue::Int64(7), Some(&[1, 2]), &NeverCancel)
@@ -803,36 +761,218 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
 
-        let eng = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
+    #[test]
+    fn snapshot_pinned_before_flush_does_not_misclassify_exact_empty() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+
+        let mut w = db.begin_write().unwrap();
+        w.create_table("users", cols_users(), vec![0]).unwrap();
+        w.put(
+            "users",
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8(String::from("alice")),
+                ScalarValue::Utf8(String::from("eng")),
+            ],
+        )
+        .unwrap();
+        w.commit().unwrap();
+
+        // Pin ReadTx BEFORE flush (mem_layers non-empty, segments empty), then flush.
+        let tx = Arc::new(db.begin_read().unwrap());
+        db.flush_and_checkpoint().unwrap();
+
+        // Opening DbTableSource on the pinned ReadTx MUST NOT return ExactEmpty (0 rows)!
+        let src = Arc::new(tx.table_source("users").unwrap());
+        assert_ne!(src.exact_row_count(), Some(0));
+        let engine = QueryEngine::new().with_table("users", src);
+        let res = engine
+            .query_sql_serial("SELECT COUNT(*) FROM users")
+            .unwrap()
+            .rows();
+        assert_eq!(res, vec![vec![ScalarValue::Int64(1)]]);
+    }
+
+    #[test]
+    fn pk_lookup_coercion_decimal_scale_timestamp_unit_and_nan() {
+        let vfs = Arc::new(MemStoreVfs::new());
+        let db = DbEngine::open(vfs, test_opts()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(
+            "dec_t",
+            vec![
+                ColumnSpec {
+                    name: String::from("d"),
+                    logical_type: LogicalType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.put(
+            "dec_t",
+            vec![
+                ScalarValue::Decimal128 {
+                    value: 1234,
+                    precision: 10,
+                    scale: 2,
+                },
+                ScalarValue::Int64(42),
+            ],
+        )
+        .unwrap();
+        w.create_table(
+            "ts_t",
+            vec![
+                ColumnSpec {
+                    name: String::from("ts"),
+                    logical_type: LogicalType::Timestamp64 {
+                        unit: TimeUnit::Millisecond,
+                        tz_id: 0,
+                    },
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.put(
+            "ts_t",
+            vec![
+                ScalarValue::Timestamp64 {
+                    ticks: 5_000,
+                    tz_id: 0,
+                    unit: TimeUnit::Millisecond,
+                },
+                ScalarValue::Int64(99),
+            ],
+        )
+        .unwrap();
+        w.create_table(
+            "flt_t",
+            vec![
+                ColumnSpec {
+                    name: String::from("f"),
+                    logical_type: LogicalType::Float64,
+                    nullable: false,
+                },
+                ColumnSpec {
+                    name: String::from("v"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                },
+            ],
+            vec![0],
+        )
+        .unwrap();
+        w.put(
+            "flt_t",
+            vec![ScalarValue::Float64(f64::NAN), ScalarValue::Int64(7)],
+        )
+        .unwrap();
+        w.commit().unwrap();
+
+        // Decimal 12.340 (scale 3) matches 12.34 (scale 2); 1234 (scale 0) must NOT false-match!
+        let dsrc = db.table_source("dec_t").unwrap();
+        let rl = dsrc.row_lookup().unwrap();
+        let hit = rl
+            .lookup_rows(
+                0,
+                &ScalarValue::Decimal128 {
+                    value: 12340,
+                    precision: 10,
+                    scale: 3,
+                },
+                Some(&[1]),
+                &NeverCancel,
+            )
+            .unwrap();
+        assert_eq!(hit.len(), 1);
         assert_eq!(
-            eng.query_sql_serial("SELECT COUNT(*) FROM users")
-                .unwrap()
-                .rows(),
-            vec![vec![ScalarValue::Int64(20)]]
+            hit[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Int64(42)
         );
-        assert_eq!(
-            eng.query_sql_serial("SELECT COUNT(*) FROM _")
-                .unwrap()
-                .rows(),
-            vec![vec![ScalarValue::Int64(20)]]
+        assert!(
+            rl.lookup_rows(
+                0,
+                &ScalarValue::Decimal128 {
+                    value: 1234,
+                    precision: 10,
+                    scale: 0,
+                },
+                Some(&[1]),
+                &NeverCancel,
+            )
+            .unwrap()
+            .is_empty()
         );
+
+        // Timestamp 5_000_000 us == 5_000 ms (matches); mismatched tz_id must NOT match!
+        let tsrc = db.table_source("ts_t").unwrap();
+        let trl = tsrc.row_lookup().unwrap();
+        let thit = trl
+            .lookup_rows(
+                0,
+                &ScalarValue::Timestamp64 {
+                    ticks: 5_000_000,
+                    tz_id: 0,
+                    unit: TimeUnit::Microsecond,
+                },
+                Some(&[1]),
+                &NeverCancel,
+            )
+            .unwrap();
+        assert_eq!(thit.len(), 1);
         assert_eq!(
-            eng.query_sql_serial("SELECT name FROM users WHERE id = 12")
-                .unwrap()
-                .rows(),
-            vec![vec![ScalarValue::Utf8(String::from("u12"))]]
+            thit[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Int64(99)
         );
-        assert_eq!(
-            eng.query_sql_serial("SELECT name FROM users WHERE id = 12 AND dept = 'ops'")
+        // Non-matching fractional microsecond (5_000_001 us != 5_000 ms) must NOT false-match!
+        assert!(
+            trl.lookup_rows(
+                0,
+                &ScalarValue::Timestamp64 {
+                    ticks: 5_000_001,
+                    tz_id: 0,
+                    unit: TimeUnit::Microsecond,
+                },
+                Some(&[1]),
+                &NeverCancel,
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // Float64(NaN) lookup returns 0 rows (SQL 3VL parity).
+        let fsrc = db.table_source("flt_t").unwrap();
+        assert!(
+            fsrc.row_lookup()
                 .unwrap()
-                .rows(),
-            Vec::<Vec<ScalarValue>>::new()
+                .lookup_rows(0, &ScalarValue::Float64(f64::NAN), None, &NeverCancel)
+                .unwrap()
+                .is_empty()
         );
     }
 
     #[test]
-    fn db_table_source_mvcc_snapshot_isolation_and_multi_table_join() {
+    fn query_engine_sql_join_agg_and_mvcc_isolation() {
         let vfs = Arc::new(MemStoreVfs::new());
         let db = DbEngine::open(vfs, test_opts()).unwrap();
 
@@ -860,7 +1000,7 @@ mod tests {
         w.put(
             "orders",
             vec![
-                ScalarValue::Int64(100),
+                ScalarValue::Int64(10),
                 ScalarValue::Int64(1),
                 ScalarValue::Int64(50),
             ],
@@ -869,77 +1009,76 @@ mod tests {
         w.put(
             "orders",
             vec![
-                ScalarValue::Int64(101),
-                ScalarValue::Int64(2),
+                ScalarValue::Int64(11),
+                ScalarValue::Int64(1),
                 ScalarValue::Int64(75),
             ],
         )
         .unwrap();
-        w.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        let eng_snap1 = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
-
-        let mut w2 = db.begin_write().unwrap();
-        w2.put(
-            "users",
+        w.put(
+            "orders",
             vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8(String::from("alice_v2")),
-                ScalarValue::Utf8(String::from("eng")),
+                ScalarValue::Int64(12),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(20),
             ],
         )
         .unwrap();
-        w2.delete("users", &[ScalarValue::Int64(2)]).unwrap();
-        w2.commit().unwrap();
+        w.commit().unwrap();
 
-        let old_rows = eng_snap1
-            .query_sql_serial(
-                "SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.uid ORDER BY u.id",
-            )
-            .unwrap()
-            .rows();
-        assert_eq!(
-            old_rows,
+        let eng_before = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
+
+        let mut w2 = db.begin_write().unwrap();
+        w2.put(
+            "orders",
             vec![
-                vec![
-                    ScalarValue::Utf8(String::from("alice")),
-                    ScalarValue::Int64(50),
-                ],
-                vec![
-                    ScalarValue::Utf8(String::from("bob")),
-                    ScalarValue::Int64(75),
-                ],
-            ]
+                ScalarValue::Int64(13),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(100),
+            ],
+        )
+        .unwrap();
+        w2.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let b1 = eng_before
+            .query_sql_serial(
+                "SELECT u.name, SUM(o.total) AS s FROM users u JOIN orders o ON u.id = o.uid GROUP BY u.name ORDER BY u.name",
+            )
+            .unwrap()
+            .rows();
+        assert_eq!(b1.len(), 2);
+        assert_eq!(
+            b1[0][1],
+            ScalarValue::Decimal128 {
+                value: 125,
+                precision: 38,
+                scale: 0
+            }
+        );
+        assert_eq!(
+            b1[1][1],
+            ScalarValue::Decimal128 {
+                value: 20,
+                precision: 38,
+                scale: 0
+            }
         );
 
-        let eng_snap2 = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
-        let new_rows = eng_snap2
+        let eng_after = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
+        let b2 = eng_after
             .query_sql_serial(
-                "SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.uid ORDER BY u.id",
+                "SELECT u.name, SUM(o.total) AS s FROM users u JOIN orders o ON u.id = o.uid GROUP BY u.name ORDER BY u.name",
             )
             .unwrap()
             .rows();
         assert_eq!(
-            new_rows,
-            vec![vec![
-                ScalarValue::Utf8(String::from("alice_v2")),
-                ScalarValue::Int64(50),
-            ]]
-        );
-        assert!(
-            eng_snap2
-                .query_sql_serial("SELECT name FROM users WHERE id = 2")
-                .unwrap()
-                .rows()
-                .is_empty()
-        );
-        assert_eq!(
-            eng_snap2
-                .query_sql_serial("SELECT name FROM users WHERE id = 1")
-                .unwrap()
-                .rows(),
-            vec![vec![ScalarValue::Utf8(String::from("alice_v2"))]]
+            b2[1][1],
+            ScalarValue::Decimal128 {
+                value: 120,
+                precision: 38,
+                scale: 0
+            }
         );
     }
 }

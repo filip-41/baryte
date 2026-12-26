@@ -29,6 +29,8 @@ pub use sources::CsvTableSource;
 pub use sources::NdjsonTableSource;
 #[cfg(feature = "fmt-parquet")]
 pub use sources::ParquetTableSource;
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
+pub(crate) use sources::RowCountMorselSource;
 #[cfg(feature = "fmt-sheet")]
 pub use sources::SheetTableSource;
 #[cfg(feature = "fmt-sty")]

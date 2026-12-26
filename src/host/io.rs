@@ -1287,11 +1287,43 @@ pub trait StoreVfs: Send + Sync {
     fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError>;
 }
 
+/// Returns `true` if `name` (or its stem before the first `.`) is a Windows reserved DOS device
+/// name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..=`COM9`, `LPT1`..=`LPT9`), case-insensitively.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+#[inline]
+#[must_use]
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let b = stem.as_bytes();
+    match b.len() {
+        3 => {
+            let u = [
+                b[0].to_ascii_uppercase(),
+                b[1].to_ascii_uppercase(),
+                b[2].to_ascii_uppercase(),
+            ];
+            matches!(&u, b"CON" | b"PRN" | b"AUX" | b"NUL")
+        }
+        4 => {
+            let u = [
+                b[0].to_ascii_uppercase(),
+                b[1].to_ascii_uppercase(),
+                b[2].to_ascii_uppercase(),
+            ];
+            matches!(&u, b"COM" | b"LPT") && matches!(b[3], b'1'..=b'9')
+        }
+        _ => false,
+    }
+}
+
 #[cfg(feature = "std")]
 fn validate_store_segment(name: &str) -> Result<&str, IoError> {
     if name.is_empty()
         || name == "."
         || name == ".."
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || is_windows_reserved_name(name)
         || name
             .bytes()
             .any(|b| matches!(b, b'/' | b'\\' | b'\0' | b':'))

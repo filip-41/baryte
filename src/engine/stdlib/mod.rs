@@ -37,10 +37,9 @@ use crate::model::columnar::{
 };
 
 use super::EngineError;
-use super::eval_ops::{
-    cmp_scalars, extract_col_f64, extract_col_i64, format_decimal128_str,
-    rescale_decimal128_checked,
-};
+#[cfg(test)]
+use super::eval_ops::rescale_decimal128_checked;
+use super::eval_ops::{cmp_scalars, extract_col_f64, extract_col_i64, format_decimal128_str};
 use super::filter::{ErrorMask, ErrorPolicy, EvalErrorCode, const_col_for_scalar};
 use super::row_store::{append_arena_view, flush_arena_chunk};
 
@@ -445,20 +444,6 @@ req_row!(req_bytes, row_bytes, 'a, &'a [u8]);
 req_row!(req_i64, row_i64, i64);
 req_row!(req_f64, row_f64, f64);
 
-#[inline]
-pub(crate) fn scalar_to_f64(s: &ScalarValue) -> Option<f64> {
-    match *s {
-        ScalarValue::Float64(x) => Some(x),
-        ScalarValue::Int64(x) => Some(x as f64),
-        ScalarValue::Int32(x) => Some(f64::from(x)),
-        ScalarValue::UInt64(x) => Some(x as f64),
-        ScalarValue::Decimal128 { value, scale, .. } => {
-            Some(super::eval_ops::decimal_to_f64(value, scale))
-        }
-        _ => None,
-    }
-}
-
 /// Shared row-kernel builder for `Utf8` or `Binary` columns.
 pub(crate) fn eval_bytes_rows(
     args: &[ColumnVector<'_>],
@@ -587,157 +572,7 @@ pub(crate) fn scalars_to_column(
     target_ty: LogicalType,
     scalars: &[ScalarValue],
 ) -> Result<ColumnVector<'static>, EngineError> {
-    use LogicalType as T;
-    use ScalarValue as S;
-    let len = scalars.len();
-    let (mut val_bm, mut abs_bm) = (None, None);
-    for (i, s) in scalars.iter().enumerate() {
-        match s {
-            S::Null => mark_null(&mut val_bm, len, i),
-            S::Absent => {
-                mark_null(&mut val_bm, len, i);
-                mark_absent(&mut abs_bm, len, i);
-            }
-            _ => {}
-        }
-    }
-    macro_rules! flat {
-        ($var:ident, |$s:ident| $e:expr) => {
-            ColumnData::$var(scalars.iter().map(|$s| $e).collect())
-        };
-    }
-    let (out_ty, data) = match target_ty {
-        T::Null => (
-            T::Null,
-            ColumnData::Constant {
-                value: S::Null,
-                len,
-            },
-        ),
-        T::Bool => (
-            T::Bool,
-            flat!(FlatBool, |s| u8::from(matches!(s, S::Bool(true)))),
-        ),
-        ty @ (T::Int32 | T::Date32) => (
-            ty,
-            flat!(FlatI32, |s| match *s {
-                S::Int32(x) | S::Date32(x) => x,
-                S::Int64(x) => x as i32,
-                _ => 0,
-            }),
-        ),
-        T::Int64 => (
-            T::Int64,
-            flat!(FlatI64, |s| match *s {
-                S::Int64(x) | S::Timestamp64 { ticks: x, .. } => x,
-                S::Int32(x) | S::Date32(x) => i64::from(x),
-                S::UInt64(x) => x as i64,
-                _ => 0,
-            }),
-        ),
-        ty @ T::Timestamp64 { unit, .. } => (
-            ty,
-            flat!(FlatI64, |s| match *s {
-                S::Timestamp64 {
-                    ticks, unit: su, ..
-                } => su.convert_ticks(ticks, unit).unwrap_or(if ticks < 0 {
-                    i64::MIN
-                } else {
-                    i64::MAX
-                }),
-                S::Date32(d) => TimeUnit::Second
-                    .convert_ticks(i64::from(d) * 86_400, unit)
-                    .unwrap_or(if d < 0 { i64::MIN } else { i64::MAX }),
-                S::Int64(x) => x,
-                S::Int32(x) => i64::from(x),
-                S::UInt64(x) => x as i64,
-                _ => 0,
-            }),
-        ),
-        T::UInt64 => (
-            T::UInt64,
-            flat!(FlatU64, |s| match *s {
-                S::UInt64(x) => x,
-                S::Int64(x) => x as u64,
-                S::Int32(x) => x as u64,
-                _ => 0,
-            }),
-        ),
-        T::Float64 => (
-            T::Float64,
-            flat!(FlatF64, |s| scalar_to_f64(s).unwrap_or(0.0)),
-        ),
-        ty @ T::Decimal { scale, .. } => (
-            ty,
-            flat!(FlatI128, |s| {
-                let (v, ss) = match *s {
-                    S::Decimal128 {
-                        value, scale: ss, ..
-                    } => (value, ss),
-                    S::Int128(v) => (v, 0),
-                    S::Int64(x) => (i128::from(x), 0),
-                    S::Int32(x) => (i128::from(x), 0),
-                    S::UInt64(x) => (i128::from(x), 0),
-                    _ => return 0,
-                };
-                rescale_decimal128_checked(v, ss, scale).unwrap_or(if v < 0 {
-                    i128::MIN
-                } else {
-                    i128::MAX
-                })
-            }),
-        ),
-        ty @ (T::Utf8 | T::Binary) => {
-            let (mut views, mut owned, mut buffers) = (
-                Vec::with_capacity(len),
-                Vec::new(),
-                BufferBackingList::Empty,
-            );
-            for s in scalars {
-                let b: &[u8] = match s {
-                    S::Utf8(st) => st.as_bytes(),
-                    S::Binary(b) => b.as_slice(),
-                    _ => b"",
-                };
-                views.push(append_arena_view(b, &mut owned, &mut buffers, None)?);
-            }
-            flush_arena_chunk(&mut owned, &mut buffers, None)?;
-            (
-                ty,
-                ColumnData::StringView {
-                    views,
-                    buffers: buffers.into_owned(),
-                },
-            )
-        }
-        T::List(elem_ty) => {
-            let (mut offsets, mut flat) = (Vec::with_capacity(len + 1), Vec::new());
-            offsets.push(0u32);
-            for s in scalars {
-                if let S::List(xs) = s {
-                    flat.extend(xs.iter().cloned());
-                }
-                offsets.push(flat.len() as u32);
-            }
-            let values = scalars_to_column((*elem_ty).clone(), &flat)?;
-            (
-                T::List(elem_ty),
-                ColumnData::List {
-                    offsets,
-                    values: Box::new(values),
-                },
-            )
-        }
-        _ => (
-            T::Variant,
-            ColumnData::Variant(Box::new(
-                crate::model::columnar::variant_column_from_scalars(scalars),
-            )),
-        ),
-    };
-    Ok(ColumnVector::with_validity_and_absent(
-        out_ty, data, val_bm, abs_bm,
-    ))
+    ColumnVector::try_from_scalars(target_ty, scalars).ok_or(EngineError::OutOfMemory)
 }
 
 fn eval_variadic_fold(

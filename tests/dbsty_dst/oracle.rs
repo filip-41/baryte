@@ -16,10 +16,14 @@
 //!    and `SimVfs::durable_file_names()` contains zero orphan files after clean checkpoint + close.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use stury::host::NeverCancel;
 use stury::model::columnar::{OwnedBatch, ScalarValue};
-use stury::ops::store::{ColumnSpec, CommitSeq, DbEngine, Durability, ReadTx, TableDef};
+use stury::ops::query::{QueryEngine, RowLookup, TableSource};
+use stury::ops::store::{
+    ColumnSpec, CommitSeq, DbEngine, DbTableSource, Durability, ReadTx, TableDef,
+};
 
 use crate::sim_vfs::SimVfs;
 
@@ -458,9 +462,10 @@ impl ShadowOracle {
         self.mark_durable_up_to(rec_seq);
 
         // Verify exact bit-level prefix closure across all access paths.
-        let rtx = db
-            .begin_read()
-            .unwrap_or_else(|e| panic!("[{ctx}] begin_read failed after recovery: {e}"));
+        let rtx = Arc::new(
+            db.begin_read()
+                .unwrap_or_else(|e| panic!("[{ctx}] begin_read failed after recovery: {e}")),
+        );
         assert_eq!(
             rtx.read_seq(),
             rec_seq,
@@ -472,9 +477,10 @@ impl ShadowOracle {
 
     /// **Invariants 2, 3, 4 on any `ReadTx`:**
     /// Verifies that `rtx` sees the exact table catalog and bit-exact rows of `H[0..=expected_seq]`,
-    /// AND that `ReadTx::get`, `ReadTx::scan_rows`, full `ReadTx::scan_table`, and projected
-    /// `ReadTx::scan_table` are all bit-identical.
-    pub fn assert_snapshot_matches(&self, rtx: &ReadTx, expected_seq: CommitSeq, ctx: &str) {
+    /// AND that `ReadTx::get`, `ReadTx::scan_rows`, full `ReadTx::scan_table`, projected
+    /// `ReadTx::scan_table`, and `DbTableSource` / `QueryEngine` SQL (`COUNT(*)` + `SELECT *` +
+    /// `RowLookup`) are all bit-identical.
+    pub fn assert_snapshot_matches(&self, rtx: &Arc<ReadTx>, expected_seq: CommitSeq, ctx: &str) {
         assert_eq!(
             rtx.read_seq(),
             expected_seq,
@@ -604,6 +610,89 @@ impl ShadowOracle {
                         panic!(
                             "[{ctx}] INVARIANT 4 VIOLATION: get({tname}, {pk:?}) presence mismatch at seq={expected_seq}: actual={actual:?}, expected={expected_opt:?}"
                         );
+                    }
+                }
+            }
+
+            // Access path E: DbTableSource + QueryEngine SQL parity (`COUNT(*)`, `SELECT *`, `RowLookup`)
+            let src = Arc::new(
+                DbTableSource::from_read_tx(Arc::clone(rtx), tname).unwrap_or_else(|e| {
+                    panic!("[{ctx}] DbTableSource::from_read_tx({tname}) failed: {e}")
+                }),
+            );
+            let qe = QueryEngine::new().with_table(tname, Arc::clone(&src) as Arc<dyn TableSource>);
+            let cnt_rows = qe
+                .query_sql_serial(&format!("SELECT COUNT(*) FROM {tname}"))
+                .unwrap_or_else(|e| panic!("[{ctx}] SQL COUNT(*) on `{tname}` failed: {e}"))
+                .rows();
+            assert_eq!(
+                cnt_rows.len(),
+                1,
+                "[{ctx}] SQL COUNT(*) must return 1 row for `{tname}`"
+            );
+            assert_eq!(
+                cnt_rows[0][0],
+                ScalarValue::Int64(tmodel.rows.len() as i64),
+                "[{ctx}] INVARIANT 4 VIOLATION: SQL COUNT(*) mismatch for `{tname}` at seq={expected_seq}"
+            );
+
+            let sql_rows = qe
+                .query_sql_serial(&format!("SELECT * FROM {tname}"))
+                .unwrap_or_else(|e| panic!("[{ctx}] SQL SELECT * on `{tname}` failed: {e}"))
+                .rows();
+            assert_eq!(
+                sql_rows.len(),
+                tmodel.rows.len(),
+                "[{ctx}] INVARIANT 4 VIOLATION: SQL SELECT * len mismatch for `{tname}` at seq={expected_seq}"
+            );
+            let mut sql_seen = BTreeSet::new();
+            for row in &sql_rows {
+                let pk = tmodel.extract_pk(row);
+                let key = PkKey::from_scalars(&pk);
+                assert!(
+                    sql_seen.insert(key.clone()),
+                    "[{ctx}] duplicate PK {pk:?} from SQL SELECT * on `{tname}`"
+                );
+                let (_, exp_row) = tmodel
+                    .rows
+                    .get(&key)
+                    .unwrap_or_else(|| panic!("[{ctx}] unexpected SQL row PK={pk:?} in `{tname}`"));
+                assert!(
+                    row_bit_eq(row, exp_row),
+                    "[{ctx}] INVARIANT 4 VIOLATION: SQL SELECT * row mismatch for `{tname}` PK={pk:?}"
+                );
+            }
+
+            if def.pk_cols.len() == 1 {
+                let pk_col = def.pk_cols[0];
+                for (key, pk) in tmodel.touched_pks.iter().take(8) {
+                    if pk[0].is_null_or_absent()
+                        || matches!(pk[0], ScalarValue::Float64(f) if f.is_nan())
+                    {
+                        continue;
+                    }
+                    let looked = src
+                        .lookup_rows(pk_col, &pk[0], None, &NeverCancel)
+                        .unwrap_or_else(|e| {
+                            panic!("[{ctx}] RowLookup({tname}, {:?}) failed: {e}", pk[0])
+                        });
+                    let lrows = flatten_owned_batches(&looked);
+                    match tmodel.rows.get(key) {
+                        Some((_, exp_row)) => {
+                            assert_eq!(
+                                lrows.len(),
+                                1,
+                                "[{ctx}] RowLookup expected 1 row for `{tname}` PK={pk:?}"
+                            );
+                            assert!(
+                                row_bit_eq(&lrows[0], exp_row),
+                                "[{ctx}] RowLookup row mismatch for `{tname}` PK={pk:?}"
+                            );
+                        }
+                        None => assert!(
+                            lrows.is_empty(),
+                            "[{ctx}] RowLookup expected 0 rows for deleted PK={pk:?}"
+                        ),
                     }
                 }
             }

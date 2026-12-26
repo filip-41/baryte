@@ -171,6 +171,21 @@ pub const fn unmask_crc32c(masked: u32) -> u32 {
     masked.wrapping_sub(CRC32C_MASK_DELTA).rotate_left(15)
 }
 
+/// Computes the RocksDB-masked Castagnoli CRC-32C checksum of `data`.
+#[inline]
+#[must_use]
+pub fn compute_masked_crc(data: &[u8]) -> u32 {
+    mask_crc32c(crc32c(data))
+}
+
+/// Returns `true` iff `data`'s Castagnoli CRC-32C matches the masked checksum `expected`.
+#[inline]
+#[must_use]
+pub fn verify_masked_crc(data: &[u8], expected: u32) -> bool {
+    let raw = crc32c(data);
+    raw == unmask_crc32c(expected) && mask_crc32c(raw) == expected
+}
+
 const XXH32_P1: u32 = 2_654_435_761;
 const XXH32_P2: u32 = 2_246_822_519;
 const XXH32_P3: u32 = 3_266_489_917;

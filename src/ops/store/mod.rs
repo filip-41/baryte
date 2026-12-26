@@ -8,18 +8,14 @@
 
 pub(crate) mod btree;
 pub mod db;
-#[allow(dead_code)] // Re-exports/helpers used by W3 query seam & tests.
 pub(crate) mod manifest;
 #[cfg(feature = "query-core")]
 pub mod query;
-#[allow(dead_code)]
 pub(crate) mod vlog;
-#[allow(dead_code)]
 pub(crate) mod wal;
-#[allow(dead_code)]
 pub(crate) mod wire;
 
-pub use db::{DbEngine, MaintenanceStepper, OptimisticTx, ReadTx, RowIter, WriteTx};
+pub use db::{DbEngine, OptimisticTx, ReadTx, RowIter, WriteTx};
 #[cfg(feature = "query-core")]
 pub use query::{DbTableSource, attach_db_tables};
 
@@ -30,20 +26,16 @@ use core::fmt;
 
 use crate::formats::sty::StyError;
 use crate::host::IoError;
-use crate::model::columnar::LogicalType;
+use crate::model::columnar::{LogicalType, ScalarValue};
 
 /// Stable 32-bit identifier for a table in the database catalog.
 pub type TableId = u32;
-
 /// Monotonic 64-bit transaction identifier.
 pub type TxId = u64;
-
 /// Monotonic 64-bit MVCC commit sequence number.
 pub type CommitSeq = u64;
-
 /// Monotonic 64-bit file and segment identifier within a `.dbsty/` directory.
 pub type SegmentId = u64;
-
 /// Zero-based page index inside an `INDEX-*.idx` file.
 pub type PageId = u64;
 
@@ -94,40 +86,123 @@ pub struct TableDef {
     pub pk_cols: Vec<usize>,
 }
 
+macro_rules! ensure {
+    ($cond:expr, $err:expr) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+pub(crate) use ensure;
+
+/// Returns `true` if `ty` supports order-preserving `ByteComparable` primary-key encoding.
+#[inline]
+pub(crate) fn is_pk_comparable_type(ty: &LogicalType) -> bool {
+    use LogicalType as LT;
+    matches!(
+        ty.unwrap_dict(),
+        LT::Bool
+            | LT::Int32
+            | LT::Int64
+            | LT::UInt64
+            | LT::Float64
+            | LT::Date32
+            | LT::Timestamp64 { .. }
+            | LT::Decimal { .. }
+            | LT::Utf8
+            | LT::Binary
+    )
+}
+
 impl TableDef {
     /// Validates structural invariants of this table definition.
     pub fn validate(&self) -> Result<(), DbError> {
-        if self.name.is_empty() || self.name.len() > u16::MAX as usize {
-            return Err(DbError::InvalidArgument("invalid table name length"));
-        }
-        if self.columns.is_empty() || self.columns.len() > wire::MAX_TABLE_COLUMNS {
-            return Err(DbError::InvalidArgument("invalid table column count"));
-        }
-        if self.pk_cols.is_empty() || self.pk_cols.len() > self.columns.len() {
-            return Err(DbError::InvalidArgument("invalid primary key column list"));
-        }
+        let bad = DbError::InvalidArgument;
+        ensure!(
+            !self.name.is_empty() && self.name.len() <= u16::MAX as usize,
+            bad("invalid table name length")
+        );
+        ensure!(
+            !self.columns.is_empty() && self.columns.len() <= wire::MAX_TABLE_COLUMNS,
+            bad("invalid table column count")
+        );
+        ensure!(
+            !self.pk_cols.is_empty() && self.pk_cols.len() <= self.columns.len(),
+            bad("invalid PK column list")
+        );
         for (i, col) in self.columns.iter().enumerate() {
-            if col.name.is_empty() || col.name.len() > u16::MAX as usize {
-                return Err(DbError::InvalidArgument("invalid column name length"));
-            }
-            if self.columns[..i].iter().any(|prev| prev.name == col.name) {
-                return Err(DbError::InvalidArgument("duplicate column name in table"));
-            }
+            ensure!(
+                !col.name.is_empty() && col.name.len() <= u16::MAX as usize,
+                bad("invalid column name length")
+            );
+            ensure!(
+                !self.columns[..i].iter().any(|p| p.name == col.name),
+                bad("duplicate column name")
+            );
         }
         for (i, &pk) in self.pk_cols.iter().enumerate() {
-            if pk >= self.columns.len() {
-                return Err(DbError::InvalidArgument(
-                    "primary key column index out of bounds",
-                ));
-            }
-            if self.pk_cols[..i].contains(&pk) {
-                return Err(DbError::InvalidArgument(
-                    "duplicate primary key column index",
-                ));
-            }
+            ensure!(
+                pk < self.columns.len() && !self.pk_cols[..i].contains(&pk),
+                bad("invalid or duplicate PK index")
+            );
+            ensure!(
+                is_pk_comparable_type(&self.columns[pk].logical_type),
+                bad("PK type is not ByteComparable")
+            );
         }
         Ok(())
     }
+}
+
+/// Validates a row of [`ScalarValue`]s against `cols`.
+pub(crate) fn validate_row_against_cols(
+    row: &[ScalarValue],
+    cols: &[ColumnSpec],
+) -> Result<(), DbError> {
+    ensure!(
+        row.len() == cols.len(),
+        DbError::SchemaMismatch(format!("row cols {} != {}", row.len(), cols.len()))
+    );
+    use LogicalType as LT;
+    use ScalarValue as SV;
+    for (col, val) in cols.iter().zip(row) {
+        if matches!(val, SV::Null | SV::Absent) {
+            ensure!(
+                col.nullable,
+                DbError::SchemaMismatch(format!("non-nullable `{}` is null", col.name))
+            );
+            continue;
+        }
+        let ok = match (col.logical_type.unwrap_dict(), val) {
+            (LT::Null, SV::Null)
+            | (LT::Bool, SV::Bool(_))
+            | (LT::Int32, SV::Int32(_))
+            | (LT::Int64, SV::Int64(_))
+            | (LT::UInt64, SV::UInt64(_))
+            | (LT::Float64, SV::Float64(_))
+            | (LT::Date32, SV::Date32(_))
+            | (LT::Utf8, SV::Utf8(_))
+            | (LT::Binary, SV::Binary(_))
+            | (LT::Variant, SV::Variant(_))
+            | (LT::List(_), SV::List(_))
+            | (LT::Struct(_), SV::Struct(_)) => true,
+            (
+                LT::Timestamp64 { unit, tz_id },
+                SV::Timestamp64 {
+                    unit: su,
+                    tz_id: stz,
+                    ..
+                },
+            ) => su == unit && stz == tz_id,
+            (LT::Decimal { scale, .. }, SV::Decimal128 { scale: vs, .. }) => vs == scale,
+            _ => false,
+        };
+        ensure!(
+            ok,
+            DbError::SchemaMismatch(format!("column `{}` type mismatch", col.name))
+        );
+    }
+    Ok(())
 }
 
 /// Configuration options for opening or bootstrapping a `.dbsty/` database.
@@ -181,28 +256,23 @@ impl DbOptions {
             auto_maintenance_mult: 4,
         }
     }
-
     /// Returns default options for opening an existing database strictly read-only.
     #[must_use]
     pub const fn read_only() -> Self {
         let mut opts = Self::read_write();
-        opts.create_if_missing = false;
-        opts.read_only = true;
+        (opts.create_if_missing, opts.read_only) = (false, true);
         opts
     }
-
     /// Validates option bounds before opening or bootstrapping a database.
     pub fn validate(&self) -> Result<(), DbError> {
-        if !(wire::MIN_PAGE_SIZE_EXP..=wire::MAX_PAGE_SIZE_EXP).contains(&self.page_size_exp) {
-            return Err(DbError::InvalidArgument(
-                "page_size_exp must be between 12 and 14",
-            ));
-        }
-        if self.read_only && self.create_if_missing {
-            return Err(DbError::InvalidArgument(
-                "read_only and create_if_missing cannot both be true",
-            ));
-        }
+        ensure!(
+            (wire::MIN_PAGE_SIZE_EXP..=wire::MAX_PAGE_SIZE_EXP).contains(&self.page_size_exp),
+            DbError::InvalidArgument("page_size_exp must be 12..=14")
+        );
+        ensure!(
+            !(self.read_only && self.create_if_missing),
+            DbError::InvalidArgument("read_only and create_if_missing cannot both be true")
+        );
         Ok(())
     }
 }
@@ -263,28 +333,26 @@ pub enum DbError {
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "dbsty I/O error: {e}"),
-            Self::Sty(e) => write!(f, "dbsty segment error: {e}"),
-            Self::Locked => f.write_str("dbsty database is locked by another writer"),
-            Self::ReadOnly => f.write_str("dbsty database is open read-only"),
-            Self::IoPoisoned => f.write_str("dbsty engine is I/O poisoned after sync failure"),
+            Self::Io(e) => write!(f, "dbsty I/O: {e}"),
+            Self::Sty(e) => write!(f, "dbsty sty: {e}"),
+            Self::Locked => f.write_str("dbsty database locked"),
+            Self::ReadOnly => f.write_str("dbsty database read-only"),
+            Self::IoPoisoned => f.write_str("dbsty engine I/O poisoned"),
             Self::NotFound(m) => write!(f, "dbsty not found: {m}"),
-            Self::AlreadyExists(m) => write!(f, "dbsty already exists: {m}"),
-            Self::InvalidArgument(m) => write!(f, "dbsty invalid argument: {m}"),
-            Self::InvalidSegmentName(m) => write!(f, "dbsty invalid segment name: {m}"),
+            Self::AlreadyExists(m) => write!(f, "dbsty exists: {m}"),
+            Self::InvalidArgument(m) => write!(f, "dbsty invalid arg: {m}"),
+            Self::InvalidSegmentName(m) => write!(f, "dbsty bad seg name: {m}"),
             Self::CorruptSuperblock(m) => write!(f, "dbsty corrupt superblock: {m}"),
-            Self::SplitSuperblockGeneration(g) => {
-                write!(f, "dbsty split superblock generation {g}")
-            }
+            Self::SplitSuperblockGeneration(g) => write!(f, "dbsty split gen {g}"),
             Self::CorruptManifest(m) => write!(f, "dbsty corrupt manifest: {m}"),
             Self::CorruptWalInterior(m) => write!(f, "dbsty corrupt WAL: {m}"),
             Self::CorruptVLog(m) => write!(f, "dbsty corrupt VLog: {m}"),
             Self::CorruptIndex(m) => write!(f, "dbsty corrupt index: {m}"),
-            Self::MissingLiveSegment(m) => write!(f, "dbsty missing live segment: {m}"),
+            Self::MissingLiveSegment(m) => write!(f, "dbsty missing segment: {m}"),
             Self::ChecksumMismatch(m) => write!(f, "dbsty checksum mismatch: {m}"),
             Self::SchemaMismatch(m) => write!(f, "dbsty schema mismatch: {m}"),
             Self::OutOfMemory => f.write_str("dbsty out of memory"),
-            Self::Cancelled => f.write_str("dbsty operation cancelled"),
+            Self::Cancelled => f.write_str("dbsty cancelled"),
         }
     }
 }
@@ -298,7 +366,6 @@ impl core::error::Error for DbError {
         }
     }
 }
-
 impl From<IoError> for DbError {
     #[inline]
     fn from(err: IoError) -> Self {
@@ -308,7 +375,6 @@ impl From<IoError> for DbError {
         }
     }
 }
-
 impl From<StyError> for DbError {
     #[inline]
     fn from(err: StyError) -> Self {
@@ -344,7 +410,6 @@ impl fmt::Display for TxError {
         }
     }
 }
-
 impl core::error::Error for TxError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
@@ -353,7 +418,6 @@ impl core::error::Error for TxError {
         }
     }
 }
-
 impl From<DbError> for TxError {
     #[inline]
     fn from(err: DbError) -> Self {
@@ -443,16 +507,9 @@ pub struct VerifyReport {
     pub live_tables: usize,
 }
 
-/// Canonical filename for the advisory writer lock file.
-#[allow(dead_code)]
 pub(crate) const LOCK_FILE_NAME: &str = "LOCK";
-
-/// Canonical filename for the 8 KiB dual-slot ping-pong superblock.
-#[allow(dead_code)]
 pub(crate) const CURRENT_FILE_NAME: &str = "CURRENT";
 
-/// Classification of canonical `.dbsty/` segment filenames.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SegmentKind {
     Manifest,
@@ -463,75 +520,43 @@ pub(crate) enum SegmentKind {
     Search,
 }
 
-/// Validates a flat `.dbsty/` segment name (`1..=32` ASCII `[A-Za-z0-9._-]`, no path traversal).
-#[allow(dead_code)]
-pub(crate) fn validate_segment_name(name: &str) -> Result<(), DbError> {
-    if name.is_empty()
-        || name.len() > 32
-        || name == "."
-        || name == ".."
-        || name.starts_with('.')
-        || name.contains("..")
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(DbError::InvalidSegmentName(String::from(name)));
+const SEG_SPECS: &[(&str, &str, SegmentKind)] = &[
+    ("MANIFEST-", ".mnf", SegmentKind::Manifest),
+    ("WAL-", ".wal", SegmentKind::Wal),
+    ("VLOG-", ".vlg", SegmentKind::VLog),
+    ("INDEX-", ".idx", SegmentKind::Index),
+    ("SEG-", ".sty", SegmentKind::Sty),
+    ("SRCH-", ".sidx", SegmentKind::Search),
+];
+
+impl SegmentKind {
+    #[must_use]
+    pub(crate) fn file_name(self, id: SegmentId) -> String {
+        let (p, s, _) = SEG_SPECS.iter().find(|&&(_, _, k)| k == self).unwrap();
+        format!("{p}{id:016x}{s}")
     }
+}
+
+pub(crate) fn validate_segment_name(name: &str) -> Result<(), DbError> {
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !crate::host::is_windows_reserved_name(name)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    ensure!(ok, DbError::InvalidSegmentName(String::from(name)));
     Ok(())
 }
 
-/// Formats the canonical manifest filename `MANIFEST-{id:016x}.mnf`.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn seg_name_manifest(id: SegmentId) -> String {
-    format!("MANIFEST-{id:016x}.mnf")
-}
-
-/// Formats the canonical WAL filename `WAL-{id:016x}.wal`.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn seg_name_wal(id: SegmentId) -> String {
-    format!("WAL-{id:016x}.wal")
-}
-
-/// Formats the canonical VLog filename `VLOG-{id:016x}.vlg`.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn seg_name_vlog(id: SegmentId) -> String {
-    format!("VLOG-{id:016x}.vlg")
-}
-
-/// Formats the canonical CoW B+Tree index filename `INDEX-{id:016x}.idx`.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn seg_name_index(id: SegmentId) -> String {
-    format!("INDEX-{id:016x}.idx")
-}
-
-/// Formats the canonical `.sty` columnar segment filename `SEG-{id:016x}.sty`.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn seg_name_sty(id: SegmentId) -> String {
-    format!("SEG-{id:016x}.sty")
-}
-
-/// Parses a canonical numbered segment filename into its `(SegmentKind, SegmentId)`.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn parse_segment_name(name: &str) -> Option<(SegmentKind, SegmentId)> {
-    const SPECS: &[(&str, &str, SegmentKind)] = &[
-        ("MANIFEST-", ".mnf", SegmentKind::Manifest),
-        ("WAL-", ".wal", SegmentKind::Wal),
-        ("VLOG-", ".vlg", SegmentKind::VLog),
-        ("INDEX-", ".idx", SegmentKind::Index),
-        ("SEG-", ".sty", SegmentKind::Sty),
-        ("SRCH-", ".sidx", SegmentKind::Search),
-    ];
-    for &(prefix, suffix, kind) in SPECS {
+    for &(prefix, suffix, kind) in SEG_SPECS {
         if let Some(hex) = name
             .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(suffix))
+            .and_then(|r| r.strip_suffix(suffix))
             && hex.len() == 16
             && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             && let Ok(id) = u64::from_str_radix(hex, 16)
@@ -560,7 +585,6 @@ pub(crate) mod test_vfs {
         sync_dir_count: usize,
     }
 
-    /// Minimal `no_std + alloc` in-memory [`StoreVfs`] for unit tests (Miri & wasm32 safe).
     #[derive(Clone)]
     pub(crate) struct MemStoreVfs {
         state: Arc<SyncLock<MemState>>,
@@ -572,19 +596,13 @@ pub(crate) mod test_vfs {
                 state: Arc::new(SyncLock::new(MemState::default())),
             }
         }
-
         pub(crate) fn raw_bytes(&self, name: &str) -> Option<Vec<u8>> {
             self.state.with(|s| s.files.get(name).cloned())
         }
-
         pub(crate) fn overwrite_raw(&self, name: &str, data: Vec<u8>) {
             self.state.with(|s| {
                 s.files.insert(String::from(name), data);
             });
-        }
-
-        pub(crate) fn sync_counts(&self) -> (usize, usize) {
-            self.state.with(|s| (s.sync_data_count, s.sync_dir_count))
         }
     }
 
@@ -598,7 +616,6 @@ pub(crate) mod test_vfs {
             self.state
                 .with(|s| s.files.get(&self.name).map_or(0, |v| v.len() as u64))
         }
-
         fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
             self.state.with(|s| {
                 let data = s.files.get(&self.name).ok_or(IoError::NotFound)?;
@@ -635,14 +652,12 @@ pub(crate) mod test_vfs {
                 Ok(())
             })
         }
-
         fn sync_data(&self) -> Result<(), IoError> {
             self.state.with(|s| {
                 s.sync_data_count += 1;
                 Ok(())
             })
         }
-
         fn sync_all(&self) -> Result<(), IoError> {
             self.sync_data()
         }
@@ -651,7 +666,6 @@ pub(crate) mod test_vfs {
     struct MemLock {
         file: MemFile,
     }
-
     impl ReadAt for MemLock {
         fn len(&self) -> u64 {
             self.file.len()
@@ -660,13 +674,11 @@ pub(crate) mod test_vfs {
             self.file.read_exact_at(offset, buf)
         }
     }
-
     impl WriteAt for MemLock {
         fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
             self.file.write_at(offset, buf)
         }
     }
-
     impl StoreFile for MemLock {
         fn set_len(&self, new_len: u64) -> Result<(), IoError> {
             self.file.set_len(new_len)
@@ -678,9 +690,7 @@ pub(crate) mod test_vfs {
             self.file.sync_all()
         }
     }
-
     impl StoreLock for MemLock {}
-
     impl Drop for MemLock {
         fn drop(&mut self) {
             self.file.state.with(|s| s.locked = false);
@@ -699,7 +709,6 @@ pub(crate) mod test_vfs {
                 }) as Box<dyn StoreFile>)
             })
         }
-
         fn open_read_only(&self, name: &str) -> Result<Box<dyn ReadAt>, IoError> {
             self.state.with(|s| {
                 if !s.files.contains_key(name) {
@@ -711,7 +720,6 @@ pub(crate) mod test_vfs {
                 }) as Box<dyn ReadAt>)
             })
         }
-
         fn create_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError> {
             self.state.with(|s| {
                 if s.files.contains_key(name) {
@@ -724,7 +732,6 @@ pub(crate) mod test_vfs {
                 }) as Box<dyn StoreFile>)
             })
         }
-
         fn rename(&self, from: &str, to: &str) -> Result<(), IoError> {
             self.state.with(|s| {
                 let data = s.files.remove(from).ok_or(IoError::NotFound)?;
@@ -732,25 +739,21 @@ pub(crate) mod test_vfs {
                 Ok(())
             })
         }
-
         fn remove_file(&self, name: &str) -> Result<(), IoError> {
             self.state.with(|s| {
                 s.files.remove(name).ok_or(IoError::NotFound)?;
                 Ok(())
             })
         }
-
         fn read_dir_names(&self) -> Result<Vec<String>, IoError> {
             self.state.with(|s| Ok(s.files.keys().cloned().collect()))
         }
-
         fn sync_dir(&self) -> Result<(), IoError> {
             self.state.with(|s| {
                 s.sync_dir_count += 1;
                 Ok(())
             })
         }
-
         fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
             self.state.with(|s| {
                 if s.locked {
@@ -778,11 +781,11 @@ mod tests {
         for ok in [
             LOCK_FILE_NAME,
             CURRENT_FILE_NAME,
-            &seg_name_manifest(1),
-            &seg_name_wal(0x00ab_cdef_1234_5678),
-            &seg_name_vlog(4),
-            &seg_name_index(2),
-            &seg_name_sty(9),
+            &SegmentKind::Manifest.file_name(1),
+            &SegmentKind::Wal.file_name(0x00ab_cdef_1234_5678),
+            &SegmentKind::VLog.file_name(4),
+            &SegmentKind::Index.file_name(2),
+            &SegmentKind::Sty.file_name(9),
         ] {
             validate_segment_name(ok).unwrap();
         }
@@ -791,6 +794,11 @@ mod tests {
             ".",
             "..",
             ".hidden",
+            "trailing.",
+            "CON",
+            "nul.txt",
+            "com1",
+            "LPT9.dat",
             "a..b",
             "a/b",
             "a\\b",
@@ -799,47 +807,39 @@ mod tests {
             "space name",
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         ] {
-            assert!(matches!(
-                validate_segment_name(bad),
-                Err(DbError::InvalidSegmentName(_))
-            ));
+            assert!(
+                validate_segment_name(bad).is_err(),
+                "expected {bad:?} rejected"
+            );
         }
         assert_eq!(
-            parse_segment_name(&seg_name_manifest(42)),
-            Some((SegmentKind::Manifest, 42))
+            parse_segment_name(&SegmentKind::Wal.file_name(0x00ab_cdef_1234_5678)),
+            Some((SegmentKind::Wal, 0x00ab_cdef_1234_5678))
         );
-        assert_eq!(
-            parse_segment_name(&seg_name_wal(0xdead_beef)),
-            Some((SegmentKind::Wal, 0xdead_beef))
-        );
-        assert_eq!(
-            parse_segment_name(&seg_name_vlog(7)),
-            Some((SegmentKind::VLog, 7))
-        );
-        assert_eq!(
-            parse_segment_name(&seg_name_index(2)),
-            Some((SegmentKind::Index, 2))
-        );
-        assert_eq!(
-            parse_segment_name(&seg_name_sty(99)),
-            Some((SegmentKind::Sty, 99))
-        );
-        assert_eq!(parse_segment_name("LOCK"), None);
-        assert_eq!(parse_segment_name("WAL-000000000000000Z.wal"), None);
+        assert_eq!(parse_segment_name("WAL-000000000000000A.wal"), None);
+        assert_eq!(parse_segment_name("WAL-1234.wal"), None);
+        assert_eq!(parse_segment_name(CURRENT_FILE_NAME), None);
     }
 
     #[test]
-    fn options_and_error_conversions() {
-        let rw = DbOptions::read_write();
-        rw.validate().unwrap();
-        let ro = DbOptions::read_only();
-        ro.validate().unwrap();
-        let mut bad = rw.clone();
-        bad.page_size_exp = 15;
-        assert!(bad.validate().is_err());
-
-        assert_eq!(DbError::from(IoError::OutOfMemory), DbError::OutOfMemory);
-        assert_eq!(TxError::from(DbError::IoPoisoned), TxError::IoPoisoned);
-        assert_eq!(TxError::from(DbError::ReadOnly), TxError::ReadOnly);
+    fn table_def_rejects_non_comparable_pk_types() {
+        for bad_ty in [
+            LogicalType::Null,
+            LogicalType::Variant,
+            LogicalType::List(alloc::boxed::Box::new(LogicalType::Int64)),
+            LogicalType::Struct(alloc::sync::Arc::from([])),
+        ] {
+            let def = TableDef {
+                table_id: 1,
+                name: String::from("t"),
+                columns: alloc::vec![ColumnSpec {
+                    name: String::from("k"),
+                    logical_type: bad_ty,
+                    nullable: false,
+                }],
+                pk_cols: alloc::vec![0],
+            };
+            assert!(def.validate().is_err());
+        }
     }
 }

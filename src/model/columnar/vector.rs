@@ -1133,4 +1133,272 @@ impl<'src> ColumnVector<'src> {
     pub fn slice_row_typed_scalar(&self, row: usize) -> ScalarValue {
         self.row_scalar(row, true)
     }
+
+    /// Builds a dense typed [`ColumnVector<'static>`] from owned [`ScalarValue`]s using fallible
+    /// allocations (`None` on OOM), preserving both `validity` and `absent` bitmaps as well as
+    /// `Variant` dictionary metadata.
+    #[must_use]
+    pub fn try_from_scalars(
+        target_ty: LogicalType,
+        scalars: &[ScalarValue],
+    ) -> Option<ColumnVector<'static>> {
+        use super::TimeUnit;
+        use LogicalType as T;
+        use ScalarValue as S;
+
+        let len = scalars.len();
+        let (mut val_bm, mut abs_bm): (Option<ValidityBitmap>, Option<Box<ValidityBitmap>>) =
+            (None, None);
+        for (i, s) in scalars.iter().enumerate() {
+            match s {
+                S::Null => val_bm
+                    .get_or_insert_with(|| ValidityBitmap::all_valid(len))
+                    .set_null(i),
+                S::Absent => {
+                    val_bm
+                        .get_or_insert_with(|| ValidityBitmap::all_valid(len))
+                        .set_null(i);
+                    abs_bm
+                        .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(len)))
+                        .set_valid(i);
+                }
+                _ => {}
+            }
+        }
+
+        fn rescale_i128(v: i128, src_scale: i8, dst_scale: i8) -> i128 {
+            let diff = i32::from(dst_scale) - i32::from(src_scale);
+            let sat = if v < 0 { i128::MIN } else { i128::MAX };
+            if diff == 0 || v == 0 {
+                v
+            } else if diff > 0 {
+                10i128
+                    .checked_pow(diff as u32)
+                    .and_then(|f| v.checked_mul(f))
+                    .unwrap_or(sat)
+            } else {
+                10i128.checked_pow((-diff) as u32).map_or(0, |f| v / f)
+            }
+        }
+
+        fn decimal_to_f64_lossy(v: i128, scale: i8) -> f64 {
+            if v == 0 {
+                return 0.0;
+            }
+            if scale == 0 {
+                return v as f64;
+            }
+            let (mut val, mut rem) = (v as f64, scale.unsigned_abs());
+            while rem > 0 {
+                let mut exp = rem.min(127);
+                let (mut factor, mut base) = (1.0f64, 10.0f64);
+                while exp > 0 {
+                    if (exp & 1) != 0 {
+                        factor *= base;
+                    }
+                    base *= base;
+                    exp >>= 1;
+                }
+                if scale > 0 {
+                    val /= factor;
+                } else {
+                    val *= factor;
+                }
+                rem -= rem.min(127);
+            }
+            val
+        }
+
+        let target_ty = match target_ty {
+            T::Dict { value_type, .. } => *value_type,
+            other => other,
+        };
+
+        macro_rules! flat {
+            ($var:ident, |$s:ident| $e:expr) => {{
+                let mut v = Vec::new();
+                v.try_reserve_exact(len).ok()?;
+                for $s in scalars {
+                    v.push($e);
+                }
+                ColumnData::$var(v)
+            }};
+        }
+
+        let (out_ty, data) = match target_ty {
+            T::Null => (
+                T::Null,
+                ColumnData::Constant {
+                    value: S::Null,
+                    len,
+                },
+            ),
+            T::Bool => (
+                T::Bool,
+                flat!(FlatBool, |s| u8::from(matches!(s, S::Bool(true)))),
+            ),
+            ty @ (T::Int32 | T::Date32) => (
+                ty,
+                flat!(FlatI32, |s| match *s {
+                    S::Int32(x) | S::Date32(x) => x,
+                    S::Int64(x) => x as i32,
+                    _ => 0,
+                }),
+            ),
+            T::Int64 => (
+                T::Int64,
+                flat!(FlatI64, |s| match *s {
+                    S::Int64(x) | S::Timestamp64 { ticks: x, .. } => x,
+                    S::Int32(x) | S::Date32(x) => i64::from(x),
+                    S::UInt64(x) => x as i64,
+                    _ => 0,
+                }),
+            ),
+            ty @ T::Timestamp64 { unit, .. } => (
+                ty,
+                flat!(FlatI64, |s| match *s {
+                    S::Timestamp64 {
+                        ticks, unit: su, ..
+                    } => su.convert_ticks(ticks, unit).unwrap_or(if ticks < 0 {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    }),
+                    S::Date32(d) => TimeUnit::Second
+                        .convert_ticks(i64::from(d) * 86_400, unit)
+                        .unwrap_or(if d < 0 { i64::MIN } else { i64::MAX }),
+                    S::Int64(x) => x,
+                    S::Int32(x) => i64::from(x),
+                    S::UInt64(x) => x as i64,
+                    _ => 0,
+                }),
+            ),
+            T::UInt64 => (
+                T::UInt64,
+                flat!(FlatU64, |s| match *s {
+                    S::UInt64(x) => x,
+                    S::Int64(x) => x as u64,
+                    S::Int32(x) => x as u64,
+                    _ => 0,
+                }),
+            ),
+            T::Float64 => (
+                T::Float64,
+                flat!(FlatF64, |s| match *s {
+                    S::Float64(x) => x,
+                    S::Int64(x) => x as f64,
+                    S::Int32(x) => f64::from(x),
+                    S::UInt64(x) => x as f64,
+                    S::Decimal128 { value, scale, .. } => decimal_to_f64_lossy(value, scale),
+                    _ => 0.0,
+                }),
+            ),
+            ty @ T::Decimal { precision, scale } => {
+                let extract = |s: &S| -> i128 {
+                    let (v, ss) = match *s {
+                        S::Decimal128 {
+                            value, scale: ss, ..
+                        } => (value, ss),
+                        S::Int128(v) => (v, 0),
+                        S::Int64(x) => (i128::from(x), 0),
+                        S::Int32(x) => (i128::from(x), 0),
+                        S::UInt64(x) => (i128::from(x), 0),
+                        _ => return 0,
+                    };
+                    rescale_i128(v, ss, scale)
+                };
+                let d = match precision {
+                    0..=9 => flat!(FlatI32, |s| {
+                        extract(s).clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+                    }),
+                    10..=18 => flat!(FlatI64, |s| {
+                        extract(s).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+                    }),
+                    _ => flat!(FlatI128, |s| extract(s)),
+                };
+                (ty, d)
+            }
+            ty @ (T::Utf8 | T::Binary) => {
+                let mut views = Vec::new();
+                views.try_reserve_exact(len).ok()?;
+                let (mut cur, mut buffers) = (Vec::new(), BufferBackingList::Empty);
+                for s in scalars {
+                    let b: &[u8] = match s {
+                        S::Utf8(st) => st.as_bytes(),
+                        S::Binary(b) => b.as_slice(),
+                        _ => b"",
+                    };
+                    if let Some(inline) = StringView::try_new_inline(b) {
+                        views.push(inline);
+                    } else {
+                        if !cur.is_empty() && cur.len().saturating_add(b.len()) > MAX_PACK_BUF_BYTES
+                        {
+                            let flushed = core::mem::take(&mut cur);
+                            let _ = buffers.push(BufferBacking::from_vec(flushed));
+                        }
+                        let bidx = u32::try_from(buffers.len()).ok()?;
+                        let off = u32::try_from(cur.len()).ok()?;
+                        cur.try_reserve(b.len()).ok()?;
+                        cur.extend_from_slice(b);
+                        views.push(StringView::new_outline(b, bidx, off));
+                    }
+                }
+                if !cur.is_empty() {
+                    let _ = buffers.push(BufferBacking::from_vec(cur));
+                }
+                (ty, ColumnData::StringView { views, buffers })
+            }
+            T::List(elem_ty) => {
+                let mut offsets = Vec::new();
+                offsets.try_reserve_exact(len.checked_add(1)?).ok()?;
+                offsets.push(0u32);
+                let mut flat = Vec::new();
+                for s in scalars {
+                    if let S::List(xs) = s {
+                        flat.try_reserve(xs.len()).ok()?;
+                        flat.extend(xs.iter().cloned());
+                    }
+                    offsets.push(u32::try_from(flat.len()).ok()?);
+                }
+                let values = Self::try_from_scalars((*elem_ty).clone(), &flat)?;
+                (
+                    T::List(elem_ty),
+                    ColumnData::List {
+                        offsets,
+                        values: Box::new(values),
+                    },
+                )
+            }
+            T::Struct(fields) => {
+                let mut cols = Vec::new();
+                cols.try_reserve_exact(fields.len()).ok()?;
+                let mut col_buf = Vec::new();
+                col_buf.try_reserve_exact(len).ok()?;
+                for (fi, (fname, fty)) in fields.iter().enumerate() {
+                    col_buf.clear();
+                    for s in scalars {
+                        col_buf.push(match s {
+                            S::Struct(sf) => sf.get(fi).map_or(S::Null, |(_, v)| v.clone()),
+                            _ => S::Null,
+                        });
+                    }
+                    cols.push((
+                        fname.clone(),
+                        Self::try_from_scalars(fty.clone(), &col_buf)?,
+                    ));
+                }
+                (T::Struct(fields), ColumnData::Struct { fields: cols, len })
+            }
+            T::Variant => (
+                T::Variant,
+                ColumnData::Variant(Box::new(super::variant::variant_column_from_scalars(
+                    scalars,
+                ))),
+            ),
+            T::Dict { .. } => unreachable!(),
+        };
+        Some(ColumnVector::with_validity_and_absent(
+            out_ty, data, val_bm, abs_bm,
+        ))
+    }
 }

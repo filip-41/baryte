@@ -1005,3 +1005,9 @@ fn vopr_bit_rot_corruption_sweep() {
 fn vopr_mvcc_si_fcw_and_space_leak_stress() {
     campaigns::run_mvcc_si_fcw_and_space_leak_campaign();
 }
+
+#[cfg(feature = "dbsty")]
+#[test]
+fn vopr_p0_p1_acid_fault_and_rollover_regressions() {
+    campaigns::run_p0_p1_acid_and_fault_regressions();
+}

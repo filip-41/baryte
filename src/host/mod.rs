@@ -11,6 +11,8 @@ pub(crate) mod parallel;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod pool;
 
+#[allow(unused_imports)]
+pub(crate) use io::is_windows_reserved_name;
 pub use io::{
     ByteRead, ByteWrite, Clock, IoError, MemSpillIo, NoopClock, OwnedReadAt, ReadAt,
     ReadAtByteRead, Rng, SliceReadAt, SpillFile, SpillIo, SplitMix64, StoreFile, StoreLock,
