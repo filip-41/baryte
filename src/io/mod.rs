@@ -13,7 +13,7 @@ pub mod zip;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::host::{IoError, SyncLock};
+use crate::host::{IoError, ReadAt, SyncLock};
 use crate::model::columnar::BudgetAccount;
 
 /// RFC 7464 JSON Text Sequences record separator byte (`0x1E`).
@@ -160,6 +160,167 @@ pub(crate) fn snap_chunk_end(buf: &[u8], target: usize, framing: RecordFraming) 
             memchr::memchr(RECORD_SEPARATOR, &buf[target..]).map_or(buf.len(), |rel| target + rel)
         }
     }
+}
+
+/// Reads up to `dst.len()` bytes from `reader` at `offset` across short reads until filled or EOF.
+#[allow(dead_code)]
+pub(crate) fn read_all_at(
+    reader: &dyn ReadAt,
+    mut offset: u64,
+    mut dst: &mut [u8],
+) -> Result<usize, IoError> {
+    let mut total = 0usize;
+    while !dst.is_empty() {
+        let n = reader.read_at(offset, dst)?;
+        if n == 0 {
+            break;
+        }
+        (total, offset, dst) = (total + n, offset.saturating_add(n as u64), &mut dst[n..]);
+    }
+    Ok(total)
+}
+
+/// Snapped span owning every `\n`-delimited line starting in `[chunk_start, chunk_end)`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineChunkSpan {
+    pub(crate) read_base: u64,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) skipped_nl: bool,
+}
+
+#[inline]
+fn snap_line_start(buf: &[u8], start: u64, want: usize) -> Option<(usize, bool)> {
+    if start == 0 {
+        Some((0, false))
+    } else {
+        memchr::memchr(b'\n', &buf[..want.min(buf.len())]).map(|p| (p + 1, p > 0))
+    }
+}
+
+/// Computes the line-snapped span inside an in-memory `full` slice for `[start, end)`.
+#[allow(dead_code)]
+pub(crate) fn snap_line_chunk_slice(
+    full: &[u8],
+    start: u64,
+    end: u64,
+) -> Result<Option<LineChunkSpan>, IoError> {
+    let file_len = full.len() as u64;
+    if start >= end || start >= file_len {
+        return Ok(None);
+    }
+    let (end, read_base) = (end.min(file_len), start.saturating_sub(1));
+    let (rb, lead, want) = (
+        usize::try_from(read_base).map_err(|_| IoError::OutOfMemory)?,
+        (start - read_base) as usize,
+        usize::try_from(end - start).map_err(|_| IoError::OutOfMemory)?,
+    );
+    let tail = &full[rb..];
+    let Some((start_in, skipped_nl)) = snap_line_start(tail, start, want) else {
+        return Ok(None);
+    };
+    let end_in = if end >= file_len {
+        tail.len()
+    } else {
+        let from = (lead + want).saturating_sub(1);
+        memchr::memchr(b'\n', &tail[from..]).map_or(tail.len(), |rel| from + rel + 1)
+    };
+    Ok((start_in < end_in).then_some(LineChunkSpan {
+        read_base,
+        start: start_in,
+        end: end_in,
+        skipped_nl,
+    }))
+}
+
+/// Loads the line-snapped chunk owning every `\n`-delimited line starting in `[start, end)` from
+/// `reader` into `buf` (`<= max_bytes`), returning `Ok(None)` on concurrent truncation (`got == 0`).
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn read_line_snapped_chunk<E>(
+    reader: &dyn ReadAt,
+    start: u64,
+    end: u64,
+    overhang: usize,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+    mut before_grow: impl FnMut(usize) -> Result<(), E>,
+    map_io: impl Fn(IoError) -> E,
+) -> Result<Option<LineChunkSpan>, E> {
+    let file_len = reader.len();
+    if start >= end || start >= file_len {
+        return Ok(None);
+    }
+    let (end, read_base) = (end.min(file_len), start.saturating_sub(1));
+    let (lead, want, max_avail) = (
+        (start - read_base) as usize,
+        usize::try_from(end - start).map_err(|_| map_io(IoError::OutOfMemory))?,
+        usize::try_from(file_len - read_base).unwrap_or(usize::MAX),
+    );
+    let init_len = lead
+        .saturating_add(want)
+        .saturating_add(usize::from(end < file_len) * overhang)
+        .min(max_avail);
+    if init_len > max_bytes {
+        return Err(map_io(IoError::OutOfMemory));
+    }
+    let mut ensure_buf = |target: usize, b: &mut Vec<u8>| -> Result<(), E> {
+        before_grow(target)?;
+        if b.len() < target {
+            b.try_reserve(target - b.len())
+                .map_err(|_| map_io(IoError::OutOfMemory))?;
+            b.resize(target, 0);
+        }
+        Ok(())
+    };
+    ensure_buf(init_len, buf)?;
+    let mut got = read_all_at(reader, read_base, &mut buf[..init_len]).map_err(&map_io)?;
+    if got == 0 {
+        return Ok(None);
+    }
+    let Some((start_in, skipped_nl)) = snap_line_start(&buf[..got], start, want) else {
+        return Ok(None);
+    };
+    let (mut from, mut step, mut eof) = (
+        (lead + want).saturating_sub(1),
+        overhang.max(4096),
+        got < init_len,
+    );
+    let end_in = if end >= file_len {
+        got
+    } else {
+        loop {
+            if from < got
+                && let Some(rel) = memchr::memchr(b'\n', &buf[from..got])
+            {
+                break from + rel + 1;
+            }
+            if eof || read_base.saturating_add(got as u64) >= file_len {
+                break got;
+            }
+            if got >= max_bytes {
+                return Err(map_io(IoError::OutOfMemory));
+            }
+            let capped = got
+                .checked_add(step.min(max_avail.saturating_sub(got)))
+                .ok_or_else(|| map_io(IoError::OutOfMemory))?
+                .min(max_bytes);
+            step = step.saturating_mul(2).min(1024 * 1024);
+            ensure_buf(capped, buf)?;
+            let n = read_all_at(reader, read_base + got as u64, &mut buf[got..capped])
+                .map_err(&map_io)?;
+            if n == 0 {
+                break got;
+            }
+            (from, got, eof) = (got, got + n, n < capped - got);
+        }
+    };
+    Ok((start_in < end_in).then_some(LineChunkSpan {
+        read_base,
+        start: start_in,
+        end: end_in,
+        skipped_nl,
+    }))
 }
 
 #[cfg(test)]
