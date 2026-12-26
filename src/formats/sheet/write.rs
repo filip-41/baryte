@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::host::ByteWrite;
-use crate::io::zip::{ZipArchive, ZipWriter};
+use crate::io::zip::{ZipArchive, ZipError, ZipStreamWriter, ZipWriter};
 use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, TimeUnit, VectorBatch,
 };
@@ -169,15 +169,23 @@ pub fn patch_workbook(
 }
 
 fn resolve_sheet_target(wb: &WorkbookData, target: &SheetTarget) -> Result<usize, SheetError> {
+    let not_found = |req: String| {
+        if wb.sheets.is_empty() {
+            SheetError::SheetNotFound(format!("{req} (workbook has no sheets)"))
+        } else {
+            let avail: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+            SheetError::SheetNotFound(format!("{req} (available: {})", avail.join(", ")))
+        }
+    };
     match target {
         SheetTarget::Index(i) => (*i < wb.sheets.len())
             .then_some(*i)
-            .ok_or_else(|| SheetError::SheetNotFound(format!("sheet index {i}"))),
+            .ok_or_else(|| not_found(format!("sheet index {i}"))),
         SheetTarget::Name(name) => wb
             .sheets
             .iter()
             .position(|s| s.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| SheetError::SheetNotFound(name.clone())),
+            .ok_or_else(|| not_found(name.clone())),
     }
 }
 
@@ -1533,65 +1541,6 @@ fn push_ods_text_line(dst: &mut Vec<u8>, line: &str) {
     }
 }
 
-fn append_batch_rows(
-    cells: &mut BTreeMap<CellCoord, CellData>,
-    row_cursor: &mut u32,
-    batch: &VectorBatch<'_>,
-) {
-    for logical_r in 0..batch.len() {
-        let phys_r = batch
-            .sel
-            .as_ref()
-            .map_or(logical_r, |s| s[logical_r] as usize);
-        for (ci, col) in batch.columns.iter().enumerate() {
-            let cv = column_cell_at(col, phys_r);
-            if !matches!(cv, CellValue::Empty) {
-                cells.insert(CellCoord::new(*row_cursor, ci as u32), CellData::value(cv));
-            }
-        }
-        *row_cursor = row_cursor.saturating_add(1);
-    }
-}
-
-fn insert_header_row<'a>(
-    cells: &mut BTreeMap<CellCoord, CellData>,
-    names: impl Iterator<Item = &'a str>,
-) {
-    for (ci, name) in names.enumerate() {
-        cells.insert(
-            CellCoord::new(0, ci as u32),
-            CellData::value(CellValue::Str(name.to_string())),
-        );
-    }
-}
-
-/// Builds a single-sheet [`WorkbookData`] from columnar [`OwnedBatch`]es and a [`SheetSchema`].
-#[must_use]
-pub(super) fn batches_to_workbook(
-    format: SheetFormat,
-    sheet_name: &str,
-    schema: &SheetSchema,
-    batches: &[OwnedBatch],
-) -> WorkbookData {
-    let (mut cells, mut row_cursor) = (BTreeMap::new(), u32::from(schema.has_header));
-    if schema.has_header {
-        insert_header_row(&mut cells, schema.columns.iter().map(|c| c.name.as_str()));
-    }
-    for batch in batches {
-        append_batch_rows(&mut cells, &mut row_cursor, batch);
-    }
-    WorkbookData {
-        format,
-        date_1904: false,
-        sheets: vec![SheetData {
-            name: sheet_name.to_string(),
-            cells,
-            num_rows: row_cursor,
-            num_cols: schema.columns.len() as u32,
-        }],
-    }
-}
-
 fn ticks_to_micros(ticks: i64, unit: TimeUnit) -> i64 {
     match unit {
         TimeUnit::Second => ticks.saturating_mul(1_000_000),
@@ -1695,40 +1644,80 @@ fn column_cell_at(col: &ColumnVector<'_>, row: usize) -> CellValue {
     }
 }
 
-/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.xlsx` workbook.
+fn write_sheet_batches(
+    format: FormatId,
+    sheet_name: &str,
+    schema: &SheetSchema,
+    batches: &[OwnedBatch],
+) -> Result<Vec<u8>, SheetError> {
+    let opts = WriteOptions {
+        write_header: schema.has_header,
+        ..WriteOptions::default()
+    };
+    let mut writer = SheetBatchWriter::new(format, opts)
+        .map_err(|_| SheetError::InvalidFormat("invalid sheet format"))?;
+    writer.sheet_name = sheet_name.to_string();
+    let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    let types: Vec<LogicalType> = schema
+        .columns
+        .iter()
+        .map(|c| c.logical_type.clone())
+        .collect();
+    let mut out = Vec::new();
+    let map_err = |e: WriteError| match e {
+        WriteError::OutOfMemory => SheetError::OutOfMemory,
+        WriteError::Io(io) => SheetError::Io(io),
+        _ => SheetError::InvalidFormat("spreadsheet batch write failed"),
+    };
+    writer.begin(&names, &types, &mut out).map_err(map_err)?;
+    for batch in batches {
+        writer.write_batch(batch, &mut out).map_err(map_err)?;
+    }
+    writer.finish(&mut out).map_err(map_err)?;
+    Ok(out)
+}
+
+/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.xlsx` workbook via streaming ZIP DEFLATE.
 pub fn write_xlsx_batches(
     sheet_name: &str,
     schema: &SheetSchema,
     batches: &[OwnedBatch],
 ) -> Result<Vec<u8>, SheetError> {
-    write_xlsx_workbook(&batches_to_workbook(
-        SheetFormat::Xlsx,
-        sheet_name,
-        schema,
-        batches,
-    ))
+    write_sheet_batches(FormatId::Xlsx, sheet_name, schema, batches)
 }
 
-/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.ods` workbook.
+/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.ods` workbook via streaming ZIP DEFLATE.
 pub fn write_ods_batches(
     sheet_name: &str,
     schema: &SheetSchema,
     batches: &[OwnedBatch],
 ) -> Result<Vec<u8>, SheetError> {
-    write_ods_workbook(&batches_to_workbook(
-        SheetFormat::Ods,
-        sheet_name,
-        schema,
-        batches,
-    ))
+    write_sheet_batches(FormatId::Ods, sheet_name, schema, batches)
 }
 
-/// Columnar [`FormatBatchWriter`] serializing batches into a fresh `.xlsx` or `.ods` workbook.
+const STREAM_ROW_FLUSH_BYTES: usize = 32 * 1024;
+const STREAM_XLSX_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+
+fn map_zip_write_err(e: ZipError) -> WriteError {
+    match e {
+        ZipError::OutOfMemory => WriteError::OutOfMemory,
+        ZipError::Io(io) => WriteError::Io(io),
+        _ => WriteError::UnsupportedValue("spreadsheet ZIP stream write failed"),
+    }
+}
+
+/// Streaming columnar [`FormatBatchWriter`] serializing batches directly into `.xlsx` or `.ods`
+/// `<row>` XML chunks via streaming ZIP (data-descriptor DEFLATE + incremental CRC-32)
+/// in bounded `O(chunk)` RAM.
 pub struct SheetBatchWriter {
     format: FormatId,
+    sf: SheetFormat,
+    sheet_name: String,
     write_header: bool,
-    wb: WorkbookData,
+    num_cols: usize,
     row_cursor: u32,
+    zip: Option<ZipStreamWriter>,
+    row_buf: Vec<u8>,
     begun: bool,
     finished: bool,
 }
@@ -1747,16 +1736,28 @@ impl SheetBatchWriter {
         };
         Ok(Self {
             format,
+            sf,
+            sheet_name: String::from("Sheet1"),
             write_header: opts.write_header,
-            wb: WorkbookData {
-                format: sf,
-                date_1904: false,
-                sheets: vec![SheetData::new("Sheet1")],
-            },
+            num_cols: 0,
             row_cursor: 0,
+            zip: None,
+            row_buf: Vec::with_capacity(STREAM_ROW_FLUSH_BYTES + 4096),
             begun: false,
             finished: false,
         })
+    }
+
+    fn flush_row_buf(&mut self, out: &mut dyn ByteWrite) -> Result<(), WriteError> {
+        if self.row_buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(zip) = self.zip.as_mut() {
+            zip.write_chunk(&self.row_buf, out)
+                .map_err(map_zip_write_err)?;
+        }
+        self.row_buf.clear();
+        Ok(())
     }
 }
 
@@ -1770,17 +1771,95 @@ impl FormatBatchWriter for SheetBatchWriter {
         &mut self,
         column_names: &[&str],
         schema: &[LogicalType],
-        _out: &mut dyn ByteWrite,
+        out: &mut dyn ByteWrite,
     ) -> Result<(), WriteError> {
         if column_names.len() != schema.len() {
             return Err(WriteError::BadOption("column_names length mismatch"));
         }
-        let sh = &mut self.wb.sheets[0];
-        sh.num_cols = column_names.len() as u32;
-        if self.write_header && !column_names.is_empty() {
-            insert_header_row(&mut sh.cells, column_names.iter().copied());
-            self.row_cursor = 1;
+        self.num_cols = column_names.len();
+        self.row_cursor = 0;
+        self.row_buf.clear();
+        let mut zip = ZipStreamWriter::new();
+        match self.sf {
+            SheetFormat::Xlsx => {
+                let mut ct = CT_XLSX_HEAD.to_vec();
+                wf!(
+                    &mut ct,
+                    r#"<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{CT_SS}.worksheet+xml"/></Types>"#
+                );
+                let mut wb = Vec::with_capacity(220);
+                wf!(
+                    &mut wb,
+                    r#"{XML_DECL_STANDALONE}<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_REL}"><sheets><sheet name=""#
+                );
+                push_xml_attr_escaped(&mut wb, &self.sheet_name);
+                wb.extend_from_slice(br#"" sheetId="1" r:id="rId1"/></sheets></workbook>"#);
+                for (name, bytes) in [
+                    ("[Content_Types].xml", ct.as_slice()),
+                    ("_rels/.rels", ROOT_RELS_XML),
+                    ("xl/workbook.xml", wb.as_slice()),
+                    ("xl/_rels/workbook.xml.rels", STREAM_XLSX_RELS),
+                    ("xl/styles.xml", STYLES_XML),
+                ] {
+                    zip.add_deflated(name, bytes, out)
+                        .map_err(map_zip_write_err)?;
+                }
+                zip.begin_deflated("xl/worksheets/sheet1.xml", out)
+                    .map_err(map_zip_write_err)?;
+                wf!(
+                    &mut self.row_buf,
+                    r#"{XML_DECL_STANDALONE}<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_REL}"><sheetData>"#
+                );
+                if self.write_header && !column_names.is_empty() {
+                    let cctx = XlsxCellCtx {
+                        p: "",
+                        date_1904: false,
+                        date_style: Some(1),
+                        dt_style: Some(2),
+                    };
+                    self.row_buf.extend_from_slice(br#"<row r="1">"#);
+                    for (ci, &name) in column_names.iter().enumerate() {
+                        let cd = CellData::value(CellValue::Str(name.to_string()));
+                        emit_xlsx_cell(
+                            &mut self.row_buf,
+                            cctx,
+                            CellCoord::new(0, ci as u32),
+                            &cd,
+                            None,
+                            None,
+                        );
+                    }
+                    self.row_buf.extend_from_slice(b"</row>");
+                    self.row_cursor = 1;
+                }
+            }
+            SheetFormat::Ods => {
+                zip.add_stored("mimetype", ODS_MIMETYPE, out)
+                    .map_err(map_zip_write_err)?;
+                zip.add_deflated("META-INF/manifest.xml", ODS_MANIFEST_XML, out)
+                    .map_err(map_zip_write_err)?;
+                zip.begin_deflated("content.xml", out)
+                    .map_err(map_zip_write_err)?;
+                self.row_buf.extend_from_slice(ODS_CONTENT_HEAD);
+                self.row_buf
+                    .extend_from_slice(br#"<table:table table:name=""#);
+                push_xml_attr_escaped(&mut self.row_buf, &self.sheet_name);
+                self.row_buf.extend_from_slice(br#"">"#);
+                if self.write_header && !column_names.is_empty() {
+                    let hdr_cells: Vec<(u32, CellData)> = column_names
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, &n)| (ci as u32, CellData::value(CellValue::Str(n.to_string()))))
+                        .collect();
+                    let refs: Vec<(u32, &CellData)> =
+                        hdr_cells.iter().map(|(c, d)| (*c, d)).collect();
+                    encode_ods_row(&mut self.row_buf, Some(&refs));
+                    self.row_cursor = 1;
+                }
+            }
         }
+        self.zip = Some(zip);
+        self.flush_row_buf(out)?;
         self.begun = true;
         Ok(())
     }
@@ -1788,18 +1867,73 @@ impl FormatBatchWriter for SheetBatchWriter {
     fn write_batch(
         &mut self,
         batch: &VectorBatch<'_>,
-        _out: &mut dyn ByteWrite,
+        out: &mut dyn ByteWrite,
     ) -> Result<(), WriteError> {
         if !self.begun {
             return Err(WriteError::BadOption(
                 "begin must be called before write_batch",
             ));
         }
-        let sh = &mut self.wb.sheets[0];
-        if batch.columns.len() != sh.num_cols as usize {
+        if batch.columns.len() != self.num_cols {
             return Err(WriteError::BadOption("batch column count mismatch"));
         }
-        append_batch_rows(&mut sh.cells, &mut self.row_cursor, batch);
+        let cctx = XlsxCellCtx {
+            p: "",
+            date_1904: false,
+            date_style: Some(1),
+            dt_style: Some(2),
+        };
+        let mut ods_row = Vec::new();
+        for logical_r in 0..batch.len() {
+            let phys_r = batch
+                .sel
+                .as_ref()
+                .map_or(logical_r, |s| s[logical_r] as usize);
+            let r = self.row_cursor;
+            self.row_cursor = self.row_cursor.saturating_add(1);
+            match self.sf {
+                SheetFormat::Xlsx => {
+                    let row_start = self.row_buf.len();
+                    wf!(&mut self.row_buf, r#"<row r="{}">"#, u64::from(r) + 1);
+                    let mut any = false;
+                    for (ci, col) in batch.columns.iter().enumerate() {
+                        let cv = column_cell_at(col, phys_r);
+                        if !matches!(cv, CellValue::Empty) {
+                            any = true;
+                            let cd = CellData::value(cv);
+                            emit_xlsx_cell(
+                                &mut self.row_buf,
+                                cctx,
+                                CellCoord::new(r, ci as u32),
+                                &cd,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    if any {
+                        self.row_buf.extend_from_slice(b"</row>");
+                    } else {
+                        self.row_buf.truncate(row_start);
+                    }
+                }
+                SheetFormat::Ods => {
+                    ods_row.clear();
+                    for (ci, col) in batch.columns.iter().enumerate() {
+                        let cv = column_cell_at(col, phys_r);
+                        if !matches!(cv, CellValue::Empty) {
+                            ods_row.push((ci as u32, CellData::value(cv)));
+                        }
+                    }
+                    let refs: Vec<(u32, &CellData)> =
+                        ods_row.iter().map(|(c, d)| (*c, d)).collect();
+                    encode_ods_row(&mut self.row_buf, Some(&refs));
+                }
+            }
+            if self.row_buf.len() >= STREAM_ROW_FLUSH_BYTES {
+                self.flush_row_buf(out)?;
+            }
+        }
         Ok(())
     }
 
@@ -1808,19 +1942,24 @@ impl FormatBatchWriter for SheetBatchWriter {
             return Ok(WriteReport::default());
         }
         self.finished = true;
-        self.wb.sheets[0].num_rows = self.row_cursor;
-        let bytes = match self.wb.format {
-            SheetFormat::Xlsx => write_xlsx_workbook(&self.wb),
-            SheetFormat::Ods => write_ods_workbook(&self.wb),
+        if !self.begun {
+            self.begin(&[], &[], out)?;
         }
-        .map_err(|e| match e {
-            SheetError::OutOfMemory => WriteError::OutOfMemory,
-            SheetError::Io(io) => WriteError::Io(io),
-            _ => WriteError::UnsupportedValue("spreadsheet workbook serialization failed"),
-        })?;
-        out.write_all(&bytes)?;
+        match self.sf {
+            SheetFormat::Xlsx => self.row_buf.extend_from_slice(b"</sheetData></worksheet>"),
+            SheetFormat::Ods => self.row_buf.extend_from_slice(
+                b"</table:table></office:spreadsheet></office:body></office:document-content>",
+            ),
+        }
+        self.flush_row_buf(out)?;
+        let Some(mut zip) = self.zip.take() else {
+            return Ok(WriteReport::default());
+        };
+        zip.finish_entry(out).map_err(map_zip_write_err)?;
+        let total = zip.finish(out).map_err(map_zip_write_err)?;
+        out.flush()?;
         Ok(WriteReport {
-            bytes_written: bytes.len() as u64,
+            bytes_written: total,
             dropped_facts: FactMask::NONE,
         })
     }
@@ -1891,5 +2030,62 @@ mod tests {
         let mut w = SheetBatchWriter::new(FormatId::Xlsx, WriteOptions::default()).unwrap();
         let mut out = Vec::new();
         assert!(w.write_batch(&batch, &mut out).is_err());
+    }
+
+    #[test]
+    fn sheet_not_found_lists_available_and_time_elapsed_formatting() {
+        let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+        wb.sheets.push(SheetData::new("Sales"));
+        wb.sheets.push(SheetData::new("Summary"));
+        let bytes = write_xlsx_workbook(&wb).unwrap();
+        let reader = SheetReader::open(&bytes).unwrap();
+        let err = reader
+            .read_batches(&SheetReadOptions {
+                sheet: super::super::SheetSelector::Name(String::from("Missing")),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Sales") && err.contains("Summary"), "{err}");
+
+        // Verify XLSX Time (numFmtId=21 -> HH:MM:SS) and Elapsed ([h]:mm:ss) formatting.
+        let mut zw = ZipWriter::new();
+        zw.add_deflated("[Content_Types].xml", &{
+            let mut ct = CT_XLSX_HEAD.to_vec();
+            wf!(&mut ct, r#"<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{CT_SS}.worksheet+xml"/></Types>"#);
+            ct
+        }).unwrap();
+        zw.add_deflated("_rels/.rels", ROOT_RELS_XML).unwrap();
+        zw.add_deflated(
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="T" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ).unwrap();
+        zw.add_deflated("xl/_rels/workbook.xml.rels", STREAM_XLSX_RELS)
+            .unwrap();
+        zw.add_deflated(
+            "xl/styles.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="[h]:mm:ss"/></numFmts><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="21" applyNumberFormat="1"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>"#,
+        ).unwrap();
+        zw.add_deflated(
+            "xl/worksheets/sheet1.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="1"><v>0.5</v></c><c r="B1" s="2"><v>1.5</v></c></row></sheetData></worksheet>"#,
+        ).unwrap();
+        let time_xlsx = zw.finish().unwrap();
+        let tr = SheetReader::open(&time_xlsx).unwrap();
+        let parsed = tr.read_workbook(&SheetReadOptions::default()).unwrap();
+        assert_eq!(
+            parsed.sheets[0]
+                .cells
+                .get(&CellCoord::new(0, 0))
+                .map(|c| &c.value),
+            Some(&CellValue::Str(String::from("12:00:00")))
+        );
+        assert_eq!(
+            parsed.sheets[0]
+                .cells
+                .get(&CellCoord::new(0, 1))
+                .map(|c| &c.value),
+            Some(&CellValue::Str(String::from("36:00:00")))
+        );
     }
 }

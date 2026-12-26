@@ -158,7 +158,12 @@ fn map_logical_type(
             }
             ParquetLogicalType::Date => return plain(LogicalType::Date32),
             ParquetLogicalType::Unknown => return plain(LogicalType::Null),
-            ParquetLogicalType::Uuid => return plain(LogicalType::Binary),
+            ParquetLogicalType::Uuid => {
+                if phys == PhysicalType::FixedLenByteArray && el.type_length == Some(16) {
+                    return plain(LogicalType::Utf8);
+                }
+                return plain(LogicalType::Binary);
+            }
             ParquetLogicalType::Decimal { scale, precision } => {
                 return make_decimal(precision, scale, "invalid Parquet Decimal precision/scale");
             }

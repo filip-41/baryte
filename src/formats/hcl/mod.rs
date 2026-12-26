@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 mod edit;
-mod fast_edit;
 mod parse;
 mod project;
 mod scalar;
@@ -16,7 +15,7 @@ use crate::model::cst::driver::CstEditDriver;
 
 pub use edit::{HclAlignmentPolicy, HclCstAdapter};
 #[doc(hidden)]
-pub use fast_edit::{HclFastEdit, fast_edit};
+pub use parse::{HclFastEdit, fast_edit};
 pub use parse::{parse_hcl_cst, parse_hcl_cst_with_limits, validate};
 pub use project::project_hcl_tape;
 pub use write::{HclWriter, write_hcl};

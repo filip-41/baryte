@@ -402,6 +402,7 @@ fn guard_page_csv_simd_block_boundaries() {
         has_header: Some(true),
         reject_errors: true,
         chunk_size: 256,
+        ..CsvOptions::default()
     };
 
     // Sweep field lengths 0..=260 across 64 B SIMD `scan_csv_block` boundaries right at `PROT_NONE`.

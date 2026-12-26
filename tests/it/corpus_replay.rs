@@ -1048,8 +1048,7 @@ fn replay_m3_config_and_cst_edit_corpus() {
 #[test]
 fn replay_m3_html_corpus() {
     use stury::formats::html::{
-        ContentType, HtmlParseOptions, HtmlRewriter, RewriterConfig, parse_html_fragment,
-        parse_html_with_options, write_html,
+        HtmlParseOptions, parse_html_fragment, parse_html_with_options, write_html,
     };
     use stury::model::write::WriteOptions;
 
@@ -1089,41 +1088,6 @@ fn replay_m3_html_corpus() {
             }
         }
         let _ = parse_html_fragment(html, "div", &parse_opts);
-
-        let run_rw = |chunk_size: usize| {
-            let cfg = RewriterConfig {
-                max_depth: 64,
-                max_buffer_bytes: html.len().saturating_mul(2).saturating_add(1024),
-            };
-            let mut rw = HtmlRewriter::new(cfg, Vec::with_capacity(html.len()));
-            rw.on_element("p, img", |el| {
-                el.set_attribute("data-replayed", "1");
-                el.before("[", ContentType::Text);
-                Ok(())
-            })
-            .unwrap();
-            if chunk_size == 0 {
-                rw.write(html)?;
-            } else {
-                for ch in html.chunks(chunk_size) {
-                    rw.write(ch)?;
-                }
-            }
-            rw.end()
-        };
-        let whole = run_rw(0);
-        assert_eq!(
-            whole,
-            run_rw(3),
-            "HtmlRewriter chunk=3 parity failed on {name}"
-        );
-        if html.len() <= 512 {
-            assert_eq!(
-                whole,
-                run_rw(1),
-                "HtmlRewriter chunk=1 parity failed on {name}"
-            );
-        }
     }
 }
 

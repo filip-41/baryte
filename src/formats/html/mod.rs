@@ -1,14 +1,12 @@
 //! WHATWG HTML5 tolerant parser (projecting directly onto [`crate::model::TreeTape`] +
-//! [`crate::model::facts::TreeFacts`]), streaming HTML5 serializer
-//! ([`crate::formats::html::HtmlWriter`]), and constant-RAM streaming token-level
-//! [`crate::formats::html::HtmlRewriter`] (`#![forbid(unsafe_code)]`, `no_std + alloc`).
+//! [`crate::model::facts::TreeFacts`]) and streaming HTML5 serializer
+//! ([`crate::formats::html::HtmlWriter`]) (`#![forbid(unsafe_code)]`, `no_std + alloc`).
 
 #![forbid(unsafe_code)]
 
 mod arena;
 mod atoms;
 mod entities;
-mod rewriter;
 mod tokenizer;
 mod tree_builder;
 pub(crate) mod write;
@@ -22,10 +20,6 @@ use crate::model::write::WriteError;
 pub use atoms::Namespace;
 #[doc(hidden)]
 pub use atoms::is_void_element;
-pub use rewriter::{
-    ContentType, ElementHandler, HtmlRewriter, RewriterConfig, RewriterElement, RewriterError,
-    rewrite_html,
-};
 pub use write::{HtmlWriter, write_html};
 
 /// Default maximum element nesting depth enforced by [`parse_html`].

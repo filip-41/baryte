@@ -725,7 +725,27 @@ fn decode_xlsx_cell_value(
                         return Ok(CellValue::Timestamp(us));
                     }
                 }
-                _ => {}
+                XlsxDateKind::Time => {
+                    let frac = f - libm::floor(f);
+                    let total_secs = (libm::round(frac * 86_400.0) as u64) % 86_400;
+                    let h = total_secs / 3600;
+                    let m = (total_secs % 3600) / 60;
+                    let s = total_secs % 60;
+                    return str_val(alloc::format!("{h:02}:{m:02}:{s:02}"), total_mat_bytes);
+                }
+                XlsxDateKind::Elapsed => {
+                    let neg = f < 0.0;
+                    let total_secs = libm::round(libm::fabs(f) * 86_400.0) as u64;
+                    let h = total_secs / 3600;
+                    let m = (total_secs % 3600) / 60;
+                    let s = total_secs % 60;
+                    let sign = if neg { "-" } else { "" };
+                    return str_val(
+                        alloc::format!("{sign}{h:02}:{m:02}:{s:02}"),
+                        total_mat_bytes,
+                    );
+                }
+                XlsxDateKind::None => {}
             }
             if !t.contains(['.', 'e', 'E'])
                 && let Ok(iv) = t.parse::<i64>()

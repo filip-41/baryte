@@ -12,9 +12,9 @@ use crate::host::ByteWrite;
 use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatWriter, WriteError, WriteOptions, WriteReport, encode_base64_std, present_facts,
-    write_date32_bytes, write_decimal128_bytes, write_f64_display_bytes, write_i64_bytes,
-    write_u64_bytes,
+    FormatWriter, WriteError, WriteOptions, WriteReport, decode_tape_str_bytes as decode_tape_str,
+    encode_base64_std, present_facts, write_date32_bytes, write_decimal128_bytes,
+    write_f64_display_bytes, write_i64_bytes, write_u64_bytes,
 };
 use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
 
@@ -28,7 +28,10 @@ use crate::model::columnar::{
     decode_variant_framed,
 };
 #[cfg(feature = "__columnar")]
-use crate::model::write::{FormatBatchWriter, write_i128_bytes, write_timestamp64_bytes};
+use crate::model::write::{
+    BatchColLayout, FormatBatchWriter, unwrap_dict as unwrap_dict_shared, variant_to_scalar,
+    write_i128_bytes, write_timestamp64_bytes,
+};
 
 const FLUSH_THRESHOLD: usize = 64 * 1024;
 const MAX_YAML_WRITE_DEPTH: usize = 512;
@@ -445,16 +448,6 @@ fn inspect_facts<'a>(facts: Option<&'a TreeFacts>, src: &'a [u8], idx: usize) ->
         }
     }
     dec
-}
-
-fn decode_tape_str<'a>(tape: &'a TreeTape<'_>, node: Node, scratch: &'a mut Vec<u8>) -> &'a [u8] {
-    if (node.flags() & node_flags::NEEDS_DECODE) == 0 {
-        tape.raw_bytes(node).unwrap_or(&[])
-    } else {
-        scratch.clear();
-        let _ = tape.decode_string(node, scratch);
-        scratch.as_slice()
-    }
 }
 
 struct TapeEmitter<'a, 'b, 'c> {
@@ -1216,13 +1209,6 @@ fn is_block_variant(vr: &VariantRef<'_>) -> bool {
 }
 
 #[cfg(feature = "__columnar")]
-fn variant_to_scalar(raw: &[u8]) -> ScalarValue {
-    decode_variant_framed(raw)
-        .and_then(|(m, v)| VariantRef::decode(m, v).map(|vr| vr.to_scalar(v, true)))
-        .unwrap_or(ScalarValue::Null)
-}
-
-#[cfg(feature = "__columnar")]
 fn write_scalar_yaml(
     val: &ScalarValue,
     indent: usize,
@@ -1314,28 +1300,15 @@ fn write_scalar_yaml(
 
 #[cfg(feature = "__columnar")]
 fn unwrap_dict<'a>(
-    mut col: &'a ColumnVector<'a>,
-    mut row: usize,
+    col: &'a ColumnVector<'a>,
+    row: usize,
 ) -> Result<Option<(&'a ColumnVector<'a>, usize)>, WriteError> {
-    let mut depth = 0usize;
-    loop {
-        if !col.is_valid(row) {
-            return Ok(None);
-        }
-        match &col.data {
-            ColumnData::Dictionary { keys, values } => {
-                depth += 1;
-                if depth > MAX_YAML_WRITE_DEPTH {
-                    return Err(WriteError::UnsupportedValue(
-                        "YAML dictionary nesting depth limit exceeded",
-                    ));
-                }
-                row = keys.get(row);
-                col = values;
-            }
-            _ => return Ok(Some((col, row))),
-        }
-    }
+    unwrap_dict_shared(
+        col,
+        row,
+        MAX_YAML_WRITE_DEPTH,
+        "YAML dictionary nesting depth limit exceeded",
+    )
 }
 
 #[cfg(feature = "__columnar")]
@@ -1372,8 +1345,7 @@ fn write_col_row_yaml(
 #[derive(Debug, Clone)]
 pub struct YamlBatchWriter {
     opts: YamlWriteOptions,
-    col_names: Vec<String>,
-    col_order: Vec<usize>,
+    cols: BatchColLayout,
     rows_written: u64,
     bytes_written: u64,
 }
@@ -1395,30 +1367,15 @@ impl YamlBatchWriter {
         validate_yaml_opts(&opts.base)?;
         Ok(Self {
             opts,
-            col_names: Vec::new(),
-            col_order: Vec::new(),
+            cols: BatchColLayout::default(),
             rows_written: 0,
             bytes_written: 0,
         })
     }
 
     fn ensure_cols(&mut self, column_names: &[&str], ncols: usize) {
-        if !column_names.is_empty() {
-            self.col_names.clear();
-            self.col_order.clear();
-        }
-        for i in self.col_names.len()..ncols {
-            let name = column_names
-                .get(i)
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| alloc::format!("col_{i}"), |&s| String::from(s));
-            self.col_names.push(name);
-            self.col_order.push(i);
-        }
-        if self.opts.base.sort_keys {
-            self.col_order
-                .sort_by(|&a, &b| self.col_names[a].cmp(&self.col_names[b]));
-        }
+        self.cols
+            .ensure(column_names, ncols, self.opts.base.sort_keys);
     }
 }
 
@@ -1463,7 +1420,7 @@ impl FormatBatchWriter for YamlBatchWriter {
                 sink.push_byte(b'{')?;
             }
             let mut first = true;
-            for &ci in &self.col_order {
+            for &ci in &self.cols.order {
                 if ci >= ncols {
                     continue;
                 }
@@ -1471,7 +1428,7 @@ impl FormatBatchWriter for YamlBatchWriter {
                     sink.push_bytes(b", ")?;
                 }
                 first = false;
-                sink.emit_key_str(self.col_names[ci].as_bytes(), compact, 0)?;
+                sink.emit_key_str(self.cols.names[ci].as_bytes(), compact, 0)?;
                 let col = &batch.columns[ci];
                 sink.push_sep(
                     !compact && col_row_is_block(col, phys),

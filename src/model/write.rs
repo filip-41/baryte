@@ -101,6 +101,17 @@ pub enum FactsPolicy {
     Refuse,
 }
 
+/// Encoding used when rendering binary byte payloads (`NodeKind::Bytes` / `ScalarValue::Binary`)
+/// into text formats such as JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BinaryFormat {
+    /// Standard RFC 4648 Base64 encoding (default).
+    #[default]
+    Base64,
+    /// Lowercase hexadecimal encoding (`0123456789abcdef`).
+    Hex,
+}
+
 /// Format-agnostic serialization options shared across tree and columnar streaming writers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteOptions {
@@ -139,6 +150,11 @@ pub struct WriteOptions {
     pub max_row_group_bytes: usize,
     /// Policy governing semantic facts that the target format cannot natively represent.
     pub facts_policy: FactsPolicy,
+    /// Encoding for binary byte payloads in text formats (default: [`BinaryFormat::Base64`]).
+    pub binary_format: BinaryFormat,
+    /// Surface format tags (`CborTag`, `YamlTag`, `MsgPackExt`) as JSON wrapper objects when
+    /// serializing tagged documents (default: `false`).
+    pub show_tags: bool,
 }
 
 impl Default for WriteOptions {
@@ -161,6 +177,8 @@ impl Default for WriteOptions {
             write_header: true,
             max_row_group_bytes: DEFAULT_MAX_ROW_GROUP_BYTES,
             facts_policy: FactsPolicy::Drop,
+            binary_format: BinaryFormat::Base64,
+            show_tags: false,
         }
     }
 }
@@ -677,6 +695,17 @@ fn format_f64_json(f: f64, out: &mut String) {
     write_f64_json_bytes(f, out);
 }
 
+/// Encodes `input` bytes using lowercase hexadecimal into `out`.
+#[allow(dead_code)]
+pub(crate) fn encode_hex_lower(input: &[u8], out: &mut String) {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(input.len().saturating_mul(2));
+    for &b in input {
+        out.push(H[(b >> 4) as usize] as char);
+        out.push(H[(b & 0xF) as usize] as char);
+    }
+}
+
 /// Encodes `input` bytes using standard RFC 4648 Base64 into `out`.
 #[allow(dead_code)]
 pub(crate) fn encode_base64_std(input: &[u8], out: &mut String) {
@@ -887,6 +916,9 @@ pub(crate) struct JsonSink<'a> {
     tab: bool,
     pub(crate) sort_keys: bool,
     ascii: bool,
+    allow_non_finite: bool,
+    binary_format: BinaryFormat,
+    pub(crate) show_tags: bool,
 }
 
 #[allow(dead_code)]
@@ -916,7 +948,15 @@ impl<'a> JsonSink<'a> {
             tab: opts.tab,
             sort_keys: opts.sort_keys,
             ascii: opts.ascii,
+            allow_non_finite: opts.allow_non_finite,
+            binary_format: opts.binary_format,
+            show_tags: opts.show_tags,
         }
+    }
+
+    #[inline]
+    pub(crate) fn set_allow_non_finite(&mut self, allow: bool) {
+        self.allow_non_finite = allow;
     }
 
     pub(crate) fn into_buffers(self) -> (Vec<u8>, String) {
@@ -1088,9 +1128,29 @@ impl<'a> JsonSink<'a> {
     #[inline]
     pub(crate) fn push_f64(&mut self, f: f64) -> Result<(), WriteError> {
         if !f.is_finite() {
+            if self.allow_non_finite {
+                return self.push_colored(
+                    C_NUM,
+                    if f.is_nan() {
+                        b"NaN"
+                    } else if f.is_sign_negative() {
+                        b"-Infinity"
+                    } else {
+                        b"Infinity"
+                    },
+                );
+            }
             return self.push_colored(C_NULL, b"null");
         }
         self.emit_in_color(C_NUM, |buf| write_f64_json_bytes(f, buf))
+    }
+
+    #[inline]
+    pub(crate) fn push_binary(&mut self, raw: &[u8]) -> Result<(), WriteError> {
+        match self.binary_format {
+            BinaryFormat::Base64 => self.push_tmp(C_STR, true, |s| encode_base64_std(raw, s)),
+            BinaryFormat::Hex => self.push_tmp(C_STR, true, |s| encode_hex_lower(raw, s)),
+        }
     }
 
     #[inline]
@@ -1207,7 +1267,7 @@ fn emit_checked_str(
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 #[inline]
-fn decode_tape_str_bytes<'a>(
+pub(crate) fn decode_tape_str_bytes<'a>(
     tape: &'a TreeTape<'_>,
     node: crate::model::Node,
     buf: &'a mut Vec<u8>,
@@ -1241,15 +1301,22 @@ fn emit_tape_str(
     }
 }
 
+/// Comment emission callback used by extended JSON writers (JSONC/JSON5) inside
+/// [`write_tape_json_with_facts`].
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+pub(crate) type CommentEmitFn =
+    fn(&TreeTape<'_>, &TreeFacts, usize, usize, &mut JsonSink<'_>, bool) -> Result<(), WriteError>;
+
 /// Canonical [`TreeTape`] (JSON, YAML, XML) to JSON serializer shared by
 /// `JsonWriter` (`strict = false`) and CST JSON export (`strict = true`).
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 enum TapeAct<'a> {
     Val(usize, usize),
+    RawVal(usize, usize),
     Elem(usize, usize),
     Arr(usize, usize, usize, bool),
     Obj(usize, usize, usize, bool),
-    ObjKey(usize, usize, bool),
+    ObjKey(usize, usize, usize, bool),
     Key(Cow<'a, [u8]>, usize, bool),
     Str(Cow<'a, [u8]>),
     Open(usize, &'static [u8]),
@@ -1609,11 +1676,10 @@ fn emit_tape_scalar(
             sink.push_decimal128(i128::from(node.lo() as i64), ((node.n() >> 8) & 0xFF) as i8)?
         }
         Some(NodeKind::Bytes) if !strict => {
-            let raw = tape.raw_bytes(node).unwrap_or(&[]);
-            sink.push_tmp(C_STR, true, |s| encode_base64_std(raw, s))?;
+            sink.push_binary(tape.raw_bytes(node).unwrap_or(&[]))?;
         }
-        Some(NodeKind::Text) if !strict => {
-            sink.push_json_str(tape.raw_bytes(node).unwrap_or(&[]), C_STR)?;
+        Some(NodeKind::Text | NodeKind::Attr) if !strict => {
+            sink.push_json_str(decode_tape_str_bytes(tape, node, scratch), C_STR)?;
         }
         _ if strict => return Err(WriteError::UnsupportedValue("unspellable node")),
         _ => sink.push_colored(C_NULL, b"null")?,
@@ -1671,7 +1737,7 @@ pub fn write_tape_json_at(
         }
         sink.push_bytes(raw)?;
     } else {
-        write_tape_json_at_inner(tape, root_idx, &mut sink, &mut scratch, false)?;
+        write_tape_json_at_inner(tape, root_idx, &mut sink, &mut scratch, false, None, None)?;
     }
     if opts.nul_terminated {
         sink.push_byte(0)?;
@@ -1688,13 +1754,29 @@ pub fn write_tape_json_at(
 /// Canonical iterative [`TreeTape`] (JSON, YAML, XML) to JSON serializer shared by
 /// `JsonWriter` (`strict = false`) and CST JSON export (`strict = true`).
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[allow(dead_code)]
 pub(crate) fn write_tape_json(
     tape: &TreeTape<'_>,
     sink: &mut JsonSink<'_>,
     scratch: &mut Vec<u8>,
     strict: bool,
 ) -> Result<(), WriteError> {
-    write_tape_json_at_inner(tape, 0, sink, scratch, strict)
+    write_tape_json_at_inner(tape, 0, sink, scratch, strict, None, None)
+}
+
+/// [`TreeTape`] to JSON serializer with optional [`TreeFacts`] for JSONC/JSON5 comments and
+/// `show_tags` tag wrapping, falling straight through to the zero-allocation recursive fast path
+/// when no comments, tags, or key sorting are active.
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[allow(dead_code)]
+pub(crate) fn write_tape_json_with_facts(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    comment_fn: Option<CommentEmitFn>,
+    sink: &mut JsonSink<'_>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), WriteError> {
+    write_tape_json_at_inner(tape, 0, sink, scratch, false, facts, comment_fn)
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -1713,7 +1795,9 @@ fn write_tape_json_fast_rec(
     let nodes = tape.nodes();
     let node = nodes[idx];
     if depth >= 16 {
-        return write_tape_json_iter(tape, idx, depth, sink, scratch, scratch2, dedup, false);
+        return write_tape_json_iter(
+            tape, idx, depth, sink, scratch, scratch2, dedup, false, None, None,
+        );
     }
     match node.kind() {
         Some(NodeKind::Array) => {
@@ -1744,7 +1828,7 @@ fn write_tape_json_fast_rec(
             }
             if !dedup.is_unique_object(tape, idx, end, scratch, scratch2) {
                 return write_tape_json_iter(
-                    tape, idx, depth, sink, scratch, scratch2, dedup, false,
+                    tape, idx, depth, sink, scratch, scratch2, dedup, false, None, None,
                 );
             }
             sink.push_colored(C_OBJ, b"{")?;
@@ -1767,7 +1851,9 @@ fn write_tape_json_fast_rec(
             sink.push_indent(depth)?;
             sink.push_colored(C_OBJ, b"}")
         }
-        _ => write_tape_json_iter(tape, idx, depth, sink, scratch, scratch2, dedup, false),
+        _ => write_tape_json_iter(
+            tape, idx, depth, sink, scratch, scratch2, dedup, false, None, None,
+        ),
     }
 }
 
@@ -1778,6 +1864,8 @@ fn write_tape_json_at_inner(
     sink: &mut JsonSink<'_>,
     scratch: &mut Vec<u8>,
     strict: bool,
+    facts: Option<&TreeFacts>,
+    comment_fn: Option<CommentEmitFn>,
 ) -> Result<(), WriteError> {
     let nodes = tape.nodes();
     if nodes.get(root_idx).is_none() {
@@ -1789,7 +1877,8 @@ fn write_tape_json_at_inner(
     }
     let mut dedup = KeyDedupTable::new();
     let mut scratch2: Vec<u8> = Vec::new();
-    if !strict && !sink.sort_keys {
+    let needs_facts = facts.is_some() && (comment_fn.is_some() || sink.show_tags);
+    if !strict && !sink.sort_keys && !needs_facts {
         return write_tape_json_fast_rec(
             tape,
             root_idx,
@@ -1809,6 +1898,8 @@ fn write_tape_json_at_inner(
         &mut scratch2,
         &mut dedup,
         strict,
+        facts,
+        comment_fn,
     )
 }
 
@@ -1823,6 +1914,8 @@ fn write_tape_json_iter(
     scratch2: &mut Vec<u8>,
     dedup: &mut KeyDedupTable,
     strict: bool,
+    facts: Option<&TreeFacts>,
+    comment_fn: Option<CommentEmitFn>,
 ) -> Result<(), WriteError> {
     let nodes = tape.nodes();
     let Some(&root) = nodes.get(root_idx) else {
@@ -1832,6 +1925,9 @@ fn write_tape_json_iter(
             sink.push_colored(C_NULL, b"null")
         };
     };
+    if let (Some(f), Some(cf)) = (facts, comment_fn) {
+        cf(tape, f, root_idx, start_depth, sink, false)?;
+    }
     let mut stack: Vec<TapeAct<'_>> = Vec::with_capacity(32);
     if strict && matches!(root.kind(), Some(NodeKind::Document | NodeKind::Element)) {
         let root_elem = if root.kind() == Some(NodeKind::Element) {
@@ -1852,6 +1948,73 @@ fn write_tape_json_iter(
     } else {
         stack.push(TapeAct::Val(root_idx, start_depth));
     }
+
+    let emit_tags_wrap = |idx: usize,
+                          depth: usize,
+                          sink: &mut JsonSink<'_>,
+                          stack: &mut Vec<TapeAct<'_>>|
+     -> Result<bool, WriteError> {
+        if strict || !sink.show_tags {
+            return Ok(false);
+        }
+        let Some(f) = facts else { return Ok(false) };
+        let entries = f.facts_for(idx as u32);
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        use crate::model::facts::FactKind as FK;
+        enum TagWrap<'a> {
+            Cbor(u64),
+            Yaml(&'a [u8]),
+            Ext(i8),
+        }
+        let mut wrappers: Vec<TagWrap<'_>> = Vec::new();
+        for e in entries {
+            match e.kind {
+                FK::CborTag(t) => wrappers.push(TagWrap::Cbor(t)),
+                FK::YamlTag(sp) => {
+                    if let Some(raw) = f.resolve_span(sp, tape.src()) {
+                        wrappers.push(TagWrap::Yaml(raw));
+                    }
+                }
+                FK::MsgPackExt { ext_type, .. } => wrappers.push(TagWrap::Ext(ext_type)),
+                _ => {}
+            }
+        }
+        if wrappers.is_empty() {
+            return Ok(false);
+        }
+        let (colon, comma) = (sink.colon(), sink.comma());
+        let mut d = depth;
+        for w in &wrappers {
+            sink.push_colored(C_OBJ, b"{")?;
+            sink.push_indent(d + 1)?;
+            sink.push_json_str(
+                if matches!(w, TagWrap::Ext(_)) {
+                    b"$ext"
+                } else {
+                    b"$tag"
+                },
+                C_FIELD,
+            )?;
+            sink.push_colored(C_OBJ, colon)?;
+            match *w {
+                TagWrap::Yaml(raw) => sink.push_json_str(raw, C_STR)?,
+                TagWrap::Cbor(t) => sink.push_u64(t)?,
+                TagWrap::Ext(ext) => sink.push_i64(i64::from(ext))?,
+            }
+            sink.push_colored(C_OBJ, comma)?;
+            sink.push_indent(d + 1)?;
+            sink.push_json_str(b"$value", C_FIELD)?;
+            sink.push_colored(C_OBJ, colon)?;
+            d += 1;
+        }
+        for level in depth..d {
+            stack.push(TapeAct::Close(C_OBJ, b"}", level));
+        }
+        stack.push(TapeAct::RawVal(idx, d));
+        Ok(true)
+    };
 
     while let Some(act) = stack.pop() {
         match act {
@@ -1875,9 +2038,15 @@ fn write_tape_json_iter(
                 emit_checked_str(&bytes, C_FIELD, strict, sink)?;
                 sink.push_colored(C_OBJ, sink.colon())?;
             }
-            TapeAct::ObjKey(ki, depth, first) => {
+            TapeAct::ObjKey(ki, vi, depth, first) => {
                 if !first {
                     sink.push_colored(C_OBJ, sink.comma())?;
+                }
+                if let (Some(f), Some(cf)) = (facts, comment_fn) {
+                    cf(tape, f, ki, depth, sink, true)?;
+                    if vi != ki {
+                        cf(tape, f, vi, depth, sink, true)?;
+                    }
                 }
                 sink.push_indent(depth)?;
                 sink.push_json_str(tape_key_bytes(tape, nodes[ki], scratch), C_FIELD)?;
@@ -1900,6 +2069,12 @@ fn write_tape_json_iter(
                     sink.push_colored(C_OBJ, sink.comma())?;
                 }
                 first = false;
+                if let (Some(f), Some(cf)) = (facts, comment_fn) {
+                    cf(tape, f, ki, depth, sink, true)?;
+                    if vi != ki {
+                        cf(tape, f, vi, depth, sink, true)?;
+                    }
+                }
                 sink.push_indent(depth)?;
                 if strict {
                     emit_strict_key(tape, nodes[ki], sink, scratch)?;
@@ -1908,7 +2083,9 @@ fn write_tape_json_iter(
                 }
                 sink.push_colored(C_OBJ, sink.colon())?;
                 let next_ki = tape.next_sibling(vi);
-                if !emit_tape_scalar(tape, vi, strict, sink, scratch)? {
+                if (sink.show_tags && facts.is_some())
+                    || !emit_tape_scalar(tape, vi, strict, sink, scratch)?
+                {
                     stack.push(TapeAct::Obj(next_ki, end, depth, false));
                     stack.push(TapeAct::Val(vi, depth));
                     break;
@@ -1921,8 +2098,13 @@ fn write_tape_json_iter(
                         sink.push_colored(C_ARR, sink.comma())?;
                     }
                     first = false;
+                    if let (Some(f), Some(cf)) = (facts, comment_fn) {
+                        cf(tape, f, cur, depth, sink, true)?;
+                    }
                     sink.push_indent(depth)?;
-                    if !emit_tape_scalar(tape, cur, strict, sink, scratch)? {
+                    if (sink.show_tags && facts.is_some())
+                        || !emit_tape_scalar(tape, cur, strict, sink, scratch)?
+                    {
                         stack.push(TapeAct::Arr(tape.next_sibling(cur), end, depth, false));
                         stack.push(TapeAct::Val(cur, depth));
                         break;
@@ -1935,6 +2117,17 @@ fn write_tape_json_iter(
                 }
             }
             TapeAct::Val(idx, depth) => {
+                if !strict && depth > MAX_JSON_WRITE_DEPTH {
+                    return Err(WriteError::UnsupportedValue(
+                        "JSON nesting depth limit exceeded",
+                    ));
+                }
+                if emit_tags_wrap(idx, depth, sink, &mut stack)? {
+                    continue;
+                }
+                stack.push(TapeAct::RawVal(idx, depth));
+            }
+            TapeAct::RawVal(idx, depth) => {
                 if !strict && depth > MAX_JSON_WRITE_DEPTH {
                     return Err(WriteError::UnsupportedValue(
                         "JSON nesting depth limit exceeded",
@@ -2000,7 +2193,7 @@ fn write_tape_json_iter(
                                 stack.push(TapeAct::Close(C_OBJ, b"}", depth));
                                 for (i, (ki, vi)) in pairs.into_iter().enumerate().rev() {
                                     stack.push(TapeAct::Val(vi, depth + 1));
-                                    stack.push(TapeAct::ObjKey(ki, depth + 1, i == 0));
+                                    stack.push(TapeAct::ObjKey(ki, vi, depth + 1, i == 0));
                                 }
                             }
                         }
@@ -2205,7 +2398,7 @@ fn emit_value_view_scalar(
         }
         ValueView::Float64(f) => sink.push_f64(f)?,
         ValueView::Utf8(b) => sink.push_json_str(b, C_STR)?,
-        ValueView::Binary(b) => sink.push_tmp(C_STR, true, |s| encode_base64_std(b, s))?,
+        ValueView::Binary(b) => sink.push_binary(b)?,
         ValueView::BigInt { .. }
         | ValueView::Variant(_)
         | ValueView::List(_)
@@ -2671,6 +2864,305 @@ impl FormatBatchWriter for Box<dyn FormatBatchWriter> {
     ) -> Result<(), WriteError> {
         (**self).commit_chunk(chunk, out)
     }
+}
+
+/// Shared columnar writer column-name and sort-order layout helper.
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BatchColLayout {
+    pub(crate) names: Vec<String>,
+    pub(crate) order: Vec<usize>,
+}
+
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+impl BatchColLayout {
+    pub(crate) fn ensure(&mut self, column_names: &[&str], ncols: usize, sort_keys: bool) {
+        let _ = self.ensure_validated(column_names, ncols, sort_keys, |_| Ok(()));
+    }
+
+    pub(crate) fn ensure_validated(
+        &mut self,
+        column_names: &[&str],
+        ncols: usize,
+        sort_keys: bool,
+        mut validate: impl FnMut(&str) -> Result<(), WriteError>,
+    ) -> Result<bool, WriteError> {
+        let mut rebuilt = false;
+        if !column_names.is_empty() {
+            self.names.clear();
+            self.order.clear();
+            rebuilt = true;
+        }
+        if self.names.len() < ncols {
+            for i in self.names.len()..ncols {
+                let name = column_names
+                    .get(i)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| alloc::format!("col_{i}"), |&s| String::from(s));
+                validate(&name)?;
+                self.names.push(name);
+                self.order.push(i);
+            }
+            rebuilt = true;
+        }
+        if rebuilt && sort_keys {
+            self.order
+                .sort_by(|&a, &b| self.names[a].as_bytes().cmp(self.names[b].as_bytes()));
+        }
+        Ok(rebuilt)
+    }
+}
+
+/// Decodes a framed Parquet VARIANT byte slice into an owned [`ScalarValue`].
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+pub(crate) fn variant_to_scalar(raw: &[u8]) -> ScalarValue {
+    decode_variant_framed(raw)
+        .and_then(|(m, v)| VariantRef::decode(m, v).map(|vr| vr.to_scalar(v, true)))
+        .unwrap_or(ScalarValue::Null)
+}
+
+/// Unwraps nested dictionary encodings on `(col, row)`, returning `Ok(None)` for null cells.
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+pub(crate) fn unwrap_dict<'a>(
+    mut col: &'a ColumnVector<'a>,
+    mut row: usize,
+    max_depth: usize,
+    err_msg: &'static str,
+) -> Result<Option<(&'a ColumnVector<'a>, usize)>, WriteError> {
+    let mut depth = 0usize;
+    loop {
+        if !col.is_valid(row) {
+            return Ok(None);
+        }
+        match &col.data {
+            crate::model::columnar::ColumnData::Dictionary { keys, values } => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(WriteError::UnsupportedValue(err_msg));
+                }
+                row = keys.get(row);
+                col = values;
+            }
+            _ => return Ok(Some((col, row))),
+        }
+    }
+}
+
+/// Flush buffer threshold for direct binary -> NDJSON transcoders (`64 KiB`).
+#[cfg(feature = "fmt-binary")]
+pub(crate) const TRANSCODE_FLUSH: usize = 64 * 1024;
+
+/// Zero-`TreeTape` [`crate::model::DemandSink`] emitting compact JSON bytes directly from
+/// streaming binary decoders (CBOR, MessagePack).
+#[cfg(feature = "fmt-binary")]
+pub(crate) struct JsonEncodeSink<'src> {
+    src: &'src [u8],
+    pub(crate) out: Vec<u8>,
+    stack: Vec<u8>,
+    skip_key: usize,
+}
+
+#[cfg(feature = "fmt-binary")]
+impl<'src> JsonEncodeSink<'src> {
+    pub(crate) fn new(src: &'src [u8]) -> Self {
+        let cap = TRANSCODE_FLUSH.min(src.len().saturating_mul(2).max(1024));
+        Self {
+            src,
+            out: Vec::with_capacity(cap),
+            stack: Vec::with_capacity(16),
+            skip_key: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn before(&mut self) -> Option<bool> {
+        if self.skip_key > 0 {
+            return None;
+        }
+        let Some(t) = self.stack.last_mut() else {
+            return Some(false);
+        };
+        let k = (*t & 3) == 3;
+        if (*t & 1) == 0 || k {
+            if (*t & 4) != 0 {
+                self.out.push(b',');
+            }
+            *t = (*t | 4) & !2;
+        } else {
+            self.out.push(b':');
+            *t |= 2;
+        }
+        Some(k)
+    }
+}
+
+#[cfg(feature = "fmt-binary")]
+impl crate::model::DemandSink for JsonEncodeSink<'_> {
+    const CAN_SKIP: bool = false;
+    type Regs = ();
+    fn init_regs(&mut self) {}
+    fn finish_regs(&mut self, _: ()) {}
+    fn on_scalar(
+        &mut self,
+        _: (),
+        o: u64,
+        n: u32,
+        k: NodeKind,
+        r: NodeRole,
+        f: u16,
+    ) -> ((), crate::model::SinkAction) {
+        let s = &self.src[o as usize..o as usize + n as usize];
+        self.on_scalar_bytes((), s, k, r, f)
+    }
+    fn on_scalar_bytes(
+        &mut self,
+        _: (),
+        b: &[u8],
+        k: NodeKind,
+        _: NodeRole,
+        _: u16,
+    ) -> ((), crate::model::SinkAction) {
+        let Some(is_k) = self.before() else {
+            return ((), crate::model::SinkAction::Continue);
+        };
+        match k {
+            NodeKind::String => write_json_escaped_str(b, false, &mut self.out),
+            NodeKind::Bytes => {
+                let mut b64 = String::new();
+                encode_base64_std(b, &mut b64);
+                write_json_escaped_str(b64.as_bytes(), false, &mut self.out);
+            }
+            _ => {
+                let s = if k == NodeKind::Number { b } else { b"null" };
+                if is_k {
+                    self.out.push(b'"');
+                }
+                self.out.extend_from_slice(s);
+                if is_k {
+                    self.out.push(b'"');
+                }
+            }
+        }
+        ((), crate::model::SinkAction::Continue)
+    }
+    fn on_typed_scalar(
+        &mut self,
+        _: (),
+        lo: u64,
+        m: u32,
+        k: NodeKind,
+        _: NodeRole,
+        _: u16,
+    ) -> ((), crate::model::SinkAction) {
+        let Some(is_k) = self.before() else {
+            return ((), crate::model::SinkAction::Continue);
+        };
+        let (o, q) = (&mut self.out, is_k || k == NodeKind::Timestamp64);
+        if q {
+            o.push(b'"');
+        }
+        match k {
+            NodeKind::Int => write_i64_bytes(lo as i64, o),
+            NodeKind::Uint => write_u64_bytes(lo, o),
+            NodeKind::Float => match f64::from_bits(lo) {
+                f if is_k && f.is_nan() => o.extend_from_slice(b"NaN"),
+                f if is_k && f.is_infinite() => {
+                    o.extend_from_slice(if f < 0.0 { b"-Infinity" } else { b"Infinity" });
+                }
+                f => write_f64_json_bytes(f, o),
+            },
+            NodeKind::False => o.extend_from_slice(b"false"),
+            NodeKind::True => o.extend_from_slice(b"true"),
+            NodeKind::Timestamp64 => {
+                write_timestamp64_raw_bytes(lo as i64, ((m >> 16) & 3) as u8, m as u16, o);
+            }
+            NodeKind::Decimal64 => write_decimal128_bytes(i128::from(lo as i64), (m >> 8) as i8, o),
+            _ => o.extend_from_slice(b"null"),
+        }
+        if q {
+            o.push(b'"');
+        }
+        ((), crate::model::SinkAction::Continue)
+    }
+    fn on_open(
+        &mut self,
+        _: (),
+        _: u64,
+        k: NodeKind,
+        _: NodeRole,
+    ) -> ((), crate::model::SinkAction) {
+        match self.before() {
+            None => self.skip_key += 1,
+            Some(true) => {
+                self.out.extend_from_slice(b"\"\"");
+                self.skip_key = 1;
+            }
+            Some(false) => {
+                let m = k == NodeKind::Object;
+                self.out.push(if m { b'{' } else { b'[' });
+                self.stack.push(u8::from(m) * 3);
+            }
+        }
+        ((), crate::model::SinkAction::Continue)
+    }
+    fn on_close(&mut self, _: (), _: u64, _: NodeKind) -> ((), crate::model::SinkAction) {
+        if self.skip_key > 0 {
+            self.skip_key -= 1;
+        } else if let Some(f) = self.stack.pop() {
+            self.out.push(if (f & 1) != 0 { b'}' } else { b']' });
+        }
+        ((), crate::model::SinkAction::Continue)
+    }
+}
+
+/// Shared parallel zero-`TreeTape` binary sequence -> compact NDJSON transcoder via [`Executor`].
+#[cfg(feature = "fmt-binary")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transcode_to_ndjson_parallel<E: Send + From<IoError>>(
+    src: &[u8],
+    exec: &dyn crate::host::Executor,
+    cancel: &dyn crate::host::CancelToken,
+    out: &mut dyn ByteWrite,
+    cancelled_err: fn() -> E,
+    stream_fn: &(impl Fn(&[u8], &mut dyn ByteWrite) -> Result<u64, E> + Sync),
+    find_chunks: impl FnOnce(&[u8], usize) -> Option<Vec<(usize, usize)>>,
+) -> Result<u64, E> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_err());
+    }
+    let w = exec.parallelism();
+    if w <= 1 || src.len() < TRANSCODE_FLUSH {
+        return stream_fn(src, out);
+    }
+    let tgt = (src.len() / (w * 2)).clamp(32 * 1024, 512 * 1024);
+    let Some(chunks) = find_chunks(src, tgt).filter(|c| !c.is_empty()) else {
+        return stream_fn(src, out);
+    };
+    let mut written = 0u64;
+    for wave in chunks.chunks(w) {
+        let slots: Vec<_> = wave
+            .iter()
+            .map(|_| crate::host::SyncLock::new(None))
+            .collect();
+        exec.run_parallel(wave.len(), &|tid, _| {
+            if !cancel.is_cancelled() {
+                let (s, e) = wave[tid];
+                let mut buf = Vec::with_capacity(e - s + ((e - s) >> 2));
+                let res = stream_fn(&src[s..e], &mut buf).map(|_| buf);
+                slots[tid].with(|slot| *slot = Some(res));
+            }
+        });
+        for slot in slots {
+            let buf = slot.into_inner().unwrap_or_else(|| Err(cancelled_err()))?;
+            out.write_all(&buf)?;
+            written += buf.len() as u64;
+        }
+    }
+    Ok(written)
 }
 
 #[cfg(test)]

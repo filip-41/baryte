@@ -12,21 +12,21 @@ use crate::host::ByteWrite;
 use crate::model::facts::{FactKind, FactMask, PrefixId, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatWriter, WriteError, WriteOptions, WriteReport, encode_base64_std, present_facts,
-    write_date32_bytes, write_decimal128_bytes, write_f64_display_bytes, write_i64_bytes,
-    write_u64_bytes,
+    FormatWriter, WriteError, WriteOptions, WriteReport, decode_tape_str_bytes as decode_tape_str,
+    encode_base64_std, present_facts, write_date32_bytes, write_decimal128_bytes,
+    write_f64_display_bytes, write_i64_bytes, write_u64_bytes,
 };
 use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
 
 use super::cst::{is_valid_ncname, is_valid_qname, is_xml_char};
 
 #[cfg(feature = "__columnar")]
-use crate::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VariantRef, VectorBatch,
-    decode_variant_framed,
-};
+use crate::model::columnar::{ColumnVector, LogicalType, ScalarValue, TimeUnit, VectorBatch};
 #[cfg(feature = "__columnar")]
-use crate::model::write::{FormatBatchWriter, write_i128_bytes, write_timestamp64_bytes};
+use crate::model::write::{
+    BatchColLayout, FormatBatchWriter, unwrap_dict, variant_to_scalar, write_i128_bytes,
+    write_timestamp64_bytes,
+};
 
 const FLUSH_THRESHOLD: usize = 64 * 1024;
 const MAX_XML_WRITE_DEPTH: usize = 512;
@@ -513,16 +513,6 @@ impl<'a> XmlSink<'a> {
         } else {
             b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         })
-    }
-}
-
-fn decode_tape_str<'a>(tape: &'a TreeTape<'_>, node: Node, scratch: &'a mut Vec<u8>) -> &'a [u8] {
-    if (node.flags() & node_flags::NEEDS_DECODE) == 0 {
-        tape.raw_bytes(node).unwrap_or(&[])
-    } else {
-        scratch.clear();
-        let _ = tape.decode_string(node, scratch);
-        scratch.as_slice()
     }
 }
 
@@ -1190,13 +1180,6 @@ impl FormatWriter for XmlWriter {
 }
 
 #[cfg(feature = "__columnar")]
-fn variant_to_scalar(raw: &[u8]) -> ScalarValue {
-    decode_variant_framed(raw)
-        .and_then(|(m, v)| VariantRef::decode(m, v).map(|vr| vr.to_scalar(v, true)))
-        .unwrap_or(ScalarValue::Null)
-}
-
-#[cfg(feature = "__columnar")]
 fn write_scalar_xml(
     tag: &[u8],
     val: &ScalarValue,
@@ -1282,30 +1265,20 @@ fn write_scalar_xml(
 #[cfg(feature = "__columnar")]
 fn write_col_row_xml(
     tag: &[u8],
-    mut col: &ColumnVector<'_>,
-    mut row: usize,
+    col: &ColumnVector<'_>,
+    row: usize,
     depth: usize,
     sink: &mut XmlSink<'_>,
 ) -> Result<(), WriteError> {
-    let mut dict_depth = 0usize;
-    loop {
-        if !col.is_valid(row) {
-            return Ok(());
-        }
-        match &col.data {
-            ColumnData::Dictionary { keys, values } => {
-                dict_depth += 1;
-                if dict_depth > MAX_XML_WRITE_DEPTH {
-                    return Err(WriteError::UnsupportedValue(
-                        "XML dictionary nesting depth limit exceeded",
-                    ));
-                }
-                row = keys.get(row);
-                col = values;
-            }
-            _ => break,
-        }
-    }
+    let Some((col, row)) = unwrap_dict(
+        col,
+        row,
+        MAX_XML_WRITE_DEPTH,
+        "XML dictionary nesting depth limit exceeded",
+    )?
+    else {
+        return Ok(());
+    };
     sink.push_indent(depth)?;
     write_scalar_xml(tag, &col.slice_row_typed_scalar(row), depth, false, sink)
 }
@@ -1316,8 +1289,7 @@ fn write_col_row_xml(
 #[derive(Debug, Clone)]
 pub struct XmlBatchWriter {
     opts: XmlWriteOptions,
-    col_names: Vec<String>,
-    col_order: Vec<usize>,
+    cols: BatchColLayout,
     started: bool,
     finished: bool,
     bytes_written: u64,
@@ -1339,8 +1311,7 @@ impl XmlBatchWriter {
         validate_xml_opts(&opts)?;
         Ok(Self {
             opts,
-            col_names: Vec::new(),
-            col_order: Vec::new(),
+            cols: BatchColLayout::default(),
             started: false,
             finished: false,
             bytes_written: 0,
@@ -1348,23 +1319,10 @@ impl XmlBatchWriter {
     }
 
     fn ensure_cols(&mut self, column_names: &[&str], ncols: usize) -> Result<(), WriteError> {
-        if !column_names.is_empty() {
-            self.col_names.clear();
-            self.col_order.clear();
-        }
-        for i in self.col_names.len()..ncols {
-            let name = column_names
-                .get(i)
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| alloc::format!("col_{i}"), |&s| String::from(s));
-            check_xml_name(name.as_bytes(), false)?;
-            self.col_names.push(name);
-            self.col_order.push(i);
-        }
-        if self.opts.base.sort_keys {
-            self.col_order
-                .sort_by(|&a, &b| self.col_names[a].cmp(&self.col_names[b]));
-        }
+        self.cols
+            .ensure_validated(column_names, ncols, self.opts.base.sort_keys, |name| {
+                check_xml_name(name.as_bytes(), false)
+            })?;
         Ok(())
     }
 
@@ -1426,10 +1384,10 @@ impl FormatBatchWriter for XmlBatchWriter {
                 let phys = sel.map_or(row, |s| s[row] as usize);
                 sink.push_indent(1)?;
                 sink.emit_wrapped(this.opts.row_tag.as_bytes(), |s| {
-                    for &ci in &this.col_order {
+                    for &ci in &this.cols.order {
                         if ci < ncols {
                             write_col_row_xml(
-                                this.col_names[ci].as_bytes(),
+                                this.cols.names[ci].as_bytes(),
                                 &batch.columns[ci],
                                 phys,
                                 2,

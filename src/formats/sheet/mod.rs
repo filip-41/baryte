@@ -235,6 +235,7 @@ impl From<ZipError> for SheetError {
             ZipError::LimitExceeded(m) => Self::LimitExceeded(m),
             ZipError::Unsupported(m) => Self::Unsupported(m),
             ZipError::OutOfMemory => Self::OutOfMemory,
+            ZipError::Io(e) => Self::Io(e),
         }
     }
 }
@@ -662,18 +663,26 @@ impl<'a> SheetReader<'a> {
 
     /// Resolves a [`SheetSelector`] to its zero-based worksheet index.
     pub fn resolve_sheet(&self, sel: &SheetSelector) -> Result<usize, SheetError> {
+        let not_found = |req: String| {
+            let names = self.sheet_names();
+            if names.is_empty() {
+                SheetError::SheetNotFound(format!("{req} (workbook has no sheets)"))
+            } else {
+                SheetError::SheetNotFound(format!("{req} (available: {})", names.join(", ")))
+            }
+        };
         match sel {
             SheetSelector::First => (!self.sheets.is_empty())
                 .then_some(0)
-                .ok_or_else(|| SheetError::SheetNotFound(String::from("first sheet"))),
+                .ok_or_else(|| not_found(String::from("first sheet"))),
             SheetSelector::Index(i) => (*i < self.sheets.len())
                 .then_some(*i)
-                .ok_or_else(|| SheetError::SheetNotFound(format!("index {i}"))),
+                .ok_or_else(|| not_found(format!("index {i}"))),
             SheetSelector::Name(name) => self
                 .sheets
                 .iter()
                 .position(|s| s.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| SheetError::SheetNotFound(name.clone())),
+                .ok_or_else(|| not_found(name.clone())),
         }
     }
 

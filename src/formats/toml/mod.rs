@@ -95,6 +95,7 @@ pub struct TomlParseOptions {
     pub limits: TomlLimits,
 }
 
+const TOML_DRIVER_V10: TomlCstAdapter = TomlCstAdapter::new(TomlSpec::V1_0);
 const TOML_DRIVER_V11: TomlCstAdapter = TomlCstAdapter::new(TomlSpec::V1_1);
 
 /// Returns the default TOML 1.1 [`CstEditDriver`] for `ops::edit::EditSession`.
@@ -102,4 +103,75 @@ const TOML_DRIVER_V11: TomlCstAdapter = TomlCstAdapter::new(TomlSpec::V1_1);
 #[inline]
 pub(crate) fn toml_driver() -> &'static dyn CstEditDriver {
     &TOML_DRIVER_V11
+}
+
+/// Returns a static [`CstEditDriver`] enforcing `spec` ([`TomlSpec::V1_0`] or [`TomlSpec::V1_1`]).
+#[allow(dead_code)]
+#[inline]
+#[must_use]
+pub(crate) fn toml_driver_with_spec(spec: TomlSpec) -> &'static dyn CstEditDriver {
+    match spec {
+        TomlSpec::V1_0 => &TOML_DRIVER_V10,
+        TomlSpec::V1_1 => &TOML_DRIVER_V11,
+    }
+}
+
+/// Parses a TOML document directly into a zero-copy [`crate::model::TreeTape`] enforcing `spec`.
+pub fn parse_toml_tape_with_spec(
+    src: &[u8],
+    spec: TomlSpec,
+) -> Result<crate::model::TreeTape<'_>, crate::model::cst::layout::EditError> {
+    parse_toml_tape_with_options(
+        src,
+        &TomlParseOptions {
+            spec,
+            limits: TomlLimits::default(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::cst::source::SourceBuf;
+
+    #[test]
+    fn toml_v10_rejects_v11_only_constructs_and_v11_accepts() {
+        let v11_cases: &[&[u8]] = &[
+            b"t = {\n  a = 1,\n}\n", // multiline inline table + trailing comma
+            b"t = { a = 1, }\n",     // trailing comma in inline table
+            b"tm = 12:30\n",         // datetime/time omitting seconds
+            b"esc = \"\\e\"\n",      // \e escape
+            b"hex = \"\\x41\"\n",    // \xHH escape
+        ];
+        for &src in v11_cases {
+            assert!(
+                validate_with_spec(src, TomlSpec::V1_0).is_err(),
+                "V1_0 must reject {:?}",
+                core::str::from_utf8(src)
+            );
+            assert!(
+                parse_toml_tape_with_spec(src, TomlSpec::V1_0).is_err(),
+                "tape V1_0 must reject {:?}",
+                core::str::from_utf8(src)
+            );
+            assert!(
+                toml_driver_with_spec(TomlSpec::V1_0)
+                    .parse(SourceBuf::from_utf8(src.to_vec()).unwrap())
+                    .is_err(),
+                "driver V1_0 must reject {:?}",
+                core::str::from_utf8(src)
+            );
+            assert!(
+                validate_with_spec(src, TomlSpec::V1_1).is_ok(),
+                "V1_1 must accept {:?}",
+                core::str::from_utf8(src)
+            );
+            assert!(
+                parse_toml_tape_with_spec(src, TomlSpec::V1_1).is_ok(),
+                "tape V1_1 must accept {:?}",
+                core::str::from_utf8(src)
+            );
+        }
+    }
 }

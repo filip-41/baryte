@@ -57,3 +57,33 @@ define_kv_format_adapter!(
     project_dotenv_tape_with_options,
     root_value_node
 );
+
+/// Creates a Dotenv [`DotenvCstAdapter`] (implementing `CstEditDriver`) configured with
+/// `options` (for example `DotenvOptions { expand: true, ..Default::default() }`).
+#[inline]
+#[must_use]
+pub const fn dotenv_driver_with_options(options: DotenvOptions) -> DotenvCstAdapter {
+    DotenvCstAdapter::new(options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotenv_driver_with_options_enables_variable_expansion() {
+        let src = b"HOST=localhost\nURL=https://$HOST/api\n";
+        let drv = dotenv_driver_with_options(DotenvOptions {
+            expand: true,
+            ..DotenvOptions::default()
+        });
+        let tree = drv
+            .parse(SourceBuf::from_utf8(src.to_vec()).unwrap())
+            .unwrap();
+        let (tape, _, _) = drv.project_tape(&tree).unwrap();
+        let mut buf = alloc::vec::Vec::new();
+        let url_node = tape.nodes()[4];
+        let _ = tape.decode_string(url_node, &mut buf);
+        assert_eq!(buf, b"https://localhost/api");
+    }
+}

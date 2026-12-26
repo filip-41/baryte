@@ -802,6 +802,121 @@ pub fn validate_utf8(bytes: &[u8]) -> bool {
     validate_utf8_with_tier(bytes, detect_tier())
 }
 
+/// Returns `true` iff every byte in `bytes` is pure ASCII (`< 0x80`), using SIMD acceleration
+/// across NEON, AVX2, SSE2, and WebAssembly SIMD128.
+#[inline]
+#[must_use]
+pub fn is_all_ascii(bytes: &[u8]) -> bool {
+    if bytes.len() < 32 {
+        return is_ascii_short(bytes);
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
+        unsafe {
+            use core::arch::aarch64::*;
+            let (ptr, len) = (bytes.as_ptr(), bytes.len());
+            let mut i = 0usize;
+            while i + 64 <= len {
+                let mut acc = vdupq_n_u8(0);
+                let stop = (i + 512).min(len - (len - i) % 64);
+                while i < stop {
+                    let a = vorrq_u8(vld1q_u8(ptr.add(i)), vld1q_u8(ptr.add(i + 16)));
+                    let b = vorrq_u8(vld1q_u8(ptr.add(i + 32)), vld1q_u8(ptr.add(i + 48)));
+                    acc = vorrq_u8(acc, vorrq_u8(a, b));
+                    i += 64;
+                }
+                if vmaxvq_u8(acc) >= 0x80 {
+                    return false;
+                }
+            }
+            return is_ascii_short(&bytes[i..]);
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        match detect_tier() {
+            IsaTier::X86V3 | IsaTier::X86V4 => {
+                #[target_feature(enable = "avx2")]
+                unsafe fn check_avx2(bytes: &[u8]) -> bool {
+                    use core::arch::x86_64::*;
+                    let (ptr, len) = (bytes.as_ptr(), bytes.len());
+                    let mut i = 0usize;
+                    while i + 64 <= len {
+                        let mut acc = _mm256_setzero_si256();
+                        let stop = (i + 512).min(len - (len - i) % 64);
+                        while i < stop {
+                            // SAFETY: `i + 64 <= len` guards both 32-byte unaligned loads.
+                            let (v0, v1) = unsafe {
+                                (
+                                    _mm256_loadu_si256(ptr.add(i).cast()),
+                                    _mm256_loadu_si256(ptr.add(i + 32).cast()),
+                                )
+                            };
+                            acc = _mm256_or_si256(acc, _mm256_or_si256(v0, v1));
+                            i += 64;
+                        }
+                        if _mm256_movemask_epi8(acc) != 0 {
+                            return false;
+                        }
+                    }
+                    is_ascii_short(&bytes[i..])
+                }
+                // SAFETY: `detect_tier()` verified AVX2 support.
+                return unsafe { check_avx2(bytes) };
+            }
+            IsaTier::X86V2 => {
+                // SAFETY: SSE2 is baseline on x86_64.
+                unsafe {
+                    use core::arch::x86_64::*;
+                    let (ptr, len) = (bytes.as_ptr(), bytes.len());
+                    let mut i = 0usize;
+                    while i + 32 <= len {
+                        let mut acc = _mm_setzero_si128();
+                        let stop = (i + 512).min(len - (len - i) % 32);
+                        while i < stop {
+                            let v0 = _mm_loadu_si128(ptr.add(i).cast());
+                            let v1 = _mm_loadu_si128(ptr.add(i + 16).cast());
+                            acc = _mm_or_si128(acc, _mm_or_si128(v0, v1));
+                            i += 32;
+                        }
+                        if _mm_movemask_epi8(acc) != 0 {
+                            return false;
+                        }
+                    }
+                    return is_ascii_short(&bytes[i..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::*;
+        let (ptr, len) = (bytes.as_ptr(), bytes.len());
+        let mut i = 0usize;
+        // SAFETY: Every load is bounds-checked by `i + 32 <= len`.
+        unsafe {
+            while i + 32 <= len {
+                let mut acc = u8x16_splat(0);
+                let stop = (i + 512).min(len - (len - i) % 32);
+                while i < stop {
+                    let v0 = v128_load(ptr.add(i).cast());
+                    let v1 = v128_load(ptr.add(i + 16).cast());
+                    acc = v128_or(acc, v128_or(v0, v1));
+                    i += 32;
+                }
+                if i8x16_bitmask(acc) != 0 {
+                    return false;
+                }
+            }
+        }
+        return is_ascii_short(&bytes[i..]);
+    }
+    #[allow(unreachable_code)]
+    bytes.is_ascii()
+}
+
 /// Scans the leading prefix of `src` whose bytes satisfy `(lo_lut[b & 0x0F] & hi_lut[b >> 4]) != 0`,
 /// returning the index of the first non-matching byte (or `src.len()` if all bytes match),
 /// dispatching to the given [`IsaTier`] (clamped to CPU capabilities).

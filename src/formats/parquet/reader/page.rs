@@ -116,115 +116,26 @@ const RLE_STREAM_CHUNK: usize = 2048;
 /// RLE / `RLE_DICTIONARY` / `DELTA_*` pages from amplifying into hundreds of millions of rows.
 const MAX_ROWS_PER_PAGE: usize = 4 * 1024 * 1024;
 
-/// SIMD-accelerated pure-ASCII (`all bytes < 0x80`) page pre-check.
 #[inline]
-fn is_all_ascii_simd(bytes: &[u8]) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    {
-        // SAFETY: `target_feature = "neon"` is enabled at compile time.
-        unsafe {
-            use core::arch::aarch64::*;
-            let (ptr, len) = (bytes.as_ptr(), bytes.len());
-            let mut i = 0usize;
-            while i + 64 <= len {
-                let mut acc = vdupq_n_u8(0);
-                let stop = (i + 512).min(len - (len - i) % 64);
-                while i < stop {
-                    let a = vorrq_u8(vld1q_u8(ptr.add(i)), vld1q_u8(ptr.add(i + 16)));
-                    let b = vorrq_u8(vld1q_u8(ptr.add(i + 32)), vld1q_u8(ptr.add(i + 48)));
-                    acc = vorrq_u8(acc, vorrq_u8(a, b));
-                    i += 64;
-                }
-                if vmaxvq_u8(acc) >= 0x80 {
-                    return false;
-                }
-            }
-            return bytes[i..].is_ascii();
+pub(super) fn is_uuid_col(meta: &ColumnMeta) -> bool {
+    meta.physical_type == PhysicalType::FixedLenByteArray
+        && meta.logical_type == LogicalType::Utf8
+        && meta.type_length == Some(16)
+}
+
+#[inline]
+pub(super) fn format_uuid_rfc4122(raw: &[u8; 16], out: &mut [u8; 36]) {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut o = 0usize;
+    for (i, &b) in raw.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out[o] = b'-';
+            o += 1;
         }
+        out[o] = H[(b >> 4) as usize];
+        out[o + 1] = H[(b & 0xF) as usize];
+        o += 2;
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        use crate::kern::{IsaTier, detect_tier};
-        match detect_tier() {
-            IsaTier::X86V3 | IsaTier::X86V4 => {
-                #[target_feature(enable = "avx2")]
-                unsafe fn check_avx2(bytes: &[u8]) -> bool {
-                    use core::arch::x86_64::*;
-                    let (ptr, len) = (bytes.as_ptr(), bytes.len());
-                    let mut i = 0usize;
-                    while i + 64 <= len {
-                        let mut acc = _mm256_setzero_si256();
-                        let stop = (i + 512).min(len - (len - i) % 64);
-                        while i < stop {
-                            // SAFETY: `i + 64 <= len` guards both 32-byte unaligned loads.
-                            let (v0, v1) = unsafe {
-                                (
-                                    _mm256_loadu_si256(ptr.add(i).cast()),
-                                    _mm256_loadu_si256(ptr.add(i + 32).cast()),
-                                )
-                            };
-                            acc = _mm256_or_si256(acc, _mm256_or_si256(v0, v1));
-                            i += 64;
-                        }
-                        if _mm256_movemask_epi8(acc) != 0 {
-                            return false;
-                        }
-                    }
-                    bytes[i..].is_ascii()
-                }
-                // SAFETY: `detect_tier()` verified AVX2 support.
-                return unsafe { check_avx2(bytes) };
-            }
-            IsaTier::X86V2 => {
-                // SAFETY: SSE2 is baseline on x86_64.
-                unsafe {
-                    use core::arch::x86_64::*;
-                    let (ptr, len) = (bytes.as_ptr(), bytes.len());
-                    let mut i = 0usize;
-                    while i + 32 <= len {
-                        let mut acc = _mm_setzero_si128();
-                        let stop = (i + 512).min(len - (len - i) % 32);
-                        while i < stop {
-                            let v0 = _mm_loadu_si128(ptr.add(i).cast());
-                            let v1 = _mm_loadu_si128(ptr.add(i + 16).cast());
-                            acc = _mm_or_si128(acc, _mm_or_si128(v0, v1));
-                            i += 32;
-                        }
-                        if _mm_movemask_epi8(acc) != 0 {
-                            return false;
-                        }
-                    }
-                    return bytes[i..].is_ascii();
-                }
-            }
-            _ => {}
-        }
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-    {
-        use core::arch::wasm32::*;
-        let (ptr, len) = (bytes.as_ptr(), bytes.len());
-        let mut i = 0usize;
-        // SAFETY: Every load is bounds-checked by `i + 32 <= len`.
-        unsafe {
-            while i + 32 <= len {
-                let mut acc = u8x16_splat(0);
-                let stop = (i + 512).min(len - (len - i) % 32);
-                while i < stop {
-                    let v0 = v128_load(ptr.add(i).cast());
-                    let v1 = v128_load(ptr.add(i + 16).cast());
-                    acc = v128_or(acc, v128_or(v0, v1));
-                    i += 32;
-                }
-                if i8x16_bitmask(acc) != 0 {
-                    return false;
-                }
-            }
-        }
-        return bytes[i..].is_ascii();
-    }
-    #[allow(unreachable_code)]
-    bytes.is_ascii()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -480,7 +391,9 @@ pub(super) fn decode_dictionary_page(
     }
     validate_plain_dict_count(meta, num_values, uncomp_len, ctx.max_page_bytes)?;
 
-    let needs_owned = matches!(meta.logical_type, LogicalType::Utf8 | LogicalType::Binary);
+    let is_uuid = is_uuid_col(meta);
+    let needs_owned =
+        matches!(meta.logical_type, LogicalType::Utf8 | LogicalType::Binary) && !is_uuid;
     let (dict_owned, backing_arc) = if !needs_owned && codec == CompressionCodec::Uncompressed {
         if compressed_payload.len() != uncomp_len {
             return Err(ParquetError::Corrupt("uncompressed dict size mismatch"));
@@ -503,7 +416,9 @@ pub(super) fn decode_dictionary_page(
     let mut dict_vec = ColumnVector::new_empty(meta.logical_type.clone(), 0);
     try_reserve_col_vec(&mut dict_vec, num_values)?;
     let mut plain = PlainDecoder::new(bytes);
-    let dict_needs_utf8 = meta.logical_type == LogicalType::Utf8 && !is_all_ascii_simd(bytes);
+    let dict_needs_utf8 = meta.logical_type == LogicalType::Utf8
+        && !is_uuid
+        && !crate::kern::utf8::is_all_ascii(bytes);
     decode_plain_non_null(
         meta,
         &mut plain,
@@ -617,7 +532,9 @@ pub(super) fn open_data_page(
     if num_rows > max_page_rows {
         return Err(ParquetError::OutOfMemory);
     }
+    let is_uuid = is_uuid_col(meta);
     let needs_shared = matches!(meta.logical_type, LogicalType::Utf8 | LogicalType::Binary)
+        && !is_uuid
         && !matches!(
             page_enc,
             Encoding::RleDictionary | Encoding::PlainDictionary
@@ -711,7 +628,8 @@ pub(super) fn open_data_page(
             byte_pos: 0,
             bit_pos: 0,
             needs_utf8_check: meta.logical_type == LogicalType::Utf8
-                && !is_all_ascii_simd(values_slice),
+                && !is_uuid
+                && !crate::kern::utf8::is_all_ascii(values_slice),
         },
         Encoding::RleDictionary | Encoding::PlainDictionary => {
             let (bit_width, rle_offset, all_null_page) = if values_slice.is_empty() {
@@ -1174,6 +1092,29 @@ fn decode_plain_non_null(
         (ColumnData::FlatF64(v), PhysicalType::Double) => {
             dec.read_fixed(n, v, "PLAIN f64 length overflow", f64::from_le_bytes)?
         }
+        (ColumnData::StringView { views, buffers }, PhysicalType::FixedLenByteArray)
+            if is_uuid_col(meta) =>
+        {
+            let mut raw_uuids = Vec::new();
+            dec.read_fixed::<16, [u8; 16]>(n, &mut raw_uuids, "PLAIN UUID length overflow", |c| c)?;
+            let mut formatted = Vec::with_capacity(n.saturating_mul(36));
+            let mut tmp = [0u8; 36];
+            for u in &raw_uuids {
+                format_uuid_rfc4122(u, &mut tmp);
+                formatted.extend_from_slice(&tmp);
+            }
+            let backing_idx = buffers.push(BufferBacking::from_vec(formatted));
+            let buf_bytes = buffers.as_slice()[backing_idx as usize].as_slice();
+            views.reserve(n);
+            for i in 0..n {
+                let off = i * 36;
+                views.push(StringView::new_outline(
+                    &buf_bytes[off..off + 36],
+                    backing_idx,
+                    off as u32,
+                ));
+            }
+        }
         (
             ColumnData::StringView { views, .. },
             PhysicalType::ByteArray | PhysicalType::FixedLenByteArray,
@@ -1328,6 +1269,7 @@ pub(super) fn decode_page_values_chunk(
                 needs_utf8_check,
             } => {
                 let buf_idx = if valid_count > 0
+                    && !is_uuid_col(meta)
                     && let ColumnData::StringView { buffers, .. } = &mut out_col.data
                 {
                     ap.page_buf

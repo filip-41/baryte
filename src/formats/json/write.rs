@@ -12,8 +12,8 @@ use crate::host::ByteWrite;
 use crate::model::facts::{FactKind, FactMask, TreeFacts};
 use crate::model::format::{FormatId, RecordFraming};
 use crate::model::write::{
-    C_ARR, C_FALSE, C_FIELD, C_NULL, C_NUM, C_OBJ, C_STR, C_TRUE, ColorPalette, FormatWriter,
-    JsonSink, WriteError, WriteOptions, WriteReport, present_facts_fast, write_tape_json,
+    ColorPalette, FormatWriter, JsonSink, WriteError, WriteOptions, WriteReport,
+    present_facts_fast, write_tape_json_with_facts,
 };
 use crate::model::{NodeKind, TreeTape, node_flags};
 
@@ -23,7 +23,9 @@ pub use crate::model::write::write_json_escaped_str;
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 #[cfg(feature = "__columnar")]
-use crate::model::write::{FormatBatchWriter, write_col_row_json, write_scalar_json};
+use crate::model::write::{
+    C_FIELD, C_OBJ, FormatBatchWriter, write_col_row_json, write_scalar_json,
+};
 
 fn init_json_opts(
     format: FormatId,
@@ -171,9 +173,15 @@ impl FormatWriter for JsonWriter {
         if self.format == FormatId::Json5 && present.contains(FactMask::STYLE) {
             dropped.insert(FactMask::STYLE);
         }
-        let allow_non_finite = self.format == FormatId::Json5;
+        let tag_mask = FactMask::CBOR_TAG | FactMask::YAML_TAG | FactMask::MSGPACK_EXT;
+        let emit_tags = self.opts.show_tags && facts.is_some_and(|f| f.mask().intersects(tag_mask));
+        if emit_tags {
+            dropped = dropped - tag_mask;
+        }
+        let allow_non_finite = self.format == FormatId::Json5 || self.opts.allow_non_finite;
         self.emit_doc(out, dropped, |opts, sink, scratch| {
             scratch.clear();
+            sink.set_allow_non_finite(allow_non_finite);
             if opts.raw_output
                 && tape
                     .nodes()
@@ -188,17 +196,18 @@ impl FormatWriter for JsonWriter {
                     scratch.as_slice()
                 };
                 write_raw_bytes(raw, opts, sink)
-            } else if emit_comments || allow_non_finite {
-                write_tape_json_ext(
+            } else {
+                write_tape_json_with_facts(
                     tape,
-                    if emit_comments { facts } else { None },
-                    allow_non_finite,
-                    opts,
+                    if emit_comments || emit_tags {
+                        facts
+                    } else {
+                        None
+                    },
+                    emit_comments.then_some(emit_jsonc_comments),
                     sink,
                     scratch,
                 )
-            } else {
-                write_tape_json(tape, sink, scratch, false)
             }
         })
     }
@@ -231,19 +240,18 @@ impl FormatWriter for JsonWriter {
 
 fn emit_jsonc_comments(
     tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
+    facts: &TreeFacts,
     node_idx: usize,
     depth: usize,
     sink: &mut JsonSink<'_>,
     indent_first: bool,
 ) -> Result<(), WriteError> {
-    let Some(f) = facts else { return Ok(()) };
     let mut emitted = false;
-    for e in f.facts_for(node_idx as u32) {
+    for e in facts.facts_for(node_idx as u32) {
         let FactKind::Comment(sp) = e.kind else {
             continue;
         };
-        let Some(raw) = f.resolve_span(sp, tape.src()).map(<[u8]>::trim_ascii) else {
+        let Some(raw) = facts.resolve_span(sp, tape.src()).map(<[u8]>::trim_ascii) else {
             continue;
         };
         if raw.is_empty() {
@@ -290,172 +298,6 @@ fn emit_jsonc_comments(
             }
         }
         emitted = true;
-    }
-    Ok(())
-}
-
-fn write_tape_json_ext(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    allow_non_finite: bool,
-    opts: &WriteOptions,
-    sink: &mut JsonSink<'_>,
-    scratch: &mut Vec<u8>,
-) -> Result<(), WriteError> {
-    let nodes = tape.nodes();
-    if nodes.is_empty() {
-        return sink.push_colored(C_NULL, b"null");
-    }
-    emit_jsonc_comments(tape, facts, 0, 0, sink, false)?;
-    enum Act {
-        Val(usize, usize),
-        KeyVal(usize, usize, usize),
-        ArrItem(usize, usize),
-        Comma(usize),
-        Close(usize, &'static [u8], usize),
-    }
-    let (mut stack, colon) = (alloc::vec![Act::Val(0, 0)], sink.colon());
-    let dec = |n: crate::model::Node, sc: &mut Vec<u8>| -> Vec<u8> {
-        if (n.flags() & node_flags::NEEDS_DECODE) == 0 {
-            tape.raw_bytes(n).unwrap_or(&[]).to_vec()
-        } else {
-            sc.clear();
-            let _ = tape.decode_string(n, sc);
-            sc.clone()
-        }
-    };
-    while let Some(act) = stack.pop() {
-        match act {
-            Act::Comma(slot) => sink.push_colored(slot, b",")?,
-            Act::Close(slot, ch, d) => {
-                sink.push_indent(d)?;
-                sink.push_colored(slot, ch)?;
-            }
-            Act::ArrItem(ci, d) => {
-                emit_jsonc_comments(tape, facts, ci, d, sink, true)?;
-                sink.push_indent(d)?;
-                stack.push(Act::Val(ci, d));
-            }
-            Act::KeyVal(ki, vi, d) => {
-                emit_jsonc_comments(tape, facts, ki, d, sink, true)?;
-                if vi != ki {
-                    emit_jsonc_comments(tape, facts, vi, d, sink, true)?;
-                }
-                sink.push_indent(d)?;
-                let kb = dec(nodes[ki], scratch);
-                sink.push_json_str(&kb, C_FIELD)?;
-                sink.push_colored(C_OBJ, colon)?;
-                stack.push(Act::Val(vi, d));
-            }
-            Act::Val(idx, d) => {
-                let n = nodes[idx];
-                match n.kind() {
-                    Some(NodeKind::Null) => sink.push_colored(C_NULL, b"null")?,
-                    Some(NodeKind::False) => sink.push_colored(C_FALSE, b"false")?,
-                    Some(NodeKind::True) => sink.push_colored(C_TRUE, b"true")?,
-                    Some(NodeKind::Int) => sink.push_i64(n.lo() as i64)?,
-                    Some(NodeKind::Uint) => sink.push_u64(n.lo())?,
-                    Some(NodeKind::Float) => {
-                        let f = f64::from_bits(n.lo());
-                        if allow_non_finite && !f.is_finite() {
-                            sink.push_colored(
-                                C_NUM,
-                                if f.is_nan() {
-                                    b"NaN"
-                                } else if f.is_sign_negative() {
-                                    b"-Infinity"
-                                } else {
-                                    b"Infinity"
-                                },
-                            )?;
-                        } else {
-                            sink.push_f64(f)?;
-                        }
-                    }
-                    Some(NodeKind::Number) => {
-                        sink.push_colored(C_NUM, tape.raw_bytes(n).unwrap_or(b"0"))?
-                    }
-                    Some(NodeKind::String | NodeKind::Text | NodeKind::Attr) => {
-                        let raw = dec(n, scratch);
-                        sink.push_json_str(&raw, C_STR)?;
-                    }
-                    Some(NodeKind::Date32) => sink.push_date32(n.lo() as i32)?,
-                    #[cfg(feature = "__columnar")]
-                    Some(NodeKind::Timestamp64) => {
-                        let u = match (n.n() >> 16) & 3 {
-                            0 => crate::model::columnar::TimeUnit::Second,
-                            1 => crate::model::columnar::TimeUnit::Millisecond,
-                            2 => crate::model::columnar::TimeUnit::Microsecond,
-                            _ => crate::model::columnar::TimeUnit::Nanosecond,
-                        };
-                        sink.push_timestamp64(n.lo() as i64, u, (n.n() & 0xFFFF) as u16)?;
-                    }
-                    Some(NodeKind::Decimal64) => sink
-                        .push_decimal128(i128::from(n.lo() as i64), ((n.n() >> 8) & 0xFF) as i8)?,
-                    Some(NodeKind::Bytes) => {
-                        let mut b64 = String::new();
-                        crate::model::write::encode_base64_std(
-                            tape.raw_bytes(n).unwrap_or(&[]),
-                            &mut b64,
-                        );
-                        sink.push_json_str(b64.as_bytes(), C_STR)?;
-                    }
-                    Some(NodeKind::Object) => {
-                        let end = idx.saturating_add((n.n() as usize).max(1)).min(nodes.len());
-                        let (mut pairs, mut ki) = (Vec::<(Vec<u8>, usize, usize)>::new(), idx + 1);
-                        while ki < end {
-                            let vi = tape.next_sibling(ki);
-                            if vi >= end {
-                                break;
-                            }
-                            let key = dec(nodes[ki], scratch);
-                            if let Some(prev) = pairs.iter_mut().find(|(k, _, _)| *k == key) {
-                                (prev.1, prev.2) = (ki, vi);
-                            } else {
-                                pairs.push((key, ki, vi));
-                            }
-                            ki = tape.next_sibling(vi);
-                        }
-                        if pairs.is_empty() {
-                            sink.push_colored(C_OBJ, b"{}")?;
-                        } else {
-                            if opts.sort_keys {
-                                pairs.sort_by(|a, b| a.0.cmp(&b.0));
-                            }
-                            sink.push_colored(C_OBJ, b"{")?;
-                            stack.push(Act::Close(C_OBJ, b"}", d));
-                            for (pos, (_, ki, vi)) in pairs.into_iter().enumerate().rev() {
-                                stack.push(Act::KeyVal(ki, vi, d + 1));
-                                if pos > 0 {
-                                    stack.push(Act::Comma(C_OBJ));
-                                }
-                            }
-                        }
-                    }
-                    Some(NodeKind::Array) => {
-                        let end = idx.saturating_add((n.n() as usize).max(1)).min(nodes.len());
-                        let (mut items, mut ci) = (Vec::new(), idx + 1);
-                        while ci < end {
-                            items.push(ci);
-                            ci = tape.next_sibling(ci);
-                        }
-                        if items.is_empty() {
-                            sink.push_colored(C_ARR, b"[]")?;
-                        } else {
-                            sink.push_colored(C_ARR, b"[")?;
-                            stack.push(Act::Close(C_ARR, b"]", d));
-                            for (pos, ci) in items.into_iter().enumerate().rev() {
-                                stack.push(Act::ArrItem(ci, d + 1));
-                                if pos > 0 {
-                                    stack.push(Act::Comma(C_ARR));
-                                }
-                            }
-                        }
-                    }
-                    _ => sink.push_colored(C_NULL, b"null")?,
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -666,5 +508,73 @@ mod tests {
         // Sorted keys with duplicates.
         let got_sorted = write_compact(br#"{"z":1,"a":2,"m":3,"a":4}"#, true);
         assert_eq!(got_sorted, "{\"a\":4,\"m\":3,\"z\":1}\n");
+    }
+
+    #[test]
+    fn binary_format_hex_show_tags_and_non_finite() {
+        use crate::model::facts::{FactKind, FactSpan, TreeFacts};
+        use crate::model::write::BinaryFormat;
+        use crate::model::{Node, NodeKind, NodeRole, TreeTape};
+
+        // BinaryFormat::Hex + show_tags on CborTag
+        let raw = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        let tape = TreeTape::from_parallel_parts(
+            &raw,
+            alloc::vec![Node::new_raw(0, 4, NodeKind::Bytes, NodeRole::Value, 0)],
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+        let mut facts = TreeFacts::new();
+        facts.push(0, FactKind::CborTag(24));
+        let mut out = Vec::new();
+        let mut w = JsonWriter::new(
+            FormatId::Json,
+            WriteOptions {
+                compact: true,
+                binary_format: BinaryFormat::Hex,
+                show_tags: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        w.write_tree(&tape, Some(&facts), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"$tag\":24,\"$value\":\"deadbeef\"}\n"
+        );
+
+        // YamlTag + allow_non_finite on Float
+        let tape2 = TreeTape::from_parallel_parts(
+            b"!custom",
+            alloc::vec![Node::new_raw(
+                f64::INFINITY.to_bits(),
+                0,
+                NodeKind::Float,
+                NodeRole::Value,
+                0,
+            )],
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+        let mut facts2 = TreeFacts::new();
+        facts2.push(0, FactKind::YamlTag(FactSpan::source(0, 7)));
+        let mut out2 = Vec::new();
+        let mut w2 = JsonWriter::new(
+            FormatId::Json5,
+            WriteOptions {
+                compact: true,
+                allow_non_finite: true,
+                show_tags: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        w2.write_tree(&tape2, Some(&facts2), &mut out2).unwrap();
+        assert_eq!(
+            String::from_utf8(out2).unwrap(),
+            "{\"$tag\":\"!custom\",\"$value\":Infinity}\n"
+        );
     }
 }

@@ -92,6 +92,9 @@ pub use source::{NdjsonMorsel, NdjsonReadAtMorsel, NdjsonWorkerState};
 pub use source::{NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource};
 #[cfg(feature = "__columnar")]
 pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
+#[cfg(feature = "__columnar")]
+pub use write::JsonBatchWriter;
+pub use write::JsonWriter;
 
 #[cfg(feature = "__columnar")]
 crate::model::columnar::impl_format_morsel_source!(

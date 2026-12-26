@@ -6,8 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::vec::Vec;
-
 static ENTITY_NODES: &[u8] = include_bytes!("entities/nodes.bin");
 static ENTITY_ROOT: &[u8] = include_bytes!("entities/root.bin");
 static ENTITY_TERMINALS: &[u8] = include_bytes!("entities/terminals.bin");
@@ -201,41 +199,5 @@ fn decode_numeric_ref(rest_after_amp: &[u8]) -> DecodedRef {
         buf,
         len,
         consumed: 1 + i,
-    }
-}
-
-/// Decodes all character references, CRLF/CR normalization, and NUL handling in `src` into `out`.
-pub(crate) fn decode_entities_into(src: &[u8], in_attr: bool, out: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < src.len() {
-        let next = memchr::memchr3(b'&', b'\r', b'\0', &src[i..]);
-        let stop = next.map_or(src.len(), |off| i + off);
-        if stop > i {
-            out.extend_from_slice(&src[i..stop]);
-            i = stop;
-            if i >= src.len() {
-                break;
-            }
-        }
-        match src[i] {
-            b'&' => {
-                let r = decode_char_ref(&src[i..], in_attr);
-                if r.len > 0 {
-                    out.extend_from_slice(&r.buf[..r.len]);
-                } else {
-                    out.extend_from_slice(&src[i..i + r.consumed]);
-                }
-                i += r.consumed;
-            }
-            b'\r' => {
-                out.push(b'\n');
-                i += if src.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
-            }
-            b'\0' => {
-                out.extend_from_slice("\u{FFFD}".as_bytes());
-                i += 1;
-            }
-            _ => unreachable!(),
-        }
     }
 }

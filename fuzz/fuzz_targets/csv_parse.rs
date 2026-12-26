@@ -173,6 +173,7 @@ fuzz_target!(|data: &[u8]| {
         has_header,
         reject_errors,
         chunk_size,
+        ..CsvOptions::default()
     };
 
     let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(src.to_vec()));

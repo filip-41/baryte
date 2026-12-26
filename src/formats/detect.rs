@@ -45,6 +45,10 @@ pub enum CompressionKind {
     Zstd,
     /// LZ4 Frame (`04 22 4D 18`) or Legacy (`02 21 4C 18`).
     Lz4,
+    /// Bzip2 (`42 5A 68 [31..39]`, `BZh1`–`BZh9`).
+    Bzip2,
+    /// XZ (`FD 37 7A 58 5A 00`).
+    Xz,
     /// RFC 7932 Brotli bitstream (magic-less, gated last).
     Brotli,
 }
@@ -280,6 +284,9 @@ fn sniff_magic(b: &[u8], eof: bool) -> Option<F> {
     if par && !matches!(b.get(4), Some(b',' | b'\t' | b'\r' | b'\n')) {
         return Some(F::Parquet);
     }
+    if b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return Some(F::Xlsx);
+    }
     (b.len() >= 4 && b[..3] == [0xD9, 0xD9, 0xF7] && ((b[3] & 31) <= 27 || (b[3] & 31) == 31))
         .then_some(F::Cbor)
 }
@@ -293,6 +300,16 @@ fn sniff_comp(b: &[u8]) -> Option<SniffResult> {
         (Ck::Lz4, 100)
     } else if b.len() >= 4 && b[..4] == [2, 0x21, 0x4C, 0x18] {
         (Ck::Lz4, 90)
+    } else if b.len() >= 6 && b[..6] == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
+        (Ck::Xz, 100)
+    } else if b.len() >= 4
+        && &b[..3] == b"BZh"
+        && (b'1'..=b'9').contains(&b[3])
+        && (b.len() < 10
+            || &b[4..10] == b"\x31\x41\x59\x26\x53\x59"
+            || &b[4..10] == b"\x17\x72\x45\x38\x50\x90")
+    {
+        (Ck::Bzip2, if b.len() >= 10 { 100 } else { 90 })
     } else {
         return None;
     };
@@ -938,7 +955,16 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
         .filter(|r| r.0)
         .map(|(_, f, s)| (f, s))
         .collect();
-    for (d, fmt) in [(b'\t', F::Tsv), (b',', F::Csv)] {
+    let kv_all = !lines.is_empty() && c[4] as usize == lines.len();
+    for (d, fmt) in [
+        (b'\t', F::Tsv),
+        (b',', F::Csv),
+        (b';', F::Csv),
+        (b'|', F::Csv),
+    ] {
+        if matches!(d, b';' | b'|') && (kv_all || (d == b';' && (flg & 1) != 0)) {
+            continue;
+        }
         let (mut first, mut same) = (0usize, 0usize);
         for &l in lines.iter().take(32) {
             let (mut n, mut q) = (1usize, false);
@@ -993,5 +1019,28 @@ mod sty_detect_tests {
         sty_hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(sniff_bytes(&sty_hdr).format, Some(F::Sty));
         assert_ne!(sniff_bytes(b"STYF,b\n1,2\n").format, Some(F::Sty));
+    }
+
+    #[test]
+    fn sniff_bzip2_xz_ole2_and_semicolon_pipe_dsv() {
+        let bz2 = b"BZh9\x31\x41\x59\x26\x53\x59\x00\x00";
+        let r_bz = sniff_bytes(bz2);
+        assert_eq!(r_bz.compression, Ck::Bzip2);
+        assert_eq!(r_bz.confidence, Sc::Definite);
+
+        let xz = b"\xFD7zXZ\x00\x00\x04\xE6\xD6\xB4\x46";
+        let r_xz = sniff_bytes(xz);
+        assert_eq!(r_xz.compression, Ck::Xz);
+        assert_eq!(r_xz.confidence, Sc::Definite);
+
+        let ole2 = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0];
+        let r_ole = sniff_bytes(&ole2);
+        assert_eq!(r_ole.format, Some(F::Xlsx));
+        assert_eq!(r_ole.confidence, Sc::Definite);
+
+        let semi = sniff_bytes(b"id;name;city\n1;alice;nyc\n2;bob;sf\n");
+        assert_eq!(semi.format, Some(F::Csv));
+        let pipe = sniff_bytes(b"id|name|city\n1|alice|nyc\n2|bob|sf\n");
+        assert_eq!(pipe.format, Some(F::Csv));
     }
 }

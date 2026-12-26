@@ -22,11 +22,13 @@ use crate::io::compress::CompressError;
 use crate::io::compress::DEFAULT_MAX_DECOMPRESSED_BYTES as DEFAULT_MAX_PAGE_BYTES;
 pub use prune::{ColumnMeta, RowGroupColumnStats};
 pub use reader::{
-    ParquetFileMeta, ParquetReadOptions, ParquetScanStats, ParquetSource, read_parquet_batches,
+    ParquetColumnChunkMeta, ParquetFileMeta, ParquetReadOptions, ParquetRowGroupMeta,
+    ParquetScanStats, ParquetSource, read_parquet_batches,
 };
 #[doc(hidden)]
 pub use reader::{ParquetMorsel, ParquetWorkerState};
 pub use thrift::{CompressionCodec, Encoding, PhysicalType};
+pub use write::{ParquetBatchWriter, ParquetWriteOptions};
 
 /// Error returned while opening, planning, or decoding an Apache Parquet file.
 #[derive(Debug, Clone, PartialEq, Eq)]

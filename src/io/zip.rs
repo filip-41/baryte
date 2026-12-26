@@ -10,18 +10,18 @@
 
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
-#[cfg(all(not(target_family = "wasm"), not(miri)))]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
 use core::ops::ControlFlow;
 
-#[cfg(all(not(target_family = "wasm"), not(miri)))]
+use crate::host::{ByteWrite, IoError};
 use crate::io::checksum::Crc32;
 pub use crate::io::checksum::crc32_ieee;
 
 const SIG_LFH: u32 = 0x0403_4B50;
+const SIG_DATA_DESC: u32 = 0x0807_4B50;
 const SIG_CDFH: u32 = 0x0201_4B50;
 const SIG_EOCD: u32 = 0x0605_4B50;
 const SIG_EOCD64: u32 = 0x0606_4B50;
@@ -49,6 +49,8 @@ pub(crate) enum ZipError {
     Unsupported(&'static str),
     /// Heap allocation failed.
     OutOfMemory,
+    /// Underlying [`ByteWrite`] I/O failure during streaming archive writes.
+    Io(IoError),
 }
 
 impl fmt::Display for ZipError {
@@ -58,6 +60,17 @@ impl fmt::Display for ZipError {
             Self::LimitExceeded(m) => write!(f, "ZIP safety limit exceeded: {m}"),
             Self::Unsupported(m) => write!(f, "unsupported ZIP feature: {m}"),
             Self::OutOfMemory => f.write_str("ZIP allocation failed"),
+            Self::Io(e) => write!(f, "ZIP I/O error: {e}"),
+        }
+    }
+}
+
+impl From<IoError> for ZipError {
+    #[inline]
+    fn from(err: IoError) -> Self {
+        match err {
+            IoError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Io(other),
         }
     }
 }
@@ -650,17 +663,447 @@ fn deflate_raw(src: &[u8]) -> Result<Vec<u8>, ZipError> {
     }
 }
 
-/// Streaming ZIP / ZIP64 archive writer supporting fresh entries and verbatim raw passthrough copy.
-#[derive(Default)]
-pub(crate) struct ZipWriter {
-    buf: Vec<u8>,
-    entries: Vec<ZipEntry>,
+struct StreamDeflater {
+    #[cfg(all(not(target_family = "wasm"), not(miri)))]
+    inner: zlib_rs::Deflate,
+    #[cfg(any(target_family = "wasm", miri))]
+    inner: alloc::boxed::Box<miniz_oxide::deflate::core::CompressorOxide>,
+    out_buf: Vec<u8>,
+}
+
+impl StreamDeflater {
+    fn new() -> Self {
+        Self {
+            #[cfg(all(not(target_family = "wasm"), not(miri)))]
+            inner: zlib_rs::Deflate::new(6, false, 15),
+            #[cfg(any(target_family = "wasm", miri))]
+            inner: {
+                let flags = miniz_oxide::deflate::core::create_comp_flags_from_zip_params(6, 0, 0);
+                alloc::boxed::Box::new(miniz_oxide::deflate::core::CompressorOxide::new(flags))
+            },
+            out_buf: vec![0u8; 32 * 1024],
+        }
+    }
+
+    fn pump(
+        &mut self,
+        mut input: &[u8],
+        finish: bool,
+        mut on_out: impl FnMut(&[u8]) -> Result<(), ZipError>,
+    ) -> Result<u64, ZipError> {
+        let mut produced = 0u64;
+        #[cfg(all(not(target_family = "wasm"), not(miri)))]
+        {
+            let flush = if finish {
+                zlib_rs::DeflateFlush::Finish
+            } else {
+                zlib_rs::DeflateFlush::NoFlush
+            };
+            loop {
+                let (bi, bo) = (self.inner.total_in(), self.inner.total_out());
+                let status = self
+                    .inner
+                    .compress(input, &mut self.out_buf, flush)
+                    .map_err(|_| ZipError::Invalid("streaming DEFLATE failed"))?;
+                let cons = (self.inner.total_in() - bi) as usize;
+                let prod = (self.inner.total_out() - bo) as usize;
+                input = &input[cons..];
+                if prod > 0 {
+                    on_out(&self.out_buf[..prod])?;
+                    produced += prod as u64;
+                }
+                if finish {
+                    if status == zlib_rs::Status::StreamEnd {
+                        break;
+                    }
+                    if prod == 0 && cons == 0 {
+                        return Err(ZipError::Invalid("streaming DEFLATE stalled"));
+                    }
+                } else if input.is_empty() && prod < self.out_buf.len() {
+                    break;
+                }
+            }
+        }
+        #[cfg(any(target_family = "wasm", miri))]
+        {
+            let flush = if finish {
+                miniz_oxide::MZFlush::Finish
+            } else {
+                miniz_oxide::MZFlush::None
+            };
+            loop {
+                let res = miniz_oxide::deflate::stream::deflate(
+                    &mut self.inner,
+                    input,
+                    &mut self.out_buf,
+                    flush,
+                );
+                input = &input[res.bytes_consumed..];
+                if res.bytes_written > 0 {
+                    on_out(&self.out_buf[..res.bytes_written])?;
+                    produced += res.bytes_written as u64;
+                }
+                match res.status {
+                    Ok(miniz_oxide::MZStatus::StreamEnd) => break,
+                    Ok(_)
+                        if !finish
+                            && input.is_empty()
+                            && res.bytes_written < self.out_buf.len() =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(miniz_oxide::MZError::Buf) if !finish && input.is_empty() => break,
+                    Err(_) => return Err(ZipError::Invalid("streaming DEFLATE failed")),
+                }
+            }
+        }
+        Ok(produced)
+    }
+}
+
+struct ActiveStreamEntry {
+    meta: ZipEntry,
+    crc: Crc32,
+    deflater: StreamDeflater,
 }
 
 macro_rules! push_le {
     ($dst:expr, $($v:expr),+ $(,)?) => {{
         $( $dst.extend_from_slice(&($v).to_le_bytes()); )+
     }};
+}
+
+fn encode_central_dir(
+    entries: &[ZipEntry],
+    cd_offset: u64,
+    out: &mut Vec<u8>,
+) -> Result<(), ZipError> {
+    let start = out.len();
+    for e in entries {
+        let z64 = [e.uncomp_size, e.comp_size, e.local_offset];
+        let zcnt = z64.iter().filter(|&&v| v >= 0xFFFF_FFFF).count() as u16;
+        let mut cd_extra = e.cd_extra.clone();
+        if zcnt > 0 {
+            push_le!(&mut cd_extra, EXTRA_ZIP64, zcnt * 8);
+            for v in z64.into_iter().filter(|&v| v >= 0xFFFF_FFFF) {
+                push_le!(&mut cd_extra, v);
+            }
+        }
+        let ver = if zcnt > 0 {
+            e.version_needed.max(45)
+        } else {
+            e.version_needed
+        };
+        let name_len = to_u16(e.name.len(), "name > 65535")?;
+        let extra_len = to_u16(cd_extra.len(), "extra > 65535")?;
+        push_le!(out, SIG_CDFH, e.version_made_by);
+        push_common_hdr(
+            out,
+            e,
+            ver,
+            e.comp_size.min(0xFFFF_FFFF) as u32,
+            e.uncomp_size.min(0xFFFF_FFFF) as u32,
+            name_len,
+            extra_len,
+        );
+        push_le!(
+            out,
+            0u32,
+            e.internal_attrs,
+            e.external_attrs,
+            e.local_offset.min(0xFFFF_FFFF) as u32
+        );
+        out.extend_from_slice(e.name.as_bytes());
+        out.extend_from_slice(&cd_extra);
+    }
+    let (cd_size, count) = ((out.len() - start) as u64, entries.len() as u64);
+    if count >= 0xFFFF || cd_size >= 0xFFFF_FFFF || cd_offset >= 0xFFFF_FFFF {
+        let e64 = cd_offset.saturating_add(cd_size);
+        push_le!(
+            out,
+            SIG_EOCD64,
+            44u64,
+            45u32 | (45 << 16),
+            0u64,
+            count,
+            count,
+            cd_size,
+            cd_offset,
+            SIG_LOC64,
+            0u32,
+            e64,
+            1u32
+        );
+    }
+    let c16 = count.min(0xFFFF) as u16;
+    push_le!(
+        out,
+        SIG_EOCD,
+        0u32,
+        c16,
+        c16,
+        cd_size.min(0xFFFF_FFFF) as u32,
+        cd_offset.min(0xFFFF_FFFF) as u32,
+        0u16
+    );
+    Ok(())
+}
+
+fn encode_lfh(e: &mut ZipEntry, lfh_extra_base: &[u8], out: &mut Vec<u8>) -> Result<(), ZipError> {
+    let name_len = to_u16(e.name.len(), "ZIP entry name > 65535")?;
+    let need_z64 = (e.flags & FLAG_DATA_DESC) == 0
+        && (e.comp_size >= 0xFFFF_FFFF || e.uncomp_size >= 0xFFFF_FFFF);
+    let mut lfh_extra = Vec::with_capacity(lfh_extra_base.len() + 20);
+    lfh_extra.extend_from_slice(lfh_extra_base);
+    if need_z64 {
+        push_le!(
+            &mut lfh_extra,
+            EXTRA_ZIP64,
+            16u16,
+            e.uncomp_size,
+            e.comp_size
+        );
+    }
+    let lfh_extra_len = to_u16(lfh_extra.len(), "ZIP local extra > 65535")?;
+    e.version_needed = e.version_needed.max(if need_z64 { 45 } else { 20 });
+
+    push_le!(out, SIG_LFH);
+    let lim = |v: u64| if need_z64 { 0xFFFF_FFFF } else { v as u32 };
+    let (crc, comp32, uncomp32) = if (e.flags & FLAG_DATA_DESC) != 0 {
+        (0u32, 0u32, 0u32)
+    } else {
+        (e.crc32, lim(e.comp_size), lim(e.uncomp_size))
+    };
+    push_le!(
+        out,
+        e.version_needed,
+        e.flags,
+        e.method,
+        e.mod_time,
+        e.mod_date,
+        crc,
+        comp32,
+        uncomp32,
+        name_len,
+        lfh_extra_len
+    );
+    out.extend_from_slice(e.name.as_bytes());
+    out.extend_from_slice(&lfh_extra);
+    Ok(())
+}
+
+fn encode_data_descriptor(e: &ZipEntry, out: &mut Vec<u8>) {
+    if e.comp_size >= 0xFFFF_FFFF || e.uncomp_size >= 0xFFFF_FFFF {
+        push_le!(out, SIG_DATA_DESC, e.crc32, e.comp_size, e.uncomp_size);
+    } else {
+        push_le!(
+            out,
+            SIG_DATA_DESC,
+            e.crc32,
+            e.comp_size as u32,
+            e.uncomp_size as u32
+        );
+    }
+}
+
+/// Streaming ZIP / ZIP64 archive writer emitting directly to [`ByteWrite`] in bounded RAM,
+/// supporting streaming DEFLATE entries with ZIP data descriptors (`0x0008`) and incremental CRC-32.
+#[derive(Default)]
+pub(crate) struct ZipStreamWriter {
+    pos: u64,
+    entries: Vec<ZipEntry>,
+    active: Option<ActiveStreamEntry>,
+}
+
+impl ZipStreamWriter {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8], out: &mut dyn ByteWrite) -> Result<(), ZipError> {
+        out.write_all(bytes)?;
+        self.pos = self.pos.saturating_add(bytes.len() as u64);
+        Ok(())
+    }
+
+    fn add_entry(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        deflate: bool,
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), ZipError> {
+        if self.active.is_some() {
+            return Err(ZipError::Invalid("finish active streaming ZIP entry first"));
+        }
+        validate_zip_entry_path(name)?;
+        let crc = crc32_ieee(data);
+        let compressed;
+        let (method, payload) = if deflate && !data.is_empty() {
+            compressed = deflate_raw(data)?;
+            (METHOD_DEFLATE, compressed.as_slice())
+        } else {
+            (METHOD_STORE, data)
+        };
+        let mut meta = ZipEntry {
+            name: name.to_string(),
+            version_made_by: 20,
+            version_needed: 20,
+            flags: if name.is_ascii() { 0 } else { FLAG_UTF8 },
+            method,
+            crc32: crc,
+            comp_size: payload.len() as u64,
+            uncomp_size: data.len() as u64,
+            local_offset: self.pos,
+            ..ZipEntry::default()
+        };
+        let mut hdr = Vec::with_capacity(30 + name.len() + 20);
+        encode_lfh(&mut meta, &[], &mut hdr)?;
+        self.write_bytes(&hdr, out)?;
+        self.write_bytes(payload, out)?;
+        self.entries.push(meta);
+        Ok(())
+    }
+
+    /// Writes an uncompressed (`STORED`) entry directly to `out`.
+    pub(crate) fn add_stored(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), ZipError> {
+        self.add_entry(name, data, false, out)
+    }
+
+    /// Writes a raw-DEFLATE compressed entry directly to `out`.
+    pub(crate) fn add_deflated(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), ZipError> {
+        self.add_entry(name, data, true, out)
+    }
+
+    /// Opens a streaming DEFLATE entry using ZIP data-descriptor bit `0x0008` and incremental CRC-32.
+    pub(crate) fn begin_deflated(
+        &mut self,
+        name: &str,
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), ZipError> {
+        if self.active.is_some() {
+            return Err(ZipError::Invalid("streaming ZIP entry already open"));
+        }
+        validate_zip_entry_path(name)?;
+        let mut meta = ZipEntry {
+            name: name.to_string(),
+            version_made_by: 20,
+            version_needed: 20,
+            flags: FLAG_DATA_DESC | if name.is_ascii() { 0 } else { FLAG_UTF8 },
+            method: METHOD_DEFLATE,
+            local_offset: self.pos,
+            ..ZipEntry::default()
+        };
+        let mut hdr = Vec::with_capacity(30 + name.len());
+        encode_lfh(&mut meta, &[], &mut hdr)?;
+        self.write_bytes(&hdr, out)?;
+        self.active = Some(ActiveStreamEntry {
+            meta,
+            crc: Crc32::new(),
+            deflater: StreamDeflater::new(),
+        });
+        Ok(())
+    }
+
+    /// Compresses `chunk` into the currently open streaming DEFLATE entry and writes directly to `out`.
+    pub(crate) fn write_chunk(
+        &mut self,
+        chunk: &[u8],
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), ZipError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let Some(act) = self.active.as_mut() else {
+            return Err(ZipError::Invalid("no active streaming ZIP entry"));
+        };
+        act.crc.update(chunk);
+        act.meta.uncomp_size = act.meta.uncomp_size.saturating_add(chunk.len() as u64);
+        let pos = &mut self.pos;
+        let produced = act.deflater.pump(chunk, false, |bytes| {
+            out.write_all(bytes)?;
+            *pos = pos.saturating_add(bytes.len() as u64);
+            Ok(())
+        })?;
+        act.meta.comp_size = act.meta.comp_size.saturating_add(produced);
+        Ok(())
+    }
+
+    /// Finalizes the active streaming DEFLATE entry, emitting its ZIP data descriptor to `out`.
+    pub(crate) fn finish_entry(&mut self, out: &mut dyn ByteWrite) -> Result<(), ZipError> {
+        let Some(mut act) = self.active.take() else {
+            return Err(ZipError::Invalid("no active streaming ZIP entry"));
+        };
+        let pos = &mut self.pos;
+        let produced = act.deflater.pump(&[], true, |bytes| {
+            out.write_all(bytes)?;
+            *pos = pos.saturating_add(bytes.len() as u64);
+            Ok(())
+        })?;
+        act.meta.comp_size = act.meta.comp_size.saturating_add(produced);
+        act.meta.crc32 = act.crc.finalize();
+        let mut dd = Vec::with_capacity(24);
+        encode_data_descriptor(&act.meta, &mut dd);
+        self.write_bytes(&dd, out)?;
+        self.entries.push(act.meta);
+        Ok(())
+    }
+
+    /// Copies an untouched entry from `archive` byte-for-byte without decompressing or recompressing.
+    pub(crate) fn copy_raw_entry(
+        &mut self,
+        archive: &ZipArchive<'_>,
+        e: &ZipEntry,
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), ZipError> {
+        if self.active.is_some() {
+            return Err(ZipError::Invalid("finish active streaming ZIP entry first"));
+        }
+        let raw = archive.raw_entry_bytes(e);
+        let mut meta = e.clone();
+        meta.version_made_by = meta.version_made_by.max(20);
+        meta.flags &= !FLAG_DATA_DESC;
+        meta.comp_size = raw.len() as u64;
+        meta.lfh_extra.clear();
+        meta.local_offset = self.pos;
+        let mut hdr = Vec::with_capacity(30 + meta.name.len() + e.lfh_extra.len() + 20);
+        encode_lfh(&mut meta, &e.lfh_extra, &mut hdr)?;
+        self.write_bytes(&hdr, out)?;
+        self.write_bytes(raw, out)?;
+        self.entries.push(meta);
+        Ok(())
+    }
+
+    /// Emits the Central Directory + EOCD directly to `out`, returning total archive bytes written.
+    pub(crate) fn finish(mut self, out: &mut dyn ByteWrite) -> Result<u64, ZipError> {
+        if self.active.is_some() {
+            self.finish_entry(out)?;
+        }
+        let mut cd = Vec::with_capacity(self.entries.len() * 64 + 64);
+        encode_central_dir(&self.entries, self.pos, &mut cd)?;
+        self.write_bytes(&cd, out)?;
+        Ok(self.pos)
+    }
+}
+
+/// In-memory ZIP / ZIP64 archive writer supporting fresh entries, streaming DEFLATE entries
+/// (data-descriptor bit `0x0008` + incremental CRC-32), and verbatim raw passthrough copy.
+#[derive(Default)]
+pub(crate) struct ZipWriter {
+    buf: Vec<u8>,
+    inner: ZipStreamWriter,
 }
 
 impl ZipWriter {
@@ -675,42 +1118,33 @@ impl ZipWriter {
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
-            entries: Vec::new(),
+            inner: ZipStreamWriter::new(),
         }
-    }
-
-    fn add_entry(&mut self, name: &str, data: &[u8], deflate: bool) -> Result<(), ZipError> {
-        validate_zip_entry_path(name)?;
-        let (crc, compressed);
-        crc = crc32_ieee(data);
-        let (method, payload) = if deflate && !data.is_empty() {
-            compressed = deflate_raw(data)?;
-            (METHOD_DEFLATE, compressed.as_slice())
-        } else {
-            (METHOD_STORE, data)
-        };
-        let meta = ZipEntry {
-            name: name.to_string(),
-            version_made_by: 20,
-            version_needed: 20,
-            flags: if name.is_ascii() { 0 } else { FLAG_UTF8 },
-            method,
-            crc32: crc,
-            comp_size: payload.len() as u64,
-            uncomp_size: data.len() as u64,
-            ..ZipEntry::default()
-        };
-        self.write_entry_raw(meta, payload, &[])
     }
 
     /// Appends an uncompressed (`STORED`) entry.
     pub(crate) fn add_stored(&mut self, name: &str, data: &[u8]) -> Result<(), ZipError> {
-        self.add_entry(name, data, false)
+        self.inner.add_stored(name, data, &mut self.buf)
     }
 
     /// Appends a raw-DEFLATE compressed entry (automatically falling back to STORED if empty).
     pub(crate) fn add_deflated(&mut self, name: &str, data: &[u8]) -> Result<(), ZipError> {
-        self.add_entry(name, data, true)
+        self.inner.add_deflated(name, data, &mut self.buf)
+    }
+
+    /// Opens a streaming DEFLATE entry using ZIP data-descriptor bit `0x0008` and incremental CRC-32.
+    pub(crate) fn begin_deflated(&mut self, name: &str) -> Result<(), ZipError> {
+        self.inner.begin_deflated(name, &mut self.buf)
+    }
+
+    /// Compresses `chunk` into the currently open streaming DEFLATE entry.
+    pub(crate) fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), ZipError> {
+        self.inner.write_chunk(chunk, &mut self.buf)
+    }
+
+    /// Finalizes the active streaming DEFLATE entry and emits its ZIP data descriptor.
+    pub(crate) fn finish_entry(&mut self) -> Result<(), ZipError> {
+        self.inner.finish_entry(&mut self.buf)
     }
 
     /// Copies an untouched entry from `archive` byte-for-byte without decompressing or recompressing.
@@ -719,129 +1153,12 @@ impl ZipWriter {
         archive: &ZipArchive<'_>,
         e: &ZipEntry,
     ) -> Result<(), ZipError> {
-        let raw = archive.raw_entry_bytes(e);
-        let mut meta = e.clone();
-        meta.version_made_by = meta.version_made_by.max(20);
-        meta.flags &= !FLAG_DATA_DESC;
-        meta.comp_size = raw.len() as u64;
-        meta.lfh_extra.clear();
-        self.write_entry_raw(meta, raw, &e.lfh_extra)
-    }
-
-    fn write_entry_raw(
-        &mut self,
-        mut e: ZipEntry,
-        payload: &[u8],
-        lfh_extra_base: &[u8],
-    ) -> Result<(), ZipError> {
-        e.local_offset = self.buf.len() as u64;
-        let name_len = to_u16(e.name.len(), "ZIP entry name > 65535")?;
-        let need_z64 = e.comp_size >= 0xFFFF_FFFF || e.uncomp_size >= 0xFFFF_FFFF;
-        let mut lfh_extra = Vec::with_capacity(lfh_extra_base.len() + 20);
-        lfh_extra.extend_from_slice(lfh_extra_base);
-        if need_z64 {
-            push_le!(
-                &mut lfh_extra,
-                EXTRA_ZIP64,
-                16u16,
-                e.uncomp_size,
-                e.comp_size
-            );
-        }
-        let lfh_extra_len = to_u16(lfh_extra.len(), "ZIP local extra > 65535")?;
-        e.version_needed = e.version_needed.max(if need_z64 { 45 } else { 20 });
-
-        push_le!(&mut self.buf, SIG_LFH);
-        let lim = |v: u64| if need_z64 { 0xFFFF_FFFF } else { v as u32 };
-        push_common_hdr(
-            &mut self.buf,
-            &e,
-            e.version_needed,
-            lim(e.comp_size),
-            lim(e.uncomp_size),
-            name_len,
-            lfh_extra_len,
-        );
-        self.buf.extend_from_slice(e.name.as_bytes());
-        self.buf.extend_from_slice(&lfh_extra);
-        self.buf.extend_from_slice(payload);
-        self.entries.push(e);
-        Ok(())
+        self.inner.copy_raw_entry(archive, e, &mut self.buf)
     }
 
     /// Finalizes the Central Directory (and ZIP64 EOCD if needed) and returns the finished ZIP bytes.
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, ZipError> {
-        let cd_offset = self.buf.len() as u64;
-        for e in &self.entries {
-            let z64 = [e.uncomp_size, e.comp_size, e.local_offset];
-            let zcnt = z64.iter().filter(|&&v| v >= 0xFFFF_FFFF).count() as u16;
-            let mut cd_extra = e.cd_extra.clone();
-            if zcnt > 0 {
-                push_le!(&mut cd_extra, EXTRA_ZIP64, zcnt * 8);
-                for v in z64.into_iter().filter(|&v| v >= 0xFFFF_FFFF) {
-                    push_le!(&mut cd_extra, v);
-                }
-            }
-            let ver = if zcnt > 0 {
-                e.version_needed.max(45)
-            } else {
-                e.version_needed
-            };
-            let name_len = to_u16(e.name.len(), "name > 65535")?;
-            let extra_len = to_u16(cd_extra.len(), "extra > 65535")?;
-            push_le!(&mut self.buf, SIG_CDFH, e.version_made_by);
-            push_common_hdr(
-                &mut self.buf,
-                e,
-                ver,
-                e.comp_size.min(0xFFFF_FFFF) as u32,
-                e.uncomp_size.min(0xFFFF_FFFF) as u32,
-                name_len,
-                extra_len,
-            );
-            push_le!(
-                &mut self.buf,
-                0u32,
-                e.internal_attrs,
-                e.external_attrs,
-                e.local_offset.min(0xFFFF_FFFF) as u32
-            );
-            self.buf.extend_from_slice(e.name.as_bytes());
-            self.buf.extend_from_slice(&cd_extra);
-        }
-        let (cd_size, count) = (
-            (self.buf.len() as u64) - cd_offset,
-            self.entries.len() as u64,
-        );
-        if count >= 0xFFFF || cd_size >= 0xFFFF_FFFF || cd_offset >= 0xFFFF_FFFF {
-            let e64 = self.buf.len() as u64;
-            push_le!(
-                &mut self.buf,
-                SIG_EOCD64,
-                44u64,
-                45u32 | (45 << 16),
-                0u64,
-                count,
-                count,
-                cd_size,
-                cd_offset,
-                SIG_LOC64,
-                0u32,
-                e64,
-                1u32
-            );
-        }
-        let c16 = count.min(0xFFFF) as u16;
-        push_le!(
-            &mut self.buf,
-            SIG_EOCD,
-            0u32,
-            c16,
-            c16,
-            cd_size.min(0xFFFF_FFFF) as u32,
-            cd_offset.min(0xFFFF_FFFF) as u32,
-            0u16
-        );
+        self.inner.finish(&mut self.buf)?;
         Ok(self.buf)
     }
 }
@@ -886,4 +1203,67 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
 #[inline]
 fn rd_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_deflate_data_descriptor_roundtrips_in_zip_writer_and_stream_writer() {
+        let mut payload = Vec::new();
+        for i in 0..400u32 {
+            payload.extend_from_slice(
+                alloc::format!("row-{i}: hello streaming zip world!\n").as_bytes(),
+            );
+        }
+
+        // 1. ZipWriter streaming entry + normal entry
+        let mut w = ZipWriter::new();
+        w.add_stored("meta.txt", b"ok").unwrap();
+        w.begin_deflated("stream.txt").unwrap();
+        for ch in payload.chunks(317) {
+            w.write_chunk(ch).unwrap();
+        }
+        w.finish_entry().unwrap();
+        w.add_deflated("tail.txt", b"tail").unwrap();
+        let bytes = w.finish().unwrap();
+
+        let arc = ZipArchive::open(&bytes, ZipLimits::default()).unwrap();
+        assert_eq!(arc.entries().len(), 3);
+        assert_ne!(
+            arc.find_entry("stream.txt").unwrap().flags & FLAG_DATA_DESC,
+            0
+        );
+        assert_eq!(
+            arc.read_entry_by_name("stream.txt").unwrap().unwrap(),
+            payload
+        );
+        assert_eq!(
+            arc.read_entry_by_name("tail.txt").unwrap().unwrap(),
+            b"tail"
+        );
+
+        // 2. ZipStreamWriter directly to ByteWrite
+        let mut out = Vec::new();
+        let mut sw = ZipStreamWriter::new();
+        sw.add_stored("mimetype", b"test/plain", &mut out).unwrap();
+        sw.begin_deflated("big.xml", &mut out).unwrap();
+        for ch in payload.chunks(509) {
+            sw.write_chunk(ch, &mut out).unwrap();
+        }
+        sw.finish_entry(&mut out).unwrap();
+        let total = sw.finish(&mut out).unwrap();
+        assert_eq!(total, out.len() as u64);
+
+        let arc2 = ZipArchive::open(&out, ZipLimits::default()).unwrap();
+        assert_eq!(
+            arc2.read_entry_by_name("big.xml").unwrap().unwrap(),
+            payload
+        );
+        assert_eq!(
+            arc2.read_entry_by_name("mimetype").unwrap().unwrap(),
+            b"test/plain"
+        );
+    }
 }

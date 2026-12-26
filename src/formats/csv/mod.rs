@@ -26,6 +26,20 @@ pub use reader::{
     read_csv_read_at_batches,
 };
 pub use sniffer::{sniff_csv, sniff_csv_read_at};
+pub use write::CsvBatchWriter;
+
+/// Validates raw CSV/TSV bytes using default [`CsvOptions`].
+pub fn validate(src: &[u8]) -> Result<(), CsvError> {
+    read_csv_batches(
+        src,
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &crate::host::InlineExecutor,
+        &crate::host::NeverCancel,
+    )
+    .map(|_| ())
+}
 
 /// Default parallel morsel chunk size (`2 MiB`).
 #[doc(hidden)]
@@ -57,6 +71,11 @@ pub struct CsvOptions {
     pub reject_errors: bool,
     /// Target byte size per parallel morsel chunk (default: `2 << 20` = 2 MiB).
     pub chunk_size: usize,
+    /// Disable automatic type inference and treat every column as `Utf8` strings (default: `false`).
+    pub all_strings: bool,
+    /// Optional single-byte line-comment prefix (e.g. `Some(b'#')`) skipped during sniffing
+    /// (default: `None`, zero cost on the SIMD scan path).
+    pub comment: Option<u8>,
 }
 
 impl Default for CsvOptions {
@@ -68,6 +87,8 @@ impl Default for CsvOptions {
             has_header: None,
             reject_errors: true,
             chunk_size: DEFAULT_CHUNK_SIZE,
+            all_strings: false,
+            comment: None,
         }
     }
 }

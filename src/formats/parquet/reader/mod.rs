@@ -5,6 +5,7 @@ mod cursor;
 mod metadata;
 mod page;
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -14,7 +15,8 @@ use crate::host::{CancelToken, Executor, ReadAt};
 use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnPredicate, DynamicFilter, DynamicFilterSlot, LogicalType,
-    OwnedBatch, ScanPredicate, SelectivityGate, ValidityBitmap, VectorBatch, eval_column_predicate,
+    OwnedBatch, ScalarValue, ScanPredicate, SelectivityGate, ValidityBitmap, VectorBatch,
+    eval_column_predicate,
 };
 
 use super::DEFAULT_MAX_PAGE_BYTES;
@@ -23,14 +25,14 @@ use super::prune::{
     ColumnMeta, RowGroupColumnStats, RowRange, extract_min_max, intersect_row_ranges,
     prune_column_pages, row_group_between_is_tautology, row_group_may_match, split_row_ranges,
 };
-use super::thrift::{FileMetaData, OffsetIndex, PhysicalType};
+use super::thrift::{CompressionCodec, FileMetaData, OffsetIndex, PhysicalType};
 
 use cursor::ColumnCursor;
 use metadata::{
     FetchedSpan, MorselBytes, column_chunk_bounds, extract_flat_schema, fetch_coalesced_ranges,
     for_each_offset_page, load_offset_index, load_page_indexes, pos_u64, read_footer,
 };
-use page::PageReadCtx;
+use page::{PageReadCtx, format_uuid_rfc4122, is_uuid_col};
 
 const SUB_MORSEL_ROWS_SMALL: u64 = 65_536;
 const SUB_MORSEL_ROWS_LARGE: u64 = 131_072;
@@ -89,6 +91,82 @@ pub struct ParquetScanStats {
     pub pages_total: u64,
     /// Data pages skipped via Page Index pruning without reading or decompressing them.
     pub pages_pruned: u64,
+}
+
+/// O(1) metadata summary for one column chunk inside a Parquet row group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParquetColumnChunkMeta {
+    /// Column name from the Parquet file schema.
+    pub name: String,
+    /// Zero-based file leaf column index.
+    pub file_col_idx: usize,
+    /// Underlying Parquet physical storage type.
+    pub physical_type: PhysicalType,
+    /// Compression codec applied to pages in this column chunk.
+    pub codec: CompressionCodec,
+    /// Total compressed byte size of this column chunk.
+    pub compressed_size: u64,
+    /// Starting byte offset of data pages in the file.
+    pub data_page_offset: u64,
+    /// Optional dictionary page byte offset in the file.
+    pub dictionary_page_offset: Option<u64>,
+    /// Whether a Split Block Bloom Filter is attached.
+    pub has_bloom_filter: bool,
+    /// Whether a Page Index (`ColumnIndex` + `OffsetIndex`) is attached.
+    pub has_page_index: bool,
+    /// Decoded column-chunk min/max/null statistics, if present.
+    pub stats: Option<RowGroupColumnStats>,
+}
+
+/// O(1) metadata summary for one Parquet row group (for `stury inspect` and tooling).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParquetRowGroupMeta {
+    /// Zero-based row group index.
+    pub index: usize,
+    /// Number of rows declared in this row group.
+    pub num_rows: u64,
+    /// Sum of compressed byte sizes across decoded column chunks in this row group.
+    pub total_compressed_size: u64,
+    /// Per-column-chunk metadata in file schema order (for decoded columns).
+    pub columns: Vec<ParquetColumnChunkMeta>,
+}
+
+fn extract_col_stats(
+    stats: &super::thrift::Statistics,
+    col: &ColumnMeta,
+    row_count: u64,
+) -> RowGroupColumnStats {
+    let (min, max) = if is_uuid_col(col) {
+        let fmt = |b: &Option<Vec<u8>>| -> Option<ScalarValue> {
+            let arr: [u8; 16] = b.as_deref()?.try_into().ok()?;
+            let mut buf = [0u8; 36];
+            format_uuid_rfc4122(&arr, &mut buf);
+            core::str::from_utf8(&buf)
+                .ok()
+                .map(|s| ScalarValue::Utf8(String::from(s)))
+        };
+        (fmt(&stats.min_value), fmt(&stats.max_value))
+    } else {
+        extract_min_max(stats, col)
+    };
+    let null_count = stats.null_count.and_then(|c| u64::try_from(c).ok());
+    RowGroupColumnStats {
+        min,
+        max,
+        null_count,
+        row_count,
+    }
+}
+
+fn filter_stat_prunable_preds(
+    predicates: &[ScanPredicate],
+    projected_schema: &[ColumnMeta],
+) -> Vec<ScanPredicate> {
+    predicates
+        .iter()
+        .filter(|p| !projected_schema.get(p.col).is_some_and(is_uuid_col))
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -356,11 +434,12 @@ impl ParquetSource {
             row_groups_total: file_meta.row_groups.len() as u64,
             ..Default::default()
         };
+        let prunable_preds = filter_stat_prunable_preds(&options.predicates, &projected_schema);
         let mut surviving_rgs = Vec::new();
         for (rg_idx, rg) in file_meta.row_groups.iter().enumerate() {
             if rg.num_rows <= 0
-                || (!options.predicates.is_empty()
-                    && !row_group_may_match(rg, file_schema, &projection, &options.predicates))
+                || (!prunable_preds.is_empty()
+                    && !row_group_may_match(rg, file_schema, &projection, &prunable_preds))
             {
                 stats.row_groups_pruned += 1;
                 continue;
@@ -566,14 +645,100 @@ impl ParquetSource {
             .as_ref()?
             .statistics
             .as_ref()?;
-        let (min, max) = extract_min_max(stats, self.meta.file_schema.get(fc)?);
-        let null_count = stats.null_count.and_then(|c| u64::try_from(c).ok());
-        Some(RowGroupColumnStats {
-            min,
-            max,
-            null_count,
+        Some(extract_col_stats(
+            stats,
+            self.meta.file_schema.get(fc)?,
             row_count,
+        ))
+    }
+
+    /// Returns O(1) metadata summary for row group `rg_idx` directly from the cached footer.
+    #[must_use]
+    pub fn row_group_meta(&self, rg_idx: usize) -> Option<ParquetRowGroupMeta> {
+        let rg = self.meta.file_meta.row_groups.get(rg_idx)?;
+        let num_rows = u64::try_from(rg.num_rows).unwrap_or(0);
+        let mut total_compressed_size = 0u64;
+        let mut columns = Vec::new();
+        for (fc, chunk) in rg.columns.iter().enumerate() {
+            let Some(md) = chunk.meta_data.as_ref() else {
+                continue;
+            };
+            let Some(col_meta) = self.meta.file_schema.get(fc) else {
+                continue;
+            };
+            let comp_sz = u64::try_from(md.total_compressed_size).unwrap_or(0);
+            total_compressed_size = total_compressed_size.saturating_add(comp_sz);
+            let stats = md
+                .statistics
+                .as_ref()
+                .map(|s| extract_col_stats(s, col_meta, num_rows));
+            columns.push(ParquetColumnChunkMeta {
+                name: col_meta.name.clone(),
+                file_col_idx: fc,
+                physical_type: md.physical_type,
+                codec: md.codec,
+                compressed_size: comp_sz,
+                data_page_offset: u64::try_from(md.data_page_offset).unwrap_or(0),
+                dictionary_page_offset: md
+                    .dictionary_page_offset
+                    .and_then(|o| u64::try_from(o).ok()),
+                has_bloom_filter: md.bloom_filter_offset.is_some_and(|o| o > 0),
+                has_page_index: chunk.column_index_offset.is_some_and(|o| o > 0)
+                    && chunk.offset_index_offset.is_some_and(|o| o > 0),
+                stats,
+            });
+        }
+        Some(ParquetRowGroupMeta {
+            index: rg_idx,
+            num_rows,
+            total_compressed_size,
+            columns,
         })
+    }
+
+    /// Returns O(1) metadata summaries for every row group declared in the Parquet footer.
+    #[must_use]
+    pub fn row_groups_meta(&self) -> Vec<ParquetRowGroupMeta> {
+        (0..self.num_row_groups())
+            .filter_map(|i| self.row_group_meta(i))
+            .collect()
+    }
+
+    /// Returns the compression codec of row group `rg_idx`, projected column `proj_col`.
+    #[inline]
+    #[must_use]
+    pub fn column_chunk_codec(&self, rg_idx: usize, proj_col: usize) -> Option<CompressionCodec> {
+        let &fc = self.projection.get(proj_col)?;
+        Some(
+            self.meta
+                .file_meta
+                .row_groups
+                .get(rg_idx)?
+                .columns
+                .get(fc)?
+                .meta_data
+                .as_ref()?
+                .codec,
+        )
+    }
+
+    /// Returns the total compressed byte size of row group `rg_idx`, projected column `proj_col`.
+    #[inline]
+    #[must_use]
+    pub fn column_chunk_compressed_size(&self, rg_idx: usize, proj_col: usize) -> Option<u64> {
+        let &fc = self.projection.get(proj_col)?;
+        u64::try_from(
+            self.meta
+                .file_meta
+                .row_groups
+                .get(rg_idx)?
+                .columns
+                .get(fc)?
+                .meta_data
+                .as_ref()?
+                .total_compressed_size,
+        )
+        .ok()
     }
 
     /// Evaluates runtime `predicates` against row group `rg_idx`'s retained statistics.
@@ -582,10 +747,11 @@ impl ParquetSource {
         let Some(rg) = self.meta.file_meta.row_groups.get(rg_idx) else {
             return false;
         };
-        if predicates.is_empty() {
+        let prunable = filter_stat_prunable_preds(predicates, &self.projected_schema);
+        if prunable.is_empty() {
             rg.num_rows > 0
         } else {
-            row_group_may_match(rg, &self.meta.file_schema, &self.projection, predicates)
+            row_group_may_match(rg, &self.meta.file_schema, &self.projection, &prunable)
         }
     }
 
@@ -1200,7 +1366,7 @@ fn prune_rg_page_indexes(
 ) -> Result<(), ParquetError> {
     let rg_rows = rg.num_rows as u64;
     for (p_col, col_preds) in preds_per_col.iter().enumerate() {
-        if col_preds.is_empty() {
+        if col_preds.is_empty() || is_uuid_col(&projected_schema[p_col]) {
             continue;
         }
         if let Some((ci, oi)) = load_page_indexes(reader, &rg.columns[projection[p_col]])? {
@@ -1467,6 +1633,159 @@ mod tests {
             &b_all.columns[1].data,
             ColumnData::FlatI64(v) if v[..3] == [100, 200, 300]
         ));
+
+        // O(1) metadata inspection getters for `stury inspect`.
+        let rgs = src_all.row_groups_meta();
+        assert_eq!(rgs.len(), 1);
+        assert_eq!(rgs[0].num_rows, 3);
+        assert_eq!(rgs[0].columns.len(), 2);
+        assert_eq!(
+            src_all.column_chunk_codec(0, 0),
+            Some(CompressionCodec::Uncompressed)
+        );
+        assert!(src_all.column_chunk_compressed_size(0, 0).unwrap() > 0);
+        assert_eq!(src_all.row_group_meta(0), Some(rgs[0].clone()));
         let _ = NeverCancel;
+    }
+
+    #[test]
+    fn parquet_uuid_logical_type_formats_canonical_rfc4122() {
+        let u0 = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let u1 = [0u8; 16];
+        let mut payload = Vec::with_capacity(32);
+        payload.extend_from_slice(&u0);
+        payload.extend_from_slice(&u1);
+        let mut page = Vec::new();
+        let mut l = 0;
+        fhdr(&mut page, &mut l, 1, 5);
+        zigzag(&mut page, 0); // DATA_PAGE
+        fhdr(&mut page, &mut l, 2, 5);
+        zigzag(&mut page, payload.len() as i64);
+        fhdr(&mut page, &mut l, 3, 5);
+        zigzag(&mut page, payload.len() as i64);
+        fhdr(&mut page, &mut l, 5, 12);
+        {
+            let mut dl = 0;
+            fhdr(&mut page, &mut dl, 1, 5);
+            zigzag(&mut page, 2);
+            fhdr(&mut page, &mut dl, 2, 5);
+            zigzag(&mut page, 0); // PLAIN
+            fhdr(&mut page, &mut dl, 3, 5);
+            zigzag(&mut page, 3);
+            fhdr(&mut page, &mut dl, 4, 5);
+            zigzag(&mut page, 3);
+            page.push(0);
+        }
+        page.push(0);
+        page.extend_from_slice(&payload);
+
+        let mut file = Vec::from(&b"PAR1"[..]);
+        let off = file.len() as i64;
+        file.extend_from_slice(&page);
+
+        let mut footer = Vec::new();
+        let mut l = 0;
+        fhdr(&mut footer, &mut l, 1, 5);
+        zigzag(&mut footer, 1);
+        fhdr(&mut footer, &mut l, 2, 9);
+        footer.push((2u8 << 4) | 12);
+        {
+            let mut sl = 0;
+            fhdr(&mut footer, &mut sl, 4, 8);
+            varint(&mut footer, 4);
+            footer.extend_from_slice(b"root");
+            fhdr(&mut footer, &mut sl, 5, 5);
+            zigzag(&mut footer, 1);
+            footer.push(0);
+        }
+        {
+            let mut sl = 0;
+            fhdr(&mut footer, &mut sl, 1, 5);
+            zigzag(&mut footer, 7); // FIXED_LEN_BYTE_ARRAY
+            fhdr(&mut footer, &mut sl, 2, 5);
+            zigzag(&mut footer, 16); // type_length = 16
+            fhdr(&mut footer, &mut sl, 3, 5);
+            zigzag(&mut footer, 0); // REQUIRED
+            fhdr(&mut footer, &mut sl, 4, 8);
+            varint(&mut footer, 2);
+            footer.extend_from_slice(b"id");
+            fhdr(&mut footer, &mut sl, 10, 12); // logicalType = UUID (field 14)
+            {
+                let mut ll = 0;
+                fhdr(&mut footer, &mut ll, 14, 12);
+                footer.push(0);
+                footer.push(0);
+            }
+            footer.push(0);
+        }
+        fhdr(&mut footer, &mut l, 3, 6);
+        zigzag(&mut footer, 2);
+        fhdr(&mut footer, &mut l, 4, 9);
+        footer.push((1u8 << 4) | 12);
+        {
+            let mut rl = 0;
+            fhdr(&mut footer, &mut rl, 1, 9);
+            footer.push((1u8 << 4) | 12);
+            {
+                let mut cl = 0;
+                fhdr(&mut footer, &mut cl, 2, 6);
+                zigzag(&mut footer, off);
+                fhdr(&mut footer, &mut cl, 3, 12);
+                {
+                    let mut ml = 0;
+                    fhdr(&mut footer, &mut ml, 1, 5);
+                    zigzag(&mut footer, 7);
+                    fhdr(&mut footer, &mut ml, 2, 9);
+                    footer.push((1u8 << 4) | 5);
+                    zigzag(&mut footer, 0);
+                    fhdr(&mut footer, &mut ml, 3, 9);
+                    footer.push((1u8 << 4) | 8);
+                    varint(&mut footer, 2);
+                    footer.extend_from_slice(b"id");
+                    fhdr(&mut footer, &mut ml, 4, 5);
+                    zigzag(&mut footer, 0);
+                    fhdr(&mut footer, &mut ml, 5, 6);
+                    zigzag(&mut footer, 2);
+                    fhdr(&mut footer, &mut ml, 6, 6);
+                    zigzag(&mut footer, page.len() as i64);
+                    fhdr(&mut footer, &mut ml, 7, 6);
+                    zigzag(&mut footer, page.len() as i64);
+                    fhdr(&mut footer, &mut ml, 9, 6);
+                    zigzag(&mut footer, off);
+                    footer.push(0);
+                }
+                footer.push(0);
+            }
+            fhdr(&mut footer, &mut rl, 2, 6);
+            zigzag(&mut footer, page.len() as i64);
+            fhdr(&mut footer, &mut rl, 3, 6);
+            zigzag(&mut footer, 2);
+            footer.push(0);
+        }
+        footer.push(0);
+        let flen = footer.len() as u32;
+        file.extend_from_slice(&footer);
+        file.extend_from_slice(&flen.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+
+        let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
+        let src = ParquetSource::new(reader, None, Vec::new(), None).unwrap();
+        assert_eq!(src.logical_schema(), vec![LogicalType::Utf8]);
+        let mut st = src.new_worker_state();
+        let mut m = src.claim_morsel().unwrap();
+        let mut batch = VectorBatch::new_with_schema(&src.logical_schema(), BATCH_SIZE);
+        assert!(src.next_batch(&mut m, &mut st, &mut batch).unwrap());
+        assert_eq!(batch.len(), 2);
+        assert_eq!(
+            batch.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Utf8(String::from("01234567-89ab-cdef-fedc-ba9876543210"))
+        );
+        assert_eq!(
+            batch.columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Utf8(String::from("00000000-0000-0000-0000-000000000000"))
+        );
     }
 }

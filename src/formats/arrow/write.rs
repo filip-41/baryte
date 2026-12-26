@@ -13,7 +13,7 @@ use crate::model::columnar::{
     BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, VectorBatch,
 };
 use crate::model::facts::FactMask;
-use crate::model::format::FormatId;
+use crate::model::format::{FormatId, RecordFraming};
 use crate::model::write::{FormatBatchWriter, WriteError, WriteOptions, WriteReport};
 
 use super::compress::encode_compressed_buffer;
@@ -102,9 +102,24 @@ impl ArrowBatchWriter {
         }
     }
 
-    /// Creates an [`ArrowBatchWriter`] from generic [`WriteOptions`].
-    pub fn from_write_options(_opts: WriteOptions) -> Result<Self, WriteError> {
-        Ok(Self::new(ArrowWriteOptions::default()))
+    /// Creates an [`ArrowBatchWriter`] with explicit [`ArrowFormat`] framing (`File` or `Stream`).
+    #[must_use]
+    pub fn with_format(format: ArrowFormat) -> Self {
+        Self::new(ArrowWriteOptions {
+            format,
+            ..ArrowWriteOptions::default()
+        })
+    }
+
+    /// Creates an [`ArrowBatchWriter`] from generic [`WriteOptions`], selecting
+    /// [`ArrowFormat::Stream`] when explicit record framing is requested and defaulting to
+    /// [`ArrowFormat::File`].
+    pub fn from_write_options(opts: WriteOptions) -> Result<Self, WriteError> {
+        let format = match opts.framing {
+            Some(RecordFraming::Newline | RecordFraming::RecordSeparator) => ArrowFormat::Stream,
+            None => ArrowFormat::File,
+        };
+        Ok(Self::with_format(format))
     }
 
     /// Begins an Arrow IPC stream with an explicit [`ArrowSchema`].
@@ -691,5 +706,42 @@ fn err_to_write(err: ArrowError) -> WriteError {
         ArrowError::Unsupported(m) | ArrowError::Corrupt(m) => WriteError::UnsupportedValue(m),
         ArrowError::Compress(_) => WriteError::UnsupportedValue("Arrow compression failed"),
         ArrowError::Cancelled => WriteError::UnsupportedValue("Arrow write cancelled"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::columnar::VectorBatch;
+
+    #[test]
+    fn from_write_options_honors_file_vs_stream_framing() {
+        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 2);
+        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
+            v.extend_from_slice(&[7, 42]);
+        }
+        batch.raw_len = 2;
+
+        let mut file_buf = Vec::new();
+        let mut fw = ArrowBatchWriter::from_write_options(WriteOptions::default()).unwrap();
+        fw.begin(&["x"], &[LogicalType::Int64], &mut file_buf)
+            .unwrap();
+        fw.write_batch(&batch, &mut file_buf).unwrap();
+        fw.finish(&mut file_buf).unwrap();
+        assert!(file_buf.starts_with(ARROW_MAGIC));
+        assert!(file_buf.ends_with(ARROW_MAGIC));
+
+        let mut stream_buf = Vec::new();
+        let mut sw = ArrowBatchWriter::from_write_options(WriteOptions {
+            framing: Some(RecordFraming::Newline),
+            ..Default::default()
+        })
+        .unwrap();
+        sw.begin(&["x"], &[LogicalType::Int64], &mut stream_buf)
+            .unwrap();
+        sw.write_batch(&batch, &mut stream_buf).unwrap();
+        sw.finish(&mut stream_buf).unwrap();
+        assert!(!stream_buf.starts_with(ARROW_MAGIC));
+        assert_eq!(&stream_buf[..4], &IPC_CONTINUATION.to_le_bytes());
     }
 }
