@@ -9,7 +9,7 @@ use std::time::Instant;
 use stury::engine::auto::{PegEngine, PegError, PegLimits, PegScratch};
 use stury::engine::nav::{DEFAULT_MAX_NAV_STEPS, NavOptions, eval_plan};
 use stury::formats::json as fjson;
-use stury::model::columnar::{LogicalType, ScalarValue};
+use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::{NodeKind, TreeTape};
 
@@ -21,31 +21,10 @@ use super::input::{
     for_each_line, for_each_rs_stream, input_files, into_br, jline_err, jopts, map_write_err,
     read_opts_from_cli, resolve_filter, with_tape,
 };
+use super::inspect::logical_type_str;
 use super::io::open_input_bounded;
-use super::render::{
-    OutWriter, SqValueSink, build_write_options, is_batch_only, is_table_output,
-    write_nav_result_to_sink,
-};
-
-fn logical_type_name(ty: &LogicalType) -> &'static str {
-    match ty {
-        LogicalType::Utf8 => "str",
-        LogicalType::Int32 | LogicalType::Int64 => "int",
-        LogicalType::UInt64 => "uint",
-        LogicalType::Float64 => "float",
-        LogicalType::Bool => "bool",
-        LogicalType::Date32 => "date",
-        LogicalType::Timestamp64 { .. } => "timestamp",
-        LogicalType::Null => "null",
-        LogicalType::Binary => "binary",
-        LogicalType::Decimal { .. } => "decimal",
-        LogicalType::Dict { .. } => "dict",
-        LogicalType::List(_) => "list",
-        LogicalType::Struct(_) => "struct",
-        LogicalType::Variant => "variant",
-        _ => "unknown",
-    }
-}
+use super::out::{OutWriter, build_write_options};
+use super::render::{SqValueSink, write_nav_result};
 
 fn tape_default_xml_ns(tape: &TreeTape<'_>) -> Option<String> {
     let ns = tape.ns_scopes()?;
@@ -135,7 +114,7 @@ pub(crate) fn run_nav(o: &CliOptions) -> Res {
             seen_default_xmlns = tape_default_xml_ns(t);
         }
         let nr = eval_plan(t, &plan, &nopts).map_err(E::rt)?;
-        match write_nav_result_to_sink(&nr, t, out_f, &wopts, &mut nav_sink, &mut out) {
+        match write_nav_result(&nr, t, out_f, &wopts, &mut nav_sink, &mut out) {
             Ok((em, lt)) => {
                 total += em;
                 if lt.is_some() {
@@ -171,7 +150,7 @@ pub(crate) fn run_nav(o: &CliOptions) -> Res {
             F::Rfc7464 => {
                 let po = jopts(o.max_depth, false);
                 let mut r = into_br(src);
-                for_each_rs_stream(&mut *r, &nm, o.max_memory, |_, _, seg| {
+                for_each_rs_stream(&mut *r, &nm, o.max_memory, true, |_, _, seg| {
                     match fjson::build_with_options(seg, po) {
                         Ok(t) => {
                             check_tape_node_cap(&nm, o.max_nodes, &t)?;
@@ -203,9 +182,7 @@ pub(crate) fn run_nav(o: &CliOptions) -> Res {
             return Ok(ex);
         }
     }
-    if (is_batch_only(out_f) || is_table_output(o))
-        && let Err(e) = nav_sink.finish(&mut out)
-    {
+    if let Err(e) = nav_sink.finish(&mut out) {
         return map_write_err(e);
     }
     if total == 0
@@ -247,7 +224,7 @@ pub(crate) fn run_peg(o: &CliOptions) -> Res {
         let cs: Vec<String> = prog
             .fields
             .iter()
-            .map(|f| format!("{}:{}", f.name, logical_type_name(&f.ty)))
+            .map(|f| format!("{}:{}", f.name, logical_type_str(&f.ty)))
             .collect();
         let _ = writeln!(
             io::stderr().lock(),
@@ -280,7 +257,10 @@ pub(crate) fn run_peg(o: &CliOptions) -> Res {
     let mut peg_sink = SqValueSink::for_cli(o).map_err(E::use_err)?;
     let (mut lines, mut em, mut tr) = (0u64, 0u64, None);
 
-    let mut parse_slice = |raw: &[u8], nm: &str| -> Result<Option<RunExit>, E> {
+    let mut parse_slice = |raw: &[u8],
+                           nm: &str,
+                           line_no: Option<i64>|
+     -> Result<Option<RunExit>, E> {
         match peg.parse_to_tape(raw, true, &lim, &mut sc) {
             Ok(tr_out) if !tr_out.tape.nodes().is_empty() => {
                 check_tape_node_cap(nm, o.max_nodes, &tr_out.tape)?;
@@ -312,11 +292,23 @@ pub(crate) fn run_peg(o: &CliOptions) -> Res {
                 }
                 Ok(None)
             }
-            Err(PegError::NoMatch(d)) => Err(E::parse_with_snippet(
-                format!("stury: {nm}: peg parse error: {d}"),
-                raw,
-                d.offset,
-            )),
+            Err(PegError::NoMatch(d)) => {
+                if let Some(ln) = line_no {
+                    let base = usize::try_from(ln).unwrap_or(1).max(1);
+                    Err(E::parse_with_snippet_at_line(
+                        format!("stury: {nm}:{base}: peg parse error: {d}"),
+                        raw,
+                        d.offset,
+                        base,
+                    ))
+                } else {
+                    Err(E::parse_with_snippet(
+                        format!("stury: {nm}: peg parse error: {d}"),
+                        raw,
+                        d.offset,
+                    ))
+                }
+            }
             Err(e) => Err(E::runtime(format!("stury: {nm}: peg error: {e}"))),
         }
     };
@@ -326,9 +318,9 @@ pub(crate) fn run_peg(o: &CliOptions) -> Res {
         let nm = src.name().to_owned();
         if o.raw_input {
             let mut r = into_br(src);
-            if let Some(ex) = for_each_line(&mut *r, &nm, false, o.max_memory, |_, line| {
+            if let Some(ex) = for_each_line(&mut *r, &nm, false, o.max_memory, |ln, line| {
                 lines += 1;
-                parse_slice(line, &nm)
+                parse_slice(line, &nm, Some(ln))
             })? {
                 return Ok(ex);
             }
@@ -336,7 +328,7 @@ pub(crate) fn run_peg(o: &CliOptions) -> Res {
             let raw = src.read_all_bounded(o.max_memory)?;
             lines += raw.iter().filter(|&&b| b == b'\n').count() as u64
                 + u64::from(!raw.is_empty() && !raw.ends_with(b"\n"));
-            if let Some(ex) = parse_slice(&raw, &nm)? {
+            if let Some(ex) = parse_slice(&raw, &nm, None)? {
                 return Ok(ex);
             }
         }
@@ -345,5 +337,5 @@ pub(crate) fn run_peg(o: &CliOptions) -> Res {
         return map_write_err(e);
     }
     emit_analyze(o, "peg", &format!("lines={lines} matches={em}"), t0);
-    finish_out(&mut out, o.exit_status, em, (em > 0).then_some(true))
+    finish_out(&mut out, o.exit_status, em, tr)
 }

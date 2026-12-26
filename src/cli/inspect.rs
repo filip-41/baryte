@@ -6,32 +6,22 @@
 use std::io::{self, IsTerminal};
 use std::sync::Arc;
 
-use stury::formats::arrow::{ArrowFileSource, ArrowReadOptions};
+use stury::formats::arrow::{ArrowFileSource, ArrowReadOptions, ArrowSchema, ArrowStreamReader};
 use stury::formats::csv::{CsvOptions, sniff_csv_read_at};
-use stury::formats::detect::{CompressionKind, SniffConfidence, TextEncoding};
+use stury::formats::detect::{SniffConfidence, TextEncoding};
 use stury::formats::parquet::ParquetSource;
 use stury::formats::sheet::SheetReader;
 use stury::formats::sty::{StyReadOptions, StyReader};
+use stury::host::ReadAtByteRead;
 use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::model::format::FormatId as F;
 
 use super::args::{CliOptions, OutputFormat};
 use super::diag::CliError as E;
 use super::input::{Res, finish_out, input_files, into_ra, map_write_err};
-use super::io::open_input_bounded;
-use super::render::{OutWriter, SqValueSink, check_binary_stdout_tty};
-
-fn comp_name(c: CompressionKind) -> &'static str {
-    match c {
-        CompressionKind::None => "none",
-        CompressionKind::Gzip => "gzip",
-        CompressionKind::Zstd => "zstd",
-        CompressionKind::Lz4 => "lz4",
-        CompressionKind::Bzip2 => "bzip2",
-        CompressionKind::Xz => "xz",
-        CompressionKind::Brotli => "brotli",
-    }
-}
+use super::io::{compression_name, open_input_bounded};
+use super::out::{OutWriter, check_binary_stdout_tty};
+use super::render::SqValueSink;
 
 fn enc_name(e: TextEncoding) -> &'static str {
     match e {
@@ -55,7 +45,7 @@ fn conf_name(c: SniffConfidence) -> &'static str {
     }
 }
 
-fn ltype_str(t: &LogicalType) -> String {
+pub(crate) fn logical_type_str(t: &LogicalType) -> String {
     match t {
         LogicalType::Null => "null".into(),
         LogicalType::Bool => "bool".into(),
@@ -68,12 +58,28 @@ fn ltype_str(t: &LogicalType) -> String {
         LogicalType::Binary => "binary".into(),
         LogicalType::Date32 => "date32".into(),
         LogicalType::Timestamp64 { .. } => "timestamp64".into(),
-        LogicalType::Dict { value_type, .. } => format!("dict({})", ltype_str(value_type)),
-        LogicalType::List(inner) => format!("list({})", ltype_str(inner)),
+        LogicalType::Dict { value_type, .. } => format!("dict({})", logical_type_str(value_type)),
+        LogicalType::List(inner) => format!("list({})", logical_type_str(inner)),
         LogicalType::Struct(fs) => format!("struct({} fields)", fs.len()),
         LogicalType::Variant => "variant".into(),
         _ => "unknown".into(),
     }
+}
+
+fn arrow_schema_cols(schema: &ArrowSchema) -> ScalarValue {
+    ScalarValue::List(
+        schema
+            .fields
+            .iter()
+            .map(|f| {
+                ScalarValue::Struct(vec![
+                    sfield("name", sstr(&f.name)),
+                    sfield("type", sstr(logical_type_str(&f.logical_type()))),
+                    sfield("nullable", ScalarValue::Bool(f.nullable)),
+                ])
+            })
+            .collect(),
+    )
 }
 
 fn pq_codec_name(c: stury::formats::parquet::CompressionCodec) -> &'static str {
@@ -109,7 +115,7 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
     let mut fields = vec![
         sfield("file", sstr(&name)),
         sfield("format", sstr(fmt.name())),
-        sfield("compression", sstr(comp_name(comp))),
+        sfield("compression", sstr(compression_name(comp))),
     ];
     if let Some(len) = byte_len {
         fields.push(sfield("bytes", ScalarValue::UInt64(len)));
@@ -149,7 +155,7 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
                 .map(|c| {
                     ScalarValue::Struct(vec![
                         sfield("name", sstr(&c.name)),
-                        sfield("type", sstr(ltype_str(&c.logical_type))),
+                        sfield("type", sstr(logical_type_str(&c.logical_type))),
                         sfield("nullable", ScalarValue::Bool(c.max_def_level > 0)),
                     ])
                 })
@@ -208,21 +214,15 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
                     "batches",
                     ScalarValue::UInt64(arrow.num_batches() as u64),
                 ));
-                let cols = arrow
-                    .arrow_schema()
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        ScalarValue::Struct(vec![
-                            sfield("name", sstr(&f.name)),
-                            sfield("type", sstr(ltype_str(&f.logical_type()))),
-                            sfield("nullable", ScalarValue::Bool(f.nullable)),
-                        ])
-                    })
-                    .collect();
-                fields.push(sfield("columns", ScalarValue::List(cols)));
+                fields.push(sfield("columns", arrow_schema_cols(arrow.arrow_schema())));
             } else {
+                let stream = ArrowStreamReader::try_new(
+                    ReadAtByteRead::new(ra),
+                    ArrowReadOptions::default(),
+                )
+                .map_err(|e| E::rt_at(&name, e))?;
                 fields.push(sfield("arrow_framing", sstr("stream")));
+                fields.push(sfield("columns", arrow_schema_cols(stream.schema())));
             }
         }
         F::Sty => {
@@ -250,7 +250,7 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
                 .map(|(n, ty)| {
                     ScalarValue::Struct(vec![
                         sfield("name", sstr(n)),
-                        sfield("type", sstr(ltype_str(&ty))),
+                        sfield("type", sstr(logical_type_str(&ty))),
                     ])
                 })
                 .collect();
@@ -304,7 +304,7 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
                 .map(|c| {
                     ScalarValue::Struct(vec![
                         sfield("name", sstr(c.name)),
-                        sfield("type", sstr(ltype_str(&c.logical_type))),
+                        sfield("type", sstr(logical_type_str(&c.logical_type))),
                     ])
                 })
                 .collect();

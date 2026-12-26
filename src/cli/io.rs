@@ -18,7 +18,7 @@ use stury::host::{
     ByteRead, Executor, FileReadAt, InlineExecutor, IoError, ReadAt, ReadAtByteRead, StdRead,
     ThreadPoolExecutor,
 };
-use stury::io::compress::Lz4FrameReader;
+use stury::io::compress::{DEFAULT_MAX_DECOMPRESSED_BYTES, Lz4FrameReader};
 use stury::io::stream::{TextEncoding as StreamEncoding, TranscodingReader};
 use stury::lang::jq::ModuleLoader;
 use stury::model::format::FormatId;
@@ -44,11 +44,23 @@ pub(crate) fn is_binary_format(fmt: FormatId) -> bool {
     )
 }
 
+pub(crate) fn compression_name(c: CompressionKind) -> &'static str {
+    match c {
+        CompressionKind::None => "none",
+        CompressionKind::Gzip => "gzip",
+        CompressionKind::Zstd => "zstd",
+        CompressionKind::Lz4 => "lz4",
+        CompressionKind::Bzip2 => "bzip2",
+        CompressionKind::Xz => "xz",
+        CompressionKind::Brotli => "brotli",
+    }
+}
+
 fn io_use(ctx: &str, e: impl Display) -> E {
     E::usage(format!("stury: {ctx}: {e}"))
 }
 
-fn map_stream_err(ctx: &str, e: IoError) -> E {
+pub(crate) fn map_stream_err(ctx: &str, e: IoError) -> E {
     match e {
         IoError::OutOfMemory => E::runtime(format!("stury: {ctx}: input exceeds memory limit")),
         IoError::Corrupt | IoError::UnexpectedEof => {
@@ -68,7 +80,7 @@ fn map_tx_enc(enc: DetectEncoding) -> Option<StreamEncoding> {
     }
 }
 
-struct ByteReadToStd<R>(R);
+pub(crate) struct ByteReadToStd<R>(pub(crate) R);
 impl<R: ByteRead> Read for ByteReadToStd<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf).map_err(|e| {
@@ -80,6 +92,43 @@ impl<R: ByteRead> Read for ByteReadToStd<R> {
                 _ => io::ErrorKind::Other,
             };
             io::Error::new(k, e.to_string())
+        })
+    }
+}
+
+struct LimitedRead<R> {
+    inner: R,
+    remaining: u64,
+}
+impl<R: Read> Read for LimitedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let cap = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..cap])?;
+        if n as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "decompressed input exceeds --max-memory limit",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(all(feature = "io-zstd-c", not(target_family = "wasm")))]
+struct ZstdErrMap<R>(R);
+#[cfg(all(feature = "io-zstd-c", not(target_family = "wasm")))]
+impl<R: Read> Read for ZstdErrMap<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|e| match e.kind() {
+            io::ErrorKind::Other => io::Error::new(io::ErrorKind::InvalidData, e),
+            _ => e,
         })
     }
 }
@@ -125,10 +174,19 @@ impl<R: Read> Read for GzipReader<R> {
             self.pos += cons;
             if st == zlib_rs::Status::StreamEnd {
                 if self.pos == self.len && !self.eof {
-                    match self.inner.read(&mut self.buf) {
-                        Ok(0) => self.eof = true,
-                        Ok(n) => (self.pos, self.len) = (0, n),
-                        Err(e) => return Err(e),
+                    loop {
+                        match self.inner.read(&mut self.buf) {
+                            Ok(0) => {
+                                self.eof = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                (self.pos, self.len) = (0, n);
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 if self.pos < self.len {
@@ -270,6 +328,7 @@ fn wrap_stream_pipeline(
     name: &str,
     path: Option<&str>,
     explicit_fmt: Option<FormatId>,
+    max_memory: Option<usize>,
     transcode_text: bool,
 ) -> Result<(PeekByteRead, CompressionKind, SniffResult), E> {
     let (mut head, mut eof, mut rest) =
@@ -282,7 +341,7 @@ fn wrap_stream_pipeline(
         outer_comp,
         CompressionKind::Gzip | CompressionKind::Zstd | CompressionKind::Lz4
     ) {
-        let decomp: Box<dyn Read + Send> = match outer_comp {
+        let mut decomp: Box<dyn Read + Send> = match outer_comp {
             #[cfg(all(feature = "io-gzip", not(target_family = "wasm")))]
             CompressionKind::Gzip => Box::new(GzipReader {
                 inner: cur,
@@ -298,7 +357,7 @@ fn wrap_stream_pipeline(
                 let mut dec =
                     zstd::stream::read::Decoder::new(cur).map_err(|e| E::rt_at(name, e))?;
                 dec.window_log_max(25).map_err(|e| E::rt_at(name, e))?;
-                Box::new(dec)
+                Box::new(ZstdErrMap(dec))
             }
             #[cfg(all(
                 feature = "io-zstd",
@@ -308,22 +367,27 @@ fn wrap_stream_pipeline(
                 ruzstd::decoding::StreamingDecoder::new(RuzstdAdapter(cur))
                     .map_err(|_| E::rt_at(name, "corrupt zstd"))?,
             )),
-            CompressionKind::Lz4 => Box::new(ByteReadToStd(Lz4FrameReader::new(StdRead::new(cur)))),
-            c => {
-                let cname = match c {
-                    CompressionKind::Gzip => "gzip",
-                    CompressionKind::Zstd => "zstd",
-                    CompressionKind::Lz4 => "lz4",
-                    CompressionKind::Bzip2 => "bzip2",
-                    CompressionKind::Xz => "xz",
-                    CompressionKind::Brotli => "brotli",
-                    CompressionKind::None => "none",
+            CompressionKind::Lz4 => {
+                let r = Lz4FrameReader::new(StdRead::new(cur));
+                let r = match max_memory {
+                    Some(lim) => r.with_max_output_bytes(lim as u64),
+                    None => r,
                 };
+                Box::new(ByteReadToStd(r))
+            }
+            c => {
                 return Err(E::runtime(format!(
-                    "stury: {name}: compression '{cname}' is not supported in this build"
+                    "stury: {name}: compression '{}' is not supported in this build",
+                    compression_name(c)
                 )));
             }
         };
+        if let Some(lim) = max_memory {
+            decomp = Box::new(LimitedRead {
+                inner: decomp,
+                remaining: lim as u64,
+            });
+        }
         (head, eof, rest) =
             probe_head(decomp).map_err(|e| map_stream_err(name, IoError::from(e)))?;
         sniffed = sniff_bytes_with_eof(&head, eof);
@@ -486,7 +550,11 @@ impl InputSource {
         }
     }
     pub(crate) fn read_all_bounded(self, max_memory: Option<usize>) -> Result<Vec<u8>, E> {
-        let cap = max_memory.unwrap_or(usize::MAX);
+        let cap = match (max_memory, self.compression()) {
+            (Some(m), _) => m,
+            (None, CompressionKind::None) => usize::MAX,
+            (None, _) => DEFAULT_MAX_DECOMPRESSED_BYTES,
+        };
         match self {
             Self::Random {
                 reader, len, name, ..
@@ -546,22 +614,23 @@ pub(crate) fn read_stream_bounded(
 
 pub(crate) fn open_input_bounded(
     path: Option<&str>,
-    _max_memory: Option<usize>,
+    max_memory: Option<usize>,
     explicit_fmt: Option<FormatId>,
 ) -> Result<InputSource, E> {
-    open_input_with_opts(path, explicit_fmt, true)
+    open_input_with_opts(path, max_memory, explicit_fmt, true)
 }
 
 pub(crate) fn open_input_raw(
     path: Option<&str>,
-    _max_memory: Option<usize>,
+    max_memory: Option<usize>,
     explicit_fmt: Option<FormatId>,
 ) -> Result<InputSource, E> {
-    open_input_with_opts(path, explicit_fmt, false)
+    open_input_with_opts(path, max_memory, explicit_fmt, false)
 }
 
 fn open_input_with_opts(
     path: Option<&str>,
+    max_memory: Option<usize>,
     explicit_fmt: Option<FormatId>,
     transcode_text: bool,
 ) -> Result<InputSource, E> {
@@ -621,8 +690,14 @@ fn open_input_with_opts(
                 }
             }
         };
-    let (reader, compression, sniff) =
-        wrap_stream_pipeline(std_r, &name, p_opt, explicit_fmt, transcode_text)?;
+    let (reader, compression, sniff) = wrap_stream_pipeline(
+        std_r,
+        &name,
+        p_opt,
+        explicit_fmt,
+        max_memory,
+        transcode_text,
+    )?;
     Ok(InputSource::Stream {
         reader,
         name,
@@ -746,17 +821,20 @@ pub(crate) struct AtomicFileWriter {
 
 impl AtomicFileWriter {
     pub(crate) fn create(path: &str, refuse_symlink: bool) -> Result<Self, E> {
-        let target = PathBuf::from(path);
-        let perms = match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if refuse_symlink && meta.file_type().is_symlink() {
+        let orig_target = PathBuf::from(path);
+        let (target, perms) = match fs::symlink_metadata(&orig_target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if refuse_symlink {
                     return Err(E::runtime(format!(
                         "stury: --in-place refuses to overwrite symlink '{path}'"
                     )));
                 }
-                Some(meta.permissions())
+                let resolved = fs::canonicalize(&orig_target).unwrap_or(orig_target);
+                let target_perms = fs::metadata(&resolved).ok().map(|m| m.permissions());
+                (resolved, target_perms)
             }
-            Err(e) if !refuse_symlink && e.kind() == io::ErrorKind::NotFound => None,
+            Ok(meta) => (orig_target, Some(meta.permissions())),
+            Err(e) if !refuse_symlink && e.kind() == io::ErrorKind::NotFound => (orig_target, None),
             Err(e) => return Err(io_use(path, e)),
         };
         let parent = target
@@ -843,27 +921,10 @@ pub(crate) fn write_in_place_atomic(path: &str, bytes: &[u8]) -> Result<(), E> {
     w.commit().map_err(|e| E::rt_at(path, e))
 }
 
-/// Returns `true` when `out_path` refers to an existing file or shares a path/inode with any input.
-pub(crate) fn output_needs_atomic(out_path: &str, inputs: &[String]) -> bool {
-    let out = Path::new(out_path);
-    if out.exists() {
-        return true;
-    }
-    let out_canon = fs::canonicalize(out).ok();
-    for inp in inputs {
-        if inp == "-" {
-            continue;
-        }
-        if inp == out_path {
-            return true;
-        }
-        if let (Some(oc), Ok(ic)) = (&out_canon, fs::canonicalize(inp))
-            && oc == &ic
-        {
-            return true;
-        }
-    }
-    false
+/// Returns `true` when `out_path` refers to an existing regular file (following symlinks).
+/// Non-regular targets (`/dev/null`, FIFOs, sockets) and non-existent paths write directly.
+pub(crate) fn output_needs_atomic(out_path: &str) -> bool {
+    fs::metadata(Path::new(out_path)).is_ok_and(|m| m.is_file())
 }
 
 #[cfg(unix)]

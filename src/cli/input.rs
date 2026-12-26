@@ -32,22 +32,13 @@ use super::diag::{
     auto_detect_hint, format_parse_error, line_col, print_error,
 };
 use super::io::{
-    InputSource, LazyExecutor, open_input_bounded, peek_read_at, read_text_file,
-    write_in_place_atomic,
+    ByteReadToStd, InputSource, LazyExecutor, map_stream_err, open_input_bounded, peek_read_at,
+    read_text_file, write_in_place_atomic,
 };
-use super::render::OutWriter;
+use super::out::OutWriter;
 
 pub(crate) type Res = Result<RunExit, E>;
 pub(crate) type OptExit = Result<Option<RunExit>, E>;
-
-pub(crate) struct ByteReadStd<'a>(pub(crate) &'a mut dyn ByteRead);
-impl Read for ByteReadStd<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0
-            .read(buf)
-            .map_err(|e| io::Error::other(e.to_string()))
-    }
-}
 
 pub(crate) fn map_write_err(err: WriteError) -> Res {
     if matches!(err, WriteError::Io(IoError::BrokenPipe)) {
@@ -96,7 +87,7 @@ pub(crate) fn emit_bytes(
         write_in_place_atomic(path, b)?;
         return Ok(None);
     }
-    match out.write_all(b).and_then(|()| out.flush_final()) {
+    match out.write_all(b).and_then(|()| out.maybe_flush()) {
         Ok(()) => Ok(None),
         Err(e) => map_write_err(WriteError::Io(e)).map(Some),
     }
@@ -144,14 +135,14 @@ pub(crate) fn for_each_line(
     mut f: impl FnMut(i64, &[u8]) -> OptExit,
 ) -> OptExit {
     let cap = mem.unwrap_or(usize::MAX);
-    let mut br = BufReader::new(ByteReadStd(r));
+    let mut br = BufReader::new(ByteReadToStd(r));
     let (mut buf, mut ln) = (Vec::new(), 0i64);
     loop {
         buf.clear();
         loop {
             let av = br
                 .fill_buf()
-                .map_err(|e| E::usage(format!("stury: {nm}: {e}")))?;
+                .map_err(|e| map_stream_err(nm, IoError::from(e)))?;
             if av.is_empty() {
                 break;
             }
@@ -289,39 +280,78 @@ fn is_truncated_rs_number(seg: &[u8]) -> Option<usize> {
 /// Streaming RFC 7464 (`0x1E` record-separator) reader operating in O(record) memory.
 ///
 /// Callback receives `(record_idx_1based, start_line_1based, record_bytes)`.
+/// When `skip_corrupt` is `true`, truncated top-level number records (RFC 7464 §2.3) are warned
+/// and skipped rather than aborting the stream.
 pub(crate) fn for_each_rs_stream(
     r: &mut dyn ByteRead,
     nm: &str,
     mem: Option<usize>,
+    skip_corrupt: bool,
     mut cb: impl FnMut(usize, usize, &[u8]) -> OptExit,
 ) -> OptExit {
     let cap = mem.unwrap_or(usize::MAX);
-    let mut br = BufReader::new(ByteReadStd(r));
+    // Buffer up to 3 initial bytes so a UTF-8 BOM split across tiny chunks is detected cleanly.
+    let mut std_r = ByteReadToStd(r);
+    let mut bom_buf = [0u8; 3];
+    let mut bom_len = 0usize;
+    while bom_len < 3 {
+        match std_r.read(&mut bom_buf[bom_len..]) {
+            Ok(0) => break,
+            Ok(n) => bom_len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(map_stream_err(nm, IoError::from(e))),
+        }
+    }
+    let bom_skip = if bom_len == 3 && &bom_buf == b"\xEF\xBB\xBF" {
+        3
+    } else {
+        0
+    };
+    let mut br = BufReader::new(io::Cursor::new(bom_buf[bom_skip..bom_len].to_vec()).chain(std_r));
     let mut rec = Vec::new();
     let mut started = false;
-    let mut checked_bom = false;
     let mut rec_idx = 0usize;
     let mut cur_line = 1usize;
     let mut rec_start_line = 1usize;
 
+    let mut flush_rec = |rec: &mut Vec<u8>, start_line: usize| -> OptExit {
+        if let Some(fi) = is_truncated_rs_number(rec) {
+            if skip_corrupt {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "stury: {nm}: skipping corrupt RFC 7464 record: truncated number without trailing whitespace"
+                );
+                rec.clear();
+                return Ok(None);
+            }
+            let (dl, c) = line_col(rec, fi);
+            return Err(E::parse_with_snippet(
+                format!(
+                    "stury: {nm}:{}:{c}: parse error: RFC 7464 truncated number without trailing whitespace",
+                    start_line + dl - 1
+                ),
+                rec,
+                fi,
+            ));
+        }
+        let res = if !rec.iter().all(u8::is_ascii_whitespace) {
+            rec_idx += 1;
+            cb(rec_idx, start_line, rec)?
+        } else {
+            None
+        };
+        rec.clear();
+        Ok(res)
+    };
+
     loop {
         let av = br
             .fill_buf()
-            .map_err(|e| E::usage(format!("stury: {nm}: {e}")))?;
+            .map_err(|e| map_stream_err(nm, IoError::from(e)))?;
         if av.is_empty() {
             break;
         }
-        let mut slice = av;
-        let mut consumed = 0usize;
-
-        if !checked_bom {
-            // Buffer first up to 3 bytes if needed to detect UTF-8 BOM.
-            if slice.starts_with(b"\xEF\xBB\xBF") {
-                slice = &slice[3..];
-                consumed += 3;
-            }
-            checked_bom = true;
-        }
+        let slice = av;
 
         if !started {
             if let Some(pos) = memchr::memchr(0x1E, slice) {
@@ -343,8 +373,7 @@ pub(crate) fn for_each_rs_stream(
                 cur_line += memchr::memchr_iter(b'\n', prefix).count();
                 started = true;
                 rec_start_line = cur_line;
-                consumed += pos + 1;
-                br.consume(consumed);
+                br.consume(pos + 1);
                 continue;
             }
             if let Some(bad) = slice
@@ -362,8 +391,8 @@ pub(crate) fn for_each_rs_stream(
                 ));
             }
             cur_line += memchr::memchr_iter(b'\n', slice).count();
-            consumed += slice.len();
-            br.consume(consumed);
+            let n = slice.len();
+            br.consume(n);
             continue;
         }
 
@@ -376,27 +405,10 @@ pub(crate) fn for_each_rs_stream(
             }
             rec.extend_from_slice(&slice[..pos]);
             cur_line += memchr::memchr_iter(b'\n', &slice[..pos]).count();
-            consumed += pos + 1;
-            br.consume(consumed);
-
-            if let Some(fi) = is_truncated_rs_number(&rec) {
-                let (dl, c) = line_col(&rec, fi);
-                return Err(E::parse_with_snippet(
-                    format!(
-                        "stury: {nm}:{}:{c}: parse error: RFC 7464 truncated number without trailing whitespace",
-                        rec_start_line + dl - 1
-                    ),
-                    &rec,
-                    fi,
-                ));
+            br.consume(pos + 1);
+            if let Some(ex) = flush_rec(&mut rec, rec_start_line)? {
+                return Ok(Some(ex));
             }
-            if !rec.iter().all(u8::is_ascii_whitespace) {
-                rec_idx += 1;
-                if let Some(ex) = cb(rec_idx, rec_start_line, &rec)? {
-                    return Ok(Some(ex));
-                }
-            }
-            rec.clear();
             rec_start_line = cur_line;
         } else {
             if rec.len().saturating_add(slice.len()) > cap {
@@ -407,29 +419,13 @@ pub(crate) fn for_each_rs_stream(
             }
             rec.extend_from_slice(slice);
             cur_line += memchr::memchr_iter(b'\n', slice).count();
-            consumed += slice.len();
-            br.consume(consumed);
+            let n = slice.len();
+            br.consume(n);
         }
     }
 
     if started && !rec.is_empty() {
-        if let Some(fi) = is_truncated_rs_number(&rec) {
-            let (dl, c) = line_col(&rec, fi);
-            return Err(E::parse_with_snippet(
-                format!(
-                    "stury: {nm}:{}:{c}: parse error: RFC 7464 truncated number without trailing whitespace",
-                    rec_start_line + dl - 1
-                ),
-                &rec,
-                fi,
-            ));
-        }
-        if !rec.iter().all(u8::is_ascii_whitespace) {
-            rec_idx += 1;
-            if let Some(ex) = cb(rec_idx, rec_start_line, &rec)? {
-                return Ok(Some(ex));
-            }
-        }
+        return flush_rec(&mut rec, rec_start_line);
     }
     Ok(None)
 }
@@ -645,7 +641,7 @@ pub(crate) fn drive_inputs(
             F::Rfc7464 => {
                 let po = jopts(o.max_depth, false);
                 let mut r = into_br(src);
-                for_each_rs_stream(&mut *r, &nm, o.max_memory, |ri, _, seg| {
+                for_each_rs_stream(&mut *r, &nm, o.max_memory, true, |ri, _, seg| {
                     match fjson::build_with_options(seg, po) {
                         Ok(t) => {
                             check_tape_node_cap(&nm, o.max_nodes, &t)?;
@@ -848,26 +844,6 @@ pub(crate) fn load_table(p: &str, f: Option<F>, o: &CliOptions) -> Result<Arc<dy
     table_source_from_input(src, fmt, o)
 }
 
-fn resolve_sheet_selector(bytes: &[u8], sheet: Option<&str>) -> SheetSelector {
-    let Some(name) = sheet else {
-        return SheetSelector::First;
-    };
-    if let Ok(r) = SheetReader::open(bytes) {
-        let by_name = SheetSelector::Name(name.to_owned());
-        if r.resolve_sheet(&by_name).is_ok() {
-            return by_name;
-        }
-        if let Ok(idx) = name.parse::<usize>() {
-            return SheetSelector::Index(idx);
-        }
-        return by_name;
-    }
-    name.parse::<usize>().map_or_else(
-        |_| SheetSelector::Name(name.to_owned()),
-        SheetSelector::Index,
-    )
-}
-
 pub(crate) fn table_source_from_input(
     src: InputSource,
     fmt: F,
@@ -897,7 +873,17 @@ pub(crate) fn table_source_from_input(
         )),
         F::Xlsx | F::Ods => {
             let bytes = src.read_all_bounded(o.max_memory)?;
-            let sheet = resolve_sheet_selector(&bytes, o.sheet.as_deref());
+            let sheet = SheetReader::open(&bytes).map_or_else(
+                |_| {
+                    o.sheet.as_deref().map_or(SheetSelector::First, |s| {
+                        s.parse::<usize>().map_or_else(
+                            |_| SheetSelector::Name(s.to_owned()),
+                            SheetSelector::Index,
+                        )
+                    })
+                },
+                |r| r.select_sheet(o.sheet.as_deref()),
+            );
             let sopts = SheetReadOptions {
                 sheet,
                 has_header: !o.no_header,
@@ -954,15 +940,14 @@ pub(crate) fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<Pri
     if o.null_input || (tab_only && (o.raw_input || o.slurp)) {
         return Ok(None);
     }
-    if o.files.len() > 1 {
+    if !o.files.is_empty() {
         let mut sources: Vec<(String, Arc<dyn TableSource>)> = Vec::with_capacity(o.files.len());
-        let mut total_len = 0u64;
-        let mut first_fmt = F::Json;
+        let (mut total_len, mut first_len, mut first_fmt) = (0u64, None, F::Json);
         for (i, fp) in o.files.iter().enumerate() {
             let mut src = open_input_bounded(Some(fp), o.max_memory, o.from)?;
             let (len, fmt) = (src.byte_len(), src.detect_format(o.from, Some(fp)));
             if i == 0 {
-                first_fmt = fmt;
+                (first_len, first_fmt) = (len, fmt);
             }
             if tab_only {
                 let ok_nd = fmt == F::Ndjson
@@ -981,44 +966,17 @@ pub(crate) fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<Pri
             };
             sources.push((fp.clone(), tbl));
         }
-        let union = UnionTableSource::new(sources, o.with_filename, o.null_missing_columns)
-            .map_err(E::rt)?;
-        return Ok(Some(PrimaryTable {
-            table: Arc::new(union),
-            len: Some(total_len),
-            fmt: first_fmt,
-            from_stdin: false,
-        }));
-    }
-    if let Some(first) = o.files.first() {
-        let mut src = open_input_bounded(Some(first), o.max_memory, o.from)?;
-        let (len, fmt) = (src.byte_len(), src.detect_format(o.from, Some(first)));
-        if tab_only {
-            let ok_nd = fmt == F::Ndjson
-                && len.is_some_and(|l| o.max_memory.is_none_or(|c| l < (c as u64) / 2))
-                && matches!(&src, InputSource::Random { reader, .. } if peek_read_at(reader.as_ref(), 4096).ok()
-                    .and_then(|h| h.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&h).iter().find(|c| !c.is_ascii_whitespace()).copied()) == Some(b'{'));
-            if !is_table(fmt) && !ok_nd {
-                return Ok(None);
-            }
-        }
-        let table = match table_source_from_input(src, fmt, o) {
-            Ok(t) => t,
-            Err(_) if tab_only && fmt == F::Ndjson => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let table: Arc<dyn TableSource> = if o.with_filename {
-            Arc::new(
-                UnionTableSource::new(vec![(first.clone(), table)], true, o.null_missing_columns)
-                    .map_err(E::rt)?,
-            )
+        let (table, len) = if sources.len() == 1 && !o.with_filename {
+            (sources.pop().unwrap().1, first_len)
         } else {
-            table
+            let union = UnionTableSource::new(sources, o.with_filename, o.null_missing_columns)
+                .map_err(E::rt)?;
+            (Arc::new(union) as Arc<dyn TableSource>, Some(total_len))
         };
         return Ok(Some(PrimaryTable {
             table,
             len,
-            fmt,
+            fmt: first_fmt,
             from_stdin: false,
         }));
     }
@@ -1094,14 +1052,7 @@ fn validate_one_file(
         })?;
         return Ok(());
     }
-    if matches!(fmt, F::Csv | F::Tsv)
-        && (o.no_header
-            || o.ragged
-            || o.header.is_some()
-            || o.quote.is_some()
-            || o.all_strings
-            || o.comment.is_some())
-    {
+    if matches!(fmt, F::Csv | F::Tsv) && o.ragged {
         table_source_from_input(src, fmt, o)?
             .scan(None, &[], ex, &NeverCancel)
             .map_err(|e| E::rt_at(&nm, e))?;
@@ -1182,5 +1133,41 @@ pub(crate) fn run_validate(o: &CliOptions) -> Res {
         Ok(RunExit::Code(EXIT_USAGE))
     } else {
         Ok(RunExit::Code(EXIT_OK))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OneByteRead<'a>(&'a [u8]);
+    impl ByteRead for OneByteRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+            if self.0.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.0[0];
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn rfc7464_split_utf8_bom_and_truncated_number_recovery() {
+        let data = b"\xEF\xBB\xBF\x1E123\x1E{\"ok\":1}\n";
+        let mut r = OneByteRead(data);
+        let mut seen = Vec::new();
+        for_each_rs_stream(&mut r, "<test>", None, true, |idx, ln, rec| {
+            seen.push((idx, ln, rec.to_vec()));
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].2, b"{\"ok\":1}\n");
+
+        let mut r_strict = OneByteRead(data);
+        assert!(
+            for_each_rs_stream(&mut r_strict, "<test>", None, false, |_, _, _| Ok(None)).is_err()
+        );
     }
 }

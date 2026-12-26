@@ -1344,8 +1344,23 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
     );
     assert_eq!(code_of(&seq_junk), 5, "stderr={}", stderr_str(&seq_junk));
 
+    // RFC 7464: `validate --seq` rejects truncated numbers (exit 5), while query `--seq`
+    // recovers and skips the truncated record (RFC 7464 §2.3 / jq `--seq` parity).
+    let seq_trunc_v = run_cli(&["validate", "--seq"], Some(b"\x1e123\x1e456\n"));
+    assert_eq!(
+        code_of(&seq_trunc_v),
+        5,
+        "stderr={}",
+        stderr_str(&seq_trunc_v)
+    );
     let seq_trunc = run_cli(&["--jq", "--seq", "-c", "."], Some(b"\x1e123\x1e456\n"));
-    assert_eq!(code_of(&seq_trunc), 5, "stderr={}", stderr_str(&seq_trunc));
+    assert_eq!(code_of(&seq_trunc), 0, "stderr={}", stderr_str(&seq_trunc));
+    assert_eq!(seq_trunc.stdout, b"\x1e456\n");
+    assert!(
+        stderr_str(&seq_trunc).contains("skipping corrupt RFC 7464 record"),
+        "stderr={}",
+        stderr_str(&seq_trunc)
+    );
 
     let slurp_nd = dir.write("multi.ndjson", "1\n2\n3\n");
     let sql_slurp = run_cli(
@@ -5188,5 +5203,437 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         stderr_str(&bad_flag).contains("--compact-output"),
         "{}",
         stderr_str(&bad_flag)
+    );
+}
+
+#[test]
+fn cli_audit_subwave_b_p0_p1_p2_regressions() {
+    let dir = TempDir::new("cli-subwave-b");
+
+    // P0-1: `--sql` / relational `sq` writing `-o` to an EXISTING file must flush & commit atomically.
+    let src_csv = dir.write("in.csv", "id,name\n1,alice\n2,bob\n");
+    let existing_csv = dir.write("out.csv", "stale,data\n");
+    let sql_ov = run_cli(
+        &[
+            "--sql",
+            "--to",
+            "csv",
+            "-o",
+            existing_csv.to_str().unwrap(),
+            "SELECT id, name FROM _ ORDER BY id",
+            src_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_ov), 0, "stderr={}", stderr_str(&sql_ov));
+    let written_csv = fs::read_to_string(&existing_csv).unwrap();
+    assert!(
+        written_csv.contains("1,alice")
+            && written_csv.contains("2,bob")
+            && !written_csv.contains("stale"),
+        "P0-1 stale output: {written_csv}"
+    );
+
+    let existing_nd = dir.write("out.ndjson", "{\"stale\":true}\n");
+    let sq_ov = run_cli(
+        &[
+            "--to",
+            "ndjson",
+            "-o",
+            existing_nd.to_str().unwrap(),
+            "for r in input { where r.id == 2; yield { id: r.id, name: r.name } }",
+            src_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sq_ov), 0, "stderr={}", stderr_str(&sq_ov));
+    let written_nd = fs::read_to_string(&existing_nd).unwrap();
+    assert!(
+        written_nd.contains("\"bob\"") && !written_nd.contains("stale"),
+        "P0-1 sq stale output: {written_nd}"
+    );
+
+    // P0-2: Multi-file `-o` must NOT clobber earlier files (and must not commit on later parse failure).
+    let j1 = dir.write("m1.json", "{\"k\":1}\n");
+    let j2 = dir.write("m2.json", "{\"k\":2}\n");
+    let jbad = dir.write("mbad.json", "{bad");
+    let multi_out = dir.write("multi.json", "ORIGINAL");
+    let fmt_multi = run_cli(
+        &[
+            "fmt",
+            "-c",
+            "-o",
+            multi_out.to_str().unwrap(),
+            j1.to_str().unwrap(),
+            j2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&fmt_multi), 0, "stderr={}", stderr_str(&fmt_multi));
+    assert_eq!(
+        fs::read_to_string(&multi_out).unwrap(),
+        "{\"k\":1}\n{\"k\":2}\n"
+    );
+
+    let fmt_fail = run_cli(
+        &[
+            "fmt",
+            "-c",
+            "-o",
+            multi_out.to_str().unwrap(),
+            j1.to_str().unwrap(),
+            jbad.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&fmt_fail), 5);
+    assert_eq!(
+        fs::read_to_string(&multi_out).unwrap(),
+        "{\"k\":1}\n{\"k\":2}\n",
+        "P0-2 atomic rollback failed"
+    );
+
+    let edit_multi_out = dir.path("edit_multi.json");
+    let ed_multi = run_cli(
+        &[
+            "edit",
+            ".k = 9",
+            "-o",
+            edit_multi_out.to_str().unwrap(),
+            j1.to_str().unwrap(),
+            j2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&ed_multi), 0, "stderr={}", stderr_str(&ed_multi));
+    assert_eq!(
+        fs::read_to_string(&edit_multi_out).unwrap(),
+        "{\"k\":9}\n{\"k\":9}\n"
+    );
+
+    // P0-3: `-o /dev/null` succeeds, and `-o symlink` preserves symlink & target permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let devnull = run_cli(
+            &["--jq", "-c", "-o", "/dev/null", "."],
+            Some(b"{\"a\":1}\n"),
+        );
+        assert_eq!(code_of(&devnull), 0, "stderr={}", stderr_str(&devnull));
+
+        let real_f = dir.write("real_target.json", "{\"old\":1}\n");
+        fs::set_permissions(&real_f, fs::Permissions::from_mode(0o600)).unwrap();
+        let sym_f = dir.path("link_out.json");
+        symlink(&real_f, &sym_f).unwrap();
+        let sym_run = run_cli(
+            &["--jq", "-c", "-o", sym_f.to_str().unwrap(), "."],
+            Some(b"{\"new\":2}\n"),
+        );
+        assert_eq!(code_of(&sym_run), 0, "stderr={}", stderr_str(&sym_run));
+        assert!(
+            fs::symlink_metadata(&sym_f)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "P0-3 symlink was replaced with regular file"
+        );
+        assert_eq!(fs::read_to_string(&real_f).unwrap(), "{\"new\":2}\n");
+        assert_eq!(
+            fs::metadata(&real_f).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "P0-3 target permissions corrupted"
+        );
+    }
+
+    // P0-4 & P1-8: Streaming `.ndjson.gz` / `.ndjson.zst` / `.ndjson.lz4` enforce `--max-memory`
+    // and report exit 5 on corrupt compressed streams.
+    let big_nd: Vec<u8> = "{\"a\":1}\n".repeat(4096).into_bytes();
+    let gz_p = dir.write("big.ndjson.gz", make_gzip(&big_nd));
+    let gz_lim = run_cli(
+        &[
+            "--jq",
+            "--max-memory",
+            "1024",
+            "-c",
+            ".a",
+            gz_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&gz_lim), 5, "stderr={}", stderr_str(&gz_lim));
+
+    let zst_bytes = zstd::stream::encode_all(big_nd.as_slice(), 1).unwrap();
+    let zst_p = dir.write("big.ndjson.zst", &zst_bytes);
+    let zst_lim = run_cli(
+        &[
+            "--jq",
+            "--max-memory",
+            "1024",
+            "-c",
+            ".a",
+            zst_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&zst_lim), 5, "stderr={}", stderr_str(&zst_lim));
+
+    let mut lz4_bytes = Vec::new();
+    stury::io::compress::compress_lz4_frame(&big_nd, &mut lz4_bytes).unwrap();
+    let lz4_p = dir.write("big.ndjson.lz4", &lz4_bytes);
+    let lz4_lim = run_cli(
+        &[
+            "--jq",
+            "--max-memory",
+            "1024",
+            "-c",
+            ".a",
+            lz4_p.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&lz4_lim), 5, "stderr={}", stderr_str(&lz4_lim));
+
+    // Corrupt `.ndjson.gz` / `.ndjson.zst` must exit 5 (runtime), not 2 (usage).
+    let bad_gz = dir.write(
+        "bad.ndjson.gz",
+        b"\x1F\x8B\x08\x00\x00\x00\x00\x00\x00\xFFbad!",
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &["--jq", "-c", ".", bad_gz.to_str().unwrap()],
+            None
+        )),
+        5
+    );
+    let bad_zst = dir.write("bad.ndjson.zst", b"\x28\xB5\x2F\xFD\x00\x00\xFF\xFFbad!");
+    assert_eq!(
+        code_of(&run_cli(
+            &["--jq", "-c", ".", bad_zst.to_str().unwrap()],
+            None
+        )),
+        5
+    );
+
+    // P1-5: `fmt --diff -C` must NOT inject ANSI escapes into JSON before diffing.
+    let clean_j = dir.write("clean.json", "{\n  \"a\": 1\n}\n");
+    let fd_clean = run_cli(&["fmt", "--diff", "-C", clean_j.to_str().unwrap()], None);
+    assert_eq!(code_of(&fd_clean), 0, "stdout={}", stdout_str(&fd_clean));
+    assert!(stdout_str(&fd_clean).is_empty());
+
+    // P1-6: Default `--sq` & `check --sq` honor `--expand-env` (Dotenv) and `--from toml:1.0`.
+    let env_f = dir.write("sq.env", "A=hello\nB=${A}_sq\n");
+    let sq_env = run_cli(
+        &["-r", "--expand-env", "input.B", env_f.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&sq_env), 0, "stderr={}", stderr_str(&sq_env));
+    assert_eq!(stdout_str(&sq_env), "hello_sq\n");
+
+    let chk_env = run_cli(
+        &[
+            "check",
+            "--sq",
+            "--expand-env",
+            "assert input.B == 'hello_sq'",
+            env_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_env), 0, "stderr={}", stderr_str(&chk_env));
+
+    let t11 = dir.write("sq_t11.toml", "a = {\n  x = 1,\n}\n");
+    assert_eq!(
+        code_of(&run_cli(
+            &["--from", "toml:1.0", "input.a.x", t11.to_str().unwrap()],
+            None
+        )),
+        5
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &[
+                "check",
+                "--sq",
+                "--from",
+                "toml:1.0",
+                "assert input.a.x == 1",
+                t11.to_str().unwrap()
+            ],
+            None
+        )),
+        5
+    );
+
+    // P1-7: `--sheet` honored on `fmt --to json`, `validate`, and `--jsonpath` for XLSX.
+    use stury::formats::sheet::{
+        CellData, CellValue, SheetData, SheetFormat, WorkbookData, write_xlsx_workbook,
+    };
+    let mut sh1 = SheetData::new("First");
+    sh1.set(0, 0, CellData::value(CellValue::Str("k".into())));
+    sh1.set(1, 0, CellData::value(CellValue::Int(1)));
+    let mut sh2 = SheetData::new("Second");
+    sh2.set(0, 0, CellData::value(CellValue::Str("v".into())));
+    sh2.set(1, 0, CellData::formula("6*7", CellValue::Int(0)));
+    let book = dir.write(
+        "sheets.xlsx",
+        write_xlsx_workbook(&WorkbookData {
+            format: SheetFormat::Xlsx,
+            sheets: vec![sh1, sh2],
+            date_1904: false,
+        })
+        .unwrap(),
+    );
+    let fmt_sh2 = run_cli(
+        &[
+            "fmt",
+            "--sheet",
+            "Second",
+            "--eval-formulas",
+            "--to",
+            "json",
+            "-c",
+            book.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&fmt_sh2), 0, "stderr={}", stderr_str(&fmt_sh2));
+    let fmt_sh2_s = stdout_str(&fmt_sh2);
+    assert!(
+        fmt_sh2_s.contains("42") && !fmt_sh2_s.contains("\"k\""),
+        "{fmt_sh2_s}"
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &["validate", "--sheet", "Missing", book.to_str().unwrap()],
+            None
+        )),
+        5
+    );
+    let jp_sh2 = run_cli(
+        &[
+            "--jsonpath",
+            "--sheet",
+            "Second",
+            "--eval-formulas",
+            "-c",
+            "$.Second[0].v",
+            book.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jp_sh2), 0, "stderr={}", stderr_str(&jp_sh2));
+    assert_eq!(stdout_str(&jp_sh2).trim(), "42");
+
+    // P1-10 & P2s: `diff --key --stat` piped, `diff --table` without `--key`, `diff -o` equal case,
+    // `add()` array insert, `--to json --table` conflict, `--peg -R` line number, `inspect` Arrow IPC stream.
+    let c1 = dir.write("dk1.csv", "id,v\n1,10\n2,20\n");
+    let c2 = dir.write("dk2.csv", "id,v\n1,10\n2,99\n");
+    let dk_stat = run_cli(
+        &[
+            "diff",
+            "--key",
+            "id",
+            "--stat",
+            c1.to_str().unwrap(),
+            c2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&dk_stat), 1);
+    assert!(
+        stdout_str(&dk_stat).contains("~1 modified"),
+        "{}",
+        stdout_str(&dk_stat)
+    );
+
+    let dtbl = run_cli(
+        &[
+            "diff",
+            "--table",
+            j1.to_str().unwrap(),
+            j2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&dtbl), 1);
+    assert!(
+        stdout_str(&dtbl).contains("replace") && stdout_str(&dtbl).contains("(1 row)"),
+        "{}",
+        stdout_str(&dtbl)
+    );
+
+    let diff_stale = dir.write("diff_eq.txt", "STALE");
+    let deq = run_cli(
+        &[
+            "diff",
+            "-o",
+            diff_stale.to_str().unwrap(),
+            j1.to_str().unwrap(),
+            j1.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&deq), 0);
+    assert_eq!(fs::read_to_string(&diff_stale).unwrap(), "");
+
+    // `add()` array insert vs overwrite.
+    let arr_ins = run_cli(&["edit", "add(.[0]; \"x\")"], Some(b"[\"a\", \"b\"]"));
+    assert_eq!(code_of(&arr_ins), 0, "stderr={}", stderr_str(&arr_ins));
+    assert_eq!(stdout_str(&arr_ins), "[\"x\", \"a\", \"b\"]");
+    let arr_end = run_cli(&["edit", "add(.[2]; \"c\")"], Some(b"[\"a\", \"b\"]"));
+    assert_eq!(code_of(&arr_end), 0, "stderr={}", stderr_str(&arr_end));
+    assert_eq!(stdout_str(&arr_end), "[\"a\", \"b\", \"c\"]");
+
+    // `--to json --table` conflict rejected with exit 2.
+    assert_eq!(
+        code_of(&run_cli(&["--to", "json", "--table", "."], Some(b"{}"))),
+        2
+    );
+    assert_eq!(
+        code_of(&run_cli(&["--table", "--to", "json", "."], Some(b"{}"))),
+        2
+    );
+
+    // `--peg -R` NoMatch reports accurate file line number.
+    let peg_log = dir.write("lines.log", "k=1\nk=2\nbadline\n");
+    let peg_err = run_cli(
+        &[
+            "--peg",
+            "-R",
+            "main <- { k: [a-z]+ '=' v: [0-9]+:int }",
+            peg_log.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&peg_err), 5);
+    assert!(
+        stderr_str(&peg_err).contains(":3:") && stderr_str(&peg_err).contains(" 3 | badline"),
+        "{}",
+        stderr_str(&peg_err)
+    );
+
+    // `inspect` Arrow IPC stream includes schema columns.
+    let arrows_p = dir.path("stream.arrows");
+    let to_as = run_cli(
+        &[
+            "fmt",
+            "--to",
+            "arrow:stream",
+            "-o",
+            arrows_p.to_str().unwrap(),
+            src_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&to_as), 0, "stderr={}", stderr_str(&to_as));
+    let insp_as = run_cli(&["inspect", "-c", arrows_p.to_str().unwrap()], None);
+    assert_eq!(code_of(&insp_as), 0, "stderr={}", stderr_str(&insp_as));
+    let insp_s = stdout_str(&insp_as);
+    assert!(
+        insp_s.contains("\"arrow_framing\":\"stream\"")
+            && insp_s.contains("\"columns\"")
+            && !insp_s.contains("\"name\":\"alice\"")
+            && insp_s.contains("\"name\":\"id\""),
+        "{insp_s}"
     );
 }

@@ -369,7 +369,6 @@ pub(crate) struct CliOptions {
     pub(crate) toml_spec: Option<u8>,
     pub(crate) to: Option<OutputFormat>,
     pub(crate) arrow_stream: bool,
-    pub(crate) table: bool,
     pub(crate) output_file: Option<String>,
     pub(crate) force: bool,
     pub(crate) facts_policy: CliFactsPolicy,
@@ -815,10 +814,9 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             Long("to") => {
                 let raw = next_val(&mut p, "--to")?;
                 let low = raw.to_ascii_lowercase();
-                o.to = Some(if low == "raw" {
+                let next_to = if low == "raw" {
                     OutputFormat::Raw
                 } else if low == "table" {
-                    o.table = true;
                     OutputFormat::Table
                 } else {
                     if matches!(low.as_str(), "arrow:stream" | "arrows") {
@@ -828,13 +826,17 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     }
                     let f = parse_fmt(&raw, "--to", CapFlags::WRITE_TREE | CapFlags::WRITE_BATCH)?;
                     OutputFormat::Format(f)
-                });
+                };
+                if o.to == Some(OutputFormat::Table) && next_to != OutputFormat::Table {
+                    return Err(uerr("--table cannot be combined with --to"));
+                }
+                o.to = Some(next_to);
             }
             Long("table") => {
-                o.table = true;
-                if o.to.is_none() {
-                    o.to = Some(OutputFormat::Table);
+                if o.to.is_some_and(|t| t != OutputFormat::Table) {
+                    return Err(uerr("--table cannot be combined with --to"));
                 }
+                o.to = Some(OutputFormat::Table);
             }
             Short('o') | Long("output") => {
                 o.output_file = Some(next_val(&mut p, "-o/--output")?);

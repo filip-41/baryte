@@ -745,10 +745,35 @@ impl<'a> SheetReader<'a> {
         Ok(SheetTableSource::new(schema, batches))
     }
 
-    /// Projects the workbook into a flat preorder [`TreeTape`] (`{ "<sheet>": [ <rows...> ] }`).
+    /// Projects the workbook (or the single worksheet selected by `opts.sheet` when not
+    /// [`SheetSelector::First`]) into a flat preorder [`TreeTape`] (`{ "<sheet>": [ <rows...> ] }`).
     pub fn to_tree_tape(&self, opts: &SheetReadOptions) -> Result<TreeTape<'static>, SheetError> {
-        let wb = self.read_workbook(opts)?;
+        let wb = match opts.sheet {
+            SheetSelector::First => self.read_workbook(opts)?,
+            SheetSelector::Index(_) | SheetSelector::Name(_) => WorkbookData {
+                format: self.format,
+                sheets: vec![self.read_sheet(opts)?],
+                date_1904: self.date_1904,
+            },
+        };
         workbook_to_tree_tape(&wb, opts.has_header, &opts.limits)
+    }
+
+    /// Parses an optional worksheet specifier (preferring a matching sheet name, falling back to
+    /// a zero-based numeric index) into a [`SheetSelector`].
+    #[must_use]
+    pub fn select_sheet(&self, spec: Option<&str>) -> SheetSelector {
+        let Some(name) = spec else {
+            return SheetSelector::First;
+        };
+        let by_name = SheetSelector::Name(String::from(name));
+        if self.resolve_sheet(&by_name).is_ok() {
+            by_name
+        } else if let Ok(idx) = name.parse::<usize>() {
+            SheetSelector::Index(idx)
+        } else {
+            by_name
+        }
     }
 
     /// Returns the active [`SheetLimits`] attached to this reader.

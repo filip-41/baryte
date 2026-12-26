@@ -7,11 +7,10 @@
 use std::env;
 use std::fmt::Write as _;
 
-use stury::formats::make_tree_writer;
 use stury::host::{ByteWrite, IoError};
 use stury::model::columnar::{OwnedBatch, ScalarValue};
-use stury::model::format::FormatId;
-use stury::model::write::WriteOptions;
+
+use super::out::compact_json_scalar;
 
 const SAMPLE_ROWS: usize = 256;
 const DEFAULT_COLUMNS: usize = 120;
@@ -64,9 +63,6 @@ const ASCII_BORDERS: Borders = Borders {
 };
 
 fn use_unicode_borders() -> bool {
-    if env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-        return false;
-    }
     for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
         if let Ok(val) = env::var(var)
             && !val.is_empty()
@@ -165,21 +161,6 @@ struct Cell {
     kind: CellKind,
 }
 
-fn compact_json_cell(v: &ScalarValue) -> String {
-    let mut buf = Vec::new();
-    let wo = WriteOptions {
-        compact: true,
-        ..Default::default()
-    };
-    if let Ok(mut w) = make_tree_writer(FormatId::Json, wo) {
-        let _ = w.write_scalar(v, &mut buf);
-    }
-    String::from_utf8(buf)
-        .unwrap_or_default()
-        .trim_end_matches('\n')
-        .to_owned()
-}
-
 fn format_cell(v: &ScalarValue) -> Cell {
     match v {
         ScalarValue::Null | ScalarValue::Absent => Cell {
@@ -202,17 +183,28 @@ fn format_cell(v: &ScalarValue) -> Cell {
             text: n.to_string(),
             kind: CellKind::Number,
         },
-        ScalarValue::Float64(f) => Cell {
-            text: if f.is_finite() {
-                format!("{f}")
+        ScalarValue::Float64(f) => {
+            if f.is_finite() {
+                Cell {
+                    text: format!("{f}"),
+                    kind: CellKind::Number,
+                }
             } else {
-                "null".into()
-            },
-            kind: CellKind::Number,
-        },
+                Cell {
+                    text: "null".into(),
+                    kind: CellKind::Null,
+                }
+            }
+        }
         ScalarValue::Decimal128 { value, scale, .. } => {
-            let text = if *scale <= 0 {
+            let text = if *scale == 0 || *value == 0 {
                 value.to_string()
+            } else if *scale < 0 {
+                let mut out = value.to_string();
+                for _ in 0..(*scale).unsigned_abs() {
+                    out.push('0');
+                }
+                out
             } else {
                 let s = *scale as usize;
                 let neg = *value < 0;
@@ -246,7 +238,7 @@ fn format_cell(v: &ScalarValue) -> Cell {
             kind: CellKind::Text,
         },
         other => Cell {
-            text: compact_json_cell(other),
+            text: compact_json_scalar(other),
             kind: CellKind::Text,
         },
     }
@@ -355,17 +347,23 @@ impl TableRenderer {
         // Overhead: left/right border + per-col 2 padding + (ncols - 1) separators = 3*ncols + 1.
         let overhead = ncols * 3 + 1;
         let budget = self.max_width.saturating_sub(overhead);
+        let min_w = if budget >= ncols * MIN_COL_WIDTH {
+            MIN_COL_WIDTH
+        } else {
+            (budget / ncols).max(1)
+        };
+        let target = budget.max(ncols * min_w);
         let sum: usize = self.widths.iter().sum();
-        if sum <= budget || budget < ncols * MIN_COL_WIDTH {
+        if sum <= target {
             return;
         }
-        let mut excess = sum - budget;
+        let mut excess = sum - target;
         while excess > 0 {
             let Some((idx, &max_w)) = self.widths.iter().enumerate().max_by_key(|&(_, w)| *w)
             else {
                 break;
             };
-            if max_w <= MIN_COL_WIDTH {
+            if max_w <= min_w {
                 break;
             }
             self.widths[idx] -= 1;
@@ -437,7 +435,10 @@ impl TableRenderer {
         for (i, &w) in self.widths.iter().enumerate() {
             let (txt, kind) = match cells.get(i) {
                 Some(c) => (truncate_to_width(&c.text, w, self.borders.ellip), c.kind),
-                None => ("null".into(), CellKind::Null),
+                None => (
+                    truncate_to_width("null", w, self.borders.ellip),
+                    CellKind::Null,
+                ),
             };
             let pad = w.saturating_sub(display_width(&txt));
             line.push(' ');
@@ -472,14 +473,12 @@ impl TableRenderer {
     }
 }
 
-/// Renders an arbitrary slice of [`ScalarValue`] rows (structs, lists, or scalars) as an aligned
-/// terminal table.
-pub(crate) fn write_scalars_as_display_table(
+/// Projects a slice of [`ScalarValue`] rows into `(column_names, dense_rows)`.
+pub(crate) fn project_scalar_rows(
     rows: &[ScalarValue],
     sort_keys: bool,
-    color: bool,
-    out: &mut dyn ByteWrite,
-) -> Result<(), IoError> {
+    expand_lists: bool,
+) -> (Vec<String>, Vec<Vec<ScalarValue>>) {
     let items: &[ScalarValue] = match rows {
         [ScalarValue::List(es)]
             if !es.is_empty() && es.iter().all(|v| matches!(v, ScalarValue::Struct(_))) =>
@@ -489,7 +488,7 @@ pub(crate) fn write_scalars_as_display_table(
         other => other,
     };
     if items.is_empty() {
-        return out.write_all(b"(0 rows)\n");
+        return (Vec::new(), Vec::new());
     }
     let has_s = items.iter().any(|v| matches!(v, ScalarValue::Struct(_)));
     let mut names: Vec<String> = Vec::new();
@@ -513,7 +512,7 @@ pub(crate) fn write_scalars_as_display_table(
         if sort_keys {
             names.sort();
         }
-    } else if items.iter().all(|v| matches!(v, ScalarValue::List(_))) {
+    } else if expand_lists && items.iter().all(|v| matches!(v, ScalarValue::List(_))) {
         let max_c = items
             .iter()
             .map(|v| match v {
@@ -525,44 +524,106 @@ pub(crate) fn write_scalars_as_display_table(
         for i in 0..max_c {
             names.push(format!("col_{i}"));
         }
-    } else {
+    }
+    if names.is_empty() {
         names.push("value".into());
     }
-    let mut renderer = TableRenderer::new(names.clone(), color);
-    let mut row_buf = Vec::with_capacity(names.len());
-    for it in items {
-        row_buf.clear();
-        if has_s {
-            match it {
-                ScalarValue::Struct(fs) => {
-                    for col in &names {
-                        let v = fs
-                            .iter()
-                            .find(|(k, _)| k.as_ref() == col)
-                            .map_or(ScalarValue::Null, |(_, v)| v.clone());
-                        row_buf.push(v);
-                    }
+    let list_mode = !has_s && expand_lists && names.first().is_some_and(|n| n == "col_0");
+    let projected = items
+        .iter()
+        .map(|it| {
+            if has_s {
+                match it {
+                    ScalarValue::Struct(fs) => names
+                        .iter()
+                        .map(|col| {
+                            fs.iter()
+                                .find(|(k, _)| k.as_ref() == col)
+                                .map_or(ScalarValue::Null, |(_, v)| v.clone())
+                        })
+                        .collect(),
+                    other => names
+                        .iter()
+                        .map(|col| {
+                            if col == "value" {
+                                other.clone()
+                            } else {
+                                ScalarValue::Null
+                            }
+                        })
+                        .collect(),
                 }
-                other => {
-                    for col in &names {
-                        row_buf.push(if col == "value" {
-                            other.clone()
-                        } else {
-                            ScalarValue::Null
-                        });
-                    }
-                }
+            } else if list_mode && let ScalarValue::List(xs) = it {
+                (0..names.len())
+                    .map(|i| xs.get(i).cloned().unwrap_or(ScalarValue::Null))
+                    .collect()
+            } else {
+                vec![it.clone()]
             }
-        } else if let ScalarValue::List(xs) = it
-            && names.first().is_some_and(|n| n == "col_0")
-        {
-            for i in 0..names.len() {
-                row_buf.push(xs.get(i).cloned().unwrap_or(ScalarValue::Null));
-            }
-        } else {
-            row_buf.push(it.clone());
-        }
-        renderer.push_row(&row_buf, out)?;
+        })
+        .collect();
+    (names, projected)
+}
+
+/// Renders an arbitrary slice of [`ScalarValue`] rows (structs, lists, or scalars) as an aligned
+/// terminal table.
+pub(crate) fn write_scalars_as_display_table(
+    rows: &[ScalarValue],
+    sort_keys: bool,
+    color: bool,
+    out: &mut dyn ByteWrite,
+) -> Result<(), IoError> {
+    let (names, projected) = project_scalar_rows(rows, sort_keys, true);
+    if projected.is_empty() {
+        return out.write_all(b"(0 rows)\n");
+    }
+    let mut renderer = TableRenderer::new(names, color);
+    for row in &projected {
+        renderer.push_row(row, out)?;
     }
     renderer.finish(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_p2_edge_cases_decimal_nan_clamp_and_ragged() {
+        let nan = format_cell(&ScalarValue::Float64(f64::NAN));
+        assert_eq!(nan.text, "null");
+        assert!(nan.kind == CellKind::Null);
+
+        let dec_neg_scale = format_cell(&ScalarValue::Decimal128 {
+            value: 5,
+            precision: 10,
+            scale: -2,
+        });
+        assert_eq!(dec_neg_scale.text, "500");
+
+        let dec_zero = format_cell(&ScalarValue::Decimal128 {
+            value: 0,
+            precision: 10,
+            scale: -2,
+        });
+        assert_eq!(dec_zero.text, "0");
+
+        // Clamping when budget < ncols * MIN_COL_WIDTH still clamps overly wide columns.
+        let mut r = TableRenderer::new((0..10).map(|i| format!("c{i}")).collect(), false);
+        r.max_width = 40;
+        r.widths = vec![50; 10];
+        r.clamp_widths();
+        assert!(r.widths.iter().all(|&w| w <= 2), "{:?}", r.widths);
+
+        // Ragged short row truncates "null" cleanly to narrow column width.
+        let mut r2 = TableRenderer::new(vec!["a".into(), "b".into()], false);
+        r2.borders = ASCII_BORDERS;
+        r2.widths = vec![1, 1];
+        r2.started = true;
+        let mut buf = Vec::new();
+        r2.write_data_row(&[format_cell(&ScalarValue::Int64(1))], &mut buf)
+            .unwrap();
+        let line = String::from_utf8(buf).unwrap();
+        assert_eq!(line, "| 1 | . |\n");
+    }
 }

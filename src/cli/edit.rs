@@ -14,15 +14,16 @@ use stury::model::cst::SyntaxKind as SK;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::ops::diff::{DiffOp, apply_patch_to_session, parse_json_patch};
 use stury::ops::edit::{
-    BatchEditOp, CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget, ValueSpec,
+    BatchEditOp, CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget,
+    InsertSpec, Position, ValueSpec,
 };
 
 use super::RunExit;
 use super::args::{CliFactsPolicy, CliOptions, OutputFormat, QueryLang};
 use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_diff};
-use super::input::{Res, emit_bytes, input_files, resolve_filter};
+use super::input::{Res, emit_bytes, input_files, map_write_err, resolve_filter};
 use super::io::{open_input_raw, read_text_file, refuse_compressed_in_place};
-use super::render::{OutWriter, resolve_stdout_color};
+use super::out::{OutWriter, resolve_diff_color};
 
 enum EditOp {
     Set(Vec<Step>, ValueSpec),
@@ -417,7 +418,7 @@ pub(crate) fn run_cst_edit_loop(
         0u64,
         OutWriter::for_options(o)?,
     );
-    let diff_color = resolve_stdout_color(o, false);
+    let diff_color = resolve_diff_color(o);
     for fp in input_files(o) {
         let mut src = open_input_raw(fp, o.max_memory, o.from)?;
         refuse_compressed_in_place(&src, o)?;
@@ -476,6 +477,16 @@ pub(crate) fn run_cst_edit_loop(
         {
             return Ok((ex, docs, dirty_any));
         }
+    }
+    if !o.in_place
+        && !o.check
+        && (!o.diff_preview || dirty_any || o.output_file.is_some())
+        && let Err(e) = out.flush_final()
+    {
+        return match map_write_err(stury::model::write::WriteError::Io(e)) {
+            Ok(ex) => Ok((ex, docs, dirty_any)),
+            Err(err) => Err(err),
+        };
     }
     Ok((
         RunExit::Code(if (o.check || o.diff_preview) && dirty_any {
@@ -580,9 +591,39 @@ pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str) -> Res {
                     res.map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
                 }
                 EditOp::Add(p, v) => {
-                    let st = resolve_steps(&mut s, p)?;
-                    s.set_path(&st, v.clone(), o.create)
-                        .map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
+                    let Some((leaf, parent)) = p.split_last() else {
+                        return Err(E::rt_at(nm, EditError::InvalidTarget));
+                    };
+                    if let Step::Idx(raw_i) = leaf {
+                        let parent_st = resolve_steps(&mut s, parent)?;
+                        let Some(len) = seq_len_at(&mut s, &parent_st) else {
+                            return Err(diagnose_edit_error(nm, &s, p, EditError::InvalidTarget));
+                        };
+                        let idx = if *raw_i >= 0 {
+                            let i = *raw_i as usize;
+                            if i > len {
+                                return Err(diagnose_edit_error(nm, &s, p, EditError::NotFound));
+                            }
+                            i
+                        } else {
+                            let abs = (-*raw_i) as usize;
+                            if abs > len {
+                                return Err(diagnose_edit_error(nm, &s, p, EditError::NotFound));
+                            }
+                            len - abs
+                        };
+                        let _ = s
+                            .insert(
+                                EditTarget::Path(&parent_st),
+                                Position::At(idx),
+                                InsertSpec::Item(v.clone()),
+                            )
+                            .map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
+                    } else {
+                        let st = resolve_steps(&mut s, p)?;
+                        s.set_path(&st, v.clone(), o.create)
+                            .map_err(|e| diagnose_edit_error(nm, &s, p, e))?;
+                    }
                 }
                 EditOp::Del(p) => {
                     let st = resolve_steps(&mut s, p)?;

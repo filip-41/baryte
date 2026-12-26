@@ -4,11 +4,13 @@
 pub(crate) mod args;
 pub(crate) mod diag;
 pub(crate) mod edit;
+pub(crate) mod highlight;
 pub(crate) mod input;
 pub(crate) mod inspect;
 pub(crate) mod io;
 pub(crate) mod jq;
 pub(crate) mod nav_peg;
+pub(crate) mod out;
 pub(crate) mod render;
 pub(crate) mod sq;
 pub(crate) mod sql;
@@ -55,7 +57,7 @@ fn run_query(o: &CliOptions) -> input::Res {
         return run_edit_dispatch(o);
     }
     if let Some(OutputFormat::Format(out_f)) = o.to {
-        render::check_binary_stdout_tty(o, out_f)?;
+        out::check_binary_stdout_tty(o, out_f)?;
     }
     if o.stream {
         if o.lang != QueryLang::Jq {

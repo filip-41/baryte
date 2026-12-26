@@ -31,9 +31,8 @@ use super::io::{
     FsModuleLoader, InputSource, LazyExecutor, detect_format_from_path, open_input_bounded,
     resolve_library_paths,
 };
-use super::render::{
-    HandleFormatter, OutWriter, build_write_options, is_table_output, resolve_stdout_color,
-};
+use super::out::{OutWriter, build_write_options, is_table_output, resolve_stdout_color};
+use super::render::HandleFormatter;
 
 // ============================================================================
 // Zero-DOM JSON `--stream` / `--stream-errors`

@@ -517,7 +517,10 @@ fn with_doc_tape_dyn(
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
             let r = open_sheet(bytes, fmt)?;
-            let so = sheet_read_options(&r, opts);
+            let mut so = sheet_read_options(&r, opts);
+            if let Some(h) = opts.csv_header {
+                so.has_header = h;
+            }
             let t = r.to_tree_tape(&so).map_err(|e| {
                 let s = SourceError::from(e);
                 se(fmt, s.kind, &s.message)
@@ -850,10 +853,17 @@ pub fn validate_bytes(
         F::Xlsx | F::Ods => {
             let r = open_sheet(bytes, fmt)?;
             let so = sheet_read_options(&r, opts);
-            r.read_workbook(&so).map_err(|e| {
-                let s = SourceError::from(e);
-                se(fmt, s.kind, &s.message)
-            })?;
+            if opts.sheet.is_some() {
+                r.read_sheet(&so).map_err(|e| {
+                    let s = SourceError::from(e);
+                    se(fmt, s.kind, &s.message)
+                })?;
+            } else {
+                r.read_workbook(&so).map_err(|e| {
+                    let s = SourceError::from(e);
+                    se(fmt, s.kind, &s.message)
+                })?;
+            }
             Ok(())
         }
         #[cfg(feature = "fmt-sty")]

@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,7 +30,8 @@ use super::io::{
     FsModuleLoader as SqLoader, LazyExecutor, open_input_bounded, read_text_file,
     resolve_library_paths,
 };
-use super::render::{OutWriter, SqValueSink};
+use super::out::{OutWriter, compact_json_scalar};
+use super::render::SqValueSink;
 use super::sql::exec_plan;
 
 fn cross_dialect_hint(o: &CliOptions, src: &str) -> Option<String> {
@@ -264,8 +265,7 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
     let mut sink = SqValueSink::for_cli(o).map_err(E::use_err)?;
     let (mut docs, mut em, mut tr) = (0u64, 0u64, None);
     let sr: Vec<&str> = prep.paths.iter().map(String::as_str).collect();
-    let (ld, ro) = (SqLoader, sq_ro(o, &lbl, &sr, &SqLoader, &prep.clock));
-    let _ = &ld;
+    let ro = sq_ro(o, &lbl, &sr, &SqLoader, &prep.clock);
     let mut emit_v = |res: Result<Vec<ScalarValue>, QueryError>| -> OptExit {
         let vs = match res {
             Ok(v) => v,
@@ -336,7 +336,9 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
             }
             Item::Doc(raw, f) => {
                 let ro = read_opts_from_cli(o);
-                if f.caps().flags.contains(C::HAS_CST) {
+                let bypass_cst =
+                    (f == F::Dotenv && o.expand_env) || (f == F::Toml && o.toml_spec == Some(0));
+                if !bypass_cst && f.caps().flags.contains(C::HAS_CST) {
                     if o.max_depth.is_some() || o.max_nodes.is_some() {
                         for_each_doc(raw, f, ctx.0, &ro, |_| Ok(None))?;
                     }
@@ -403,6 +405,11 @@ pub(crate) fn run_edit_sq(o: &CliOptions, script: &str, lbl: &str) -> Res {
 fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
     if explain_sq(o, "Check", &prep.c, None) {
         return Ok(RunExit::Code(EXIT_OK));
+    }
+    if !o.null_input && o.files.is_empty() && io::stdin().is_terminal() {
+        return Err(E::usage(
+            "stury: check --sq requires input file(s) or piped stdin",
+        ));
     }
     let (t0, ld, refs) = (
         Instant::now(),
@@ -525,7 +532,7 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
             })?,
             F::Rfc7464 => {
                 let mut r = into_br(src);
-                for_each_rs_stream(&mut *r, &nm, o.max_memory, |_, start_ln, seg| {
+                for_each_rs_stream(&mut *r, &nm, o.max_memory, false, |_, start_ln, seg| {
                     chk(seg, F::Json, &nm, start_ln.saturating_sub(1), false)
                         .map(|r| r.unwrap_or(None))
                 })?
@@ -554,8 +561,17 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
                         )
                         .map(|r| r.unwrap_or(None))
                     })?
+                } else if f == F::Dotenv && o.expand_env {
+                    let ro = read_opts_from_cli(o);
+                    for_each_doc(&raw, f, &nm, &ro, |t| {
+                        let json = compact_json_scalar(&t.to_scalar(0));
+                        chk(json.as_bytes(), F::Json, &nm, 0, false).map(|r| r.unwrap_or(None))
+                    })?
                 } else {
-                    if o.max_depth.is_some() || o.max_nodes.is_some() {
+                    if o.max_depth.is_some()
+                        || o.max_nodes.is_some()
+                        || (f == F::Toml && o.toml_spec == Some(0))
+                    {
                         let ro = read_opts_from_cli(o);
                         for_each_doc(&raw, f, &nm, &ro, |_| Ok(None))?;
                     }

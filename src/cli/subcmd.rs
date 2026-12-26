@@ -19,18 +19,39 @@ use stury::ops::diff::{ConflictKind, DiffOp, DiffValue};
 use super::RunExit;
 use super::args::{CliFactsPolicy as FP, CliOptions, MergeStrategyArg as MS, OutputFormat};
 use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_diff};
+use super::highlight::maybe_highlight_output;
 use super::input::{
     Res, emit_bytes, input_files, map_write_err, read_opts_from_cli, scan_table_to_scalar_rows,
     source_err_to_cli, table_source_from_input,
 };
 use super::io::{InputSource, LazyExecutor, open_input_bounded, refuse_compressed_in_place};
-use super::render::{
-    OutWriter, build_write_options_for, check_binary_stdout_tty, is_batch_only, is_table_output,
-    maybe_highlight_output, resolve_stdout_color,
+use super::out::{
+    OutWriter, build_write_options_for, check_binary_stdout_tty, compact_json_scalar,
+    is_batch_only, is_table_output, resolve_diff_color, resolve_stdout_color,
 };
 use super::table::write_scalars_as_display_table;
 
 struct SharedWrite<W>(Arc<Mutex<W>>);
+
+#[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
+fn for_each_ndjson_rec<'a>(
+    chunk: &'a [u8],
+    mut f: impl FnMut(&'a [u8]) -> Result<(), stury::model::SourceError>,
+) -> Result<(), stury::model::SourceError> {
+    let mut pos = 0usize;
+    while pos < chunk.len() {
+        let e = memchr::memchr(b'\n', &chunk[pos..]).map_or(chunk.len(), |i| pos + i);
+        let rec = chunk[pos..e].strip_suffix(b"\r").unwrap_or(&chunk[pos..e]);
+        if !rec
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            f(rec)?;
+        }
+        pos = e + usize::from(e < chunk.len());
+    }
+    Ok(())
+}
 
 #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
 fn encode_ndjson_chunk_to_bin(
@@ -43,7 +64,6 @@ fn encode_ndjson_chunk_to_bin(
     use stury::formats::json::parse_with_options;
     use stury::formats::msgpack::{MsgPackEncodeSink, MsgPackWriteOptions};
 
-    let mut pos = 0usize;
     if out_f == F::Cbor {
         let mut sink = CborEncodeSink::new(
             &[],
@@ -52,18 +72,11 @@ fn encode_ndjson_chunk_to_bin(
                 ..Default::default()
             },
         );
-        while pos < chunk.len() {
-            let e = memchr::memchr(b'\n', &chunk[pos..]).map_or(chunk.len(), |i| pos + i);
-            let rec = chunk[pos..e].strip_suffix(b"\r").unwrap_or(&chunk[pos..e]);
-            if !rec
-                .iter()
-                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            {
-                sink.reset_for_next(rec);
-                parse_with_options(rec, &mut sink, jopts)?;
-            }
-            pos = e + usize::from(e < chunk.len());
-        }
+        for_each_ndjson_rec(chunk, |rec| {
+            sink.reset_for_next(rec);
+            parse_with_options(rec, &mut sink, jopts)?;
+            Ok(())
+        })?;
         Ok(sink.finish()?)
     } else {
         let mut sink = MsgPackEncodeSink::new(
@@ -73,18 +86,11 @@ fn encode_ndjson_chunk_to_bin(
                 ..Default::default()
             },
         );
-        while pos < chunk.len() {
-            let e = memchr::memchr(b'\n', &chunk[pos..]).map_or(chunk.len(), |i| pos + i);
-            let rec = chunk[pos..e].strip_suffix(b"\r").unwrap_or(&chunk[pos..e]);
-            if !rec
-                .iter()
-                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            {
-                sink.reset_for_next(rec);
-                parse_with_options(rec, &mut sink, jopts)?;
-            }
-            pos = e + usize::from(e < chunk.len());
-        }
+        for_each_ndjson_rec(chunk, |rec| {
+            sink.reset_for_next(rec);
+            parse_with_options(rec, &mut sink, jopts)?;
+            Ok(())
+        })?;
         Ok(sink.finish()?)
     }
 }
@@ -248,10 +254,30 @@ fn stream_table_to_batch<W: ByteWrite + Send + 'static>(
     }
 }
 
+fn capture_orig(
+    src: InputSource,
+    nm: &str,
+    o: &CliOptions,
+) -> Result<(InputSource, Option<Vec<u8>>), E> {
+    if !(o.check || o.in_place || o.diff_preview) {
+        return Ok((src, None));
+    }
+    let b = src.read_all_bounded(o.max_memory)?;
+    let reader = Arc::new(OwnedReadAt::from_vec(b.clone()));
+    let next = InputSource::Random {
+        len: b.len() as u64,
+        reader,
+        name: nm.to_owned(),
+        compression: stury::formats::detect::CompressionKind::None,
+        sniff: None,
+    };
+    Ok((next, Some(b)))
+}
+
 type FormatOneResult = (Vec<u8>, Option<Vec<u8>>, FactMask);
 
 fn format_one(
-    mut src: InputSource,
+    src: InputSource,
     in_f: F,
     out_f: F,
     o: &CliOptions,
@@ -269,7 +295,8 @@ fn format_one(
             || o.quote.is_some()
             || o.all_strings
             || o.comment.is_some()))
-        || (matches!(in_f, F::Xlsx | F::Ods) && o.no_header);
+        || (matches!(in_f, F::Xlsx | F::Ods)
+            && (o.no_header || o.sheet.is_some() || o.eval_formulas));
     let table_to_batch = ff.contains(C::READ_TABLE)
         && tf.contains(C::WRITE_BATCH)
         && out_f != F::Json
@@ -277,20 +304,7 @@ fn format_one(
             || in_f == F::Ndjson && is_batch_only(out_f));
 
     if table_to_batch {
-        let orig = if o.check || o.in_place || o.diff_preview {
-            let b = src.read_all_bounded(o.max_memory)?;
-            let reader = Arc::new(OwnedReadAt::from_vec(b.clone()));
-            src = InputSource::Random {
-                len: b.len() as u64,
-                reader,
-                name: nm.clone(),
-                compression: stury::formats::detect::CompressionKind::None,
-                sniff: None,
-            };
-            Some(b)
-        } else {
-            None
-        };
+        let (src, orig) = capture_orig(src, &nm, o)?;
         let buf = SharedWrite(Arc::new(Mutex::new(Vec::new())));
         let _ = stream_table_to_batch(src, in_f, out_f, o, wo, ex, buf.clone())?;
         let out = Arc::try_unwrap(buf.0)
@@ -324,20 +338,7 @@ fn format_one(
         return Ok((out, Some(raw), dropped));
     }
 
-    let orig = if o.check || o.in_place || o.diff_preview {
-        let b = src.read_all_bounded(o.max_memory)?;
-        let reader = Arc::new(OwnedReadAt::from_vec(b.clone()));
-        src = InputSource::Random {
-            len: b.len() as u64,
-            reader,
-            name: nm.clone(),
-            compression: stury::formats::detect::CompressionKind::None,
-            sniff: None,
-        };
-        Some(b)
-    } else {
-        None
-    };
+    let (src, orig) = capture_orig(src, &nm, o)?;
     let tbl = table_source_from_input(src, in_f, o)?;
     let mut rows = Vec::new();
     scan_table_to_scalar_rows(tbl.as_ref(), ex.select(len), &nm, &mut rows)?;
@@ -368,7 +369,7 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
     let ex = LazyExecutor::new(o.threads);
     let mut out: Option<OutWriter> = None;
     let mut dirty_any = false;
-    let diff_color = resolve_stdout_color(o, false);
+    let diff_color = resolve_diff_color(o);
 
     for fp in input_files(o) {
         let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
@@ -405,7 +406,7 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
             let mut w = Arc::try_unwrap(shared.0)
                 .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
                 .unwrap_or_else(|_| OutWriter::new(o.unbuffered));
-            if let Err(e) = w.flush_final() {
+            if let Err(e) = w.maybe_flush() {
                 return map_write_err(stury::model::write::WriteError::Io(e));
             }
             out = Some(w);
@@ -449,26 +450,16 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
             }
         }
     }
+    if let Some(mut w) = out
+        && let Err(e) = w.flush_final()
+    {
+        return map_write_err(stury::model::write::WriteError::Io(e));
+    }
     Ok(RunExit::Code(if (o.check || o.diff_preview) && dirty_any {
         EXIT_FALSE_OR_DIRTY
     } else {
         EXIT_OK
     }))
-}
-
-fn jcompact(sc: &ScalarValue) -> String {
-    let mut b = Vec::new();
-    let wo = stury::model::write::WriteOptions {
-        compact: true,
-        ..Default::default()
-    };
-    if let Ok(mut w) = make_tree_writer(F::Json, wo) {
-        let _ = w.write_scalar(sc, &mut b);
-    }
-    String::from_utf8(b)
-        .unwrap_or_default()
-        .trim_end_matches('\n')
-        .to_owned()
 }
 
 fn join_usizes(xs: &[usize]) -> String {
@@ -566,7 +557,7 @@ fn diff_ops_to_json(ops: &[DiffOp], left_doc: Option<&DiffValue>) -> String {
             ]),
         })
         .collect();
-    format!("{}\n", jcompact(&ScalarValue::List(items)))
+    format!("{}\n", compact_json_scalar(&ScalarValue::List(items)))
 }
 
 pub(crate) fn run_diff(o: &CliOptions) -> Res {
@@ -621,7 +612,8 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         let r = diff_batches(&lbs, &rbs, &keys).map_err(E::rt)?;
         let eq = r.added.is_empty() && r.removed.is_empty() && r.modified.is_empty();
         let force_json = matches!(o.to, Some(OutputFormat::Format(F::Json)));
-        if !force_json && (is_table_output(o) || color) {
+        let is_tty = io::stdout().is_terminal();
+        if is_table_output(o) {
             let mut rows = Vec::new();
             for &ri in &r.added {
                 rows.push(ScalarValue::Struct(vec![
@@ -664,47 +656,66 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                     ),
                 ]));
             }
-            if is_table_output(o) {
-                if let Err(e) = write_scalars_as_display_table(&rows, false, color, &mut out)
-                    .and_then(|()| out.flush_final())
-                {
-                    return map_write_err(stury::model::write::WriteError::Io(e));
-                }
+            if let Err(e) = write_scalars_as_display_table(&rows, false, color, &mut out)
+                .and_then(|()| out.flush_final())
+            {
+                return map_write_err(stury::model::write::WriteError::Io(e));
+            }
+            return Ok(RunExit::Code(if eq {
+                EXIT_OK
             } else {
-                let mut text = String::new();
-                for &ri in &r.added {
-                    let _ = writeln!(text, "\x1b[32m+ row {ri}\x1b[0m");
+                EXIT_FALSE_OR_DIRTY
+            }));
+        }
+        if !force_json && (is_tty || o.stat) {
+            let mut text = String::new();
+            let push_ln = |buf: &mut String, ansi: &str, line: &str| {
+                if color {
+                    let _ = writeln!(buf, "{ansi}{line}\x1b[0m");
+                } else {
+                    let _ = writeln!(buf, "{line}");
                 }
-                for &ri in &r.removed {
-                    let _ = writeln!(text, "\x1b[31m- row {ri}\x1b[0m");
-                }
-                for m in &r.modified {
-                    let cnames: Vec<&str> = m
-                        .changed_columns
-                        .iter()
-                        .map(|&ci| cols.get(ci).map_or("?", |c| c.name.as_str()))
-                        .collect();
-                    let _ = writeln!(
-                        text,
-                        "\x1b[33m~ row {} -> {}: changed [{}]\x1b[0m",
+            };
+            for &ri in &r.added {
+                push_ln(&mut text, "\x1b[32m", &format!("+ row {ri}"));
+            }
+            for &ri in &r.removed {
+                push_ln(&mut text, "\x1b[31m", &format!("- row {ri}"));
+            }
+            for m in &r.modified {
+                let cnames: Vec<&str> = m
+                    .changed_columns
+                    .iter()
+                    .map(|&ci| cols.get(ci).map_or("?", |c| c.name.as_str()))
+                    .collect();
+                push_ln(
+                    &mut text,
+                    "\x1b[33m",
+                    &format!(
+                        "~ row {} -> {}: changed [{}]",
                         m.left_row,
                         m.right_row,
                         cnames.join(", ")
-                    );
-                }
-                if o.stat || !eq {
-                    let _ = writeln!(
-                        text,
-                        "+{} added, -{} removed, ~{} modified, {} unchanged",
-                        r.added.len(),
-                        r.removed.len(),
-                        r.modified.len(),
-                        r.unchanged
-                    );
-                }
-                if let Some(ex) = emit_bytes(o, None, text.as_bytes(), &mut out)? {
-                    return Ok(ex);
-                }
+                    ),
+                );
+            }
+            if o.stat || !eq {
+                let _ = writeln!(
+                    text,
+                    "+{} added, -{} removed, ~{} modified, {} unchanged",
+                    r.added.len(),
+                    r.removed.len(),
+                    r.modified.len(),
+                    r.unchanged
+                );
+            }
+            if !text.is_empty()
+                && let Some(ex) = emit_bytes(o, None, text.as_bytes(), &mut out)?
+            {
+                return Ok(ex);
+            }
+            if let Err(e) = out.flush_final() {
+                return map_write_err(stury::model::write::WriteError::Io(e));
             }
             return Ok(RunExit::Code(if eq {
                 EXIT_OK
@@ -721,7 +732,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                     .changed_columns
                     .iter()
                     .map(|&ci| {
-                        jcompact(&ScalarValue::Utf8(
+                        compact_json_scalar(&ScalarValue::Utf8(
                             cols.get(ci)
                                 .map_or_else(|| format!("col_{ci}"), |c| c.name.clone()),
                         ))
@@ -744,6 +755,9 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         );
         if let Some(ex) = emit_bytes(o, None, s.as_bytes(), &mut out)? {
             return Ok(ex);
+        }
+        if let Err(e) = out.flush_final() {
+            return map_write_err(stury::model::write::WriteError::Io(e));
         }
         return Ok(RunExit::Code(if eq {
             EXIT_OK
@@ -787,12 +801,60 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
     };
     let (left_dv, right_dv) = (load_dv(so, fo, po)?, load_dv(sn, fn_, pn)?);
     let ops = diff_values(&left_dv, &right_dv, &dopts).map_err(E::rt)?;
+    if !o.emit_patch && is_table_output(o) {
+        let sc = |v: &DV| compact_json_scalar(&v.to_scalar());
+        let rows: Vec<ScalarValue> = ops
+            .iter()
+            .map(|op| {
+                let (kind, path, old_s, new_s) = match op {
+                    DO::Add { path, value } => ("add", path.as_str(), String::new(), sc(value)),
+                    DO::Remove { path } => (
+                        "remove",
+                        path.as_str(),
+                        lookup_dv_pointer(&left_dv, path)
+                            .map(sc)
+                            .unwrap_or_default(),
+                        String::new(),
+                    ),
+                    DO::Replace {
+                        path,
+                        old_value,
+                        value,
+                    } => (
+                        "replace",
+                        path.as_str(),
+                        old_value.as_ref().map(sc).unwrap_or_default(),
+                        sc(value),
+                    ),
+                    DO::Move { from, path } => ("move", path.as_str(), from.clone(), String::new()),
+                    DO::Copy { from, path } => ("copy", path.as_str(), from.clone(), String::new()),
+                    DO::Test { path, value } => ("test", path.as_str(), String::new(), sc(value)),
+                };
+                ScalarValue::Struct(vec![
+                    (Box::from("op"), ScalarValue::Utf8(kind.into())),
+                    (Box::from("path"), ScalarValue::Utf8(path.into())),
+                    (Box::from("old"), ScalarValue::Utf8(old_s)),
+                    (Box::from("new"), ScalarValue::Utf8(new_s)),
+                ])
+            })
+            .collect();
+        if let Err(e) = write_scalars_as_display_table(&rows, false, color, &mut out)
+            .and_then(|()| out.flush_final())
+        {
+            return map_write_err(stury::model::write::WriteError::Io(e));
+        }
+        return Ok(RunExit::Code(if ops.is_empty() {
+            EXIT_OK
+        } else {
+            EXIT_FALSE_OR_DIRTY
+        }));
+    }
     let text = if o.emit_patch {
         format!("{}\n", diff_to_json_patch(&ops).map_err(E::rt)?)
     } else if matches!(o.to, Some(OutputFormat::Format(F::Json))) {
         diff_ops_to_json(&ops, Some(&left_dv))
     } else {
-        let sc = |v: &DV| jcompact(&v.to_scalar());
+        let sc = |v: &DV| compact_json_scalar(&v.to_scalar());
         let (mut added, mut removed, mut modified) = (0usize, 0usize, 0usize);
         let mut out_s = String::new();
         for op in &ops {
@@ -852,6 +914,9 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         && let Some(ex) = emit_bytes(o, None, text.as_bytes(), &mut out)?
     {
         return Ok(ex);
+    }
+    if let Err(e) = out.flush_final() {
+        return map_write_err(stury::model::write::WriteError::Io(e));
     }
     Ok(RunExit::Code(if ops.is_empty() {
         EXIT_OK
@@ -928,13 +993,13 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
                 c.message
             );
             if let Some(ref b) = c.base {
-                let _ = writeln!(se, "  base:   {}", jcompact(&b.to_scalar()));
+                let _ = writeln!(se, "  base:   {}", compact_json_scalar(&b.to_scalar()));
             }
             if let Some(ref ov) = c.ours {
-                let _ = writeln!(se, "  ours:   {}", jcompact(&ov.to_scalar()));
+                let _ = writeln!(se, "  ours:   {}", compact_json_scalar(&ov.to_scalar()));
             }
             if let Some(ref tv) = c.theirs {
-                let _ = writeln!(se, "  theirs: {}", jcompact(&tv.to_scalar()));
+                let _ = writeln!(se, "  theirs: {}", compact_json_scalar(&tv.to_scalar()));
             }
         }
     };
@@ -943,14 +1008,27 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
             MergeResult::Clean(b) => {
                 let highlighted = maybe_highlight_output(o, fmt, &b);
                 let to_emit = highlighted.as_deref().unwrap_or(&b);
-                Ok(emit_bytes(o, Some(po), to_emit, &mut out)?.unwrap_or(RunExit::Code(EXIT_OK)))
+                if let Some(ex) = emit_bytes(o, Some(po), to_emit, &mut out)? {
+                    return Ok(ex);
+                }
+                if !o.in_place
+                    && let Err(e) = out.flush_final()
+                {
+                    return map_write_err(stury::model::write::WriteError::Io(e));
+                }
+                Ok(RunExit::Code(EXIT_OK))
             }
             MergeResult::Conflicts { output, conflicts } => {
                 log_cs(&conflicts);
-                if strategy == CS::Markers
-                    && let Some(ex) = emit_bytes(o, Some(po), &output, &mut out)?
-                {
-                    return Ok(ex);
+                if strategy == CS::Markers {
+                    if let Some(ex) = emit_bytes(o, Some(po), &output, &mut out)? {
+                        return Ok(ex);
+                    }
+                    if !o.in_place
+                        && let Err(e) = out.flush_final()
+                    {
+                        return map_write_err(stury::model::write::WriteError::Io(e));
+                    }
                 }
                 Ok(RunExit::Code(EXIT_FALSE_OR_DIRTY))
             }
@@ -975,7 +1053,15 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
             .map_err(E::rt)?;
         let highlighted = maybe_highlight_output(o, fmt, &buf);
         let to_emit = highlighted.as_deref().unwrap_or(&buf);
-        return Ok(emit_bytes(o, Some(po), to_emit, &mut out)?.unwrap_or(RunExit::Code(EXIT_OK)));
+        if let Some(ex) = emit_bytes(o, Some(po), to_emit, &mut out)? {
+            return Ok(ex);
+        }
+        if !o.in_place
+            && let Err(e) = out.flush_final()
+        {
+            return map_write_err(stury::model::write::WriteError::Io(e));
+        }
+        return Ok(RunExit::Code(EXIT_OK));
     }
     Err(E::usage(format!(
         "stury: merge does not support format '{}'",

@@ -91,6 +91,12 @@ impl<W: FormatBatchWriter, O: ByteWrite> WriterBatchSink<W, O> {
         (self.writer, self.out)
     }
 
+    /// Mutable access to the underlying [`ByteWrite`] output sink.
+    #[inline]
+    pub fn out_mut(&mut self) -> &mut O {
+        &mut self.out
+    }
+
     /// Converts this sink into a bounded-RAM parallel streaming [`PipelineSink`] that encodes
     /// chunks on worker threads and commits them in deterministic [`BatchSeq`] order.
     #[must_use]

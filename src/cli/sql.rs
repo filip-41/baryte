@@ -17,7 +17,8 @@ use super::input::{
     Res, existing_file_filter_hint, exit_status, prepare_engine, probe_primary, resolve_filter,
 };
 use super::io::LazyExecutor;
-use super::render::{CliBatchSink, OutWriter};
+use super::out::OutWriter;
+use super::render::CliBatchSink;
 
 pub(crate) fn exec_plan(
     o: &CliOptions,
