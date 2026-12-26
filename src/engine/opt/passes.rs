@@ -25,25 +25,75 @@ pub(crate) fn run_relational_passes(
     let Some(root) = plan.root() else {
         return Ok(());
     };
-    let r1 = lower_static_pivots(plan, root, config.pivot_static_limit)?;
-    let r2 = pushdown_predicates_and_transfer(plan, r1, stats)?;
+    let has_pivot = plan
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.op, PlanOp::Pivot { .. }));
+    let r1 = if has_pivot {
+        lower_static_pivots(plan, root, config.pivot_static_limit)?
+    } else {
+        root
+    };
+    let has_filter_or_join = plan
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.op, PlanOp::Filter { .. } | PlanOp::HashJoin { .. }));
+    let r2 = if has_filter_or_join {
+        pushdown_predicates_and_transfer(plan, r1, stats)?
+    } else {
+        r1
+    };
     let prev_elim = stats.top_n_windows_eliminated;
-    let r3 = eliminate_top_n_windows(plan, r2, None, stats)?;
+    let has_window = plan
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.op, PlanOp::Window { .. }));
+    let r3 = if has_window {
+        eliminate_top_n_windows(plan, r2, None, stats)?
+    } else {
+        r2
+    };
     let r4 = if stats.top_n_windows_eliminated > prev_elim {
         pushdown_predicates_and_transfer(plan, r3, stats)?
     } else {
         r3
     };
-    let r5 = pushdown_scan_limits(plan, r4);
-    let r6 = if config.enable_join_reorder {
+    let has_limit = plan
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.op, PlanOp::Limit { .. }));
+    let r5 = if has_limit {
+        pushdown_scan_limits(plan, r4)
+    } else {
+        r4
+    };
+    let has_join = plan
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.op, PlanOp::HashJoin { .. }));
+    let r6 = if config.enable_join_reorder && has_join {
         reorder_joins_dphyp(plan, r5, config, stats)?
     } else {
         r5
     };
-    let r7 = prune_unused_scan_columns(plan, r6, stats);
+    let has_scan = plan
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.op, PlanOp::Scan { .. }));
+    let r7 = if has_scan {
+        prune_unused_scan_columns(plan, r6, stats)
+    } else {
+        r6
+    };
     let r8 = simplify_projects(plan, r7)?;
-    let r9 = pushdown_scan_limits(plan, r8);
-    enable_cost_based_dynamic_filters(plan, r9, config, stats);
+    let r9 = if has_limit {
+        pushdown_scan_limits(plan, r8)
+    } else {
+        r8
+    };
+    if has_join {
+        enable_cost_based_dynamic_filters(plan, r9, config, stats);
+    }
     plan.set_root(r9);
     Ok(())
 }
@@ -1894,26 +1944,49 @@ fn eval_tree_cost(
     leaves: &[JoinGraphLeaf],
     edges: &[JoinGraphEdge],
 ) -> (Vec<usize>, f64, f64) {
-    match tree {
-        JoinTree::Leaf(i) => (alloc::vec![*i], leaves[*i].card, 0.0),
-        JoinTree::Join { left, right } => {
-            let (ls, lc, lcost) = eval_tree_cost(left, leaves, edges);
-            let (rs, rc, rcost) = eval_tree_cost(right, leaves, edges);
-            let out_card = estimate_subset_join_card(
-                leaves,
-                edges,
-                |r| ls.contains(&r),
-                |r| rs.contains(&r),
-                lc,
-                rc,
-            )
-            .unwrap_or_else(|| (lc * rc).max(1.0));
-            let cost = lcost + rcost + join_step_cost(lc, rc, out_card);
-            let mut all = ls;
-            all.extend(rs);
-            (all, out_card, cost)
+    fn rec(
+        tree: &JoinTree,
+        leaves: &[JoinGraphLeaf],
+        edges: &[JoinGraphEdge],
+        marks: &mut [u32],
+        epoch: &mut u32,
+    ) -> (Vec<usize>, f64, f64) {
+        match tree {
+            JoinTree::Leaf(i) => (alloc::vec![*i], leaves[*i].card, 0.0),
+            JoinTree::Join { left, right } => {
+                let (ls, lc, lcost) = rec(left, leaves, edges, marks, epoch);
+                let (rs, rc, rcost) = rec(right, leaves, edges, marks, epoch);
+                *epoch = epoch.wrapping_add(2);
+                if *epoch < 2 {
+                    marks.fill(0);
+                    *epoch = 2;
+                }
+                let (l_tag, r_tag) = (*epoch - 1, *epoch);
+                for &r in &ls {
+                    marks[r] = l_tag;
+                }
+                for &r in &rs {
+                    marks[r] = r_tag;
+                }
+                let out_card = estimate_subset_join_card(
+                    leaves,
+                    edges,
+                    |r| marks[r] == l_tag,
+                    |r| marks[r] == r_tag,
+                    lc,
+                    rc,
+                )
+                .unwrap_or_else(|| (lc * rc).max(1.0));
+                let cost = lcost + rcost + join_step_cost(lc, rc, out_card);
+                let mut all = ls;
+                all.extend(rs);
+                (all, out_card, cost)
+            }
         }
     }
+    let mut marks = alloc::vec![0u32; leaves.len()];
+    let mut epoch = 0u32;
+    rec(tree, leaves, edges, &mut marks, &mut epoch)
 }
 
 struct DpHypSolver<'a> {
@@ -2095,74 +2168,158 @@ fn solve_connected_greedy(
     leaves: &[JoinGraphLeaf],
     edges: &[JoinGraphEdge],
 ) -> Option<(JoinTree, f64)> {
+    use alloc::collections::BinaryHeap;
+    use core::cmp::Ordering;
+
     struct Comp {
-        rels: BTreeSet<usize>,
+        alive: bool,
         card: f64,
         cost: f64,
-        tree: JoinTree,
+        tree: Option<JoinTree>,
+        adj: BTreeMap<usize, f64>,
     }
-    let mut comps: Vec<Comp> = leaves
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let mut rels = BTreeSet::new();
-            rels.insert(i);
-            Comp {
-                rels,
-                card: l.card,
-                cost: 0.0,
-                tree: JoinTree::Leaf(i),
-            }
-        })
-        .collect();
-    while comps.len() > 1 {
-        let mut best: Option<(usize, usize, bool, f64, f64)> = None;
-        for i in 0..comps.len() {
-            for j in (i + 1)..comps.len() {
-                let Some(out_card) = estimate_subset_join_card(
-                    leaves,
-                    edges,
-                    |r| comps[i].rels.contains(&r),
-                    |r| comps[j].rels.contains(&r),
-                    comps[i].card,
-                    comps[j].card,
-                ) else {
-                    continue;
-                };
-                let cost_ij = comps[i].cost
-                    + comps[j].cost
-                    + join_step_cost(comps[i].card, comps[j].card, out_card);
-                let cost_ji = comps[j].cost
-                    + comps[i].cost
-                    + join_step_cost(comps[j].card, comps[i].card, out_card);
-                let (swap, step_cost) = if cost_ji < cost_ij {
-                    (true, cost_ji)
-                } else {
-                    (false, cost_ij)
-                };
-                if best.is_none_or(|b| step_cost < b.4) {
-                    best = Some((i, j, swap, out_card, step_cost));
-                }
-            }
+    #[derive(Clone, Copy)]
+    struct Cand {
+        cost: f64,
+        out_card: f64,
+        u: usize,
+        v: usize,
+        swap: bool,
+    }
+    impl PartialEq for Cand {
+        fn eq(&self, other: &Self) -> bool {
+            self.cost.to_bits() == other.cost.to_bits() && self.u == other.u && self.v == other.v
         }
-        let (i, j, swap, out_card, new_cost) = best?;
-        let cj = comps.remove(j);
-        let ci = comps.remove(i);
-        let (left_c, right_c) = if swap { (cj, ci) } else { (ci, cj) };
-        let mut rels = left_c.rels;
-        rels.extend(right_c.rels);
+    }
+    impl Eq for Cand {}
+    impl Ord for Cand {
+        fn cmp(&self, other: &Self) -> Ordering {
+            // Min-heap by cost, deterministic tie-break by (u, v).
+            other
+                .cost
+                .total_cmp(&self.cost)
+                .then_with(|| other.u.cmp(&self.u))
+                .then_with(|| other.v.cmp(&self.v))
+        }
+    }
+    impl PartialOrd for Cand {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    let eval_pair = |u: usize, v: usize, cu: &Comp, cv: &Comp, denom: f64| -> Cand {
+        let prod = cu.card * cv.card;
+        let d = denom.min(prod).max(1.0);
+        let out_card = (prod / d).clamp(1.0, prod);
+        let cost_uv = cu.cost + cv.cost + join_step_cost(cu.card, cv.card, out_card);
+        let cost_vu = cv.cost + cu.cost + join_step_cost(cv.card, cu.card, out_card);
+        let (swap, cost) = if cost_vu < cost_uv {
+            (true, cost_vu)
+        } else {
+            (false, cost_uv)
+        };
+        Cand {
+            cost,
+            out_card,
+            u,
+            v,
+            swap,
+        }
+    };
+
+    let n = leaves.len();
+    if n == 0 {
+        return None;
+    }
+    let mut comps: Vec<Comp> = Vec::with_capacity(n.saturating_mul(2));
+    for (i, l) in leaves.iter().enumerate() {
         comps.push(Comp {
-            rels,
-            card: out_card,
-            cost: new_cost,
-            tree: JoinTree::Join {
-                left: alloc::boxed::Box::new(left_c.tree),
-                right: alloc::boxed::Box::new(right_c.tree),
-            },
+            alive: true,
+            card: l.card,
+            cost: 0.0,
+            tree: Some(JoinTree::Leaf(i)),
+            adj: BTreeMap::new(),
         });
     }
-    let root = comps.pop()?;
-    Some((root.tree, root.cost))
+    for e in edges {
+        if e.a_rel == e.b_rel {
+            continue;
+        }
+        let ndv = leaf_ndv(&leaves[e.a_rel], e.a_col)
+            .max(leaf_ndv(&leaves[e.b_rel], e.b_col))
+            .max(1.0);
+        *comps[e.a_rel].adj.entry(e.b_rel).or_insert(1.0) *= ndv;
+        *comps[e.b_rel].adj.entry(e.a_rel).or_insert(1.0) *= ndv;
+    }
+
+    let mut heap = BinaryHeap::new();
+    for u in 0..n {
+        for (&v, &d) in &comps[u].adj {
+            if u < v {
+                heap.push(eval_pair(u, v, &comps[u], &comps[v], d));
+            }
+        }
+    }
+
+    let mut remaining = n;
+    let mut last_idx = 0usize;
+    while remaining > 1 {
+        let cand = loop {
+            let c = heap.pop()?;
+            if comps[c.u].alive && comps[c.v].alive {
+                break c;
+            }
+        };
+        comps[cand.u].alive = false;
+        comps[cand.v].alive = false;
+        let mut adj_u = core::mem::take(&mut comps[cand.u].adj);
+        let mut adj_v = core::mem::take(&mut comps[cand.v].adj);
+        adj_u.remove(&cand.v);
+        adj_v.remove(&cand.u);
+
+        for &nb in adj_u.keys() {
+            comps[nb].adj.remove(&cand.u);
+        }
+        for &nb in adj_v.keys() {
+            comps[nb].adj.remove(&cand.v);
+        }
+
+        let (mut big, small) = if adj_u.len() >= adj_v.len() {
+            (adj_u, adj_v)
+        } else {
+            (adj_v, adj_u)
+        };
+        for (nb, d) in small {
+            *big.entry(nb).or_insert(1.0) *= d;
+        }
+
+        let w = comps.len();
+        for (&nb, &d) in &big {
+            comps[nb].adj.insert(w, d);
+        }
+
+        let tu = comps[cand.u].tree.take()?;
+        let tv = comps[cand.v].tree.take()?;
+        let (left_t, right_t) = if cand.swap { (tv, tu) } else { (tu, tv) };
+        comps.push(Comp {
+            alive: true,
+            card: cand.out_card,
+            cost: cand.cost,
+            tree: Some(JoinTree::Join {
+                left: alloc::boxed::Box::new(left_t),
+                right: alloc::boxed::Box::new(right_t),
+            }),
+            adj: big,
+        });
+        for (&nb, &d) in &comps[w].adj {
+            heap.push(eval_pair(w, nb, &comps[w], &comps[nb], d));
+        }
+        last_idx = w;
+        remaining -= 1;
+    }
+
+    let root = comps.get_mut(last_idx)?;
+    Some((root.tree.take()?, root.cost))
 }
 
 fn materialize_join_tree(
@@ -3969,5 +4126,68 @@ mod tests {
         let r4 = p4.node(p4.root().unwrap()).unwrap();
         assert!(matches!(r4.op, PlanOp::Project { .. }));
         assert_eq!(r4.output_names, expected_names);
+    }
+
+    #[test]
+    fn greedy_join_solver_scales_to_512_relations_and_typecheck_is_linear() {
+        let n = if cfg!(miri) { 32 } else { 512 };
+        let leaves: Vec<JoinGraphLeaf> = (0..n)
+            .map(|i| JoinGraphLeaf {
+                plan_id: PlanId(i as u32),
+                n_cols: 2,
+                card: ((i % 7) + 1) as f64 * 100.0,
+                base_card: 1000.0,
+                col_ndvs: vec![Some(500.0), Some(500.0)],
+            })
+            .collect();
+        let edges: Vec<JoinGraphEdge> = (0..n - 1)
+            .map(|i| JoinGraphEdge {
+                a_rel: i,
+                a_col: 1,
+                b_rel: i + 1,
+                b_col: 0,
+                null_eq: false,
+            })
+            .collect();
+        let (tree, cost) = solve_connected_greedy(&leaves, &edges).expect("greedy plan");
+        assert!(cost.is_finite() && cost > 0.0);
+        let (all, _, eval_cost) = eval_tree_cost(&tree, &leaves, &edges);
+        assert_eq!(all.len(), n);
+        assert!((cost - eval_cost).abs() <= cost * 1e-9 + 1e-6);
+
+        // Verify O(N) typecheck_plan on an 800-deep fused arithmetic expression tree.
+        let depth = if cfg!(miri) { 64 } else { 800 };
+        let mut p = PlanArena::new();
+        let sc = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("t")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("a")],
+        );
+        let mut expr = p.exprs_mut().col(ColId(0));
+        let one = p.exprs_mut().lit_expr(ScalarValue::Int64(1));
+        for _ in 0..depth {
+            expr = p.exprs_mut().binary(BinaryOp::Add, expr, one);
+        }
+        let proj = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Project {
+                input: sc,
+                exprs: vec![expr],
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("a")],
+        );
+        p.set_root(proj);
+        super::super::typecheck_plan(&mut p);
+        assert_eq!(
+            p.exprs().expr_type(expr).map(|t| &t.ty),
+            Some(&LogicalType::Int64)
+        );
     }
 }

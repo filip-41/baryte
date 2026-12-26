@@ -735,7 +735,7 @@ pub enum ExprNode {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExprArena {
     nodes: Vec<ExprNode>,
-    expr_types: Vec<ExprTypeInfo>,
+    expr_types: Vec<Option<ExprTypeInfo>>,
     arg_pool: Vec<ExprId>,
     sym_pool: Vec<SymId>,
     syms: Vec<String>,
@@ -787,16 +787,15 @@ impl ExprArena {
     #[inline]
     #[must_use]
     pub(crate) fn expr_type(&self, id: ExprId) -> Option<&ExprTypeInfo> {
-        self.expr_types.get(id.0 as usize)
+        self.expr_types.get(id.0 as usize).and_then(Option::as_ref)
     }
     /// Stores resolved [`ExprTypeInfo`] for `id`, growing the side-table as needed.
     pub(crate) fn set_expr_type(&mut self, id: ExprId, info: ExprTypeInfo) {
         let idx = id.0 as usize;
         if idx >= self.expr_types.len() {
-            self.expr_types
-                .resize(idx + 1, ExprTypeInfo::new(LogicalType::Variant, true, true));
+            self.expr_types.resize(idx + 1, None);
         }
-        self.expr_types[idx] = info;
+        self.expr_types[idx] = Some(info);
     }
     /// Clears all cached [`ExprTypeInfo`] entries.
     #[inline]
@@ -1294,13 +1293,14 @@ impl ExprArena {
             },
         }
     }
-    /// Strict static type and nullability inference for `expr` against `input_schema` and
-    /// `dialect`, delegating builtin, `CASE`, and decimal-arithmetic rules to caller hooks.
-    pub(crate) fn infer_expr_type_with(
+    /// Single-node static type inference given already-resolved child types via `get_child`.
+    #[allow(clippy::too_many_arguments)]
+    fn infer_expr_node_with(
         &self,
         expr: ExprId,
         input_schema: &[LogicalType],
         dialect: EvalDialect,
+        get_child: &mut impl FnMut(ExprId) -> Result<ExprTypeInfo, ExprTypeError>,
         on_call: &mut impl FnMut(
             BuiltinId,
             &[LogicalType],
@@ -1312,14 +1312,7 @@ impl ExprArena {
         use LogicalType as T;
         macro_rules! rec {
             ($e:expr) => {
-                self.infer_expr_type_with(
-                    $e,
-                    input_schema,
-                    dialect,
-                    on_call,
-                    on_case,
-                    on_decimal_binop,
-                )
+                get_child($e)
             };
         }
         let node = self
@@ -1543,6 +1536,139 @@ impl ExprArena {
                     }
                 };
                 Ok(ExprTypeInfo::new(ty, nl, ab))
+            }
+        }
+    }
+
+    /// Strict static type and nullability inference for `expr` against `input_schema` and
+    /// `dialect`, delegating builtin, `CASE`, and decimal-arithmetic rules to caller hooks.
+    /// Runs iteratively with memoization so deep trees and shared DAGs are `O(N)` with no call
+    /// stack growth.
+    pub(crate) fn infer_expr_type_with(
+        &self,
+        expr: ExprId,
+        input_schema: &[LogicalType],
+        dialect: EvalDialect,
+        on_call: &mut impl FnMut(
+            BuiltinId,
+            &[LogicalType],
+            &[ExprId],
+        ) -> Result<LogicalType, ExprTypeError>,
+        on_case: &mut impl FnMut(&[LogicalType]) -> LogicalType,
+        on_decimal_binop: &mut impl FnMut(BinaryOp, &LogicalType, &LogicalType) -> Option<(u8, i8)>,
+    ) -> Result<ExprTypeInfo, ExprTypeError> {
+        let mut memo: alloc::collections::BTreeMap<ExprId, Result<ExprTypeInfo, ExprTypeError>> =
+            alloc::collections::BTreeMap::new();
+        let mut stack: Vec<(ExprId, bool)> = alloc::vec![(expr, false)];
+        while let Some((eid, expanded)) = stack.pop() {
+            if memo.contains_key(&eid) {
+                continue;
+            }
+            if !expanded {
+                stack.push((eid, true));
+                self.for_each_child(eid, |c| {
+                    if !memo.contains_key(&c) {
+                        stack.push((c, false));
+                    }
+                });
+                continue;
+            }
+            let res = self.infer_expr_node_with(
+                eid,
+                input_schema,
+                dialect,
+                &mut |c| {
+                    memo.get(&c)
+                        .cloned()
+                        .unwrap_or(Err(ExprTypeError::InvalidPlan("ExprId out of bounds")))
+                },
+                on_call,
+                on_case,
+                on_decimal_binop,
+            );
+            memo.insert(eid, res);
+        }
+        memo.remove(&expr)
+            .unwrap_or(Err(ExprTypeError::InvalidPlan("ExprId out of bounds")))
+    }
+
+    /// Populates `self.expr_types` for every expression reachable from `roots` under one
+    /// `(input_schema, dialect)` in a single `O(N)` iterative post-order pass.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn typecheck_exprs_with(
+        &mut self,
+        roots: &[ExprId],
+        input_schema: &[LogicalType],
+        dialect: EvalDialect,
+        visited_gen: &mut Vec<u32>,
+        epoch: u32,
+        stack: &mut Vec<(ExprId, bool)>,
+        on_call: &mut impl FnMut(
+            &Self,
+            BuiltinId,
+            &[LogicalType],
+            &[ExprId],
+        ) -> Result<LogicalType, ExprTypeError>,
+        on_case: &mut impl FnMut(&[LogicalType]) -> LogicalType,
+        on_decimal_binop: &mut impl FnMut(BinaryOp, &LogicalType, &LogicalType) -> Option<(u8, i8)>,
+    ) {
+        if visited_gen.len() < self.nodes.len() {
+            visited_gen.resize(self.nodes.len(), 0);
+        }
+        let fallback =
+            ExprTypeInfo::new(LogicalType::Variant, true, dialect != EvalDialect::Sql3vl);
+        let mut errors: alloc::collections::BTreeMap<ExprId, ExprTypeError> =
+            alloc::collections::BTreeMap::new();
+        for &root in roots {
+            if visited_gen.get(root.0 as usize).copied() == Some(epoch) {
+                continue;
+            }
+            stack.clear();
+            stack.push((root, false));
+            while let Some((eid, expanded)) = stack.pop() {
+                let idx = eid.0 as usize;
+                if visited_gen.get(idx).copied() == Some(epoch) {
+                    continue;
+                }
+                if !expanded {
+                    stack.push((eid, true));
+                    self.for_each_child(eid, |c| {
+                        if visited_gen.get(c.0 as usize).copied() != Some(epoch) {
+                            stack.push((c, false));
+                        }
+                    });
+                    continue;
+                }
+                if idx < visited_gen.len() {
+                    visited_gen[idx] = epoch;
+                }
+                let res = self.infer_expr_node_with(
+                    eid,
+                    input_schema,
+                    dialect,
+                    &mut |c| {
+                        if !errors.is_empty()
+                            && let Some(err) = errors.get(&c)
+                        {
+                            return Err(err.clone());
+                        }
+                        Ok(self
+                            .expr_type(c)
+                            .cloned()
+                            .unwrap_or_else(|| fallback.clone()))
+                    },
+                    &mut |bi, arg_tys, args| on_call(self, bi, arg_tys, args),
+                    on_case,
+                    on_decimal_binop,
+                );
+                let info = match res {
+                    Ok(info) => info,
+                    Err(err) => {
+                        errors.insert(eid, err);
+                        fallback.clone()
+                    }
+                };
+                self.set_expr_type(eid, info);
             }
         }
     }

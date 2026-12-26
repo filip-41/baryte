@@ -791,7 +791,7 @@ pub(crate) fn make_engine(o: &CliOptions) -> QueryEngine {
     qo.sql.null_missing_columns = o.null_missing_columns;
     qo.xpath_ns = o.xpath_ns.clone();
     if let Some(d) = o.max_depth {
-        qo.sql.max_depth = d;
+        qo.sql.max_depth = d.min(stury::lang::sql::MAX_SQL_DEPTH);
     }
     if let Some(m) = o.max_memory {
         qo.engine = EngineConfig {

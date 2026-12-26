@@ -40,6 +40,8 @@ pub(super) fn bind_statement_with_ctes(
         catalog,
         options,
         plan: PlanArena::new(),
+        plan_depths: Vec::new(),
+        cte_cloned_nodes: 0,
         ctes: Vec::new(),
         shared_ctes: Vec::new(),
         outer_scopes: Vec::new(),
@@ -166,11 +168,14 @@ pub(super) struct BoundCte {
 }
 
 const MAX_PLAN_NODES: usize = 4096;
+const MAX_CTE_CLONE_NODES: usize = 1024;
 
 pub(super) struct Binder<'a> {
     pub(super) catalog: &'a SqlCatalog,
     pub(super) options: &'a SqlOptions,
     pub(super) plan: PlanArena,
+    plan_depths: Vec<usize>,
+    cte_cloned_nodes: usize,
     pub(super) ctes: Vec<BoundCte>,
     pub(super) shared_ctes: Vec<SharedCteRef>,
     pub(super) outer_scopes: Vec<(Scope, Vec<ColId>)>,
@@ -186,13 +191,49 @@ impl<'a> Binder<'a> {
     pub(super) fn dialect(&self) -> EvalDialect {
         self.options.dialect
     }
+    #[inline]
+    fn effective_max_depth(&self) -> usize {
+        self.options.max_depth.clamp(4, super::MAX_SQL_DEPTH)
+    }
+    #[inline]
+    fn plan_depth(&self, id: PlanId) -> usize {
+        self.plan_depths.get(id.0 as usize).copied().unwrap_or(1)
+    }
+    fn check_plan_budget(&self, id: PlanId, offset: usize) -> Result<(), SqlError> {
+        if self.plan.len() > MAX_PLAN_NODES {
+            return Err(SqlError::new(
+                offset,
+                CompileErrorKind::Depth,
+                "maximum SQL plan node limit exceeded",
+            ));
+        }
+        if self.plan_depth(id) > self.effective_max_depth() {
+            return Err(SqlError::new(
+                offset,
+                CompileErrorKind::Depth,
+                "maximum SQL plan depth exceeded",
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn add(&mut self, op: PlanOp, scope: &Scope) -> PlanId {
-        self.plan
-            .add_named_node(self.dialect(), op, scope.schema(), scope.names())
+        let mut max_child = 0usize;
+        op.for_each_child(|c| {
+            max_child = max_child.max(self.plan_depth(c));
+        });
+        let id = self
+            .plan
+            .add_named_node(self.dialect(), op, scope.schema(), scope.names());
+        let idx = id.0 as usize;
+        if idx >= self.plan_depths.len() {
+            self.plan_depths.resize(idx + 1, 1);
+        }
+        self.plan_depths[idx] = max_child + 1;
+        id
     }
     pub(super) fn enter(&mut self, offset: usize) -> Result<(), SqlError> {
         self.depth += 1;
-        if self.depth > self.options.max_depth {
+        if self.depth > self.effective_max_depth() {
             return Err(SqlError::new(
                 offset,
                 CompileErrorKind::Depth,
@@ -349,16 +390,24 @@ impl<'a> Binder<'a> {
         root: PlanId,
         offset: usize,
     ) -> Result<PlanId, SqlError> {
-        let check_cap = |len: usize| {
-            (len < MAX_PLAN_NODES).then_some(()).ok_or_else(|| {
-                SqlError::new(
+        let check_cap = |len: usize, cloned: usize| -> Result<(), SqlError> {
+            if len >= MAX_PLAN_NODES {
+                return Err(SqlError::new(
                     offset,
                     CompileErrorKind::Depth,
                     "maximum SQL plan node limit exceeded",
-                )
-            })
+                ));
+            }
+            if cloned >= MAX_CTE_CLONE_NODES {
+                return Err(SqlError::new(
+                    offset,
+                    CompileErrorKind::Depth,
+                    "maximum SQL CTE expansion limit exceeded",
+                ));
+            }
+            Ok(())
         };
-        check_cap(self.plan.len())?;
+        check_cap(self.plan.len(), self.cte_cloned_nodes)?;
         self.with_depth(offset, |this| {
             let node = this
                 .plan
@@ -390,10 +439,22 @@ impl<'a> Binder<'a> {
                         .map_or(e, |(_, ne)| *ne)
                 });
             }
-            check_cap(this.plan.len())?;
-            Ok(this
-                .plan
-                .add_named_node(node.dialect, op, node.output_schema, node.output_names))
+            check_cap(this.plan.len(), this.cte_cloned_nodes)?;
+            let mut max_child = 0usize;
+            op.for_each_child(|c| {
+                max_child = max_child.max(this.plan_depth(c));
+            });
+            let new_id =
+                this.plan
+                    .add_named_node(node.dialect, op, node.output_schema, node.output_names);
+            this.cte_cloned_nodes += 1;
+            let idx = new_id.0 as usize;
+            if idx >= this.plan_depths.len() {
+                this.plan_depths.resize(idx + 1, 1);
+            }
+            this.plan_depths[idx] = max_child + 1;
+            this.check_plan_budget(new_id, offset)?;
+            Ok(new_id)
         })
     }
 
@@ -424,7 +485,11 @@ impl<'a> Binder<'a> {
     }
 
     pub(super) fn bind_stmt(&mut self, stmt: &Stmt) -> Result<(PlanId, Scope), SqlError> {
-        self.with_depth(0, |this| this.bind_stmt_inner(stmt))
+        self.with_depth(0, |this| {
+            let (id, scope) = this.bind_stmt_inner(stmt)?;
+            this.check_plan_budget(id, 0)?;
+            Ok((id, scope))
+        })
     }
 
     fn apply_cte_aliases(
@@ -549,6 +614,7 @@ impl<'a> Binder<'a> {
                         Self::apply_cte_aliases(&mut scope, &cte.name, &cte.columns)?;
                         (id, scope)
                     };
+                    self.check_plan_budget(id, 0)?;
                     self.ctes.push(BoundCte {
                         name: cte.name.clone(),
                         plan_id: id,

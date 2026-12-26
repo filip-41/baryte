@@ -17,7 +17,8 @@ pub(super) fn parse_statement(tokens: &[Token], max_depth: usize) -> Result<Stmt
         tokens,
         pos: 0,
         depth: 0,
-        max_depth: max_depth.max(4),
+        stmt_depth: 0,
+        max_depth: max_depth.clamp(4, super::MAX_SQL_DEPTH),
     };
     let stmt = p.parse_stmt()?;
     p.eat(Tok::Semicolon);
@@ -36,6 +37,7 @@ pub(super) struct Parser<'a> {
     tokens: &'a [Token],
     pub(super) pos: usize,
     depth: usize,
+    stmt_depth: usize,
     max_depth: usize,
 }
 
@@ -83,6 +85,21 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(())
+    }
+    pub(super) fn enter_stmt(&mut self) -> Result<(), SqlError> {
+        self.stmt_depth += 1;
+        if self.stmt_depth > self.max_depth.min(super::MAX_SQL_STMT_DEPTH) {
+            return Err(SqlError::new(
+                self.offset(),
+                CompileErrorKind::Depth,
+                "maximum SQL subquery nesting depth exceeded",
+            ));
+        }
+        self.enter()
+    }
+    pub(super) fn leave_stmt(&mut self) {
+        self.stmt_depth = self.stmt_depth.saturating_sub(1);
+        self.leave();
     }
     pub(super) fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);

@@ -4764,3 +4764,295 @@ fn static_pivot_approx_aggregates_and_variant_cast_neg_sql() {
         vec![vec![ScalarValue::Int64(-7)], vec![ScalarValue::Null]]
     );
 }
+
+#[test]
+fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
+    let t = Arc::new(
+        BatchTableSource::from_rows(
+            TableSchema::from_pairs([
+                ("id", LogicalType::Int64),
+                ("g", LogicalType::Int64),
+                ("x", LogicalType::Int64),
+            ]),
+            &[
+                vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(10),
+                ],
+                vec![
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(20),
+                ],
+                vec![
+                    ScalarValue::Int64(3),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(30),
+                ],
+                vec![
+                    ScalarValue::Int64(4),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(51),
+                ],
+            ],
+        )
+        .unwrap(),
+    );
+    let u = Arc::new(
+        BatchTableSource::from_rows(
+            TableSchema::from_pairs([("k", LogicalType::Int64)]),
+            &[
+                vec![ScalarValue::Int64(1)],
+                vec![ScalarValue::Int64(1)],
+                vec![ScalarValue::Int64(2)],
+            ],
+        )
+        .unwrap(),
+    );
+    let eng = QueryEngine::new().with_table("t", t).with_table("u", u);
+    let dec = |v: i128| ScalarValue::Decimal128 {
+        value: v,
+        precision: 38,
+        scale: 0,
+    };
+
+    // P0-1: Window SUM() uses Decimal(38, 0) matching window engine — no TopK panic, no NULL.
+    let topk = eng
+        .query_sql_serial("SELECT id, sum(x) OVER () w FROM t ORDER BY id LIMIT 2")
+        .unwrap();
+    assert_eq!(
+        topk.rows(),
+        vec![
+            vec![ScalarValue::Int64(1), dec(111)],
+            vec![ScalarValue::Int64(2), dec(111)],
+        ]
+    );
+    let max_sum = eng
+        .query_sql_serial("SELECT max(w) FROM (SELECT sum(x) OVER (PARTITION BY g) w FROM t)")
+        .unwrap();
+    assert_eq!(max_sum.rows(), vec![vec![dec(81)]]);
+
+    // P0-2: FILTER (WHERE ...) and DISTINCT on window calls must error cleanly, never silently drop.
+    for (sql, needle) in [
+        (
+            "SELECT sum(x) FILTER (WHERE x > 20) OVER () FROM t",
+            "FILTER",
+        ),
+        ("SELECT count(DISTINCT x) OVER () FROM t", "DISTINCT"),
+        (
+            "SELECT row_number() FILTER (WHERE x > 0) OVER (ORDER BY id) FROM t",
+            "FILTER",
+        ),
+    ] {
+        let err = eng.query_sql_serial(sql).unwrap_err().to_string();
+        assert!(
+            err.contains(needle),
+            "expected '{needle}' error for `{sql}`, got: {err}"
+        );
+    }
+
+    // P0-3: LAG/LEAD negative offset flips direction (matching DuckDB); non-constant offset/default
+    // and non-constant NTH_VALUE position error cleanly.
+    let neg_lag = eng
+        .query_sql_serial(
+            "SELECT id, lag(x, -1) OVER (ORDER BY id), lead(x, -1) OVER (ORDER BY id), nth_value(x, 0) OVER (ORDER BY id), nth_value(x, -1) OVER (ORDER BY id) FROM t ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(
+        neg_lag.rows(),
+        vec![
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(20),
+                ScalarValue::Null,
+                ScalarValue::Null,
+                ScalarValue::Null,
+            ],
+            vec![
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(30),
+                ScalarValue::Int64(10),
+                ScalarValue::Null,
+                ScalarValue::Null,
+            ],
+            vec![
+                ScalarValue::Int64(3),
+                ScalarValue::Int64(51),
+                ScalarValue::Int64(20),
+                ScalarValue::Null,
+                ScalarValue::Null,
+            ],
+            vec![
+                ScalarValue::Int64(4),
+                ScalarValue::Null,
+                ScalarValue::Int64(30),
+                ScalarValue::Null,
+                ScalarValue::Null,
+            ],
+        ]
+    );
+    for (sql, needle) in [
+        (
+            "SELECT lag(x, g) OVER (ORDER BY id) FROM t",
+            "constant integer",
+        ),
+        (
+            "SELECT nth_value(x, g) OVER (ORDER BY id) FROM t",
+            "constant integer",
+        ),
+        (
+            "SELECT lag(x, 1, id) OVER (ORDER BY id) FROM t",
+            "constant expression",
+        ),
+    ] {
+        let err = eng.query_sql_serial(sql).unwrap_err().to_string();
+        assert!(
+            err.contains(needle),
+            "expected '{needle}' error for `{sql}`, got: {err}"
+        );
+    }
+
+    // P2-7: Correlated subqueries in SELECT and HAVING over GROUP BY resolve table-qualified t.g.
+    let corr_sel = eng
+        .query_sql_serial(
+            "SELECT g, (SELECT count(*) FROM u WHERE u.k = t.g) AS cnt FROM t GROUP BY g ORDER BY g",
+        )
+        .unwrap();
+    assert_eq!(
+        corr_sel.rows(),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(2)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(1)],
+        ]
+    );
+    let corr_hav = eng
+        .query_sql_serial(
+            "SELECT g FROM t GROUP BY g HAVING sum(x) > (SELECT count(*) FROM u WHERE u.k = t.g) * 20 ORDER BY g",
+        )
+        .unwrap();
+    assert_eq!(corr_hav.rows(), vec![vec![ScalarValue::Int64(2)]]);
+
+    // P2-8: percent_rank()/cume_dist() work cleanly; unsupported ntile() reports unsupported before
+    // arg-count check; fractional float RANGE bounds produce a crisp diagnostic.
+    let pr = eng
+        .query_sql_serial(
+            "SELECT id, percent_rank() OVER (ORDER BY g), cume_dist() OVER (ORDER BY g) FROM t ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(pr.rows().len(), 4);
+    assert_eq!(pr.rows()[0][1], ScalarValue::Float64(0.0));
+    assert_eq!(pr.rows()[0][2], ScalarValue::Float64(0.5));
+    assert_eq!(pr.rows()[2][2], ScalarValue::Float64(1.0));
+
+    let ntile_err = eng
+        .query_sql_serial("SELECT ntile() OVER (ORDER BY id) FROM t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ntile_err.contains("unsupported window function"),
+        "expected unsupported window function error, got: {ntile_err}"
+    );
+    let float_range_err = eng
+        .query_sql_serial(
+            "SELECT sum(x) OVER (ORDER BY id RANGE BETWEEN 1.5 PRECEDING AND 0.5 FOLLOWING) FROM t",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        float_range_err.contains("fractional float window frame bounds are not supported"),
+        "expected fractional float frame bound error, got: {float_range_err}"
+    );
+}
+
+#[test]
+fn deep_cte_chain_diamond_and_huge_max_depth_are_bounded_without_stack_overflow() {
+    use stury::lang::sql::MAX_SQL_DEPTH;
+
+    let make_cte_chain = |n: usize| -> String {
+        let mut s = String::from("WITH c0 AS (SELECT 1 AS a)");
+        for i in 1..n {
+            use std::fmt::Write as _;
+            let _ = write!(s, ", c{i} AS (SELECT a + 1 AS a FROM c{})", i - 1);
+        }
+        use std::fmt::Write as _;
+        let _ = write!(s, " SELECT a FROM c{}", n - 1);
+        s
+    };
+
+    // Default max_depth (128) cleanly rejects deep CTE chains (cte500, cte3000) without overflow.
+    let eng_default = QueryEngine::new();
+    for n in [500usize, 3000] {
+        let err = eng_default
+            .query_sql_serial(&make_cte_chain(n))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("depth") || err.contains("limit"),
+            "expected depth/limit error on cte{n}, got: {err}"
+        );
+    }
+
+    // Even absurd user-supplied max_depth (100_000) is clamped to MAX_SQL_DEPTH so cte3000,
+    // 1000 nested subqueries, and 10_000 chained ORs all error cleanly without stack overflow.
+    let mut qo = QueryOptions::default();
+    qo.sql.max_depth = 100_000;
+    let eng_huge = QueryEngine::new().with_options(qo);
+
+    assert!(eng_huge.query_sql_serial(&make_cte_chain(3000)).is_err());
+
+    let nested_subq = format!(
+        "{}SELECT 1{}",
+        "SELECT * FROM (".repeat(1000),
+        ")".repeat(1000)
+    );
+    assert!(eng_huge.query_sql_serial(&nested_subq).is_err());
+
+    let scalar_subq = format!("{}1{}", "SELECT (".repeat(1000), ")".repeat(1000));
+    assert!(eng_huge.query_sql_serial(&scalar_subq).is_err());
+
+    let mut deep_or = String::from("SELECT 1 WHERE 1 = 0");
+    for _ in 0..10_000 {
+        deep_or.push_str(" OR 1 = 0");
+    }
+    assert!(eng_huge.query_sql_serial(&deep_or).is_err());
+
+    // A CTE chain within default max_depth executes cleanly and returns the exact value.
+    let chain_n = 64usize;
+    let res = eng_default
+        .query_sql_serial(&make_cte_chain(chain_n))
+        .unwrap();
+    assert_eq!(res.rows(), vec![vec![ScalarValue::Int64(chain_n as i64)]]);
+
+    // A deeper CTE chain within MAX_SQL_DEPTH compiles & optimizes cleanly in O(N) time.
+    let mut qo_deep = QueryOptions::default();
+    qo_deep.sql.max_depth = MAX_SQL_DEPTH;
+    let compiled_deep = stury::lang::sql::compile_sql_with_options(
+        &make_cte_chain(200),
+        &stury::lang::sql::SqlCatalog::default(),
+        &qo_deep.sql,
+    )
+    .unwrap();
+    let _opt_deep = optimize_plan(compiled_deep.plan, &OptimizerConfig::default()).unwrap();
+
+    // P1-5: 10-step exponential CTE diamond fails fast under CTE expansion cap.
+    let mut dia10 = String::from("WITH c0 AS (SELECT 1 AS a)");
+    for i in 1..=10 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            dia10,
+            ", c{i} AS (SELECT x.a + y.a AS a FROM c{} x JOIN c{} y ON x.a = y.a)",
+            i - 1,
+            i - 1
+        );
+    }
+    dia10.push_str(" SELECT a FROM c10");
+    let dia_err = eng_default
+        .query_sql_serial(&dia10)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        dia_err.contains("limit") || dia_err.contains("depth"),
+        "expected CTE expansion limit error on dia10, got: {dia_err}"
+    );
+}
