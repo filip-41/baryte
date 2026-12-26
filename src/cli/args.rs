@@ -26,6 +26,7 @@ USAGE:
   stury diff [OPTIONS] OLD NEW
   stury merge [OPTIONS] BASE OURS THEIRS
   stury inspect [OPTIONS] [FILE...]
+  stury db <init|import|export|compact|verify|status> [OPTIONS] ...
   stury help [SUBCOMMAND]
 
 QUERY LANGUAGES (mutually exclusive; default: sq):
@@ -94,6 +95,7 @@ pub(crate) enum HelpTopic {
     Diff,
     Merge,
     Inspect,
+    Db,
 }
 
 pub(crate) fn subcommand_help(topic: Option<HelpTopic>) -> &'static str {
@@ -229,7 +231,8 @@ stury inspect - zero-scan O(1) metadata & schema inspection
 USAGE:
   stury inspect [OPTIONS] [FILE...]
 
-  Reads footers/headers only for Parquet, Arrow IPC, STY, XLSX/ODS, CSV/TSV, and sniffed files.
+  Reads footers/headers only for Parquet, Arrow IPC, STY, .dbsty/ dirs, XLSX/ODS, CSV/TSV,
+  and sniffed files.
 
 OPTIONS:
   --from FORMAT        Force input format
@@ -238,7 +241,38 @@ OPTIONS:
   -c/--compact-output, -C/--color-output, -M/--monochrome-output
 "
         }
+        Some(HelpTopic::Db) => {
+            "\
+stury db - embedded ACID/MVCC .dbsty/ directory database management
+
+USAGE:
+  stury db init <DB_DIR>
+  stury db import <DB_DIR> <TABLE> <FILE> [--key COL[,COL...]] [--from FORMAT]
+  stury db export <DB_DIR> <TABLE> [-o FILE] [--to FORMAT]
+  stury db compact <DB_DIR> [--budget-bytes N]
+  stury db verify <DB_DIR>
+  stury db status <DB_DIR>
+
+OPTIONS:
+  --key COLS           Primary key column(s) for new tables on import (default: first column)
+  --from FORMAT        Force input format on import (csv, parquet, arrow, ndjson, json, xlsx, sty, ...)
+  --to FORMAT          Output format on export/status/verify (json, ndjson, csv, parquet, arrow, sty, xlsx, yaml, toml, table)
+  -o/--output FILE     Write output to FILE instead of stdout
+  --budget-bytes N     Incremental maintenance byte budget for 'db compact' (default: full compaction)
+  --table              Shorthand for --to table
+"
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DbSubcmd {
+    Init,
+    Import,
+    Export,
+    Compact,
+    Verify,
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -252,6 +286,7 @@ pub(crate) enum Subcommand {
     Diff,
     Merge,
     Inspect,
+    Db(Option<DbSubcmd>),
     Help(Option<HelpTopic>),
 }
 
@@ -265,6 +300,7 @@ impl Subcommand {
             Self::Diff => Some(HelpTopic::Diff),
             Self::Merge => Some(HelpTopic::Merge),
             Self::Inspect => Some(HelpTopic::Inspect),
+            Self::Db(_) => Some(HelpTopic::Db),
             Self::Query | Self::Help(_) => None,
         }
     }
@@ -428,6 +464,7 @@ pub(crate) struct CliOptions {
     pub(crate) max_memory: Option<usize>,
     pub(crate) max_steps: Option<u64>,
     pub(crate) max_nodes: Option<usize>,
+    pub(crate) budget_bytes: Option<usize>,
 }
 
 const KNOWN_FLAGS: &[&str] = &[
@@ -509,6 +546,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "max-memory",
     "max-steps",
     "max-nodes",
+    "budget-bytes",
 ];
 
 const KNOWN_FORMATS: &[&str] = &[
@@ -650,6 +688,21 @@ fn parse_help_topic(s: &str) -> Option<HelpTopic> {
         "diff" => Some(HelpTopic::Diff),
         "merge" => Some(HelpTopic::Merge),
         "inspect" => Some(HelpTopic::Inspect),
+        "db" => Some(HelpTopic::Db),
+        _ => None,
+    }
+}
+
+const DB_SUBCMDS: &[&str] = &["init", "import", "export", "compact", "verify", "status"];
+
+fn parse_db_subcmd(s: &str) -> Option<DbSubcmd> {
+    match s {
+        "init" => Some(DbSubcmd::Init),
+        "import" => Some(DbSubcmd::Import),
+        "export" => Some(DbSubcmd::Export),
+        "compact" => Some(DbSubcmd::Compact),
+        "verify" => Some(DbSubcmd::Verify),
+        "status" => Some(DbSubcmd::Status),
         _ => None,
     }
 }
@@ -951,6 +1004,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
             Long("max-memory") => o.max_memory = Some(parse_pos(&mut p, "--max-memory")?),
             Long("max-steps") => o.max_steps = Some(parse_pos(&mut p, "--max-steps")?),
             Long("max-nodes") => o.max_nodes = Some(parse_pos(&mut p, "--max-nodes")?),
+            Long("budget-bytes") => o.budget_bytes = Some(parse_pos(&mut p, "--budget-bytes")?),
             Long(l @ ("argfile" | "run-tests" | "debug-dump-disasm" | "debug-trace")) => {
                 return Err(uerr(format!("unsupported legacy flag '--{l}'")));
             }
@@ -989,6 +1043,7 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                         "diff" => Some(Subcommand::Diff),
                         "merge" => Some(Subcommand::Merge),
                         "inspect" => Some(Subcommand::Inspect),
+                        "db" => Some(Subcommand::Db(None)),
                         _ => None,
                     };
                     if let Some(sc) = sub {
@@ -999,7 +1054,17 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                 }
                 seen_pos = true;
                 match o.subcommand {
-                    Subcommand::Validate
+                    Subcommand::Db(None) => {
+                        let Some(db_sub) = parse_db_subcmd(&s) else {
+                            let hint = did_you_mean(&s, DB_SUBCMDS.iter().copied())
+                                .map(|cand| format!(" (did you mean '{cand}'?)"))
+                                .unwrap_or_default();
+                            return Err(uerr(format!("unknown db subcommand '{s}'{hint}")));
+                        };
+                        o.subcommand = Subcommand::Db(Some(db_sub));
+                    }
+                    Subcommand::Db(Some(_))
+                    | Subcommand::Validate
                     | Subcommand::Fmt
                     | Subcommand::Diff
                     | Subcommand::Merge
@@ -1118,7 +1183,16 @@ fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
                 )));
             }
         }
+        Subcommand::Db(None) => {
+            return Err(uerr(
+                "db requires a subcommand (init, import, export, compact, verify, status)",
+            ));
+        }
         _ => {}
+    }
+    if o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact)))
+    {
+        return Err(uerr("--budget-bytes is only supported with 'db compact'"));
     }
     if let Some(OutputFormat::Format(fmt @ (FormatId::Ndjson | FormatId::Rfc7464))) = o.to
         && (o.tab || o.explicit_indent.is_some_and(|n| n > 0))

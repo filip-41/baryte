@@ -21,10 +21,10 @@ use super::diag::{
 };
 use super::edit::run_cst_edit_loop;
 use super::input::{
-    Item, OptExit, PrimaryTable, Res, collect_inputs, drive_inputs, emit_analyze,
-    existing_file_filter_hint, finish_out, for_each_doc, for_each_json, for_each_line,
-    for_each_rs_stream, input_files, into_br, map_write_err, prepare_engine, probe_primary,
-    read_opts_from_cli, resolve_filter, scan_table_to_scalar_rows,
+    Item, OptExit, PrimaryTable, Res, attach_dbsty_files, collect_inputs, drive_inputs,
+    emit_analyze, existing_file_filter_hint, finish_out, for_each_doc, for_each_json,
+    for_each_line, for_each_rs_stream, input_files, into_br, map_write_err, prepare_engine,
+    probe_primary, read_opts_from_cli, resolve_filter, scan_table_to_scalar_rows,
 };
 use super::io::{
     FsModuleLoader as SqLoader, LazyExecutor, open_input_bounded, read_text_file,
@@ -91,6 +91,7 @@ struct SqPrep {
     exec: LazyExecutor,
     eng: QueryEngine,
     pt: Option<PrimaryTable>,
+    has_db_tables: bool,
     paths: Vec<String>,
     clock: MonotonicClock,
     c: CompiledSq,
@@ -130,8 +131,36 @@ impl SqPrep {
         wrap: SqWrapMode,
         probe: bool,
     ) -> Result<Result<Self, RunExit>, E> {
-        let (exec, mut eng) = (LazyExecutor::new(o.threads), prepare_engine(o)?);
-        let pt = if probe { probe_primary(o, true)? } else { None };
+        let exec = LazyExecutor::new(o.threads);
+        let eng0 = prepare_engine(o)?;
+        let db_att = if probe {
+            attach_dbsty_files(o, eng0)?
+        } else {
+            super::input::DbAttachResult {
+                eng: eng0,
+                remaining_files: o.files.clone(),
+                single_primary: None,
+                attached_any: false,
+            }
+        };
+        let mut eng = db_att.eng;
+        let has_db_tables = db_att.attached_any;
+        let pt = if !probe {
+            None
+        } else if db_att.attached_any && db_att.remaining_files.is_empty() {
+            db_att.single_primary.map(|table| PrimaryTable {
+                table,
+                len: None,
+                fmt: F::Sty,
+                from_stdin: false,
+            })
+        } else if db_att.attached_any {
+            let mut o_rem = o.clone();
+            o_rem.files = db_att.remaining_files;
+            probe_primary(&o_rem, true)?
+        } else {
+            probe_primary(o, true)?
+        };
         if let Some(ref p) = pt {
             eng = eng.with_primary(Arc::clone(&p.table));
         }
@@ -167,6 +196,7 @@ impl SqPrep {
             exec,
             eng,
             pt,
+            has_db_tables,
             paths,
             clock,
             c,
@@ -227,8 +257,9 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
     }
     let t0 = Instant::now();
     if let Some(plan) = prep.c.plan.clone()
-        && let Some(ref pt) = prep.pt
+        && (prep.pt.is_some() || prep.has_db_tables)
     {
+        let plen = prep.pt.as_ref().and_then(|pt| pt.len);
         let (ns, sh) = plan
             .root()
             .and_then(|r| plan.node(r))
@@ -251,7 +282,7 @@ pub(crate) fn run_sq(o: &CliOptions) -> Res {
             o,
             &prep.eng,
             &qp,
-            prep.exec.select(pt.len),
+            prep.exec.select(plen),
             &prep.clock,
             prep.c.is_scalar_yield(),
             Some(t0),

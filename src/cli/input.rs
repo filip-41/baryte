@@ -936,6 +936,66 @@ pub(crate) struct PrimaryTable {
     pub(crate) from_stdin: bool,
 }
 
+pub(crate) struct DbAttachResult {
+    pub(crate) eng: QueryEngine,
+    pub(crate) remaining_files: Vec<String>,
+    pub(crate) single_primary: Option<Arc<dyn TableSource>>,
+    pub(crate) attached_any: bool,
+}
+
+/// Detects any `.dbsty/` directory inputs in `o.files`, opens each read-only, attaches every
+/// catalog table by name to `eng` under a single pinned snapshot per DB, and returns remaining
+/// non-`.dbsty/` files. Sets `single_primary` when exactly one catalog table was attached and no
+/// non-`.dbsty/` files remain.
+pub(crate) fn attach_dbsty_files(
+    o: &CliOptions,
+    mut eng: QueryEngine,
+) -> Result<DbAttachResult, E> {
+    let mut db_dirs = Vec::new();
+    let mut remaining_files = Vec::with_capacity(o.files.len());
+    for fp in &o.files {
+        if super::db::is_dbsty_dir(fp) {
+            db_dirs.push(fp.as_str());
+        } else {
+            remaining_files.push(fp.clone());
+        }
+    }
+    if db_dirs.is_empty() {
+        return Ok(DbAttachResult {
+            eng,
+            remaining_files,
+            single_primary: None,
+            attached_any: false,
+        });
+    }
+    let mut total_tables = 0usize;
+    let mut last_src: Option<Arc<dyn TableSource>> = None;
+    for dir in db_dirs {
+        let db = super::db::open_db_ro(dir)?;
+        let tx = Arc::new(db.begin_read().map_err(|e| E::rt_at(dir, e))?);
+        for def in tx.tables() {
+            let src: Arc<dyn TableSource> = Arc::new(
+                stury::ops::store::DbTableSource::from_read_tx(Arc::clone(&tx), &def.name)
+                    .map_err(|e| E::rt_at(dir, e))?,
+            );
+            eng = eng.with_table(&def.name, Arc::clone(&src));
+            total_tables += 1;
+            last_src = Some(src);
+        }
+    }
+    let single_primary = if remaining_files.is_empty() && total_tables == 1 {
+        last_src
+    } else {
+        None
+    };
+    Ok(DbAttachResult {
+        eng,
+        remaining_files,
+        single_primary,
+        attached_any: true,
+    })
+}
+
 pub(crate) fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<PrimaryTable>, E> {
     if o.null_input || (tab_only && (o.raw_input || o.slurp)) {
         return Ok(None);

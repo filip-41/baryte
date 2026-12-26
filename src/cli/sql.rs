@@ -14,7 +14,8 @@ use super::RunExit;
 use super::args::CliOptions;
 use super::diag::{CliError as E, EXIT_OK, line_col};
 use super::input::{
-    Res, existing_file_filter_hint, exit_status, prepare_engine, probe_primary, resolve_filter,
+    Res, attach_dbsty_files, existing_file_filter_hint, exit_status, prepare_engine, probe_primary,
+    resolve_filter,
 };
 use super::io::LazyExecutor;
 use super::out::OutWriter;
@@ -68,14 +69,24 @@ pub(crate) fn exec_plan(
 
 pub(crate) fn run_sql(o: &CliOptions) -> Res {
     let (sql, _) = resolve_filter(o)?;
-    let (ex, mut eng, pt) = (
-        LazyExecutor::new(o.threads),
-        prepare_engine(o)?,
-        probe_primary(o, false)?,
-    );
+    let ex = LazyExecutor::new(o.threads);
+    let eng0 = prepare_engine(o)?;
+    let db_att = attach_dbsty_files(o, eng0)?;
+    let mut eng = db_att.eng;
+    let pt = if db_att.attached_any && db_att.remaining_files.is_empty() {
+        None
+    } else if db_att.attached_any {
+        let mut o_rem = o.clone();
+        o_rem.files = db_att.remaining_files;
+        probe_primary(&o_rem, false)?
+    } else {
+        probe_primary(o, false)?
+    };
     let plen = pt.as_ref().and_then(|p| p.len);
     if let Some(p) = pt {
         eng = eng.with_primary(p.table);
+    } else if let Some(p) = db_att.single_primary {
+        eng = eng.with_primary(p);
     }
     let plan = eng.compile_sql(&sql).map_err(|e| match e {
         QueryError::Sql(se) => {

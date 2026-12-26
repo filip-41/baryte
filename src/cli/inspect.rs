@@ -105,6 +105,11 @@ fn sstr(s: impl Into<String>) -> ScalarValue {
 }
 
 fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
+    if let Some(path) = fp
+        && super::db::is_dbsty_dir(path)
+    {
+        return super::db::inspect_dbsty(path);
+    }
     let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
     let name = src.name().to_owned();
     let byte_len = src.byte_len();

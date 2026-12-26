@@ -2,6 +2,7 @@
 //! diff/merge, and lossless edits into `stury`.
 
 pub(crate) mod args;
+pub(crate) mod db;
 pub(crate) mod diag;
 pub(crate) mod edit;
 pub(crate) mod highlight;
@@ -106,6 +107,8 @@ pub(crate) fn run() -> RunExit {
         Subcommand::Diff => subcmd::run_diff(&opts),
         Subcommand::Merge => subcmd::run_merge(&opts),
         Subcommand::Inspect => inspect::run_inspect(&opts),
+        Subcommand::Db(Some(db_sub)) => db::run_db(&opts, db_sub),
+        Subcommand::Db(None) => unreachable!("validated in args::validate_option_matrix"),
         Subcommand::Query => run_query(&opts),
     };
 

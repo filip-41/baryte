@@ -10,6 +10,8 @@ pub(crate) mod btree;
 pub mod db;
 #[allow(dead_code)] // Re-exports/helpers used by W3 query seam & tests.
 pub(crate) mod manifest;
+#[cfg(feature = "query-core")]
+pub mod query;
 #[allow(dead_code)]
 pub(crate) mod vlog;
 #[allow(dead_code)]
@@ -18,6 +20,8 @@ pub(crate) mod wal;
 pub(crate) mod wire;
 
 pub use db::{DbEngine, MaintenanceStepper, OptimisticTx, ReadTx, RowIter, WriteTx};
+#[cfg(feature = "query-core")]
+pub use query::{DbTableSource, attach_db_tables};
 
 use alloc::format;
 use alloc::string::String;

@@ -27,12 +27,12 @@ use crate::ir::{
     JqProgram, Op, PlanArena, PlanId, PlanOp, SetOpKind, UnaryOp,
 };
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType,
-    OwnedBatch, ScalarValue, ValidityBitmap, VectorBatch,
+    BATCH_SIZE, BudgetAccount, CmpOp, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType,
+    OwnedBatch, PredicateOp, ScalarValue, ValidityBitmap, VectorBatch,
 };
 use crate::model::{SourceError, SourceErrorKind};
 
-use super::sources::{OwnedBatchMorselSource, wrap_extra_dynamic_filters};
+use super::sources::{OwnedBatchMorselSource, ScanHint, wrap_extra_dynamic_filters};
 use super::{
     QueryEngine, QueryError, QueryPlan, QueryResult, QueryStreamResult, col_name, make_batch,
     make_collect_sink, rows_to_batch, single_col_batch,
@@ -2020,11 +2020,23 @@ impl ExecState<'_> {
                 let mut slot_iter = slots.into_iter();
                 let first_slot = slot_iter.next();
                 let extra_slots: Vec<Arc<DynamicFilterSlot>> = slot_iter.collect();
-                let morsel_src = src.open_source(
+                let point_lookup = pushed_predicates.iter().find_map(|sp| match &sp.op {
+                    PredicateOp::Cmp(CmpOp::Eq, val) if !val.is_null_or_absent() => {
+                        let orig_col = eff_proj.map_or(Some(sp.col), |p| p.get(sp.col).copied())?;
+                        Some((orig_col, val.clone()))
+                    }
+                    _ => None,
+                });
+                let hint = ScanHint {
+                    limit: *limit,
+                    point_lookup,
+                };
+                let morsel_src = src.open_source_with_hint(
                     eff_proj,
                     pushed_predicates,
                     first_slot,
                     Some(Arc::clone(&self.budget) as Arc<dyn BudgetAccount>),
+                    &hint,
                     self.exec,
                     self.cancel,
                 )?;

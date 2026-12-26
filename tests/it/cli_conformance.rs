@@ -5637,3 +5637,280 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
         "{insp_s}"
     );
 }
+
+#[test]
+fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
+    let dir = TempDir::new("dbsty");
+    let db_dir = dir.path("app.dbsty");
+    let db_arg = db_dir.to_str().unwrap();
+    let db_arg_slash = format!("{db_arg}/");
+
+    // 1. Help & usage error checks.
+    let h_db = run_cli(&["help", "db"], None);
+    assert_eq!(code_of(&h_db), 0);
+    assert!(stdout_str(&h_db).contains("stury db init"));
+    let h_db2 = run_cli(&["db", "--help"], None);
+    assert_eq!(code_of(&h_db2), 0);
+    assert!(stdout_str(&h_db2).contains("stury db verify"));
+    assert_eq!(code_of(&run_cli(&["db"], None)), 2);
+    let bad_sub = run_cli(&["db", "stauts", db_arg], None);
+    assert_eq!(code_of(&bad_sub), 2);
+    assert!(
+        stderr_str(&bad_sub).contains("status"),
+        "expected did-you-mean hint: {}",
+        stderr_str(&bad_sub)
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &["--budget-bytes", "4096", "--jq", "."],
+            Some(b"1")
+        )),
+        2
+    );
+
+    // 2. Init + duplicate init rejection.
+    let init = run_cli(&["db", "init", "-c", db_arg], None);
+    assert_eq!(code_of(&init), 0, "stderr={}", stderr_str(&init));
+    assert!(stdout_str(&init).contains("\"status\":\"initialized\""));
+    assert!(db_dir.join("CURRENT").is_file());
+    assert_eq!(code_of(&run_cli(&["db", "init", db_arg], None)), 5);
+
+    // 3. Import CSV -> `users` (creates table) + upsert NDJSON into existing `users`.
+    let users_csv = dir.write(
+        "users.csv",
+        "id,name,dept\n1,alice,eng\n2,bob,ops\n3,carol,eng\n",
+    );
+    let imp1 = run_cli(
+        &[
+            "db",
+            "import",
+            "-c",
+            db_arg,
+            "users",
+            users_csv.to_str().unwrap(),
+            "--key",
+            "id",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&imp1), 0, "stderr={}", stderr_str(&imp1));
+    let imp1_s = stdout_str(&imp1);
+    assert!(
+        imp1_s.contains("\"rows_imported\":3") && imp1_s.contains("\"created_table\":true"),
+        "{imp1_s}"
+    );
+
+    // Single-table DB supports primary `_` in SQL AND default `sq`!
+    let sql_primary = run_cli(
+        &["--sql", "-c", "SELECT COUNT(*) AS n FROM _", &db_arg_slash],
+        None,
+    );
+    assert_eq!(
+        code_of(&sql_primary),
+        0,
+        "stderr={}",
+        stderr_str(&sql_primary)
+    );
+    assert_eq!(stdout_str(&sql_primary).trim(), "{\"n\":3}");
+
+    let sq_single = run_cli(
+        &[
+            "-c",
+            "for r in input { where r.id == 2; yield { name: r.name } }",
+            &db_arg_slash,
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sq_single), 0, "stderr={}", stderr_str(&sq_single));
+    assert_eq!(stdout_str(&sq_single).trim(), "{\"name\":\"bob\"}");
+
+    // Upsert/append NDJSON into existing `users`.
+    let users_ndj = dir.write(
+        "more_users.ndjson",
+        "{\"id\":2,\"name\":\"bobby\",\"dept\":\"ops\"}\n{\"id\":4,\"name\":\"dave\",\"dept\":\"sec\"}\n",
+    );
+    let imp2 = run_cli(
+        &[
+            "db",
+            "import",
+            "-c",
+            db_arg,
+            "users",
+            users_ndj.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&imp2), 0, "stderr={}", stderr_str(&imp2));
+    assert!(
+        stdout_str(&imp2).contains("\"rows_imported\":2")
+            && stdout_str(&imp2).contains("\"created_table\":false"),
+        "{}",
+        stdout_str(&imp2)
+    );
+
+    // 4. Import Parquet into second table `orders`.
+    let orders_csv = dir.write("orders.csv", "oid,uid,total\n10,1,100\n11,2,250\n12,4,50\n");
+    let orders_pq = dir.path("orders.parquet");
+    let mk_pq = run_cli(
+        &[
+            "fmt",
+            "--to",
+            "parquet",
+            "-o",
+            orders_pq.to_str().unwrap(),
+            orders_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&mk_pq), 0, "stderr={}", stderr_str(&mk_pq));
+    let imp3 = run_cli(
+        &[
+            "db",
+            "import",
+            "-c",
+            db_arg,
+            "orders",
+            orders_pq.to_str().unwrap(),
+            "--key",
+            "oid",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&imp3), 0, "stderr={}", stderr_str(&imp3));
+    assert!(stdout_str(&imp3).contains("\"rows_imported\":3"));
+
+    // 5. SQL queries directly against `.dbsty/` directory (point lookup + multi-table JOIN).
+    let sql_pk = run_cli(
+        &[
+            "--sql",
+            "-c",
+            "SELECT name, dept FROM users WHERE id = 2",
+            &db_arg_slash,
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_pk), 0, "stderr={}", stderr_str(&sql_pk));
+    assert_eq!(
+        stdout_str(&sql_pk).trim(),
+        "{\"name\":\"bobby\",\"dept\":\"ops\"}"
+    );
+
+    let sql_join = run_cli(
+        &[
+            "--sql",
+            "-c",
+            "SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.uid ORDER BY o.oid",
+            &db_arg_slash,
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_join), 0, "stderr={}", stderr_str(&sql_join));
+    assert_eq!(
+        stdout_str(&sql_join),
+        "{\"name\":\"alice\",\"total\":100}\n{\"name\":\"bobby\",\"total\":250}\n{\"name\":\"dave\",\"total\":50}\n"
+    );
+
+    // 6. Export to CSV, Parquet, STY, and terminal table.
+    let exp_csv = run_cli(&["db", "export", db_arg, "users", "--to", "csv"], None);
+    assert_eq!(code_of(&exp_csv), 0, "stderr={}", stderr_str(&exp_csv));
+    let csv_s = stdout_str(&exp_csv);
+    assert!(
+        csv_s.starts_with("id,name,dept\n")
+            && csv_s.contains("1,alice,eng")
+            && csv_s.contains("2,bobby,ops")
+            && csv_s.contains("4,dave,sec"),
+        "{csv_s}"
+    );
+
+    let exp_pq_path = dir.path("exported_users.parquet");
+    let exp_pq = run_cli(
+        &[
+            "db",
+            "export",
+            db_arg,
+            "users",
+            "--to",
+            "parquet",
+            "-o",
+            exp_pq_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&exp_pq), 0, "stderr={}", stderr_str(&exp_pq));
+    let cnt_pq = run_cli(
+        &[
+            "--sql",
+            "-c",
+            "SELECT COUNT(*) AS n FROM _",
+            exp_pq_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&cnt_pq), 0, "stderr={}", stderr_str(&cnt_pq));
+    assert_eq!(stdout_str(&cnt_pq).trim(), "{\"n\":4}");
+
+    let exp_tbl = run_cli(&["db", "export", db_arg, "orders", "--table"], None);
+    assert_eq!(code_of(&exp_tbl), 0, "stderr={}", stderr_str(&exp_tbl));
+    assert!(stdout_str(&exp_tbl).contains("(3 rows)"));
+
+    // 7. `stury inspect my.dbsty/` and `stury db status` (JSON + YAML).
+    let insp = run_cli(&["inspect", "-c", &db_arg_slash], None);
+    assert_eq!(code_of(&insp), 0, "stderr={}", stderr_str(&insp));
+    let insp_s = stdout_str(&insp);
+    assert!(
+        insp_s.contains("\"format\":\"dbsty\"")
+            && insp_s.contains("\"published_commit_seq\":3")
+            && insp_s.contains("\"name\":\"users\"")
+            && insp_s.contains("\"name\":\"orders\"")
+            && insp_s.contains("\"primary_key\":[\"id\"]")
+            && insp_s.contains("\"segment_count\":"),
+        "{insp_s}"
+    );
+
+    let st_yaml = run_cli(&["db", "status", db_arg, "--to", "yaml"], None);
+    assert_eq!(code_of(&st_yaml), 0, "stderr={}", stderr_str(&st_yaml));
+    assert!(
+        stdout_str(&st_yaml).contains("published_commit_seq: 3"),
+        "{}",
+        stdout_str(&st_yaml)
+    );
+
+    // 8. Compact (budgeted + full) and verify clean -> corrupt detection (exit 5).
+    let cmp_step = run_cli(
+        &["db", "compact", "-c", db_arg, "--budget-bytes", "8192"],
+        None,
+    );
+    assert_eq!(code_of(&cmp_step), 0, "stderr={}", stderr_str(&cmp_step));
+    let cmp_all = run_cli(&["db", "compact", "-c", db_arg], None);
+    assert_eq!(code_of(&cmp_all), 0, "stderr={}", stderr_str(&cmp_all));
+    assert!(stdout_str(&cmp_all).contains("\"merged_segments\":"));
+
+    let ver_ok = run_cli(&["db", "verify", "-c", db_arg], None);
+    assert_eq!(code_of(&ver_ok), 0, "stderr={}", stderr_str(&ver_ok));
+    assert!(
+        stdout_str(&ver_ok).contains("\"status\":\"ok\"")
+            && stdout_str(&ver_ok).contains("\"live_tables\":2"),
+        "{}",
+        stdout_str(&ver_ok)
+    );
+
+    // Corrupt a live SEG-*.sty file -> `db verify` must exit 5!
+    let seg_file = fs::read_dir(&db_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "sty"))
+        .expect("live .sty segment");
+    let mut raw = fs::read(&seg_file).unwrap();
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0xFF;
+    fs::write(&seg_file, &raw).unwrap();
+    let ver_bad = run_cli(&["db", "verify", db_arg], None);
+    assert_eq!(
+        code_of(&ver_bad),
+        5,
+        "expected exit 5 on corrupt segment; stdout={} stderr={}",
+        stdout_str(&ver_bad),
+        stderr_str(&ver_bad)
+    );
+}

@@ -3,7 +3,7 @@
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 HOST_TARGET_ENV := $(shell echo $(HOST_TARGET) | tr 'a-z-' 'A-Z_')
-NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
+NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sty,dbsty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
 NO_STD_TEST := $(NO_STD_ALL)
 ASAN_TESTS := --lib --test it
 
@@ -40,6 +40,7 @@ lint:
 	cargo clippy --lib --no-default-features --features fmt-config,fmt-html,cst -- -D warnings
 	cargo clippy --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet -- -D warnings
 	cargo clippy --lib --no-default-features --features fmt-sty -- -D warnings
+	cargo clippy --lib --no-default-features --features dbsty -- -D warnings
 	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,query-nav -- -D warnings
 	cargo clippy --lib --no-default-features --features query-core -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
@@ -51,6 +52,7 @@ wasm:
 	cargo check --lib --no-default-features --features fmt-sheet --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features fmt-sty --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features dbsty --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
 	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
 	cargo check --target wasm32-wasip1
