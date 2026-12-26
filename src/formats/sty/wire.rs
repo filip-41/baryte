@@ -1,10 +1,16 @@
-//! Fixed-size `.sty` (`STYF v1.0`) wire headers, trailers, alignment helpers, safe LE slice
-//! codecs, masked CRC32C checks, and XXH64 fingerprinting (`#![forbid(unsafe_code)]`, `no_std`).
+//! Fixed-size `.sty` (`STYF v1.0`) wire headers, trailers, `LeCursor`, declarative `wire_record!`,
+//! safe LE/varbytes/bitpack codecs, masked CRC32C checks, and checked decompression
+//! (`#![forbid(unsafe_code)]`, `no_std`).
 
 use alloc::vec::Vec;
 
+#[cfg(test)]
+pub(crate) use crate::io::checksum::xxh64;
+pub(crate) use crate::io::checksum::xxh64_seed0;
 use crate::io::checksum::{crc32c, mask_crc32c, unmask_crc32c};
-use crate::io::compress::Codec;
+use crate::io::compress::{BlockDecompressor, Codec};
+use crate::model::columnar::encoding::{pack32_u32, pack32_u64, unpack32_u32, unpack32_u64};
+use crate::model::columnar::{TimeUnit, ValidityBitmap};
 
 use super::StyError;
 
@@ -12,33 +18,27 @@ pub(crate) const HEADER_MAGIC: [u8; 4] = *b"STYF";
 pub(crate) const PAGE_MAGIC: [u8; 4] = *b"STYP";
 pub(crate) const FOOTER_MAGIC: [u8; 4] = *b"STFD";
 pub(crate) const TRAILER_MAGIC: [u8; 4] = *b"FYTS";
-
 pub(crate) const MAJOR_VERSION: u16 = 1;
 pub(crate) const MINOR_VERSION: u16 = 0;
-
 pub(crate) const HEADER_LEN: usize = 64;
 pub(crate) const PAGE_HEADER_LEN: usize = 64;
 pub(crate) const TRAILER_LEN: usize = 64;
 pub(crate) const FOOTER_HEADER_LEN: usize = 192;
 pub(crate) const MIN_FILE_SIZE: u64 = (HEADER_LEN + FOOTER_HEADER_LEN + TRAILER_LEN) as u64;
-
 pub(crate) const DEFAULT_PAGE_ALIGN_EXP: u8 = 6;
 pub(crate) const MIN_PAGE_ALIGN_EXP: u8 = 6;
 pub(crate) const MAX_PAGE_ALIGN_EXP: u8 = 12;
 pub(crate) const META_ALIGN_EXP: u8 = 3;
 pub(crate) const ENDIAN_TAG_LE: u8 = 0x01;
 pub(crate) const MAX_CASCADE: u8 = 2;
-
 pub(crate) const MAX_FOOTER_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_PAGE_UNCOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
-#[allow(dead_code)]
 pub(crate) const MAX_CST_SLAB_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_SCHEMA_COLUMNS: usize = 16_384;
 pub(crate) const MAX_PAGES_PER_FILE: usize = 1_048_576;
 pub(crate) const MAX_DECOMP_RATIO: usize = 256;
 pub(crate) const MIN_DECOMP_ALLOWANCE: usize = 65_536;
 
-/// `StyHeader.cap_flags` bit constants (bits `0..31` mandatory, `32..63` advisory).
 pub(crate) mod cap_flags {
     pub(crate) const HAS_SHREDDED_VARIANT: u64 = 1 << 0;
     pub(crate) const HAS_ALP_FLOAT: u64 = 1 << 1;
@@ -49,32 +49,25 @@ pub(crate) mod cap_flags {
     pub(crate) const REQUIRED_REGION_MASK: u64 = 0x0000_0000_FFFF_FFFF;
     pub(crate) const HAS_SBBF_FILTERS: u64 = 1 << 32;
     pub(crate) const HAS_SKETCHES: u64 = 1 << 33;
-    #[allow(dead_code)]
     pub(crate) const HAS_AUX_STY_CST_SLAB: u64 = 1 << 34;
 }
 
-/// `StyHeader.header_flags` bit constants.
 pub(crate) mod header_flags {
     pub(crate) const DETERMINISTIC_BUILD: u32 = 1 << 0;
-    #[allow(dead_code)]
     pub(crate) const SORTED_BY_PK: u32 = 1 << 1;
-    #[allow(dead_code)]
     pub(crate) const IMMUTABLE_DBSTY_SEGMENT: u32 = 1 << 2;
     pub(crate) const KNOWN_MASK: u32 = DETERMINISTIC_BUILD | SORTED_BY_PK | IMMUTABLE_DBSTY_SEGMENT;
 }
 
-/// `StyTrailer.footer_flags` bit constants.
 pub(crate) mod footer_flags {
     pub(crate) const HAS_PAGE_ZONE_MAPS: u8 = 1 << 0;
     pub(crate) const KNOWN_MASK: u8 = HAS_PAGE_ZONE_MAPS;
 }
 
-/// `StyPageFrameHeader.page_flags` bit constants.
 pub(crate) mod page_flags {
     pub(crate) const ALL_NULL: u32 = 1 << 0;
     pub(crate) const NO_NULLS: u32 = 1 << 1;
     pub(crate) const DENSE_NULL_SLOTS: u32 = 1 << 2;
-    #[allow(dead_code)]
     pub(crate) const SORTED_ASC: u32 = 1 << 3;
     pub(crate) const HAS_ABSENT_BITMAP: u32 = 1 << 4;
     pub(crate) const KNOWN_MASK: u32 =
@@ -82,42 +75,114 @@ pub(crate) mod page_flags {
 }
 
 macro_rules! u8_enum {
-    ($(#[$meta:meta])* $vis:vis enum $name:ident ($err:expr) { $($var:ident = $val:expr),+ $(,)? }) => {
-        $(#[$meta])*
+    ($(#[$m:meta])* $v:vis enum $n:ident ($e:expr) { $($k:ident = $x:expr),+ $(,)? }) => {
+        $(#[$m])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[repr(u8)]
-        $vis enum $name { $($var = $val),+ }
-        impl $name {
+        $v enum $n { $($k = $x),+ }
+        impl $n {
             #[inline]
-            $vis fn from_u8(v: u8) -> Result<Self, StyError> {
-                match v { $($val => Ok(Self::$var),)+ _ => Err($err) }
+            $v fn from_u8(v: u8) -> Result<Self, StyError> {
+                match v { $($x => Ok(Self::$k),)+ _ => Err($e) }
             }
         }
     };
 }
 pub(crate) use u8_enum;
 
-u8_enum!(
-    /// Page frame payload kind (`StyPageFrameHeader.page_kind`).
-    pub(crate) enum PageKind (StyError::CorruptFormat("unknown sty page kind")) {
-        Data = 1, Dict = 2, VarMeta = 3, CstSlab = 4, VariantShredded = 5, Sbbf = 6, Sketch = 7,
-    }
-);
+macro_rules! push_le {
+    ($out:expr, $($v:expr),+ $(,)?) => {{ $($out.extend_from_slice(&($v).to_le_bytes());)+ }};
+}
+pub(crate) use push_le;
 
-u8_enum!(
-    /// Stage-0 logical column encoding tag (`StyPageFrameHeader.stage0_logical_codec`).
-    pub(crate) enum Stage0Codec (StyError::InvalidCascadeSpec("unknown stage0 logical codec")) {
-        Plain = 0, BitPackFoR = 1, DeltaBitPackFoR = 2, Alp = 3, AlpRd = 4,
-        Dictionary = 5, RunEnd = 6, Constant = 7, VariantShredded = 8,
-    }
-);
+macro_rules! wire_read {
+    ($c:expr, u8) => {
+        $c.u8()?
+    };
+    ($c:expr, u16) => {
+        $c.u16()?
+    };
+    ($c:expr, u32) => {
+        $c.u32()?
+    };
+    ($c:expr, u64) => {
+        $c.u64()?
+    };
+    ($c:expr, $t:ty) => {
+        <$t>::from_u8($c.u8()?)?
+    };
+}
+pub(crate) use wire_read;
 
-u8_enum!(
-    /// Stage-1 byte-block compression codec (`StyPageFrameHeader.stage1_block_codec` & footer codec).
-    pub(crate) enum BlockCodec (StyError::InvalidCascadeSpec("unknown stage1 block codec")) {
-        None = 0, Snappy = 1, Lz4Raw = 2, Zstd = 3, Gzip = 4,
-    }
-);
+macro_rules! wire_write {
+    ($o:expr, $v:expr, u8) => {
+        $o.push($v)
+    };
+    ($o:expr, $v:expr, u16) => {
+        $o.extend_from_slice(&($v).to_le_bytes())
+    };
+    ($o:expr, $v:expr, u32) => {
+        $o.extend_from_slice(&($v).to_le_bytes())
+    };
+    ($o:expr, $v:expr, u64) => {
+        $o.extend_from_slice(&($v).to_le_bytes())
+    };
+    ($o:expr, $v:expr, $t:ty) => {
+        $o.push($v as u8)
+    };
+}
+pub(crate) use wire_write;
+
+macro_rules! wire_record {
+    (raw $(#[$m:meta])* pub(crate) struct $n:ident ($s:expr $(, pad = $p:expr, $pc:expr)?) { $($f:ident : $t:tt),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) struct $n { $(pub(crate) $f: $t,)+ }
+        impl $n {
+            pub(crate) fn encode_raw(&self, out: &mut alloc::vec::Vec<u8>) {
+                $(crate::formats::sty::wire::wire_write!(out, self.$f, $t);)+
+                $(out.resize(out.len() + $p, 0);)?
+            }
+            pub(crate) fn decode_raw(src: &[u8; $s]) -> Result<Self, crate::formats::sty::StyError> {
+                let mut c = crate::formats::sty::wire::LeCursor::new(src);
+                let s = Self { $($f: crate::formats::sty::wire::wire_read!(c, $t),)+ };
+                $(c.check_zeros($p, $pc)?;)?
+                Ok(s)
+            }
+        }
+    };
+    ($(#[$m:meta])* pub(crate) struct $n:ident ($s:expr $(, pad = $p:expr, $pc:expr)?) { $($f:ident : $t:tt),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) struct $n { $(pub(crate) $f: $t,)+ }
+        impl $n {
+            #[allow(dead_code)]
+            pub(crate) const STRIDE: usize = $s;
+            pub(crate) fn encode(&self, out: &mut alloc::vec::Vec<u8>) {
+                $(crate::formats::sty::wire::wire_write!(out, self.$f, $t);)+
+                $(out.resize(out.len() + $p, 0);)?
+            }
+            pub(crate) fn decode_raw(src: &[u8; $s]) -> Result<Self, crate::formats::sty::StyError> {
+                let mut c = crate::formats::sty::wire::LeCursor::new(src);
+                let s = Self { $($f: crate::formats::sty::wire::wire_read!(c, $t),)+ };
+                $(c.check_zeros($p, $pc)?;)?
+                Ok(s)
+            }
+        }
+    };
+}
+pub(crate) use wire_record;
+
+u8_enum!(pub(crate) enum PageKind (StyError::CorruptFormat("unknown sty page kind")) {
+    Data = 1, Dict = 2, VarMeta = 3, CstSlab = 4, VariantShredded = 5, Sbbf = 6, Sketch = 7,
+});
+u8_enum!(pub(crate) enum Stage0Codec (StyError::InvalidCascadeSpec("unknown stage0 codec")) {
+    Plain = 0, BitPackFoR = 1, DeltaBitPackFoR = 2, Alp = 3, AlpRd = 4,
+    Dictionary = 5, RunEnd = 6, Constant = 7, VariantShredded = 8,
+});
+u8_enum!(pub(crate) enum BlockCodec (StyError::InvalidCascadeSpec("unknown stage1 codec")) {
+    None = 0, Snappy = 1, Lz4Raw = 2, Zstd = 3, Gzip = 4,
+});
 
 impl BlockCodec {
     #[inline]
@@ -126,10 +191,9 @@ impl BlockCodec {
             0 => Ok(Self::None),
             2 => Ok(Self::Lz4Raw),
             3 => Ok(Self::Zstd),
-            _ => Err(StyError::CorruptFormat("invalid footer compression codec")),
+            _ => Err(StyError::UnsupportedCapability("invalid footer/slab codec")),
         }
     }
-
     #[inline]
     pub(crate) const fn to_io_codec(self) -> Codec {
         match self {
@@ -142,13 +206,16 @@ impl BlockCodec {
     }
 }
 
-/// Appends little-endian byte representations of one or more integer values into a `Vec<u8>`.
-macro_rules! push_le {
-    ($out:expr, $($v:expr),+ $(,)?) => {
-        $($out.extend_from_slice(&($v).to_le_bytes());)+
-    };
+#[inline]
+pub(crate) fn time_unit_from_u8(v: u8) -> Result<TimeUnit, StyError> {
+    match v {
+        0 => Ok(TimeUnit::Second),
+        1 => Ok(TimeUnit::Millisecond),
+        2 => Ok(TimeUnit::Microsecond),
+        3 => Ok(TimeUnit::Nanosecond),
+        _ => Err(StyError::CorruptFormat("invalid Timestamp64 unit")),
+    }
 }
-pub(crate) use push_le;
 
 #[inline]
 #[must_use]
@@ -159,11 +226,11 @@ pub(crate) fn compute_masked_crc(data: &[u8]) -> u32 {
 #[inline]
 pub(crate) fn verify_masked_crc(
     data: &[u8],
-    expected_masked: u32,
+    expected: u32,
     ctx: &'static str,
 ) -> Result<(), StyError> {
     let raw = crc32c(data);
-    if raw != unmask_crc32c(expected_masked) || mask_crc32c(raw) != expected_masked {
+    if raw != unmask_crc32c(expected) || mask_crc32c(raw) != expected {
         return Err(StyError::ChecksumMismatch(ctx));
     }
     Ok(())
@@ -177,12 +244,6 @@ pub(crate) fn align_up(val: u64, align: u64) -> Result<u64, StyError> {
     val.checked_add(align - 1)
         .map(|v| v & !(align - 1))
         .ok_or(StyError::CorruptFormat("alignment overflow"))
-}
-
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn align_up_64(val: u64) -> Result<u64, StyError> {
-    align_up(val, 64)
 }
 
 #[inline]
@@ -214,13 +275,11 @@ pub(crate) fn pad_to_align(buf: &mut Vec<u8>, align: usize) -> Result<(), StyErr
 pub(crate) fn wire_len_to_usize(len: u64) -> Result<usize, StyError> {
     usize::try_from(len).map_err(|_| StyError::AddressSpaceOverflow)
 }
-
 #[inline]
-pub(crate) fn try_reserve_bytes(buf: &mut Vec<u8>, additional: usize) -> Result<(), StyError> {
-    buf.try_reserve_exact(additional)
+pub(crate) fn try_reserve_bytes(buf: &mut Vec<u8>, add: usize) -> Result<(), StyError> {
+    buf.try_reserve_exact(add)
         .map_err(|_| StyError::OutOfMemory)
 }
-
 #[inline]
 pub(crate) fn try_vec<T>(cap: usize) -> Result<Vec<T>, StyError> {
     let mut v = Vec::new();
@@ -228,12 +287,22 @@ pub(crate) fn try_vec<T>(cap: usize) -> Result<Vec<T>, StyError> {
         .map_err(|_| StyError::OutOfMemory)?;
     Ok(v)
 }
-
+#[inline]
+pub(crate) fn try_alloc_vec<T: Copy>(len: usize, fill: T) -> Result<Vec<T>, StyError> {
+    let mut v = try_vec(len)?;
+    v.resize(len, fill);
+    Ok(v)
+}
 #[inline]
 pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, StyError> {
-    let mut v = try_vec(len)?;
-    v.resize(len, 0);
-    Ok(v)
+    try_alloc_vec(len, 0u8)
+}
+#[inline]
+pub(crate) fn try_bitmap_filled(len: usize, valid: bool) -> Result<ValidityBitmap, StyError> {
+    Ok(ValidityBitmap::from_words(
+        try_alloc_vec(len.div_ceil(64), if valid { u64::MAX } else { 0 })?,
+        len,
+    ))
 }
 
 #[inline]
@@ -250,200 +319,325 @@ pub(crate) fn checked_subslice<'a>(
 }
 
 #[inline]
+pub(crate) fn ensure(ok: bool, ctx: &'static str) -> Result<(), StyError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(StyError::CorruptFormat(ctx))
+    }
+}
+
+#[inline]
+pub(crate) fn ensure_zero(ok: bool, ctx: &'static str) -> Result<(), StyError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(StyError::InvalidReservedBytes(ctx))
+    }
+}
+
+#[inline]
+pub(crate) fn check_all_zero(slice: &[u8], ctx: &'static str) -> Result<(), StyError> {
+    ensure_zero(!slice.iter().any(|&b| b != 0), ctx)
+}
+
+#[inline]
 pub(crate) fn check_decompression_budget(
-    stored_len: usize,
-    uncompressed_len: usize,
+    stored: usize,
+    uncomp: usize,
     max_bytes: usize,
     ctx: &'static str,
 ) -> Result<(), StyError> {
-    let ratio_cap = stored_len
+    let ratio = stored
         .saturating_mul(MAX_DECOMP_RATIO)
         .max(MIN_DECOMP_ALLOWANCE);
-    if uncompressed_len > max_bytes || uncompressed_len > ratio_cap {
+    if uncomp > max_bytes || uncomp > ratio {
         return Err(StyError::DecompressionBombOrMismatch(ctx));
     }
     Ok(())
 }
 
+pub(crate) fn decompress_checked<'a>(
+    codec: BlockCodec,
+    stored: &'a [u8],
+    expected: usize,
+    max_bytes: usize,
+    decompressor: &mut BlockDecompressor,
+    scratch: &'a mut Vec<u8>,
+    ctx: &'static str,
+) -> Result<&'a [u8], StyError> {
+    check_decompression_budget(stored.len(), expected, max_bytes, ctx)?;
+    if codec == BlockCodec::None {
+        return if stored.len() == expected {
+            Ok(stored)
+        } else {
+            Err(StyError::DecompressionBombOrMismatch(ctx))
+        };
+    }
+    decompressor.decompress_block(codec.to_io_codec(), stored, expected, scratch, max_bytes)?;
+    if scratch.len() != expected {
+        return Err(StyError::DecompressionBombOrMismatch(ctx));
+    }
+    Ok(scratch.as_slice())
+}
+
 #[inline]
 pub(crate) fn validate_cascade(
-    cascade_depth: u8,
-    stage0: Stage0Codec,
-    stage1: BlockCodec,
+    depth: u8,
+    s0: Stage0Codec,
+    s1: BlockCodec,
     max_cascade: u8,
 ) -> Result<(), StyError> {
-    if max_cascade > MAX_CASCADE || cascade_depth > max_cascade {
-        return Err(StyError::InvalidCascadeSpec("cascade_depth exceeds cap"));
-    }
-    let expected = u8::from(stage0 != Stage0Codec::Plain) + u8::from(stage1 != BlockCodec::None);
-    if cascade_depth != expected {
-        return Err(StyError::InvalidCascadeSpec("cascade_depth codec mismatch"));
+    let expected = u8::from(s0 != Stage0Codec::Plain) + u8::from(s1 != BlockCodec::None);
+    if max_cascade > MAX_CASCADE || depth > max_cascade || depth != expected {
+        return Err(StyError::InvalidCascadeSpec("cascade_depth mismatch"));
     }
     Ok(())
 }
 
 #[inline]
 #[must_use]
-pub(crate) const fn compute_cascade_depth(stage0: Stage0Codec, stage1: BlockCodec) -> u8 {
-    (!matches!(stage0, Stage0Codec::Plain) as u8) + (!matches!(stage1, BlockCodec::None) as u8)
-}
-
-// ============================================================================
-// Safe Little-Endian Primitive & Slice Helpers (`.as_chunks::<N>()`)
-// ============================================================================
-
-#[inline]
-pub(crate) fn read_arr<const N: usize>(src: &[u8], off: usize) -> Result<[u8; N], StyError> {
-    let s = checked_subslice(src, off, N, "truncated fixed-width field")?;
-    let (chunks, _) = s.as_chunks::<N>();
-    chunks
-        .first()
-        .copied()
-        .ok_or(StyError::CorruptFormat("truncated fixed-width field"))
+pub(crate) const fn compute_cascade_depth(s0: Stage0Codec, s1: BlockCodec) -> u8 {
+    (!matches!(s0, Stage0Codec::Plain) as u8) + (!matches!(s1, BlockCodec::None) as u8)
 }
 
 #[inline]
-pub(crate) fn read_u16_le(src: &[u8], off: usize) -> Result<u16, StyError> {
-    Ok(u16::from_le_bytes(read_arr::<2>(src, off)?))
+pub(crate) fn check_disjoint(
+    intervals: &mut [(u64, u64)],
+    msg: &'static str,
+) -> Result<(), StyError> {
+    intervals.sort_unstable_by_key(|&(s, _)| s);
+    if intervals.windows(2).any(|w| w[0].1 > w[1].0) {
+        return Err(StyError::CorruptFormat(msg));
+    }
+    Ok(())
 }
 
-#[inline]
-pub(crate) fn read_u32_le(src: &[u8], off: usize) -> Result<u32, StyError> {
-    Ok(u32::from_le_bytes(read_arr::<4>(src, off)?))
+#[derive(Clone, Copy)]
+pub(crate) struct LeCursor<'a>(pub(crate) &'a [u8]);
+
+impl<'a> LeCursor<'a> {
+    #[inline]
+    pub(crate) const fn new(src: &'a [u8]) -> Self {
+        Self(src)
+    }
+    #[inline]
+    pub(crate) fn take(&mut self, n: usize, ctx: &'static str) -> Result<&'a [u8], StyError> {
+        let (h, t) = self
+            .0
+            .split_at_checked(n)
+            .ok_or(StyError::CorruptFormat(ctx))?;
+        self.0 = t;
+        Ok(h)
+    }
+    #[inline]
+    pub(crate) fn arr<const N: usize>(&mut self) -> Result<[u8; N], StyError> {
+        Ok(self.take(N, "truncated field")?.as_chunks::<N>().0[0])
+    }
+    #[inline]
+    pub(crate) fn u8(&mut self) -> Result<u8, StyError> {
+        Ok(self.arr::<1>()?[0])
+    }
+    #[inline]
+    pub(crate) fn u16(&mut self) -> Result<u16, StyError> {
+        Ok(u16::from_le_bytes(self.arr::<2>()?))
+    }
+    #[inline]
+    pub(crate) fn u32(&mut self) -> Result<u32, StyError> {
+        Ok(u32::from_le_bytes(self.arr::<4>()?))
+    }
+    #[inline]
+    pub(crate) fn u64(&mut self) -> Result<u64, StyError> {
+        Ok(u64::from_le_bytes(self.arr::<8>()?))
+    }
+    #[inline]
+    pub(crate) fn i64(&mut self) -> Result<i64, StyError> {
+        Ok(i64::from_le_bytes(self.arr::<8>()?))
+    }
+    #[inline]
+    pub(crate) fn i128(&mut self) -> Result<i128, StyError> {
+        Ok(i128::from_le_bytes(self.arr::<16>()?))
+    }
+    #[inline]
+    pub(crate) fn check_zeros(&mut self, n: usize, ctx: &'static str) -> Result<(), StyError> {
+        check_all_zero(self.take(n, ctx)?, ctx)
+    }
 }
 
-#[inline]
-pub(crate) fn read_u64_le(src: &[u8], off: usize) -> Result<u64, StyError> {
-    Ok(u64::from_le_bytes(read_arr::<8>(src, off)?))
-}
-
-#[inline]
-pub(crate) fn read_i128_le(src: &[u8], off: usize) -> Result<i128, StyError> {
-    Ok(i128::from_le_bytes(read_arr::<16>(src, off)?))
-}
-
-/// Decodes `src` as a packed little-endian array of `T` (`N` bytes each) via `.as_chunks::<N>()`.
 pub(crate) fn decode_le_vec<T, const N: usize>(
     src: &[u8],
     from_le: fn([u8; N]) -> T,
 ) -> Result<Vec<T>, StyError> {
     let (chunks, rem) = src.as_chunks::<N>();
     if !rem.is_empty() {
-        return Err(StyError::CorruptFormat("LE slice length misaligned"));
+        return Err(StyError::CorruptFormat("LE slice misaligned"));
     }
     let mut out = try_vec(chunks.len())?;
-    for &c in chunks {
-        out.push(from_le(c));
-    }
+    chunks.iter().for_each(|&c| out.push(from_le(c)));
     Ok(out)
 }
 
-#[inline]
-fn check_all_zero(slice: &[u8], ctx: &'static str) -> Result<(), StyError> {
-    if slice.iter().any(|&b| b != 0) {
-        return Err(StyError::InvalidReservedBytes(ctx));
-    }
-    Ok(())
-}
-
-// ============================================================================
-// Standard XXH64 (`seed = 0` for Schema Fingerprint and SBBF)
-// ============================================================================
-
-const XXH64_P1: u64 = 0x9E37_79B1_85EB_CA87;
-const XXH64_P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-const XXH64_P3: u64 = 0x1656_67B1_9E37_79F9;
-const XXH64_P4: u64 = 0x85EB_CA77_C2B2_AE63;
-const XXH64_P5: u64 = 0x27D4_EB2F_1656_67C5;
-
-#[inline(always)]
-const fn xxh64_round(acc: u64, lane: u64) -> u64 {
-    acc.wrapping_add(lane.wrapping_mul(XXH64_P2))
-        .rotate_left(31)
-        .wrapping_mul(XXH64_P1)
-}
-
-#[inline(always)]
-const fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
-    (acc ^ xxh64_round(0, val))
-        .wrapping_mul(XXH64_P1)
-        .wrapping_add(XXH64_P4)
-}
-
-/// Computes standard XXH64 over `input` with `seed` (pure safe `no_std` Rust).
-#[must_use]
-pub(crate) fn xxh64(input: &[u8], seed: u64) -> u64 {
-    let (stripes, rem) = input.as_chunks::<32>();
-    let mut h = if !stripes.is_empty() {
-        let mut v1 = seed.wrapping_add(XXH64_P1).wrapping_add(XXH64_P2);
-        let mut v2 = seed.wrapping_add(XXH64_P2);
-        let mut v3 = seed;
-        let mut v4 = seed.wrapping_sub(XXH64_P1);
-        for stripe in stripes {
-            let (lanes, _) = stripe.as_chunks::<8>();
-            v1 = xxh64_round(v1, u64::from_le_bytes(lanes[0]));
-            v2 = xxh64_round(v2, u64::from_le_bytes(lanes[1]));
-            v3 = xxh64_round(v3, u64::from_le_bytes(lanes[2]));
-            v4 = xxh64_round(v4, u64::from_le_bytes(lanes[3]));
-        }
-        let acc = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-        xxh64_merge_round(
-            xxh64_merge_round(xxh64_merge_round(xxh64_merge_round(acc, v1), v2), v3),
-            v4,
-        )
+pub(crate) fn encode_varbytes_table(
+    slices: &[&[u8]],
+    align_data: bool,
+    out: &mut Vec<u8>,
+) -> Result<(u32, u32), StyError> {
+    let off_b = slices
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(StyError::AddressSpaceOverflow)?;
+    let data_off = if align_data {
+        align_up_usize(off_b, 8)?
     } else {
-        seed.wrapping_add(XXH64_P5)
+        off_b
     };
-    h = h.wrapping_add(input.len() as u64);
-    let (u64s, rem) = rem.as_chunks::<8>();
-    for &c in u64s {
-        h ^= xxh64_round(0, u64::from_le_bytes(c));
-        h = h
-            .rotate_left(27)
-            .wrapping_mul(XXH64_P1)
-            .wrapping_add(XXH64_P4);
+    let pay_len = slices
+        .iter()
+        .try_fold(0usize, |a, s| a.checked_add(s.len()))
+        .ok_or(StyError::AddressSpaceOverflow)?;
+    let total = data_off
+        .checked_add(pay_len)
+        .ok_or(StyError::AddressSpaceOverflow)?;
+    let start = out.len();
+    try_reserve_bytes(out, total)?;
+    let mut cur = 0u32;
+    push_le!(out, 0u32);
+    for s in slices {
+        let len = u32::try_from(s.len()).map_err(|_| StyError::CorruptFormat("varbytes len"))?;
+        cur = cur
+            .checked_add(len)
+            .ok_or(StyError::CorruptFormat("varbytes off"))?;
+        push_le!(out, cur);
     }
-    let (u32s, rem) = rem.as_chunks::<4>();
-    for &c in u32s {
-        h ^= u64::from(u32::from_le_bytes(c)).wrapping_mul(XXH64_P1);
-        h = h
-            .rotate_left(23)
-            .wrapping_mul(XXH64_P2)
-            .wrapping_add(XXH64_P3);
+    out.resize(start + data_off, 0);
+    slices.iter().for_each(|s| out.extend_from_slice(s));
+    Ok((
+        u32::try_from(data_off).map_err(|_| StyError::CorruptFormat("aux_off"))?,
+        u32::try_from(total).map_err(|_| StyError::CorruptFormat("varbytes total"))?,
+    ))
+}
+
+pub(crate) fn decode_varbytes_table(
+    src: &[u8],
+    count: usize,
+    align_data: bool,
+    check_utf8: bool,
+) -> Result<(Vec<u32>, &[u8], usize), StyError> {
+    let off_b = count
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(StyError::AddressSpaceOverflow)?;
+    let data_start = if align_data {
+        align_up_usize(off_b, 8)?
+    } else {
+        off_b
+    };
+    let off_slice = checked_subslice(src, 0, off_b, "varbytes offsets")?;
+    if align_data {
+        check_all_zero(
+            checked_subslice(src, off_b, data_start - off_b, "varbytes pad")?,
+            "varbytes pad",
+        )?;
     }
-    for &b in rem {
-        h ^= u64::from(b).wrapping_mul(XXH64_P5);
-        h = h.rotate_left(11).wrapping_mul(XXH64_P1);
+    let offsets = decode_le_vec(off_slice, u32::from_le_bytes)?;
+    if offsets.first().copied() != Some(0) || offsets.windows(2).any(|w| w[1] < w[0]) {
+        return Err(StyError::CorruptFormat("invalid varbytes offsets"));
     }
-    h ^= h >> 33;
-    h = h.wrapping_mul(XXH64_P2);
-    h ^= h >> 29;
-    h = h.wrapping_mul(XXH64_P3);
-    h ^ (h >> 32)
+    let total_bytes = wire_len_to_usize(u64::from(*offsets.last().unwrap_or(&0)))?;
+    let payload = checked_subslice(src, data_start, total_bytes, "varbytes payload")?;
+    if check_utf8 {
+        let s =
+            core::str::from_utf8(payload).map_err(|_| StyError::CorruptFormat("invalid UTF-8"))?;
+        if offsets.iter().any(|&o| !s.is_char_boundary(o as usize)) {
+            return Err(StyError::CorruptFormat("UTF-8 char boundary"));
+        }
+    }
+    Ok((offsets, payload, data_start + total_bytes))
+}
+
+macro_rules! impl_bitpack_groups {
+    ($pack:ident, $unpack:ident, $ty:ty, $max:expr, $blen:expr, $p32:ident, $u32:ident) => {
+        pub(crate) fn $pack(vals: &[$ty], bw: u8, out: &mut Vec<u8>) -> Result<(), StyError> {
+            if vals.is_empty() || bw == 0 {
+                return Ok(());
+            }
+            let gb = usize::from(bw) * 4;
+            let bytes = vals
+                .len()
+                .div_ceil(32)
+                .checked_mul(gb)
+                .ok_or(StyError::AddressSpaceOverflow)?;
+            try_reserve_bytes(out, bytes)?;
+            let (mut tin, mut tout) = ([0 as $ty; 32], [0u8; $blen]);
+            let (chunks, rem) = vals.as_chunks::<32>();
+            for ch in chunks {
+                $p32(ch, bw, &mut tout[..gb]);
+                out.extend_from_slice(&tout[..gb]);
+            }
+            if !rem.is_empty() {
+                tin[..rem.len()].copy_from_slice(rem);
+                $p32(&tin, bw, &mut tout[..gb]);
+                out.extend_from_slice(&tout[..gb]);
+            }
+            Ok(())
+        }
+        pub(crate) fn $unpack(src: &[u8], count: usize, bw: u8) -> Result<Vec<$ty>, StyError> {
+            if bw > $max {
+                return Err(StyError::CorruptFormat("bit_width OOB"));
+            }
+            if bw == 0 {
+                return try_alloc_vec(count, 0 as $ty);
+            }
+            let (groups, gb) = (count.div_ceil(32), usize::from(bw) * 4);
+            let need = groups
+                .checked_mul(gb)
+                .ok_or(StyError::AddressSpaceOverflow)?;
+            if src.len() < need {
+                return Err(StyError::CorruptFormat("truncated bitpacked stream"));
+            }
+            let (mut out, mut tmp) = (try_vec(count)?, [0 as $ty; 32]);
+            for g in 0..groups {
+                $u32(&src[g * gb..(g + 1) * gb], bw, &mut tmp);
+                out.extend_from_slice(&tmp[..(count - g * 32).min(32)]);
+            }
+            Ok(out)
+        }
+    };
+}
+impl_bitpack_groups!(
+    pack_u32_groups,
+    unpack_u32_groups,
+    u32,
+    32,
+    128,
+    pack32_u32,
+    unpack32_u32
+);
+impl_bitpack_groups!(
+    pack_u64_groups,
+    unpack_u64_groups,
+    u64,
+    64,
+    256,
+    pack32_u64,
+    unpack32_u64
+);
+
+#[inline]
+pub(crate) fn read_u32_le(src: &[u8], off: usize) -> Result<u32, StyError> {
+    LeCursor::new(checked_subslice(src, off, 4, "truncated u32")?).u32()
 }
 
 // ============================================================================
 // StyHeader (64 B), StyPageFrameHeader (64 B), StyTrailer (64 B)
 // ============================================================================
 
-/// Fixed 64-byte `.sty` file header (`STYF v1.0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StyHeader {
-    pub(crate) major_version: u16,
-    pub(crate) minor_version: u16,
-    pub(crate) cap_flags: u64,
-    pub(crate) header_flags: u32,
-    pub(crate) page_align_exp: u8,
-    pub(crate) meta_align_exp: u8,
-    pub(crate) endian_tag: u8,
-    pub(crate) max_cascade: u8,
-    pub(crate) writer_epoch_or_seed: u64,
-    pub(crate) schema_fingerprint_xxh64: u64,
-}
+wire_record!(raw pub(crate) struct StyHeader (56, pad = 20, "sty header reserved") {
+    major_version: u16, minor_version: u16, cap_flags: u64, header_flags: u32,
+    page_align_exp: u8, meta_align_exp: u8, endian_tag: u8, max_cascade: u8,
+    writer_epoch_or_seed: u64, schema_fingerprint_xxh64: u64,
+});
 
 impl StyHeader {
     #[inline]
@@ -451,319 +645,165 @@ impl StyHeader {
     pub(crate) const fn page_align(&self) -> u64 {
         1u64 << self.page_align_exp
     }
-
     #[must_use]
     pub(crate) fn encode(&self) -> [u8; HEADER_LEN] {
-        let mut out = [0u8; HEADER_LEN];
-        out[0..4].copy_from_slice(&HEADER_MAGIC);
-        out[4..6].copy_from_slice(&self.major_version.to_le_bytes());
-        out[6..8].copy_from_slice(&self.minor_version.to_le_bytes());
-        out[8..16].copy_from_slice(&self.cap_flags.to_le_bytes());
-        out[16..20].copy_from_slice(&self.header_flags.to_le_bytes());
-        out[20..24].copy_from_slice(&[
-            self.page_align_exp,
-            self.meta_align_exp,
-            self.endian_tag,
-            self.max_cascade,
-        ]);
-        out[24..32].copy_from_slice(&self.writer_epoch_or_seed.to_le_bytes());
-        out[32..40].copy_from_slice(&self.schema_fingerprint_xxh64.to_le_bytes());
-        let crc = compute_masked_crc(&out[0..60]);
-        out[60..64].copy_from_slice(&crc.to_le_bytes());
-        out
+        let mut v = Vec::with_capacity(HEADER_LEN);
+        v.extend_from_slice(&HEADER_MAGIC);
+        self.encode_raw(&mut v);
+        push_le!(v, compute_masked_crc(&v));
+        v.as_chunks::<HEADER_LEN>().0[0]
     }
-
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, StyError> {
-        let hdr = checked_subslice(bytes, 0, HEADER_LEN, "truncated sty header")?;
-        verify_masked_crc(&hdr[0..60], read_u32_le(hdr, 60)?, "sty header")?;
-        if read_arr::<4>(hdr, 0)? != HEADER_MAGIC {
-            return Err(StyError::CorruptFormat("invalid sty header magic"));
-        }
-        let major_version = read_u16_le(hdr, 4)?;
-        if major_version != MAJOR_VERSION {
-            return Err(StyError::UnsupportedCapability(
-                "unsupported sty major version",
-            ));
-        }
-        let cap_flags = read_u64_le(hdr, 8)?;
-        if ((cap_flags & cap_flags::REQUIRED_REGION_MASK) & !cap_flags::KNOWN_REQUIRED_MASK) != 0 {
-            return Err(StyError::UnsupportedCapability(
-                "unknown mandatory capability",
-            ));
-        }
-        let header_flags = read_u32_le(hdr, 16)?;
-        if (header_flags & !header_flags::KNOWN_MASK) != 0 {
-            return Err(StyError::InvalidReservedBytes(
-                "unknown sty header_flags bit",
-            ));
-        }
-        let (page_align_exp, meta_align_exp, endian_tag, max_cascade) =
-            (hdr[20], hdr[21], hdr[22], hdr[23]);
-        if !(MIN_PAGE_ALIGN_EXP..=MAX_PAGE_ALIGN_EXP).contains(&page_align_exp)
-            || meta_align_exp != META_ALIGN_EXP
-            || endian_tag != ENDIAN_TAG_LE
+        let h = checked_subslice(bytes, 0, HEADER_LEN, "truncated sty header")?;
+        verify_masked_crc(&h[..60], read_u32_le(h, 60)?, "sty header")?;
+        ensure(h[..4] == HEADER_MAGIC, "invalid sty header magic")?;
+        let s = Self::decode_raw(h[4..60].try_into().unwrap())?;
+        if s.major_version != MAJOR_VERSION
+            || ((s.cap_flags & cap_flags::REQUIRED_REGION_MASK) & !cap_flags::KNOWN_REQUIRED_MASK)
+                != 0
         {
-            return Err(StyError::CorruptFormat("invalid sty header layout tags"));
+            return Err(StyError::UnsupportedCapability("unsupported version/cap"));
         }
-        if max_cascade > MAX_CASCADE {
+        ensure_zero(
+            (s.header_flags & !header_flags::KNOWN_MASK) == 0,
+            "sty header_flags",
+        )?;
+        ensure(
+            (MIN_PAGE_ALIGN_EXP..=MAX_PAGE_ALIGN_EXP).contains(&s.page_align_exp)
+                && s.meta_align_exp == META_ALIGN_EXP
+                && s.endian_tag == ENDIAN_TAG_LE,
+            "invalid sty header layout tags",
+        )?;
+        if s.max_cascade > MAX_CASCADE {
             return Err(StyError::InvalidCascadeSpec("header max_cascade > 2"));
         }
-        check_all_zero(&hdr[40..60], "sty header reserved bytes")?;
-        Ok(Self {
-            major_version,
-            minor_version: read_u16_le(hdr, 6)?,
-            cap_flags,
-            header_flags,
-            page_align_exp,
-            meta_align_exp,
-            endian_tag,
-            max_cascade,
-            writer_epoch_or_seed: read_u64_le(hdr, 24)?,
-            schema_fingerprint_xxh64: read_u64_le(hdr, 32)?,
-        })
+        Ok(s)
     }
 }
 
-/// Fixed 64-byte page frame header (`STYP`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StyPageFrameHeader {
-    pub(crate) page_kind: PageKind,
-    pub(crate) cascade_depth: u8,
-    pub(crate) stage0_codec: Stage0Codec,
-    pub(crate) stage1_codec: BlockCodec,
-    pub(crate) stripe_ordinal: u32,
-    pub(crate) physical_col_id: u32,
-    pub(crate) first_row_in_stripe: u32,
-    pub(crate) row_count: u32,
-    pub(crate) null_count: u32,
-    pub(crate) stored_payload_len: u32,
-    pub(crate) logical_stage_len: u32,
-    pub(crate) uncompressed_logical_len: u32,
-    pub(crate) validity_byte_len: u32,
-    pub(crate) aux_buffer_offset: u32,
-    pub(crate) page_flags: u32,
-    pub(crate) payload_crc32c_masked: u32,
-}
+wire_record!(raw pub(crate) struct StyPageFrameHeader (56) {
+    page_kind: PageKind, cascade_depth: u8, stage0_codec: Stage0Codec, stage1_codec: BlockCodec,
+    stripe_ordinal: u32, physical_col_id: u32, first_row_in_stripe: u32, row_count: u32,
+    null_count: u32, stored_payload_len: u32, logical_stage_len: u32,
+    uncompressed_logical_len: u32, validity_byte_len: u32, aux_buffer_offset: u32,
+    page_flags: u32, _reserved: u32, payload_crc32c_masked: u32,
+});
 
 impl StyPageFrameHeader {
     #[must_use]
     pub(crate) fn encode(&self) -> [u8; PAGE_HEADER_LEN] {
-        let mut out = [0u8; PAGE_HEADER_LEN];
-        out[0..4].copy_from_slice(&PAGE_MAGIC);
-        out[4..8].copy_from_slice(&[
-            self.page_kind as u8,
-            self.cascade_depth,
-            self.stage0_codec as u8,
-            self.stage1_codec as u8,
-        ]);
-        let words = [
-            self.stripe_ordinal,
-            self.physical_col_id,
-            self.first_row_in_stripe,
-            self.row_count,
-            self.null_count,
-            self.stored_payload_len,
-            self.logical_stage_len,
-            self.uncompressed_logical_len,
-            self.validity_byte_len,
-            self.aux_buffer_offset,
-            self.page_flags,
-            0,
-            self.payload_crc32c_masked,
-        ];
-        for (i, w) in words.iter().enumerate() {
-            out[8 + i * 4..12 + i * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        let crc = compute_masked_crc(&out[0..60]);
-        out[60..64].copy_from_slice(&crc.to_le_bytes());
-        out
+        let mut v = Vec::with_capacity(PAGE_HEADER_LEN);
+        v.extend_from_slice(&PAGE_MAGIC);
+        self.encode_raw(&mut v);
+        push_le!(v, compute_masked_crc(&v));
+        v.as_chunks::<PAGE_HEADER_LEN>().0[0]
     }
-
     pub(crate) fn decode(
         bytes: &[u8],
         max_cascade: u8,
         max_page_bytes: usize,
     ) -> Result<Self, StyError> {
-        let hdr = checked_subslice(bytes, 0, PAGE_HEADER_LEN, "truncated page header")?;
-        verify_masked_crc(&hdr[0..60], read_u32_le(hdr, 60)?, "page frame header")?;
-        if read_arr::<4>(hdr, 0)? != PAGE_MAGIC {
-            return Err(StyError::CorruptFormat("invalid page frame magic"));
-        }
-        let page_kind = PageKind::from_u8(hdr[4])?;
-        let cascade_depth = hdr[5];
-        let stage0_codec = Stage0Codec::from_u8(hdr[6])?;
-        let stage1_codec = BlockCodec::from_u8(hdr[7])?;
-        validate_cascade(cascade_depth, stage0_codec, stage1_codec, max_cascade)?;
-        check_all_zero(&hdr[52..56], "page header reserved bytes")?;
-
-        let (row_count, null_count) = (read_u32_le(hdr, 20)?, read_u32_le(hdr, 24)?);
-        let (stored_payload_len, logical_stage_len, uncompressed_logical_len) = (
-            read_u32_le(hdr, 28)?,
-            read_u32_le(hdr, 32)?,
-            read_u32_le(hdr, 36)?,
-        );
-        let (validity_byte_len, aux_buffer_offset, page_flags) = (
-            read_u32_le(hdr, 40)?,
-            read_u32_le(hdr, 44)?,
-            read_u32_le(hdr, 48)?,
-        );
-        if null_count > row_count {
-            return Err(StyError::CorruptFormat("page null_count > row_count"));
-        }
-        if (page_flags & !page_flags::KNOWN_MASK) != 0 {
-            return Err(StyError::InvalidReservedBytes("unknown page_flags bit"));
-        }
-        if stage1_codec == BlockCodec::None && logical_stage_len != stored_payload_len {
-            return Err(StyError::CorruptFormat("uncompressed page len mismatch"));
-        }
+        let h = checked_subslice(bytes, 0, PAGE_HEADER_LEN, "truncated page header")?;
+        verify_masked_crc(&h[..60], read_u32_le(h, 60)?, "page frame header")?;
+        ensure(h[..4] == PAGE_MAGIC, "invalid page magic")?;
+        let s = Self::decode_raw(h[4..60].try_into().unwrap())?;
+        validate_cascade(s.cascade_depth, s.stage0_codec, s.stage1_codec, max_cascade)?;
+        ensure_zero(
+            s._reserved == 0 && (s.page_flags & !page_flags::KNOWN_MASK) == 0,
+            "page header reserved/flags",
+        )?;
+        ensure(
+            s.null_count <= s.row_count
+                && (s.stage1_codec != BlockCodec::None
+                    || s.logical_stage_len == s.stored_payload_len),
+            "invalid page counts/len",
+        )?;
         let cap = max_page_bytes.min(MAX_PAGE_UNCOMPRESSED_BYTES);
-        if wire_len_to_usize(u64::from(uncompressed_logical_len))? > cap {
+        if wire_len_to_usize(u64::from(s.row_count))? > cap
+            || wire_len_to_usize(u64::from(s.uncompressed_logical_len))? > cap
+        {
             return Err(StyError::DecompressionBombOrMismatch("page exceeds cap"));
         }
         check_decompression_budget(
-            wire_len_to_usize(u64::from(stored_payload_len))?,
-            wire_len_to_usize(u64::from(logical_stage_len))?,
+            wire_len_to_usize(u64::from(s.stored_payload_len))?,
+            wire_len_to_usize(u64::from(s.logical_stage_len))?,
             cap,
             "page logical stage",
         )?;
-        if validity_byte_len > logical_stage_len
-            || (validity_byte_len & 7) != 0
-            || aux_buffer_offset > logical_stage_len
-            || (aux_buffer_offset & 7) != 0
-        {
-            return Err(StyError::CorruptFormat("invalid page bitmap/aux offset"));
-        }
-        let expected_val = if null_count == 0 || null_count == row_count {
+        let exp_val = if s.null_count == 0 || s.null_count == s.row_count {
             0
         } else {
-            align_up_8(u64::from(row_count).div_ceil(8))?
+            align_up_8(u64::from(s.row_count).div_ceil(8))?
         };
-        if u64::from(validity_byte_len) != expected_val {
-            return Err(StyError::CorruptFormat("validity_byte_len mismatch"));
-        }
-        Ok(Self {
-            page_kind,
-            cascade_depth,
-            stage0_codec,
-            stage1_codec,
-            stripe_ordinal: read_u32_le(hdr, 8)?,
-            physical_col_id: read_u32_le(hdr, 12)?,
-            first_row_in_stripe: read_u32_le(hdr, 16)?,
-            row_count,
-            null_count,
-            stored_payload_len,
-            logical_stage_len,
-            uncompressed_logical_len,
-            validity_byte_len,
-            aux_buffer_offset,
-            page_flags,
-            payload_crc32c_masked: read_u32_le(hdr, 56)?,
-        })
+        ensure(
+            s.validity_byte_len <= s.logical_stage_len
+                && (s.validity_byte_len & 7) == 0
+                && s.aux_buffer_offset <= s.logical_stage_len
+                && (s.aux_buffer_offset & 7) == 0
+                && u64::from(s.validity_byte_len) == exp_val,
+            "invalid page bitmap/aux offset",
+        )?;
+        Ok(s)
     }
 }
 
-/// Fixed 64-byte file trailer ending in reversed magic `"FYTS"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StyTrailer {
-    pub(crate) footer_offset: u64,
-    pub(crate) footer_stored_len: u32,
-    pub(crate) footer_uncompressed_len: u32,
-    pub(crate) footer_codec: BlockCodec,
-    pub(crate) footer_flags: u8,
-    pub(crate) major_version: u16,
-    pub(crate) stripe_count: u32,
-    pub(crate) column_count: u32,
-    pub(crate) total_row_count: u64,
-    pub(crate) aux_slab_count: u32,
-    pub(crate) footer_crc32c_masked: u32,
-    pub(crate) file_size_bytes: u64,
-}
+wire_record!(raw pub(crate) struct StyTrailer (56, pad = 4, "sty trailer reserved") {
+    footer_offset: u64, footer_stored_len: u32, footer_uncompressed_len: u32,
+    footer_codec: BlockCodec, footer_flags: u8, major_version: u16, stripe_count: u32,
+    column_count: u32, total_row_count: u64, aux_slab_count: u32,
+    footer_crc32c_masked: u32, file_size_bytes: u64,
+});
 
 impl StyTrailer {
     #[must_use]
     pub(crate) fn encode(&self) -> [u8; TRAILER_LEN] {
-        let mut out = [0u8; TRAILER_LEN];
-        out[0..8].copy_from_slice(&self.footer_offset.to_le_bytes());
-        out[8..12].copy_from_slice(&self.footer_stored_len.to_le_bytes());
-        out[12..16].copy_from_slice(&self.footer_uncompressed_len.to_le_bytes());
-        out[16] = self.footer_codec as u8;
-        out[17] = self.footer_flags;
-        out[18..20].copy_from_slice(&self.major_version.to_le_bytes());
-        out[20..24].copy_from_slice(&self.stripe_count.to_le_bytes());
-        out[24..28].copy_from_slice(&self.column_count.to_le_bytes());
-        out[28..36].copy_from_slice(&self.total_row_count.to_le_bytes());
-        out[36..40].copy_from_slice(&self.aux_slab_count.to_le_bytes());
-        out[40..44].copy_from_slice(&self.footer_crc32c_masked.to_le_bytes());
-        out[44..52].copy_from_slice(&self.file_size_bytes.to_le_bytes());
-        let crc = compute_masked_crc(&out[0..56]);
-        out[56..60].copy_from_slice(&crc.to_le_bytes());
-        out[60..64].copy_from_slice(&TRAILER_MAGIC);
-        out
+        let mut v = Vec::with_capacity(TRAILER_LEN);
+        self.encode_raw(&mut v);
+        push_le!(v, compute_masked_crc(&v));
+        v.extend_from_slice(&TRAILER_MAGIC);
+        v.as_chunks::<TRAILER_LEN>().0[0]
     }
-
     pub(crate) fn decode(bytes: &[u8], max_footer_bytes: usize) -> Result<Self, StyError> {
         let tr = checked_subslice(bytes, 0, TRAILER_LEN, "truncated sty trailer")?;
-        if read_arr::<4>(tr, 60)? != TRAILER_MAGIC {
-            return Err(StyError::CorruptFormat("invalid sty trailer magic"));
+        ensure(tr[60..64] == TRAILER_MAGIC, "invalid trailer magic")?;
+        verify_masked_crc(&tr[..56], read_u32_le(tr, 56)?, "sty trailer")?;
+        let s = Self::decode_raw(tr[..56].try_into().unwrap())?;
+        let _ = BlockCodec::from_footer_u8(s.footer_codec as u8)?;
+        ensure_zero(
+            (s.footer_flags & !footer_flags::KNOWN_MASK) == 0,
+            "footer_flags",
+        )?;
+        if s.major_version != MAJOR_VERSION {
+            return Err(StyError::UnsupportedCapability("unsupported trailer ver"));
         }
-        verify_masked_crc(&tr[0..56], read_u32_le(tr, 56)?, "sty trailer")?;
-        check_all_zero(&tr[52..56], "sty trailer reserved bytes")?;
-
-        let footer_offset = read_u64_le(tr, 0)?;
-        let footer_stored_len = read_u32_le(tr, 8)?;
-        let footer_uncompressed_len = read_u32_le(tr, 12)?;
-        let footer_codec = BlockCodec::from_footer_u8(tr[16])?;
-        let footer_flags = tr[17];
-        let major_version = read_u16_le(tr, 18)?;
-        let column_count = read_u32_le(tr, 24)?;
-        let file_size_bytes = read_u64_le(tr, 44)?;
-
-        if (footer_flags & !footer_flags::KNOWN_MASK) != 0 {
-            return Err(StyError::InvalidReservedBytes("unknown footer_flags bit"));
-        }
-        if major_version != MAJOR_VERSION {
-            return Err(StyError::UnsupportedCapability(
-                "unsupported trailer version",
-            ));
-        }
-        if file_size_bytes < MIN_FILE_SIZE
-            || footer_offset < HEADER_LEN as u64
-            || (footer_offset & 7) != 0
-        {
-            return Err(StyError::CorruptFormat("invalid trailer size/offset"));
-        }
+        ensure(
+            s.file_size_bytes >= MIN_FILE_SIZE
+                && s.footer_offset >= HEADER_LEN as u64
+                && (s.footer_offset & 7) == 0,
+            "invalid trailer size/offset",
+        )?;
         let cap = max_footer_bytes.min(MAX_FOOTER_UNCOMPRESSED_BYTES);
-        let uncomp = wire_len_to_usize(u64::from(footer_uncompressed_len))?;
-        let stored = wire_len_to_usize(u64::from(footer_stored_len))?;
+        let (uncomp, stored) = (
+            wire_len_to_usize(u64::from(s.footer_uncompressed_len))?,
+            wire_len_to_usize(u64::from(s.footer_stored_len))?,
+        );
         if uncomp < FOOTER_HEADER_LEN || uncomp > cap {
             return Err(StyError::DecompressionBombOrMismatch("footer len OOB"));
         }
-        if footer_codec == BlockCodec::None && stored != uncomp {
-            return Err(StyError::CorruptFormat("uncompressed footer len mismatch"));
-        }
+        ensure(
+            s.footer_codec != BlockCodec::None || stored == uncomp,
+            "uncompressed footer len mismatch",
+        )?;
         check_decompression_budget(stored, uncomp, cap, "sty footer")?;
-        let footer_end = footer_offset
-            .checked_add(align_up_8(u64::from(footer_stored_len))?)
+        let fend = s
+            .footer_offset
+            .checked_add(align_up_8(u64::from(s.footer_stored_len))?)
             .ok_or(StyError::CorruptFormat("footer end overflow"))?;
-        if footer_end != file_size_bytes - (TRAILER_LEN as u64) {
-            return Err(StyError::CorruptFormat("footer does not abut trailer"));
-        }
-        if wire_len_to_usize(u64::from(column_count))? > MAX_SCHEMA_COLUMNS {
-            return Err(StyError::CorruptFormat("column_count exceeds hard limit"));
-        }
-        Ok(Self {
-            footer_offset,
-            footer_stored_len,
-            footer_uncompressed_len,
-            footer_codec,
-            footer_flags,
-            major_version,
-            stripe_count: read_u32_le(tr, 20)?,
-            column_count,
-            total_row_count: read_u64_le(tr, 28)?,
-            aux_slab_count: read_u32_le(tr, 36)?,
-            footer_crc32c_masked: read_u32_le(tr, 40)?,
-            file_size_bytes,
-        })
+        ensure(
+            fend == s.file_size_bytes - (TRAILER_LEN as u64)
+                && wire_len_to_usize(u64::from(s.column_count))? <= MAX_SCHEMA_COLUMNS,
+            "trailer alignment/col limit",
+        )?;
+        Ok(s)
     }
 }

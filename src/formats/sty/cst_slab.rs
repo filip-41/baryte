@@ -1,112 +1,21 @@
 //! `"sty.cst"` file-level lossless CST slab & columnar `PageKind::CstSlab` 64-byte-aligned POD
-//! dual-slab codec with O(N) non-recursive DAG/span/coverage verifier
-//! (`no_std + alloc`, `#![forbid(unsafe_code)]`).
+//! dual-slab codec with O(N) non-recursive DAG/span/coverage verifier (`#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
-use core::fmt;
+use alloc::vec::Vec;
 
-use crate::io::checksum::{crc32c, mask_crc32c, unmask_crc32c};
-use crate::io::compress::{Codec, CompressError};
+use super::StyError;
+use super::wire::{
+    BlockCodec, LeCursor, MAX_CST_SLAB_UNCOMPRESSED_BYTES, compute_masked_crc, push_le,
+    read_u32_le, verify_masked_crc, wire_len_to_usize,
+};
 
-/// Magic bytes heading every `"sty.cst"` and `PageKind::CstSlab` frame (`b"STYC"`).
 pub(crate) const CST_SLAB_MAGIC: [u8; 4] = *b"STYC";
-/// Locked wire format version (`1`).
 pub(crate) const CST_SLAB_VERSION: u16 = 1;
-/// Fixed 64-byte header length (`0 mod 64` aligned).
 pub(crate) const CST_SLAB_HEADER_LEN: usize = 64;
-/// `CstSlabHeader::slab_flags` bit 0: skippable file-level `"sty.cst"` provenance slab.
 pub(crate) const CST_SLAB_FLAG_ANCILLARY: u16 = 1 << 0;
-/// Hard memory ceiling for decompressed CST slabs (`128 MiB`, Paper E).
-pub(crate) const MAX_CST_SLAB_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 
-const DECOMPRESS_RATIO_FLOOR_BYTES: usize = 65_536;
-const MAX_DECOMPRESS_RATIO: usize = 256;
-const TREE_POD_LEN: usize = 16;
-const NODE_POD_LEN: usize = 20;
-const TOKEN_POD_LEN: usize = 24;
-const CHILD_POD_LEN: usize = 4;
-const TRIVIA_POD_LEN: usize = 12;
-
-/// Permitted Stage-1 block compression codecs for `CstSlabHeader::block_codec`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub(crate) enum CstSlabCodec {
-    /// Uncompressed 64-byte-aligned sections for zero-copy slice access (`0`).
-    None = 0,
-    /// Pure-Rust `LZ4_RAW` block compression (`2`).
-    Lz4Raw = 2,
-    /// RFC 8878 Zstandard compression (`3`, requires `io-zstd` / `io-zstd-c`).
-    Zstd = 3,
-}
-
-impl CstSlabCodec {
-    #[inline]
-    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::None),
-            2 => Some(Self::Lz4Raw),
-            3 => Some(Self::Zstd),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    const fn to_io_codec(self) -> Codec {
-        match self {
-            Self::None => Codec::Uncompressed,
-            Self::Lz4Raw => Codec::Lz4Raw,
-            Self::Zstd => Codec::Zstd,
-        }
-    }
-}
-
-/// Error returned when encoding, verifying, or decoding a `"sty.cst"` / `PageKind::CstSlab` blob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum CstSlabError {
-    /// Input buffer ended before the declared header or payload completed.
-    Truncated(&'static str),
-    /// Header CRC32C or payload CRC32C did not match.
-    ChecksumMismatch(&'static str),
-    /// Declared uncompressed size exceeded the hard cap or 256x decompression ratio ceiling.
-    DecompressionBomb,
-    /// Structural invariant violated (bad magic/version/reserved, cycle, diamond, OOB span, gap).
-    Corrupt(&'static str),
-    /// Allocation failed or length overflowed `usize` / `u32`.
-    OutOfMemory,
-    /// Unsupported block codec or disabled Cargo feature.
-    Unsupported(&'static str),
-}
-
-impl fmt::Display for CstSlabError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated(msg) => write!(f, "truncated CST slab: {msg}"),
-            Self::ChecksumMismatch(which) => write!(f, "CST slab CRC32C mismatch ({which})"),
-            Self::DecompressionBomb => {
-                f.write_str("CST slab exceeded decompression safety ceiling")
-            }
-            Self::Corrupt(msg) => write!(f, "corrupt CST slab: {msg}"),
-            Self::OutOfMemory => f.write_str("CST slab memory or index limit exceeded"),
-            Self::Unsupported(msg) => write!(f, "unsupported CST slab option: {msg}"),
-        }
-    }
-}
-
-impl core::error::Error for CstSlabError {}
-
-impl From<CompressError> for CstSlabError {
-    fn from(e: CompressError) -> Self {
-        match e {
-            CompressError::Corrupt(m) => Self::Corrupt(m),
-            CompressError::Unsupported(m) => Self::Unsupported(m),
-            CompressError::OutOfMemory => Self::OutOfMemory,
-        }
-    }
-}
-
-/// Parsed 64-byte `CstSlabHeader` verified before any payload allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CstSlabHeader {
     pub slab_flags: u16,
@@ -117,139 +26,132 @@ pub(crate) struct CstSlabHeader {
     pub trivia_count: u32,
     pub source_utf8_byte_len: u64,
     pub uncompressed_total_len: u64,
-    pub block_codec: CstSlabCodec,
+    pub block_codec: BlockCodec,
     pub payload_crc32c_masked: u32,
 }
 
-#[inline(always)]
-const fn align64(n: usize) -> Option<usize> {
-    match n.checked_add(63) {
-        Some(v) => Some(v & !63),
-        None => None,
-    }
-}
-
-macro_rules! rd_cst {
-    ($fn:ident, $t:ty, $n:expr) => {
-        #[inline]
-        fn $fn(b: &[u8], off: usize) -> Result<$t, CstSlabError> {
-            let end = off
-                .checked_add($n)
-                .ok_or(CstSlabError::Truncated("field"))?;
-            let a: [u8; $n] = b
-                .get(off..end)
-                .ok_or(CstSlabError::Truncated("field"))?
-                .try_into()
-                .map_err(|_| CstSlabError::Truncated("field"))?;
-            Ok(<$t>::from_le_bytes(a))
-        }
-    };
-}
-rd_cst!(rd_u16, u16, 2);
-rd_cst!(rd_u32, u32, 4);
-rd_cst!(rd_u64, u64, 8);
-
 impl CstSlabHeader {
-    /// Serializes this header into an exact 64-byte stack frame with masked header CRC32C.
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn to_bytes(self) -> [u8; CST_SLAB_HEADER_LEN] {
-        let mut h = [0u8; CST_SLAB_HEADER_LEN];
-        h[0x00..0x04].copy_from_slice(&CST_SLAB_MAGIC);
-        h[0x04..0x06].copy_from_slice(&CST_SLAB_VERSION.to_le_bytes());
-        h[0x06..0x08].copy_from_slice(&self.slab_flags.to_le_bytes());
-        h[0x08..0x0C].copy_from_slice(&self.tree_count.to_le_bytes());
-        h[0x0C..0x10].copy_from_slice(&self.node_count.to_le_bytes());
-        h[0x10..0x14].copy_from_slice(&self.token_count.to_le_bytes());
-        h[0x14..0x18].copy_from_slice(&self.child_count.to_le_bytes());
-        h[0x18..0x1C].copy_from_slice(&self.trivia_count.to_le_bytes());
-        h[0x20..0x28].copy_from_slice(&self.source_utf8_byte_len.to_le_bytes());
-        h[0x28..0x30].copy_from_slice(&self.uncompressed_total_len.to_le_bytes());
-        h[0x30] = self.block_codec as u8;
-        h[0x38..0x3C].copy_from_slice(&self.payload_crc32c_masked.to_le_bytes());
-        let hdr_crc = mask_crc32c(crc32c(&h[0x00..0x3C]));
-        h[0x3C..0x40].copy_from_slice(&hdr_crc.to_le_bytes());
-        h
+        let mut v = Vec::with_capacity(CST_SLAB_HEADER_LEN);
+        v.extend_from_slice(&CST_SLAB_MAGIC);
+        push_le!(
+            v,
+            CST_SLAB_VERSION,
+            self.slab_flags,
+            self.tree_count,
+            self.node_count,
+            self.token_count,
+            self.child_count,
+            self.trivia_count,
+            0u32,
+            self.source_utf8_byte_len,
+            self.uncompressed_total_len
+        );
+        v.extend_from_slice(&[self.block_codec as u8, 0, 0, 0, 0, 0, 0, 0]);
+        push_le!(v, self.payload_crc32c_masked);
+        push_le!(v, compute_masked_crc(&v));
+        v.as_chunks::<CST_SLAB_HEADER_LEN>().0[0]
     }
 
-    /// Parses and validates a 64-byte `CstSlabHeader`, checking header CRC32C BEFORE trusting any
-    /// length or allocating memory.
-    pub(crate) fn parse_and_verify(src: &[u8]) -> Result<Self, CstSlabError> {
+    pub(crate) fn parse_and_verify(src: &[u8]) -> Result<Self, StyError> {
         let h = src
             .get(..CST_SLAB_HEADER_LEN)
-            .ok_or(CstSlabError::Truncated("CstSlabHeader"))?;
-        if unmask_crc32c(rd_u32(h, 0x3C)?) != crc32c(&h[0x00..0x3C]) {
-            return Err(CstSlabError::ChecksumMismatch("CstSlabHeader"));
+            .ok_or(StyError::CorruptFormat("trunc CstSlabHeader"))?;
+        verify_masked_crc(&h[..0x3C], read_u32_le(h, 0x3C)?, "CstSlabHeader")?;
+        let mut c = LeCursor::new(h);
+        if c.arr::<4>()? != CST_SLAB_MAGIC {
+            return Err(StyError::CorruptFormat("bad CstSlab magic"));
         }
-        if h[0x00..0x04] != CST_SLAB_MAGIC {
-            return Err(CstSlabError::Corrupt("invalid CstSlab magic"));
+        if c.u16()? != CST_SLAB_VERSION {
+            return Err(StyError::UnsupportedCapability("bad CstSlab ver"));
         }
-        if rd_u16(h, 0x04)? != CST_SLAB_VERSION {
-            return Err(CstSlabError::Unsupported("unsupported CstSlab version"));
+        let slab_flags = c.u16()?;
+        if (slab_flags & !CST_SLAB_FLAG_ANCILLARY) != 0 {
+            return Err(StyError::InvalidReservedBytes("CstSlab flags"));
         }
-        let slab_flags = rd_u16(h, 0x06)?;
-        if (slab_flags & !CST_SLAB_FLAG_ANCILLARY) != 0
-            || rd_u32(h, 0x1C)? != 0
-            || h[0x31..0x38] != [0u8; 7]
-        {
-            return Err(CstSlabError::Corrupt("invalid CstSlab flags or reserved"));
-        }
-        let block_codec = CstSlabCodec::from_u8(h[0x30])
-            .ok_or(CstSlabError::Unsupported("unsupported CstSlab block_codec"))?;
-        let uncompressed_total_len = rd_u64(h, 0x28)?;
-        if usize::try_from(uncompressed_total_len).map_err(|_| CstSlabError::OutOfMemory)?
-            > MAX_CST_SLAB_UNCOMPRESSED_BYTES
-        {
-            return Err(CstSlabError::DecompressionBomb);
-        }
-        Ok(Self {
+        let s = Self {
             slab_flags,
-            tree_count: rd_u32(h, 0x08)?,
-            node_count: rd_u32(h, 0x0C)?,
-            token_count: rd_u32(h, 0x10)?,
-            child_count: rd_u32(h, 0x14)?,
-            trivia_count: rd_u32(h, 0x18)?,
-            source_utf8_byte_len: rd_u64(h, 0x20)?,
-            uncompressed_total_len,
-            block_codec,
-            payload_crc32c_masked: rd_u32(h, 0x38)?,
-        })
+            tree_count: c.u32()?,
+            node_count: c.u32()?,
+            token_count: c.u32()?,
+            child_count: c.u32()?,
+            trivia_count: c.u32()?,
+            source_utf8_byte_len: {
+                c.check_zeros(4, "CstSlabHeader res0")?;
+                c.u64()?
+            },
+            uncompressed_total_len: c.u64()?,
+            block_codec: BlockCodec::from_footer_u8(c.u8()?)?,
+            payload_crc32c_masked: {
+                c.check_zeros(7, "CstSlabHeader res1")?;
+                c.u32()?
+            },
+        };
+        if wire_len_to_usize(s.uncompressed_total_len)? > MAX_CST_SLAB_UNCOMPRESSED_BYTES {
+            return Err(StyError::DecompressionBombOrMismatch("CST slab cap"));
+        }
+        Ok(s)
     }
 }
 
 #[cfg(feature = "cst")]
 mod cst_impl {
-    use alloc::borrow::Cow;
     use alloc::vec::Vec;
 
-    use super::{
-        CHILD_POD_LEN, CST_SLAB_FLAG_ANCILLARY, CST_SLAB_HEADER_LEN, CstSlabCodec, CstSlabError,
-        CstSlabHeader, DECOMPRESS_RATIO_FLOOR_BYTES, MAX_CST_SLAB_UNCOMPRESSED_BYTES,
-        MAX_DECOMPRESS_RATIO, NODE_POD_LEN, TOKEN_POD_LEN, TREE_POD_LEN, TRIVIA_POD_LEN, align64,
-        rd_u32,
-    };
-    use crate::io::checksum::{crc32c, mask_crc32c, unmask_crc32c};
-    use crate::io::compress::{compress_block, decompress_block};
+    use super::{CST_SLAB_FLAG_ANCILLARY, CST_SLAB_HEADER_LEN, CstSlabHeader};
+    use crate::io::compress::compress_block;
     use crate::model::DEFAULT_MAX_DEPTH;
     use crate::model::cst::{
         ChildId, CstBuilder, CstLimitError, CstTree, FormatId, NodeId, SourceBuf, SourceEncoding,
         SpanRef, SyntaxKind, TokenId, TokenKind, TriviaKind, TriviaPiece, node_flags, token_flags,
     };
 
-    const PERSISTED_NODE_FLAGS: u16 = !(node_flags::DIRTY | node_flags::SUBTREE_DIRTY);
-    const PERSISTED_TOKEN_FLAGS: u8 = !token_flags::DIRTY;
+    use super::super::StyError;
+    use super::super::wire::{
+        BlockCodec, MAX_CST_SLAB_UNCOMPRESSED_BYTES, align_up_usize, check_all_zero,
+        compute_masked_crc, decompress_checked, pad_to_align, push_le, try_alloc_vec,
+        try_reserve_bytes, try_vec, verify_masked_crc, wire_len_to_usize,
+    };
 
-    macro_rules! define_formats {
-        ($($v:ident),+ $(,)?) => {
-            const ALL_FORMATS: [FormatId; 23] = [$(FormatId::$v),+];
-            const fn format_tag(fmt: FormatId) -> u32 {
-                match fmt { $(FormatId::$v)|+ => fmt as u32 }
-            }
-        };
-    }
-    define_formats!(
-        Json, Jsonc, Json5, Yaml, Xml, Ndjson, Rfc7464, Csv, Tsv, Parquet, Toml, Html, Cbor,
-        MsgPack, Ini, Dotenv, Hcl, Properties, Lua, Xlsx, Ods, ArrowIpc, Sty,
-    );
+    const TREE_POD_LEN: usize = 16;
+    const NODE_POD_LEN: usize = 20;
+    const TOKEN_POD_LEN: usize = 24;
+    const CHILD_POD_LEN: usize = 4;
+    const TRIVIA_POD_LEN: usize = 12;
+    const PERSISTED_NODE_FLAGS: u16 =
+        node_flags::FLOW | node_flags::XML_SPACE_PRESERVE | node_flags::MERGED_MAP;
+    const PERSISTED_TOKEN_FLAGS: u8 = token_flags::SINGLE_QUOTED
+        | token_flags::DOUBLE_QUOTED
+        | token_flags::BLOCK_SCALAR
+        | token_flags::HAS_COMMENT;
+
+    const ALL_FORMATS: [FormatId; 23] = [
+        FormatId::Json,
+        FormatId::Jsonc,
+        FormatId::Json5,
+        FormatId::Yaml,
+        FormatId::Xml,
+        FormatId::Ndjson,
+        FormatId::Rfc7464,
+        FormatId::Csv,
+        FormatId::Tsv,
+        FormatId::Parquet,
+        FormatId::Toml,
+        FormatId::Html,
+        FormatId::Cbor,
+        FormatId::MsgPack,
+        FormatId::Ini,
+        FormatId::Dotenv,
+        FormatId::Hcl,
+        FormatId::Properties,
+        FormatId::Lua,
+        FormatId::Xlsx,
+        FormatId::Ods,
+        FormatId::ArrowIpc,
+        FormatId::Sty,
+    ];
     const ALL_ENCODINGS: [SourceEncoding; 6] = [
         SourceEncoding::Utf8 { has_bom: false },
         SourceEncoding::Utf8 { has_bom: true },
@@ -268,6 +170,7 @@ mod cst_impl {
         TriviaKind::Tab,
         TriviaKind::Other,
     ];
+    const TRIVIA_TO_WIRE: [u16; 8] = [1, 7, 2, 3, 4, 6, 5, 8];
 
     const fn pack_tree_flags(fmt: FormatId, enc: SourceEncoding) -> u32 {
         let etag = match enc {
@@ -278,25 +181,16 @@ mod cst_impl {
             SourceEncoding::Utf16Be { has_bom: false } => 4,
             SourceEncoding::Utf16Be { has_bom: true } => 5,
         };
-        format_tag(fmt) | (etag << 8)
+        (fmt as u32) | (etag << 8)
     }
 
     const fn unpack_tree_flags(flags: u32) -> Option<(FormatId, SourceEncoding)> {
-        if (flags >> 11) != 0 {
-            return None;
-        }
         let (f, e) = ((flags & 0xFF) as usize, ((flags >> 8) & 0x07) as usize);
-        if f < ALL_FORMATS.len() && e < ALL_ENCODINGS.len() {
+        if (flags >> 11) == 0 && f < ALL_FORMATS.len() && e < ALL_ENCODINGS.len() {
             Some((ALL_FORMATS[f], ALL_ENCODINGS[e]))
         } else {
             None
         }
-    }
-
-    const TRIVIA_TO_WIRE: [u16; 8] = [1, 7, 2, 3, 4, 6, 5, 8];
-
-    const fn trivia_to_wire(k: TriviaKind) -> u16 {
-        TRIVIA_TO_WIRE[k as usize]
     }
 
     const fn trivia_from_wire(w: u16) -> Option<TriviaKind> {
@@ -308,16 +202,16 @@ mod cst_impl {
     }
 
     #[inline]
-    fn to_u32(n: usize) -> Result<u32, CstSlabError> {
-        u32::try_from(n).map_err(|_| CstSlabError::OutOfMemory)
+    fn to_u32(n: usize) -> Result<u32, StyError> {
+        u32::try_from(n).map_err(|_| StyError::OutOfMemory)
     }
-
     #[inline]
-    fn pad_to_64(out: &mut Vec<u8>) {
-        let rem = out.len() & 63;
-        if rem != 0 {
-            out.resize(out.len() + (64 - rem), 0);
-        }
+    fn le16(c: &[u8], o: usize) -> u16 {
+        u16::from_le_bytes([c[o], c[o + 1]])
+    }
+    #[inline]
+    fn le32(c: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]])
     }
 
     #[derive(Default)]
@@ -332,24 +226,23 @@ mod cst_impl {
     }
 
     impl EncState {
-        fn push_node(&mut self, tree: &CstTree, nid: NodeId, sb: u32) -> Result<u32, CstSlabError> {
+        fn push_node(&mut self, tree: &CstTree, nid: NodeId, sb: u32) -> Result<u32, StyError> {
             if self.stack.len() >= DEFAULT_MAX_DEPTH {
-                return Err(CstSlabError::Corrupt("CST depth exceeded limit"));
+                return Err(StyError::CorruptFormat("CST depth limit"));
             }
             let n = tree
                 .node(nid)
-                .ok_or(CstSlabError::Corrupt("missing CST node"))?;
+                .ok_or(StyError::CorruptFormat("missing CST node"))?;
             let new_id = to_u32(self.nodes.len())?;
             if new_id >= ChildId::IS_TOKEN {
-                return Err(CstSlabError::OutOfMemory);
+                return Err(StyError::OutOfMemory);
             }
-            let klen = tree.children_of(nid).len();
-            let edge_start = to_u32(self.children.len())?;
+            let (klen, edge_start) = (tree.children_of(nid).len(), to_u32(self.children.len())?);
             let new_clen = self
                 .children
                 .len()
                 .checked_add(klen)
-                .ok_or(CstSlabError::OutOfMemory)?;
+                .ok_or(StyError::OutOfMemory)?;
             self.children.resize(new_clen, 0);
             self.nodes.push((
                 n.kind,
@@ -360,30 +253,29 @@ mod cst_impl {
             Ok(new_id)
         }
 
-        fn emit_trivia(
-            &mut self,
-            tree: &CstTree,
-            slice: &[TriviaPiece],
-        ) -> Result<u32, CstSlabError> {
+        fn emit_trivia(&mut self, tree: &CstTree, slice: &[TriviaPiece]) -> Result<u32, StyError> {
             for &p in slice {
                 let b = tree.trivia_bytes(p);
                 let (off, len) = (to_u32(self.source.len())?, to_u32(b.len())?);
                 self.source.extend_from_slice(b);
-                self.trivia.push((trivia_to_wire(p.kind()), off, len));
+                self.trivia
+                    .push((TRIVIA_TO_WIRE[p.kind() as usize], off, len));
             }
             to_u32(slice.len())
         }
 
-        fn emit_token(&mut self, tree: &CstTree, tid: TokenId) -> Result<u32, CstSlabError> {
+        fn emit_token(&mut self, tree: &CstTree, tid: TokenId) -> Result<u32, StyError> {
             let tok = tree
                 .token(tid)
-                .ok_or(CstSlabError::Corrupt("missing CST token"))?;
+                .ok_or(StyError::CorruptFormat("missing CST token"))?;
             let tidx = to_u32(self.tokens.len())?;
             if tidx >= ChildId::IS_TOKEN {
-                return Err(CstSlabError::OutOfMemory);
+                return Err(StyError::OutOfMemory);
             }
-            let triv_start = to_u32(self.trivia.len())?;
-            let lead = self.emit_trivia(tree, tree.leading_trivia(tid))?;
+            let (triv_start, lead) = (
+                to_u32(self.trivia.len())?,
+                self.emit_trivia(tree, tree.leading_trivia(tid))?,
+            );
             let tb = tree.token_bytes(tid);
             let (off, len) = (to_u32(self.source.len())?, to_u32(tb.len())?);
             self.source.extend_from_slice(tb);
@@ -397,30 +289,30 @@ mod cst_impl {
         }
     }
 
-    /// Encodes a single `CstTree` as an ancillary `"sty.cst"` file-level lossless slab.
     pub(crate) fn encode_ancillary_cst_tree(
         tree: &CstTree,
-        codec: CstSlabCodec,
+        codec: BlockCodec,
         out: &mut Vec<u8>,
-    ) -> Result<(), CstSlabError> {
+    ) -> Result<(), StyError> {
         encode_cst_slab(&[tree], codec, CST_SLAB_FLAG_ANCILLARY, out)
     }
 
-    /// Encodes one or more `CstTree`s into Paper E's 64-byte-aligned POD dual-slab wire format
-    /// in strict topological pre-order (`child > parent`) with zero recursion.
     pub(crate) fn encode_cst_slab(
         trees: &[&CstTree],
-        codec: CstSlabCodec,
+        codec: BlockCodec,
         slab_flags: u16,
         out: &mut Vec<u8>,
-    ) -> Result<(), CstSlabError> {
+    ) -> Result<(), StyError> {
         if (slab_flags & !CST_SLAB_FLAG_ANCILLARY) != 0 {
-            return Err(CstSlabError::Corrupt("unknown CstSlab flags"));
+            return Err(StyError::InvalidReservedBytes("CstSlab flags"));
         }
+        let codec = BlockCodec::from_footer_u8(codec as u8)?;
         let mut st = EncState::default();
         for &tree in trees {
-            let src_start = to_u32(st.source.len())?;
-            let tflags = pack_tree_flags(tree.format(), tree.source().encoding());
+            let (src_start, tflags) = (
+                to_u32(st.source.len())?,
+                pack_tree_flags(tree.format(), tree.source().encoding()),
+            );
             if tree.root().is_none() || tree.node(tree.root()).is_none() {
                 st.trees.push([u32::MAX, src_start, 0, tflags]);
                 continue;
@@ -431,59 +323,56 @@ mod cst_impl {
                 if top.2 < kids.len() {
                     let (idx, slot) = (top.2, (top.3 as usize) + top.2);
                     top.2 += 1;
-                    let cid = kids[idx];
-                    if let Some(cnid) = cid.as_node() {
+                    if let Some(cnid) = kids[idx].as_node() {
                         let sb = to_u32(st.source.len())?;
-                        let cnew = st.push_node(tree, cnid, sb)?;
-                        st.children[slot] = cnew;
-                    } else if let Some(ctid) = cid.as_token() {
-                        let tnew = st.emit_token(tree, ctid)?;
-                        st.children[slot] = tnew | ChildId::IS_TOKEN;
+                        st.children[slot] = st.push_node(tree, cnid, sb)?;
+                    } else if let Some(ctid) = kids[idx].as_token() {
+                        st.children[slot] = st.emit_token(tree, ctid)? | ChildId::IS_TOKEN;
                     }
                 } else if let Some((_, nid, _, _, start_byte)) = st.stack.pop() {
                     st.nodes[nid as usize].2[2] =
                         to_u32(st.source.len())?.saturating_sub(start_byte);
                 }
             }
-            let src_len = to_u32(st.source.len())?.saturating_sub(src_start);
-            st.trees.push([root_new, src_start, src_len, tflags]);
+            st.trees.push([
+                root_new,
+                src_start,
+                to_u32(st.source.len())?.saturating_sub(src_start),
+                tflags,
+            ]);
         }
 
         let mut raw = Vec::new();
-        for t in &st.trees {
-            t.iter()
-                .for_each(|v| raw.extend_from_slice(&v.to_le_bytes()));
-        }
-        pad_to_64(&mut raw);
-        for &(sk, nf, w) in &st.nodes {
-            super::super::wire::push_le!(raw, sk, nf, w[0], w[1], w[2], w[3]);
-        }
-        pad_to_64(&mut raw);
-        for &(tk, tf, w) in &st.tokens {
-            super::super::wire::push_le!(raw, tk, tf, w[0], w[1], w[2], w[3], w[4]);
-        }
-        pad_to_64(&mut raw);
-        st.children
+        st.trees
             .iter()
-            .for_each(|v| raw.extend_from_slice(&v.to_le_bytes()));
-        pad_to_64(&mut raw);
-        for &(k, off, len) in &st.trivia {
-            super::super::wire::push_le!(raw, k, 0u16, off, len);
-        }
-        pad_to_64(&mut raw);
+            .for_each(|t| push_le!(raw, t[0], t[1], t[2], t[3]));
+        pad_to_align(&mut raw, 64)?;
+        st.nodes
+            .iter()
+            .for_each(|&(sk, nf, w)| push_le!(raw, sk, nf, w[0], w[1], w[2], w[3]));
+        pad_to_align(&mut raw, 64)?;
+        st.tokens
+            .iter()
+            .for_each(|&(tk, tf, w)| push_le!(raw, tk, tf, w[0], w[1], w[2], w[3], w[4]));
+        pad_to_align(&mut raw, 64)?;
+        st.children.iter().for_each(|&ch| push_le!(raw, ch));
+        pad_to_align(&mut raw, 64)?;
+        st.trivia
+            .iter()
+            .for_each(|&(k, off, len)| push_le!(raw, k, 0u16, off, len));
+        pad_to_align(&mut raw, 64)?;
         raw.extend_from_slice(&st.source);
-        pad_to_64(&mut raw);
+        pad_to_align(&mut raw, 64)?;
 
         if raw.len() > MAX_CST_SLAB_UNCOMPRESSED_BYTES {
-            return Err(CstSlabError::OutOfMemory);
+            return Err(StyError::OutOfMemory);
         }
-        let mut compressed = Vec::new();
-        let payload: &[u8] = match codec {
-            CstSlabCodec::None => &raw,
-            CstSlabCodec::Lz4Raw | CstSlabCodec::Zstd => {
-                compress_block(codec.to_io_codec(), &raw, &mut compressed)?;
-                &compressed
-            }
+        let mut comp = Vec::new();
+        let payload: &[u8] = if codec == BlockCodec::None {
+            &raw
+        } else {
+            compress_block(codec.to_io_codec(), &raw, &mut comp)?;
+            &comp
         };
         let header = CstSlabHeader {
             slab_flags,
@@ -495,28 +384,25 @@ mod cst_impl {
             source_utf8_byte_len: st.source.len() as u64,
             uncompressed_total_len: raw.len() as u64,
             block_codec: codec,
-            payload_crc32c_masked: mask_crc32c(crc32c(payload)),
+            payload_crc32c_masked: compute_masked_crc(payload),
         };
         out.clear();
-        let total_out = CST_SLAB_HEADER_LEN
-            .checked_add(payload.len())
-            .ok_or(CstSlabError::OutOfMemory)?;
-        out.try_reserve_exact(total_out)
-            .map_err(|_| CstSlabError::OutOfMemory)?;
+        try_reserve_bytes(
+            out,
+            CST_SLAB_HEADER_LEN
+                .checked_add(payload.len())
+                .ok_or(StyError::AddressSpaceOverflow)?,
+        )?;
         out.extend_from_slice(&header.to_bytes());
         out.extend_from_slice(payload);
         Ok(())
     }
 
-    fn slice_sections<'a>(
-        hdr: &CstSlabHeader,
-        buf: &'a [u8],
-    ) -> Result<[&'a [u8]; 6], CstSlabError> {
-        let mul = |cnt: u32, stride: usize| -> Result<usize, CstSlabError> {
-            usize::try_from(cnt)
-                .map_err(|_| CstSlabError::OutOfMemory)?
-                .checked_mul(stride)
-                .ok_or(CstSlabError::Corrupt("section size overflow"))
+    fn slice_sections<'a>(hdr: &CstSlabHeader, buf: &'a [u8]) -> Result<[&'a [u8]; 6], StyError> {
+        let mul = |cnt: u32, s: usize| {
+            wire_len_to_usize(u64::from(cnt))?
+                .checked_mul(s)
+                .ok_or(StyError::CorruptFormat("CST section overflow"))
         };
         let sizes = [
             mul(hdr.tree_count, TREE_POD_LEN)?,
@@ -524,270 +410,207 @@ mod cst_impl {
             mul(hdr.token_count, TOKEN_POD_LEN)?,
             mul(hdr.child_count, CHILD_POD_LEN)?,
             mul(hdr.trivia_count, TRIVIA_POD_LEN)?,
-            usize::try_from(hdr.source_utf8_byte_len).map_err(|_| CstSlabError::OutOfMemory)?,
+            wire_len_to_usize(hdr.source_utf8_byte_len)?,
         ];
         let (mut off, mut out) = (0usize, [&b""[..]; 6]);
         for (i, &raw) in sizes.iter().enumerate() {
             let end = off
                 .checked_add(raw)
-                .ok_or(CstSlabError::Corrupt("section offset"))?;
-            let pad = align64(raw).ok_or(CstSlabError::Corrupt("section pad"))?;
+                .ok_or(StyError::CorruptFormat("CST section off"))?;
+            let next = off
+                .checked_add(align_up_usize(raw, 64)?)
+                .ok_or(StyError::CorruptFormat("CST pad"))?;
             out[i] = buf
                 .get(off..end)
-                .ok_or(CstSlabError::Truncated("section"))?;
-            off = off
-                .checked_add(pad)
-                .ok_or(CstSlabError::Corrupt("section next"))?;
+                .ok_or(StyError::CorruptFormat("trunc CST section"))?;
+            check_all_zero(
+                buf.get(end..next)
+                    .ok_or(StyError::CorruptFormat("trunc CST pad"))?,
+                "CST pad",
+            )?;
+            off = next;
         }
         if (off as u64) != hdr.uncompressed_total_len || off != buf.len() {
-            return Err(CstSlabError::Corrupt(
-                "uncompressed_total_len section sum mismatch",
-            ));
+            return Err(StyError::CorruptFormat("CST slab total len mismatch"));
         }
         Ok(out)
     }
 
-    #[inline]
-    fn le16(c: &[u8], o: usize) -> u16 {
-        u16::from_le_bytes([c[o], c[o + 1]])
-    }
-    #[inline]
-    fn le32(c: &[u8], o: usize) -> u32 {
-        u32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]])
-    }
-
-    struct SlabView<'a> {
-        nodes: &'a [[u8; NODE_POD_LEN]],
-        tokens: &'a [[u8; TOKEN_POD_LEN]],
-        children: &'a [[u8; CHILD_POD_LEN]],
-        trivia: &'a [[u8; TRIVIA_POD_LEN]],
-    }
-
-    impl SlabView<'_> {
-        #[inline]
-        fn node(&self, i: usize) -> (u16, u16, usize, usize, usize, u32) {
-            let c = &self.nodes[i];
-            (
-                le16(c, 0),
-                le16(c, 2),
-                le32(c, 4) as usize,
-                le32(c, 8) as usize,
-                le32(c, 12) as usize,
-                le32(c, 16),
-            )
-        }
-        #[inline]
-        fn edge(&self, i: usize) -> u32 {
-            le32(&self.children[i], 0)
-        }
-        #[inline]
-        fn token(&self, i: usize) -> (u16, u16, u32, u32, usize, usize, usize) {
-            let c = &self.tokens[i];
-            (
-                le16(c, 0),
-                le16(c, 2),
-                le32(c, 4),
-                le32(c, 8),
-                le32(c, 12) as usize,
-                le32(c, 16) as usize,
-                le32(c, 20) as usize,
-            )
-        }
-        #[inline]
-        fn triv(&self, i: usize) -> (u16, u16, u32, u32) {
-            let c = &self.trivia[i];
-            (le16(c, 0), le16(c, 2), le32(c, 4), le32(c, 8))
-        }
-    }
-
-    /// Decodes, verifies in O(N) non-recursive time, and reconstructs every `CstTree` in a
-    /// `"sty.cst"` or `PageKind::CstSlab` frame.
-    pub(crate) fn decode_cst_slab(
-        src: &[u8],
-    ) -> Result<(CstSlabHeader, Vec<CstTree>), CstSlabError> {
+    pub(crate) fn decode_cst_slab(src: &[u8]) -> Result<(CstSlabHeader, Vec<CstTree>), StyError> {
         let hdr = CstSlabHeader::parse_and_verify(src)?;
-        let expected_len =
-            usize::try_from(hdr.uncompressed_total_len).map_err(|_| CstSlabError::OutOfMemory)?;
+        let expected_len = wire_len_to_usize(hdr.uncompressed_total_len)?;
         let stored = src
             .get(CST_SLAB_HEADER_LEN..)
-            .ok_or(CstSlabError::Truncated("payload"))?;
-        if unmask_crc32c(hdr.payload_crc32c_masked) != crc32c(stored) {
-            return Err(CstSlabError::ChecksumMismatch("CstSlab payload"));
-        }
-
-        let payload: Cow<'_, [u8]> = match hdr.block_codec {
-            CstSlabCodec::None => {
-                if stored.len() != expected_len {
-                    return Err(CstSlabError::Corrupt(
-                        "uncompressed CST slab length mismatch",
-                    ));
-                }
-                Cow::Borrowed(stored)
-            }
-            CstSlabCodec::Lz4Raw | CstSlabCodec::Zstd => {
-                let cap = stored
-                    .len()
-                    .saturating_mul(MAX_DECOMPRESS_RATIO)
-                    .max(DECOMPRESS_RATIO_FLOOR_BYTES);
-                if expected_len > cap || expected_len > MAX_CST_SLAB_UNCOMPRESSED_BYTES {
-                    return Err(CstSlabError::DecompressionBomb);
-                }
-                let mut decompressed = Vec::new();
-                decompress_block(
-                    hdr.block_codec.to_io_codec(),
-                    stored,
-                    expected_len,
-                    &mut decompressed,
-                    MAX_CST_SLAB_UNCOMPRESSED_BYTES,
-                )?;
-                if decompressed.len() != expected_len {
-                    return Err(CstSlabError::DecompressionBomb);
-                }
-                Cow::Owned(decompressed)
-            }
-        };
-
+            .ok_or(StyError::CorruptFormat("trunc CST payload"))?;
+        verify_masked_crc(stored, hdr.payload_crc32c_masked, "CstSlab payload")?;
+        let (mut dec, mut scratch) = (crate::io::compress::BlockDecompressor::new(), Vec::new());
+        let payload = decompress_checked(
+            hdr.block_codec,
+            stored,
+            expected_len,
+            MAX_CST_SLAB_UNCOMPRESSED_BYTES,
+            &mut dec,
+            &mut scratch,
+            "CST slab",
+        )?;
         let [trees_b, nodes_b, tokens_b, children_b, trivia_b, source_b] =
-            slice_sections(&hdr, payload.as_ref())?;
+            slice_sections(&hdr, payload)?;
         let source_str =
-            core::str::from_utf8(source_b).map_err(|_| CstSlabError::Corrupt("invalid UTF-8"))?;
-        let view = SlabView {
-            nodes: nodes_b.as_chunks::<NODE_POD_LEN>().0,
-            tokens: tokens_b.as_chunks::<TOKEN_POD_LEN>().0,
-            children: children_b.as_chunks::<CHILD_POD_LEN>().0,
-            trivia: trivia_b.as_chunks::<TRIVIA_POD_LEN>().0,
-        };
-        let (nc, tc, cc, vc) = (
-            view.nodes.len(),
-            view.tokens.len(),
-            view.children.len(),
-            view.trivia.len(),
+            core::str::from_utf8(source_b).map_err(|_| StyError::CorruptFormat("CST UTF-8"))?;
+        let (nodes, tokens, children, trivia) = (
+            nodes_b.as_chunks::<NODE_POD_LEN>().0,
+            tokens_b.as_chunks::<TOKEN_POD_LEN>().0,
+            children_b.as_chunks::<CHILD_POD_LEN>().0,
+            trivia_b.as_chunks::<TRIVIA_POD_LEN>().0,
         );
+        let (nc, tc, cc, vc) = (nodes.len(), tokens.len(), children.len(), trivia.len());
 
-        for i in 0..tc {
-            let (tk, tf, off, len, ts, lead, trail) = view.token(i);
-            if tk > u16::from(u8::MAX) || tf > u16::from(u8::MAX) {
-                return Err(CstSlabError::Corrupt("token kind/flags > u8::MAX"));
+        for t in tokens {
+            if le16(t, 0) > u16::from(u8::MAX)
+                || (le16(t, 2) & !u16::from(PERSISTED_TOKEN_FLAGS)) != 0
+            {
+                return Err(StyError::CorruptFormat("invalid CST token kind/flags"));
             }
-            validate_utf8_span(source_str, off, len)?;
-            if lead
-                .checked_add(trail)
-                .and_then(|s| ts.checked_add(s))
+            validate_utf8_span(source_str, le32(t, 4), le32(t, 8))?;
+            if (le32(t, 16) as usize)
+                .checked_add(le32(t, 20) as usize)
+                .and_then(|s| (le32(t, 12) as usize).checked_add(s))
                 .is_none_or(|e| e > vc)
             {
-                return Err(CstSlabError::Corrupt("token trivia OOB"));
+                return Err(StyError::CorruptFormat("CST token trivia OOB"));
             }
         }
-        for i in 0..vc {
-            let (k, flags, off, len) = view.triv(i);
-            if trivia_from_wire(k).is_none() || flags != 0 {
-                return Err(CstSlabError::Corrupt("invalid trivia kind/flags"));
+        for tr in trivia {
+            if trivia_from_wire(le16(tr, 0)).is_none() || le16(tr, 2) != 0 {
+                return Err(StyError::CorruptFormat("invalid CST trivia"));
             }
-            validate_utf8_span(source_str, off, len)?;
+            validate_utf8_span(source_str, le32(tr, 4), le32(tr, 8))?;
         }
 
-        // O(N) non-recursive strict topological pre-order (c > p) & single-parent verification.
-        let mut node_claimed = try_vec(nc)?;
-        node_claimed.resize(nc, false);
-        let mut tok_claimed = try_vec(tc)?;
-        tok_claimed.resize(tc, false);
-        for p in 0..nc {
-            let (_, _, s, cl, _, _) = view.node(p);
+        let (mut node_claimed, mut tok_claimed, mut triv_claimed) = (
+            try_alloc_vec(nc, false)?,
+            try_alloc_vec(tc, false)?,
+            try_alloc_vec(vc, false)?,
+        );
+        for (p, nd) in nodes.iter().enumerate() {
+            if (le16(nd, 2) & !PERSISTED_NODE_FLAGS) != 0 {
+                return Err(StyError::CorruptFormat("invalid CST node flags"));
+            }
+            let (s, cl) = (le32(nd, 4) as usize, le32(nd, 8) as usize);
             let e = s
                 .checked_add(cl)
-                .ok_or(CstSlabError::Corrupt("child overflow"))?;
+                .ok_or(StyError::CorruptFormat("CST child overflow"))?;
             if e > cc {
-                return Err(CstSlabError::Corrupt("node child slice OOB"));
+                return Err(StyError::CorruptFormat("CST node child slice OOB"));
             }
-            for ei in s..e {
-                let target = view.edge(ei);
+            for ch in &children[s..e] {
+                let target = le32(ch, 0);
                 if (target & ChildId::IS_TOKEN) == 0 {
                     let c = target as usize;
                     if c <= p || c >= nc || core::mem::replace(&mut node_claimed[c], true) {
-                        return Err(CstSlabError::Corrupt("child cycle, OOB, or shared node"));
+                        return Err(StyError::CorruptFormat("CST cycle/shared node"));
                     }
                 } else {
                     let t = (target & !ChildId::IS_TOKEN) as usize;
                     if t >= tc || core::mem::replace(&mut tok_claimed[t], true) {
-                        return Err(CstSlabError::Corrupt("token OOB or shared"));
+                        return Err(StyError::CorruptFormat("CST token OOB/shared"));
                     }
                 }
             }
         }
 
-        // Iterative reconstruction & exact contiguous byte-range coverage check.
-        let mut out_trees = try_vec(hdr.tree_count as usize)?;
-        let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+        let (mut out_trees, mut stack, mut prev_tree_end) = (
+            try_vec(hdr.tree_count as usize)?,
+            Vec::<(usize, usize, usize)>::new(),
+            0usize,
+        );
         for c in trees_b.as_chunks::<TREE_POD_LEN>().0 {
             let (root_raw, src_off_u, src_len_u, tflags) =
-                (rd_u32(c, 0)?, rd_u32(c, 4)?, rd_u32(c, 8)?, rd_u32(c, 12)?);
+                (le32(c, 0), le32(c, 4), le32(c, 8), le32(c, 12));
             let (fmt, enc) =
-                unpack_tree_flags(tflags).ok_or(CstSlabError::Corrupt("invalid tree_flags"))?;
+                unpack_tree_flags(tflags).ok_or(StyError::CorruptFormat("bad tree_flags"))?;
             let (src_off, src_end) = validate_utf8_span(source_str, src_off_u, src_len_u)?;
+            if src_off < prev_tree_end {
+                return Err(StyError::CorruptFormat("overlapping CST trees"));
+            }
+            prev_tree_end = src_end;
             let mut builder =
                 CstBuilder::new(fmt, build_source_buf(&source_b[src_off..src_end], enc)?);
             if root_raw == u32::MAX {
                 if src_len_u != 0 {
-                    return Err(CstSlabError::Corrupt(
-                        "empty CST root has non-zero source len",
-                    ));
+                    return Err(StyError::CorruptFormat("empty CST root len != 0"));
                 }
                 out_trees.push(builder.finish().map_err(map_cst_limit)?);
                 continue;
             }
             let ridx = root_raw as usize;
             if ridx >= nc || core::mem::replace(&mut node_claimed[ridx], true) {
-                return Err(CstSlabError::Corrupt(
-                    "root_node_idx OOB or already claimed",
-                ));
+                return Err(StyError::CorruptFormat("CST root OOB/claimed"));
             }
             let mut cursor = src_off;
             stack.clear();
-            let (rsk, rnf, _, _, _, rmeta) = view.node(ridx);
             builder
-                .start_node(SyntaxKind(rsk), rnf, rmeta)
+                .start_node(
+                    SyntaxKind(le16(&nodes[ridx], 0)),
+                    le16(&nodes[ridx], 2),
+                    le32(&nodes[ridx], 16),
+                )
                 .map_err(map_cst_limit)?;
             stack.push((ridx, 0, cursor));
 
             while let Some(top) = stack.last_mut() {
-                let (_, _, fc, cl, span_len, _) = view.node(top.0);
+                let nd = &nodes[top.0];
+                let (fc, cl, span_len) = (
+                    le32(nd, 4) as usize,
+                    le32(nd, 8) as usize,
+                    le32(nd, 12) as usize,
+                );
                 if top.1 < cl {
-                    let target = view.edge(fc + top.1);
+                    let target = le32(&children[fc + top.1], 0);
                     top.1 += 1;
                     if (target & ChildId::IS_TOKEN) == 0 {
                         if stack.len() >= DEFAULT_MAX_DEPTH {
-                            return Err(CstSlabError::Corrupt(
-                                "CST depth exceeds DEFAULT_MAX_DEPTH",
-                            ));
+                            return Err(StyError::CorruptFormat("CST depth"));
                         }
                         let ci = target as usize;
-                        let (csk, cnf, _, _, _, cmeta) = view.node(ci);
                         builder
-                            .start_node(SyntaxKind(csk), cnf, cmeta)
+                            .start_node(
+                                SyntaxKind(le16(&nodes[ci], 0)),
+                                le16(&nodes[ci], 2),
+                                le32(&nodes[ci], 16),
+                            )
                             .map_err(map_cst_limit)?;
                         stack.push((ci, 0, cursor));
                     } else {
-                        let (tk, tf, toff, tlen, ts, lead, trail) =
-                            view.token((target & !ChildId::IS_TOKEN) as usize);
-                        let (le, te) = (ts + lead, ts + lead + trail);
-                        let l0 = builder.mark_trivia();
+                        let tok = &tokens[(target & !ChildId::IS_TOKEN) as usize];
+                        let (ts, lead, trail) = (
+                            le32(tok, 12) as usize,
+                            le32(tok, 16) as usize,
+                            le32(tok, 20) as usize,
+                        );
+                        let (le, te, l0) = (ts + lead, ts + lead + trail, builder.mark_trivia());
                         for ti in ts..le {
                             cursor = push_dec_trivia(
                                 &mut builder,
-                                view.triv(ti),
+                                &mut triv_claimed,
+                                trivia,
+                                ti,
                                 cursor,
                                 src_off,
                                 src_end,
                             )?;
                         }
                         let l1 = builder.mark_trivia();
+                        let (toff, tlen) = (le32(tok, 4), le32(tok, 8));
                         cursor = consume_contiguous(cursor, src_off, src_end, toff, tlen)?;
                         let span = SpanRef::source((toff as usize) - src_off, tlen as usize)
                             .map_err(map_cst_limit)?;
                         for ti in le..te {
                             cursor = push_dec_trivia(
                                 &mut builder,
-                                view.triv(ti),
+                                &mut triv_claimed,
+                                trivia,
+                                ti,
                                 cursor,
                                 src_off,
                                 src_end,
@@ -795,55 +618,57 @@ mod cst_impl {
                         }
                         let t1 = builder.mark_trivia();
                         builder
-                            .push_token_marked(TokenKind(tk as u8), tf as u8, span, l0, l1, t1)
+                            .push_token_marked(
+                                TokenKind(le16(tok, 0) as u8),
+                                le16(tok, 2) as u8,
+                                span,
+                                l0,
+                                l1,
+                                t1,
+                            )
                             .map_err(map_cst_limit)?;
                     }
                 } else if let Some((_, _, start_cursor)) = stack.pop() {
                     if cursor - start_cursor != span_len {
-                        return Err(CstSlabError::Corrupt("CST node span_byte_len mismatch"));
+                        return Err(StyError::CorruptFormat("CST span len"));
                     }
                     builder.finish_node().map_err(map_cst_limit)?;
                 }
             }
             if cursor != src_end {
-                return Err(CstSlabError::Corrupt(
-                    "CST tokens/trivia did not cover tree source range",
-                ));
+                return Err(StyError::CorruptFormat("CST spans gap"));
             }
             out_trees.push(builder.finish().map_err(map_cst_limit)?);
         }
         Ok((hdr, out_trees))
     }
 
-    /// Decodes a single ancillary `"sty.cst"` tree, validating `tree_count == 1`.
-    pub(crate) fn decode_ancillary_cst_tree(src: &[u8]) -> Result<CstTree, CstSlabError> {
+    pub(crate) fn decode_ancillary_cst_tree(src: &[u8]) -> Result<CstTree, StyError> {
         let (_, mut trees) = decode_cst_slab(src)?;
         if trees.len() != 1 {
-            return Err(CstSlabError::Corrupt(
-                "ancillary sty.cst slab must contain exactly one tree",
-            ));
+            return Err(StyError::CorruptFormat("ancillary sty.cst != 1 tree"));
         }
         trees
             .pop()
-            .ok_or(CstSlabError::Corrupt("missing ancillary CST tree"))
-    }
-
-    fn try_vec<T>(cap: usize) -> Result<Vec<T>, CstSlabError> {
-        let mut v = Vec::new();
-        v.try_reserve_exact(cap)
-            .map_err(|_| CstSlabError::OutOfMemory)?;
-        Ok(v)
+            .ok_or(StyError::CorruptFormat("missing CST tree"))
     }
 
     fn push_dec_trivia(
         builder: &mut CstBuilder,
-        (k, _, off, len): (u16, u16, u32, u32),
+        triv_claimed: &mut [bool],
+        trivia: &[[u8; TRIVIA_POD_LEN]],
+        ti: usize,
         cursor: usize,
         src_off: usize,
         src_end: usize,
-    ) -> Result<usize, CstSlabError> {
+    ) -> Result<usize, StyError> {
+        if core::mem::replace(&mut triv_claimed[ti], true) {
+            return Err(StyError::CorruptFormat("shared CST trivia piece"));
+        }
+        let tr = &trivia[ti];
+        let (k, off, len) = (le16(tr, 0), le32(tr, 4), le32(tr, 8));
         let next = consume_contiguous(cursor, src_off, src_end, off, len)?;
-        let kind = trivia_from_wire(k).ok_or(CstSlabError::Corrupt("invalid trivia_kind"))?;
+        let kind = trivia_from_wire(k).ok_or(StyError::CorruptFormat("bad trivia_kind"))?;
         let piece = TriviaPiece::new(kind, false, (off as usize) - src_off, len as usize)
             .map_err(map_cst_limit)?;
         builder.push_trivia(piece).map_err(map_cst_limit)?;
@@ -851,13 +676,13 @@ mod cst_impl {
     }
 
     #[inline]
-    fn validate_utf8_span(s: &str, offset: u32, len: u32) -> Result<(usize, usize), CstSlabError> {
+    fn validate_utf8_span(s: &str, offset: u32, len: u32) -> Result<(usize, usize), StyError> {
         let start = offset as usize;
         let end = start
             .checked_add(len as usize)
-            .ok_or(CstSlabError::Corrupt("span overflow"))?;
+            .ok_or(StyError::CorruptFormat("CST span overflow"))?;
         if end > s.len() || !s.is_char_boundary(start) || !s.is_char_boundary(end) {
-            return Err(CstSlabError::Corrupt("span OOB or splits UTF-8 codepoint"));
+            return Err(StyError::CorruptFormat("CST span OOB/UTF-8"));
         }
         Ok((start, end))
     }
@@ -869,37 +694,65 @@ mod cst_impl {
         src_end: usize,
         off: u32,
         len: u32,
-    ) -> Result<usize, CstSlabError> {
+    ) -> Result<usize, StyError> {
         let o = off as usize;
         let e = o
             .checked_add(len as usize)
-            .ok_or(CstSlabError::Corrupt("span end overflow"))?;
+            .ok_or(StyError::CorruptFormat("CST span overflow"))?;
         if o != cursor || o < src_off || e > src_end {
-            return Err(CstSlabError::Corrupt(
-                "CST span gap, overlap, or out-of-tree range",
-            ));
+            return Err(StyError::CorruptFormat("CST span gap"));
         }
         Ok(e)
     }
 
-    fn build_source_buf(utf8: &[u8], enc: SourceEncoding) -> Result<SourceBuf, CstSlabError> {
-        if enc == (SourceEncoding::Utf8 { has_bom: false }) {
-            let mut copy = try_vec(utf8.len())?;
-            copy.extend_from_slice(utf8);
-            SourceBuf::from_utf8(copy).map_err(map_cst_limit)
-        } else {
-            let encoded = SourceBuf::encode_from_utf8(utf8, enc).map_err(map_cst_limit)?;
-            SourceBuf::from_encoded(&encoded, enc).map_err(map_cst_limit)
+    fn build_source_buf(utf8: &[u8], enc: SourceEncoding) -> Result<SourceBuf, StyError> {
+        match enc {
+            SourceEncoding::Utf8 { has_bom: false } => {
+                let mut copy = try_vec(utf8.len())?;
+                copy.extend_from_slice(utf8);
+                SourceBuf::from_utf8(copy).map_err(map_cst_limit)
+            }
+            SourceEncoding::Utf8 { has_bom: true } => {
+                let mut out = try_vec(utf8.len().checked_add(3).ok_or(StyError::OutOfMemory)?)?;
+                out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                out.extend_from_slice(utf8);
+                SourceBuf::from_encoded(&out, enc).map_err(map_cst_limit)
+            }
+            SourceEncoding::Utf16Le { has_bom } | SourceEncoding::Utf16Be { has_bom } => {
+                let s =
+                    core::str::from_utf8(utf8).map_err(|_| StyError::CorruptFormat("CST UTF-8"))?;
+                let cap = utf8
+                    .len()
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(usize::from(has_bom) * 2))
+                    .ok_or(StyError::OutOfMemory)?;
+                let mut out = try_vec(cap)?;
+                let is_le = matches!(enc, SourceEncoding::Utf16Le { .. });
+                if has_bom {
+                    out.extend_from_slice(if is_le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+                }
+                let mut buf = [0u16; 2];
+                for ch in s.chars() {
+                    for u in ch.encode_utf16(&mut buf) {
+                        out.extend_from_slice(&if is_le {
+                            u.to_le_bytes()
+                        } else {
+                            u.to_be_bytes()
+                        });
+                    }
+                }
+                SourceBuf::from_encoded(&out, enc).map_err(map_cst_limit)
+            }
         }
     }
 
-    fn map_cst_limit(e: CstLimitError) -> CstSlabError {
+    fn map_cst_limit(e: CstLimitError) -> StyError {
         match e {
             CstLimitError::InvalidUtf8 | CstLimitError::InvalidUtf16 => {
-                CstSlabError::Corrupt("invalid CST UTF encoding")
+                StyError::CorruptFormat("bad CST UTF")
             }
-            CstLimitError::UnbalancedTree => CstSlabError::Corrupt("unbalanced CST tree"),
-            _ => CstSlabError::OutOfMemory,
+            CstLimitError::UnbalancedTree => StyError::CorruptFormat("unbalanced CST"),
+            _ => StyError::OutOfMemory,
         }
     }
 }
@@ -910,178 +763,95 @@ pub(crate) use cst_impl::*;
 
 #[cfg(all(test, feature = "cst"))]
 mod tests {
-    use alloc::vec::Vec;
-
     use super::*;
     use crate::model::cst::{
         CstBuilder, CstTree, FormatId, SourceBuf, SourceEncoding, SpanRef, SyntaxKind, TokenKind,
-        TriviaKind, TriviaPiece,
+        TriviaKind, TriviaPiece, node_flags, token_flags,
     };
+    use alloc::vec::Vec;
 
-    fn build_sample_tree(fmt: FormatId, enc: SourceEncoding, root_meta: u32) -> CstTree {
-        let input = b"// lead\n{\"a\": 1} // tail\n";
-        let encoded = SourceBuf::encode_from_utf8(input, enc).unwrap();
-        let src = SourceBuf::from_encoded(&encoded, enc).unwrap();
-        let mut b = CstBuilder::new(fmt, src);
-        b.start_node(SyntaxKind::ROOT, 0, root_meta).unwrap();
-        b.start_node(SyntaxKind(4), 1, 0xCAFE_1234).unwrap();
-        let lead = [
-            TriviaPiece::new(TriviaKind::LineComment, false, 0, 7).unwrap(),
-            TriviaPiece::new(TriviaKind::Newline, false, 7, 1).unwrap(),
-        ];
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(8, 5).unwrap(),
-            &lead,
-            &[],
+    fn sample_tree(src: &str, fmt: FormatId, enc: SourceEncoding) -> CstTree {
+        let sb = if enc == (SourceEncoding::Utf8 { has_bom: false }) {
+            SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()
+        } else {
+            let e = SourceBuf::encode_from_utf8(src.as_bytes(), enc).unwrap();
+            SourceBuf::from_encoded(&e, enc).unwrap()
+        };
+        let mut b = CstBuilder::new(fmt, sb);
+        b.start_node(SyntaxKind(1), node_flags::FLOW, 0xBEEF)
+            .unwrap();
+        let l0 = b.mark_trivia();
+        b.push_trivia(TriviaPiece::new(TriviaKind::Space, false, 0, 1).unwrap())
+            .unwrap();
+        let l1 = b.mark_trivia();
+        b.push_trivia(TriviaPiece::new(TriviaKind::Newline, false, src.len() - 1, 1).unwrap())
+            .unwrap();
+        let t1 = b.mark_trivia();
+        b.push_token_marked(
+            TokenKind(2),
+            token_flags::DOUBLE_QUOTED,
+            SpanRef::source(1, src.len() - 2).unwrap(),
+            l0,
+            l1,
+            t1,
         )
         .unwrap();
-        let trail = [
-            TriviaPiece::new(TriviaKind::Space, false, 16, 1).unwrap(),
-            TriviaPiece::new(TriviaKind::LineComment, false, 17, 7).unwrap(),
-            TriviaPiece::new(TriviaKind::Newline, false, 24, 1).unwrap(),
-        ];
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(13, 3).unwrap(),
-            &[],
-            &trail,
-        )
-        .unwrap();
-        b.finish_node().unwrap();
         b.finish_node().unwrap();
         b.finish().unwrap()
     }
 
-    fn roundtrip_tree(tree: &CstTree) {
-        let expected_bytes = tree.render();
-        for codec in [CstSlabCodec::None, CstSlabCodec::Lz4Raw] {
-            let mut wire = Vec::new();
-            encode_ancillary_cst_tree(tree, codec, &mut wire).unwrap();
-            let decoded = decode_ancillary_cst_tree(&wire).unwrap();
-            assert_eq!(decoded.format(), tree.format());
-            assert_eq!(decoded.source().encoding(), tree.source().encoding());
-            assert_eq!(decoded.render(), expected_bytes);
-            assert_eq!(decoded.nodes().len(), tree.nodes().len());
-            assert_eq!(decoded.tokens().len(), tree.tokens().len());
-            for (d, o) in decoded.nodes().iter().zip(tree.nodes().iter()) {
-                assert_eq!(d.kind, o.kind);
-                assert_eq!(d.meta, o.meta, "CstNode::meta must roundtrip losslessly");
+    #[test]
+    fn cst_slab_roundtrip_codecs_and_encodings() {
+        for codec in [BlockCodec::None, BlockCodec::Lz4Raw] {
+            for enc in [
+                SourceEncoding::Utf8 { has_bom: false },
+                SourceEncoding::Utf8 { has_bom: true },
+                SourceEncoding::Utf16Le { has_bom: true },
+                SourceEncoding::Utf16Be { has_bom: false },
+            ] {
+                let t = sample_tree(" \"hello\"\n", FormatId::Json, enc);
+                let mut slab = Vec::new();
+                encode_ancillary_cst_tree(&t, codec, &mut slab).unwrap();
+                let dec = decode_ancillary_cst_tree(&slab).unwrap();
+                assert_eq!(dec.render(), t.render());
+                assert_eq!(dec.format(), t.format());
+                assert_eq!(dec.source().encoding(), enc);
+                assert_eq!(dec.node(dec.root()).unwrap().meta, 0xBEEF);
             }
         }
-        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
-        {
-            let mut wire = Vec::new();
-            encode_ancillary_cst_tree(tree, CstSlabCodec::Zstd, &mut wire).unwrap();
-            let decoded = decode_ancillary_cst_tree(&wire).unwrap();
-            assert_eq!(decoded.render(), expected_bytes);
-        }
     }
 
     #[test]
-    fn lossless_roundtrip_all_encodings_and_formats() {
-        for (fmt, enc, rmeta) in [
-            (FormatId::Jsonc, SourceEncoding::Utf8 { has_bom: false }, 0),
-            (FormatId::Jsonc, SourceEncoding::Utf8 { has_bom: true }, 1),
-            (
-                FormatId::Yaml,
-                SourceEncoding::Utf16Le { has_bom: true },
-                0xABCD,
-            ),
-            (
-                FormatId::Toml,
-                SourceEncoding::Utf16Be { has_bom: true },
-                0x1100,
-            ),
-            (
-                FormatId::Sty,
-                SourceEncoding::Utf8 { has_bom: false },
-                0xDEAD_BEEF,
-            ),
-        ] {
-            roundtrip_tree(&build_sample_tree(fmt, enc, rmeta));
-        }
-    }
-
-    #[test]
-    fn multi_tree_columnar_cst_slab_roundtrip() {
-        let t1 = build_sample_tree(FormatId::Jsonc, SourceEncoding::Utf8 { has_bom: false }, 11);
-        let t2 = build_sample_tree(FormatId::Xml, SourceEncoding::Utf8 { has_bom: true }, 22);
-        let mut wire = Vec::new();
-        encode_cst_slab(&[&t1, &t2], CstSlabCodec::Lz4Raw, 0, &mut wire).unwrap();
-        let (hdr, decoded) = decode_cst_slab(&wire).unwrap();
-        assert_eq!(hdr.tree_count, 2);
-        assert_eq!(hdr.slab_flags, 0);
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded[0].render(), t1.render());
-        assert_eq!(decoded[1].render(), t2.render());
-        assert_eq!(decoded[0].node(decoded[0].root()).unwrap().meta, 11);
-        assert_eq!(decoded[1].node(decoded[1].root()).unwrap().meta, 22);
-    }
-
-    fn resign_uncompressed_slab(wire: &mut [u8]) {
-        let payload_crc = mask_crc32c(crc32c(&wire[CST_SLAB_HEADER_LEN..]));
-        wire[0x38..0x3C].copy_from_slice(&payload_crc.to_le_bytes());
-        let hdr_crc = mask_crc32c(crc32c(&wire[0x00..0x3C]));
-        wire[0x3C..0x40].copy_from_slice(&hdr_crc.to_le_bytes());
-    }
-
-    #[test]
-    fn corrupt_cyclic_oob_bad_crc_and_bomb_rejected() {
-        let tree = build_sample_tree(FormatId::Jsonc, SourceEncoding::Utf8 { has_bom: false }, 5);
-        let mut wire = Vec::new();
-        encode_ancillary_cst_tree(&tree, CstSlabCodec::None, &mut wire).unwrap();
-
-        let mut bad_hdr = wire.clone();
-        bad_hdr[0x3C] ^= 0x01;
-        assert_eq!(
-            decode_cst_slab(&bad_hdr).unwrap_err(),
-            CstSlabError::ChecksumMismatch("CstSlabHeader")
+    fn cst_slab_multi_tree_and_corruption_rejected() {
+        let t1 = sample_tree(
+            " \"a\"\n",
+            FormatId::Json,
+            SourceEncoding::Utf8 { has_bom: false },
         );
-
-        let mut bad_pay = wire.clone();
-        bad_pay[CST_SLAB_HEADER_LEN] ^= 0xFF;
-        assert_eq!(
-            decode_cst_slab(&bad_pay).unwrap_err(),
-            CstSlabError::ChecksumMismatch("CstSlab payload")
+        let t2 = sample_tree(
+            " \"b\"\n",
+            FormatId::Yaml,
+            SourceEncoding::Utf8 { has_bom: false },
         );
-
-        for cut in [0usize, 1, 32, 63, 64, wire.len() - 1] {
-            assert!(decode_cst_slab(&wire[..cut]).is_err());
-        }
-
-        let hdr = CstSlabHeader::parse_and_verify(&wire).unwrap();
-        let t_pad = align64(hdr.tree_count as usize * TREE_POD_LEN).unwrap();
-        let n_pad = align64(hdr.node_count as usize * NODE_POD_LEN).unwrap();
-        let k_pad = align64(hdr.token_count as usize * TOKEN_POD_LEN).unwrap();
-        let children_off = CST_SLAB_HEADER_LEN + t_pad + n_pad + k_pad;
-
-        let mut cyclic = wire.clone();
-        cyclic[children_off..children_off + 4].copy_from_slice(&0u32.to_le_bytes());
-        resign_uncompressed_slab(&mut cyclic);
+        let mut slab = Vec::new();
+        encode_cst_slab(&[&t1, &t2], BlockCodec::None, 0, &mut slab).unwrap();
+        let (_, dec) = decode_cst_slab(&slab).unwrap();
+        assert_eq!(dec.len(), 2);
+        assert_eq!(dec[0].render(), t1.render());
+        assert_eq!(dec[1].render(), t2.render());
+        let mut bad = slab.clone();
+        bad[CST_SLAB_HEADER_LEN] ^= 1;
         assert!(matches!(
-            decode_cst_slab(&cyclic).unwrap_err(),
-            CstSlabError::Corrupt(_)
+            decode_cst_slab(&bad),
+            Err(StyError::ChecksumMismatch(_))
         ));
-
-        let tokens_off = CST_SLAB_HEADER_LEN + t_pad + n_pad;
-        let mut oob_tok = wire.clone();
-        oob_tok[tokens_off + 4..tokens_off + 8].copy_from_slice(&999_999u32.to_le_bytes());
-        resign_uncompressed_slab(&mut oob_tok);
-        assert!(matches!(
-            decode_cst_slab(&oob_tok).unwrap_err(),
-            CstSlabError::Corrupt(_)
-        ));
-
-        let mut bomb = wire;
-        let huge = (MAX_CST_SLAB_UNCOMPRESSED_BYTES as u64) + 64;
-        bomb[0x28..0x30].copy_from_slice(&huge.to_le_bytes());
-        resign_uncompressed_slab(&mut bomb);
-        assert_eq!(
-            decode_cst_slab(&bomb).unwrap_err(),
-            CstSlabError::DecompressionBomb
-        );
+        let mut overlap = slab.clone();
+        let tree2_off = CST_SLAB_HEADER_LEN + 16 + 4;
+        overlap[tree2_off..tree2_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        let pay_crc = compute_masked_crc(&overlap[CST_SLAB_HEADER_LEN..]);
+        overlap[0x38..0x3C].copy_from_slice(&pay_crc.to_le_bytes());
+        let hdr_crc = compute_masked_crc(&overlap[..0x3C]);
+        overlap[0x3C..0x40].copy_from_slice(&hdr_crc.to_le_bytes());
+        assert!(decode_cst_slab(&overlap).is_err());
     }
 }

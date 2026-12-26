@@ -236,6 +236,83 @@ impl<R: ReadAt> ByteRead for ReadAtByteRead<R> {
     }
 }
 
+/// Sequential [`ByteWrite`] cursor over any random-access [`WriteAt`] writer (such as
+/// [`StoreFile`]).
+#[derive(Debug, Clone)]
+pub struct WriteAtByteWrite<W> {
+    writer: W,
+    pos: u64,
+}
+
+impl<W: WriteAt> WriteAtByteWrite<W> {
+    /// Creates a sequential writer positioned at byte offset `0`.
+    #[inline]
+    #[must_use]
+    pub const fn new(writer: W) -> Self {
+        Self { writer, pos: 0 }
+    }
+
+    /// Returns the current byte offset within the underlying [`WriteAt`] writer.
+    #[inline]
+    #[must_use]
+    pub const fn position(&self) -> u64 {
+        self.pos
+    }
+
+    /// Returns a shared reference to the underlying [`WriteAt`] writer.
+    #[inline]
+    #[must_use]
+    pub const fn get_ref(&self) -> &W {
+        &self.writer
+    }
+
+    /// Returns a mutable reference to the underlying [`WriteAt`] writer.
+    #[inline]
+    #[must_use]
+    pub const fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+
+    /// Consumes this cursor and returns the underlying [`WriteAt`] writer.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> W {
+        self.writer
+    }
+}
+
+impl<W: WriteAt> ByteWrite for WriteAtByteWrite<W> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.writer.write_at(self.pos, buf)?;
+        self.pos = self
+            .pos
+            .checked_add(n as u64)
+            .ok_or(IoError::InvalidInput)?;
+        Ok(n)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let next = self
+            .pos
+            .checked_add(buf.len() as u64)
+            .ok_or(IoError::InvalidInput)?;
+        self.writer.write_all_at(self.pos, buf)?;
+        self.pos = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
 impl<R: ReadAt + ?Sized> ReadAt for Arc<R> {
     #[inline]
     fn len(&self) -> u64 {
@@ -1115,6 +1192,30 @@ pub trait WriteAt: Send + Sync {
 }
 
 impl<W: WriteAt + ?Sized> WriteAt for Arc<W> {
+    #[inline]
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
+        (**self).write_at(offset, buf)
+    }
+
+    #[inline]
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
+        (**self).write_all_at(offset, buf)
+    }
+}
+
+impl<W: WriteAt + ?Sized> WriteAt for Box<W> {
+    #[inline]
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
+        (**self).write_at(offset, buf)
+    }
+
+    #[inline]
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
+        (**self).write_all_at(offset, buf)
+    }
+}
+
+impl<W: WriteAt + ?Sized> WriteAt for &W {
     #[inline]
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
         (**self).write_at(offset, buf)

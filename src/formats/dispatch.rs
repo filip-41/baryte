@@ -1176,7 +1176,8 @@ fn read_ndjson_table_batches(
     feature = "fmt-binary",
     feature = "fmt-parquet",
     feature = "fmt-arrow",
-    feature = "fmt-sheet"
+    feature = "fmt-sheet",
+    feature = "fmt-sty"
 ))]
 mod tests {
     #[allow(unused_imports)]

@@ -1,17 +1,16 @@
-//! Typed `.sty` zone-map statistics (`StyZoneMapEntry`), Split Block Bloom Filter (`Sbbf256`)
-//! serialization/pruning adapter, Paper E sketch wire descriptors (`UltraLogLog`, `KllSketch`,
-//! `DdSketch`), and sound predicate pruning (`#![forbid(unsafe_code)]`, `no_std`).
+//! Typed `.sty` zone-map statistics (`StyZoneMapEntry`), Parquet-compatible Split Block Bloom
+//! Filter (`Sbbf256`) adapter, Paper E sketch wire descriptors over `model::sketches::UltraLogLog`,
+//! and sound predicate pruning (`#![forbid(unsafe_code)]`, `no_std`).
 
-use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::model::columnar::{
-    CmpOp, ColumnData, ColumnVector, LogicalType, PredicateOp, Sbbf256, ScalarValue, ScanPredicate,
-    eval_stats_may_match, hash::mix64,
+    CmpOp, ColumnData, ColumnStats, ColumnVector, LogicalType, PredicateOp, PruningStats, Sbbf256,
+    ScalarValue, ScanPredicate, eval_stats_may_match,
 };
+use crate::model::sketches::UltraLogLog;
 
 use super::StyError;
 use super::footer::{PhysicalType, StringPool, StringPoolBuilder};
@@ -19,14 +18,18 @@ use super::variant_shred::{
     ShreddedVariant, StyVariantShredNode, can_skip_shredded_unit, compute_shred_skip_stats,
 };
 use super::wire::{
-    compute_masked_crc, push_le, read_u16_le, read_u32_le, read_u64_le, try_reserve_bytes, try_vec,
-    u8_enum, verify_masked_crc, wire_len_to_usize, xxh64,
+    compute_masked_crc, push_le, try_reserve_bytes, u8_enum, verify_masked_crc, wire_len_to_usize,
+    wire_record, xxh64_seed0,
 };
 
 const MAX_BOUND_PREFIX: usize = 64;
 pub(crate) const MAX_SBBF_BLOCKS: u32 = 524_288;
 pub(crate) const SBBF_HASH_XXH64_SEED0: u8 = 1;
 pub(crate) const SBBF_ALG_PARQUET_256B: u8 = 1;
+pub(crate) const ULL_WIRE_MAGIC: u8 = 0x55;
+pub(crate) const ULL_WIRE_VER: u8 = 1;
+pub(crate) const ULL_P: u8 = 12;
+pub(crate) const ULL_M: usize = 1 << ULL_P;
 
 pub(crate) mod stat_flags {
     pub(crate) const HAS_MIN: u16 = 1 << 0;
@@ -36,33 +39,52 @@ pub(crate) mod stat_flags {
     pub(crate) const INLINE_BOUNDS: u16 = 1 << 4;
     pub(crate) const ALL_NULL: u16 = 1 << 5;
     pub(crate) const EXACT_NDV: u16 = 1 << 6;
+    pub(crate) const KNOWN_MASK: u16 = (1 << 7) - 1;
 }
 
-u8_enum!(
-    pub(crate) enum SketchKind (StyError::CorruptFormat("unknown sketch kind tag")) {
-        UltraLogLog = 1, KllF64 = 2, KllI64 = 3, DdSketch = 4,
+u8_enum!(pub(crate) enum SketchKind (StyError::CorruptFormat("unknown sketch kind")) {
+    UltraLogLog = 1, KllF64 = 2, KllI64 = 3, DdSketch = 4,
+});
+
+wire_record!(pub(crate) struct StyZoneMapEntry (48, pad = 1, "zone map reserved") {
+    value_count: u64, null_count: u64, nan_count: u64, min_repr: u64, max_repr: u64,
+    distinct_count_exact_or_est: u32, stat_flags: u16, phys_type: PhysicalType,
+});
+
+wire_record!(pub(crate) struct StySketchEntry (24) {
+    target_col_id: u32, target_stripe_id: u32, sketch_kind: SketchKind, sketch_flags: u8,
+    sketch_param: u16, blob_rel_offset: u32, blob_byte_len: u32, blob_crc32c_masked: u32,
+});
+
+wire_record!(pub(crate) struct StySbbfDirEntry (32) {
+    file_offset: u64, byte_len: u32, num_blocks: u32, ndv_target: u32, fpp_ppm: u32,
+    hash_alg: u8, filter_alg: u8, codec: u8, _reserved: u8, bitset_crc32c_masked: u32,
+});
+
+impl StySbbfDirEntry {
+    pub(crate) fn decode(src: &[u8; Self::STRIDE]) -> Result<Self, StyError> {
+        let s = Self::decode_raw(src)?;
+        if s._reserved != 0 {
+            return Err(StyError::InvalidReservedBytes("SBBF dir reserved != 0"));
+        }
+        if s.num_blocks == 0
+            || !s.num_blocks.is_power_of_two()
+            || s.num_blocks > MAX_SBBF_BLOCKS
+            || u64::from(s.byte_len) != u64::from(s.num_blocks) * 32
+        {
+            return Err(StyError::CorruptFormat("invalid SBBF geometry"));
+        }
+        if s.hash_alg != SBBF_HASH_XXH64_SEED0
+            || s.filter_alg != SBBF_ALG_PARQUET_256B
+            || s.codec != 0
+        {
+            return Err(StyError::UnsupportedCapability("unsupported SBBF alg"));
+        }
+        Ok(s)
     }
-);
-
-// ============================================================================
-// Section 6: StyZoneMapEntry (48 Bytes)
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StyZoneMapEntry {
-    pub(crate) value_count: u64,
-    pub(crate) null_count: u64,
-    pub(crate) nan_count: u64,
-    pub(crate) min_repr: u64,
-    pub(crate) max_repr: u64,
-    pub(crate) distinct_count_exact_or_est: u32,
-    pub(crate) stat_flags: u16,
-    pub(crate) phys_type: PhysicalType,
 }
 
 impl StyZoneMapEntry {
-    pub(crate) const STRIDE: usize = 48;
-
     #[must_use]
     pub(crate) const fn empty(phys_type: PhysicalType) -> Self {
         Self {
@@ -76,108 +98,108 @@ impl StyZoneMapEntry {
             phys_type,
         }
     }
-
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        push_le!(
-            out,
-            self.value_count,
-            self.null_count,
-            self.nan_count,
-            self.min_repr,
-            self.max_repr,
-            self.distinct_count_exact_or_est,
-            self.stat_flags
-        );
-        out.extend_from_slice(&[self.phys_type as u8, 0]);
-    }
-
     pub(crate) fn decode(src: &[u8; Self::STRIDE]) -> Result<Self, StyError> {
-        if src[47] != 0 {
-            return Err(StyError::InvalidReservedBytes("zone map reserved != 0"));
+        let s = Self::decode_raw(src)?;
+        if (s.stat_flags & !stat_flags::KNOWN_MASK) != 0 {
+            return Err(StyError::InvalidReservedBytes("unknown stat_flags"));
         }
-        let (value_count, null_count) = (read_u64_le(src, 0)?, read_u64_le(src, 8)?);
-        if null_count > value_count {
-            return Err(StyError::CorruptFormat("zone map null_count > value_count"));
+        if s.null_count > s.value_count || s.nan_count > s.value_count - s.null_count {
+            return Err(StyError::CorruptFormat("invalid zone map counts"));
         }
-        Ok(Self {
-            value_count,
-            null_count,
-            nan_count: read_u64_le(src, 16)?,
-            min_repr: read_u64_le(src, 24)?,
-            max_repr: read_u64_le(src, 32)?,
-            distinct_count_exact_or_est: read_u32_le(src, 40)?,
-            stat_flags: read_u16_le(src, 44)?,
-            phys_type: PhysicalType::from_u8(src[46])?,
-        })
+        Ok(s)
     }
-
     #[inline]
     #[must_use]
     pub(crate) const fn has_min_max(&self) -> bool {
         (self.stat_flags & (stat_flags::HAS_MIN | stat_flags::HAS_MAX))
             == (stat_flags::HAS_MIN | stat_flags::HAS_MAX)
     }
-
     #[inline]
     #[must_use]
     pub(crate) const fn is_all_null(&self) -> bool {
         (self.stat_flags & stat_flags::ALL_NULL) != 0
             || (self.value_count > 0 && self.null_count == self.value_count)
     }
-
     #[must_use]
     pub(crate) fn to_min_max_scalars(
         self,
-        logical_type: &LogicalType,
+        ty: &LogicalType,
         pool: &StringPool,
     ) -> (Option<ScalarValue>, Option<ScalarValue>) {
         if !self.has_min_max() {
             return (None, None);
         }
         let inline = (self.stat_flags & stat_flags::INLINE_BOUNDS) != 0;
-        let dec = |repr: u64| -> Option<ScalarValue> {
-            match logical_type.unwrap_dict() {
-                LogicalType::Bool if inline => Some(ScalarValue::Bool(repr != 0)),
-                LogicalType::Int32 if inline => Some(ScalarValue::Int32(repr as u32 as i32)),
-                LogicalType::Date32 if inline => Some(ScalarValue::Date32(repr as u32 as i32)),
-                LogicalType::Int64 if inline => Some(ScalarValue::Int64(repr as i64)),
-                LogicalType::Timestamp64 { unit, tz_id } if inline => {
-                    Some(ScalarValue::Timestamp64 {
-                        ticks: repr as i64,
-                        tz_id: *tz_id,
-                        unit: *unit,
-                    })
-                }
-                LogicalType::UInt64 if inline => Some(ScalarValue::UInt64(repr)),
-                LogicalType::Float64 if inline => Some(ScalarValue::Float64(f64::from_bits(repr))),
-                LogicalType::Decimal { precision, scale } => {
-                    let value = if inline {
-                        if *precision <= 9 {
-                            i128::from(repr as u32 as i32)
-                        } else {
-                            i128::from(repr as i64)
-                        }
+        let dec = |r: u64| match ty.unwrap_dict() {
+            LogicalType::Bool if inline => Some(ScalarValue::Bool(r != 0)),
+            LogicalType::Int32 if inline => Some(ScalarValue::Int32(r as u32 as i32)),
+            LogicalType::Date32 if inline => Some(ScalarValue::Date32(r as u32 as i32)),
+            LogicalType::Int64 if inline => Some(ScalarValue::Int64(r as i64)),
+            LogicalType::Timestamp64 { unit, tz_id } if inline => Some(ScalarValue::Timestamp64 {
+                ticks: r as i64,
+                tz_id: *tz_id,
+                unit: *unit,
+            }),
+            LogicalType::UInt64 if inline => Some(ScalarValue::UInt64(r)),
+            LogicalType::Float64 if inline => Some(ScalarValue::Float64(f64::from_bits(r))),
+            LogicalType::Decimal { precision, scale } => {
+                let value = if inline {
+                    if *precision <= 9 {
+                        i128::from(r as u32 as i32)
                     } else {
-                        i128::from_le_bytes(pool.get_bytes(repr as u32).ok()?.try_into().ok()?)
-                    };
-                    Some(ScalarValue::Decimal128 {
-                        value,
-                        precision: *precision,
-                        scale: *scale,
-                    })
-                }
-                LogicalType::Utf8 if !inline => Some(ScalarValue::Utf8(String::from(
-                    pool.get_str(repr as u32).ok()?,
-                ))),
-                LogicalType::Binary if !inline => Some(ScalarValue::Binary(
-                    pool.get_bytes(repr as u32).ok()?.to_vec(),
-                )),
-                _ => None,
+                        i128::from(r as i64)
+                    }
+                } else {
+                    i128::from_le_bytes(pool.get_bytes(r as u32).ok()?.try_into().ok()?)
+                };
+                Some(ScalarValue::Decimal128 {
+                    value,
+                    precision: *precision,
+                    scale: *scale,
+                })
             }
+            LogicalType::Utf8 if !inline => Some(ScalarValue::Utf8(String::from(
+                pool.get_str(r as u32).ok()?,
+            ))),
+            LogicalType::Binary if !inline => {
+                Some(ScalarValue::Binary(pool.get_bytes(r as u32).ok()?.to_vec()))
+            }
+            _ => None,
         };
         (dec(self.min_repr), dec(self.max_repr))
     }
+    #[must_use]
+    pub(crate) fn to_pruning_stats(
+        self,
+        ty: &LogicalType,
+        pool: &StringPool,
+        compressed_bytes: Option<u64>,
+        raw_bytes: Option<u64>,
+        sbbf: Option<&StySbbfDirEntry>,
+    ) -> PruningStats {
+        let (min, max) = self.to_min_max_scalars(ty, pool);
+        PruningStats {
+            column: ColumnStats {
+                ndv: (self.distinct_count_exact_or_est != u32::MAX)
+                    .then_some(u64::from(self.distinct_count_exact_or_est)),
+                null_count: Some(self.null_count),
+                min,
+                max,
+            },
+            nan_count: Some(self.nan_count),
+            compressed_bytes,
+            raw_bytes,
+            has_zone_map: self.has_min_max() || self.is_all_null(),
+            has_bloom_filter: sbbf.is_some(),
+            bloom_filter_offset: sbbf.map(|s| s.file_offset),
+            bloom_filter_length: sbbf.map(|s| s.byte_len),
+        }
+    }
 }
+
+// ============================================================================
+// ZoneMapAccum
+// ============================================================================
 
 #[inline]
 fn cmp_f64_signed_zero(a: f64, b: f64) -> Ordering {
@@ -192,6 +214,15 @@ fn cmp_f64_signed_zero(a: f64, b: f64) -> Ordering {
     }
 }
 
+#[inline]
+fn utf8_prefix_end(s: &str, max_len: usize) -> usize {
+    let mut e = max_len.min(s.len());
+    while e > 0 && !s.is_char_boundary(e) {
+        e -= 1;
+    }
+    e
+}
+
 fn truncate_min(b: &[u8], is_utf8: bool) -> (&[u8], bool) {
     if b.len() <= MAX_BOUND_PREFIX {
         return (b, false);
@@ -200,30 +231,30 @@ fn truncate_min(b: &[u8], is_utf8: bool) -> (&[u8], bool) {
         return (&b[..MAX_BOUND_PREFIX], true);
     }
     let s = core::str::from_utf8(b).unwrap_or("");
-    let mut end = MAX_BOUND_PREFIX.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&s.as_bytes()[..end], true)
+    (&s.as_bytes()[..utf8_prefix_end(s, MAX_BOUND_PREFIX)], true)
 }
 
-fn truncate_max(b: &[u8], is_utf8: bool) -> Option<(Vec<u8>, bool)> {
+fn truncate_max_stack(
+    b: &[u8],
+    is_utf8: bool,
+    out: &mut [u8; MAX_BOUND_PREFIX],
+) -> Option<(usize, bool)> {
     if b.len() <= MAX_BOUND_PREFIX {
-        return Some((b.to_vec(), false));
+        out[..b.len()].copy_from_slice(b);
+        return Some((b.len(), false));
     }
     if !is_utf8 {
         let p = &b[..MAX_BOUND_PREFIX];
         let pos = p.iter().rposition(|&x| x < u8::MAX)?;
-        let mut out = p[..=pos].to_vec();
+        out[..=pos].copy_from_slice(&p[..=pos]);
         out[pos] += 1;
-        return Some((out, true));
+        return Some((pos + 1, true));
     }
     let s = core::str::from_utf8(b).ok()?;
-    let mut end = MAX_BOUND_PREFIX;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    for (idx, ch) in s[..end].char_indices().rev() {
+    for (idx, ch) in s[..utf8_prefix_end(s, MAX_BOUND_PREFIX)]
+        .char_indices()
+        .rev()
+    {
         let mut next = (ch as u32).saturating_add(1);
         if (0xD800..=0xDFFF).contains(&next) {
             next = 0xE000;
@@ -231,13 +262,91 @@ fn truncate_max(b: &[u8], is_utf8: bool) -> Option<(Vec<u8>, bool)> {
         if let Some(nc) = char::from_u32(next)
             && idx + nc.len_utf8() <= MAX_BOUND_PREFIX
         {
-            let mut out = String::with_capacity(idx + nc.len_utf8());
-            out.push_str(&s[..idx]);
-            out.push(nc);
-            return Some((out.into_bytes(), true));
+            out[..idx].copy_from_slice(&s.as_bytes()[..idx]);
+            let mut cbuf = [0u8; 4];
+            let enc = nc.encode_utf8(&mut cbuf).as_bytes();
+            out[idx..idx + enc.len()].copy_from_slice(enc);
+            return Some((idx + enc.len(), true));
         }
     }
     None
+}
+
+#[derive(Debug, Clone)]
+struct ByteBounds {
+    min: Vec<u8>,
+    max: Option<Vec<u8>>,
+    min_tr: bool,
+    max_tr: bool,
+    max_ov: bool,
+}
+
+impl ByteBounds {
+    fn from_slice(b: &[u8], is_utf8: bool) -> Self {
+        let (lo, min_tr) = truncate_min(b, is_utf8);
+        let mut smax = [0u8; MAX_BOUND_PREFIX];
+        let (max, max_tr, max_ov) = match truncate_max_stack(b, is_utf8, &mut smax) {
+            Some((n, tr)) => (Some(smax[..n].to_vec()), tr, false),
+            None => (None, false, true),
+        };
+        Self {
+            min: lo.to_vec(),
+            max,
+            min_tr,
+            max_tr,
+            max_ov,
+        }
+    }
+    fn upd(&mut self, b: &[u8], is_utf8: bool) {
+        let (lo, lo_tr) = truncate_min(b, is_utf8);
+        if lo < self.min.as_slice() {
+            self.min.clear();
+            self.min.extend_from_slice(lo);
+            self.min_tr = lo_tr;
+        }
+        if !self.max_ov {
+            let mut smax = [0u8; MAX_BOUND_PREFIX];
+            match truncate_max_stack(b, is_utf8, &mut smax) {
+                Some((n, tr)) => {
+                    let hi = &smax[..n];
+                    if self.max.as_deref().is_none_or(|c| hi > c) {
+                        match &mut self.max {
+                            Some(v) => {
+                                v.clear();
+                                v.extend_from_slice(hi);
+                            }
+                            None => self.max = Some(hi.to_vec()),
+                        }
+                        self.max_tr = tr;
+                    }
+                }
+                None => (self.max_ov, self.max) = (true, None),
+            }
+        }
+    }
+    fn merge(&mut self, o: &Self) {
+        if o.min.as_slice() < self.min.as_slice() {
+            (self.min, self.min_tr) = (o.min.clone(), o.min_tr);
+        }
+        if o.max_ov {
+            (self.max_ov, self.max) = (true, None);
+        } else if !self.max_ov
+            && let Some(om) = &o.max
+            && self.max.as_deref().is_none_or(|c| om.as_slice() > c)
+        {
+            (self.max, self.max_tr) = (Some(om.clone()), o.max_tr);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum BoundAccum {
+    None,
+    I64(i64, i64),
+    U64(u64, u64),
+    I128(i128, i128),
+    F64(f64, f64),
+    Bytes(ByteBounds),
 }
 
 #[derive(Debug, Clone)]
@@ -247,15 +356,16 @@ pub(crate) struct ZoneMapAccum {
     value_count: u64,
     null_count: u64,
     nan_count: u64,
-    mm_i64: Option<(i64, i64)>,
-    mm_u64: Option<(u64, u64)>,
-    mm_i128: Option<(i128, i128)>,
-    mm_f64: Option<(f64, f64)>,
-    min_bytes: Option<Vec<u8>>,
-    max_bytes: Option<Vec<u8>>,
-    min_trunc: bool,
-    max_trunc: bool,
-    max_overflowed: bool,
+    bounds: BoundAccum,
+}
+
+macro_rules! upd_ord {
+    ($s:expr, $var:ident, $v:expr) => {
+        $s.bounds = match $s.bounds {
+            BoundAccum::$var(a, b) => BoundAccum::$var(a.min($v), b.max($v)),
+            _ => BoundAccum::$var($v, $v),
+        };
+    };
 }
 
 impl ZoneMapAccum {
@@ -267,35 +377,25 @@ impl ZoneMapAccum {
             value_count: 0,
             null_count: 0,
             nan_count: 0,
-            mm_i64: None,
-            mm_u64: None,
-            mm_i128: None,
-            mm_f64: None,
-            min_bytes: None,
-            max_bytes: None,
-            min_trunc: false,
-            max_trunc: false,
-            max_overflowed: false,
+            bounds: BoundAccum::None,
         }
     }
-
     fn upd_i64(&mut self, v: i64) {
-        self.mm_i64 = Some(self.mm_i64.map_or((v, v), |(a, b)| (a.min(v), b.max(v))));
+        upd_ord!(self, I64, v);
     }
     fn upd_u64(&mut self, v: u64) {
-        self.mm_u64 = Some(self.mm_u64.map_or((v, v), |(a, b)| (a.min(v), b.max(v))));
+        upd_ord!(self, U64, v);
     }
     fn upd_i128(&mut self, v: i128) {
-        self.mm_i128 = Some(self.mm_i128.map_or((v, v), |(a, b)| (a.min(v), b.max(v))));
+        upd_ord!(self, I128, v);
     }
     fn upd_f64(&mut self, v: f64) {
         if v.is_nan() {
             self.nan_count += 1;
             return;
         }
-        self.mm_f64 = Some(match self.mm_f64 {
-            None => (v, v),
-            Some((a, b)) => (
+        self.bounds = match self.bounds {
+            BoundAccum::F64(a, b) => BoundAccum::F64(
                 if cmp_f64_signed_zero(v, a) == Ordering::Less {
                     v
                 } else {
@@ -307,31 +407,14 @@ impl ZoneMapAccum {
                     b
                 },
             ),
-        });
+            _ => BoundAccum::F64(v, v),
+        };
     }
     fn upd_bytes(&mut self, b: &[u8], is_utf8: bool) {
-        let (lo, lo_tr) = truncate_min(b, is_utf8);
-        if self.min_bytes.as_deref().is_none_or(|cur| lo < cur) {
-            self.min_bytes = Some(lo.to_vec());
-            self.min_trunc = lo_tr;
-        }
-        if !self.max_overflowed {
-            match truncate_max(b, is_utf8) {
-                Some((hi, hi_tr)) => {
-                    if self
-                        .max_bytes
-                        .as_deref()
-                        .is_none_or(|cur| hi.as_slice() > cur)
-                    {
-                        self.max_bytes = Some(hi);
-                        self.max_trunc = hi_tr;
-                    }
-                }
-                None => {
-                    self.max_overflowed = true;
-                    self.max_bytes = None;
-                }
-            }
+        if let BoundAccum::Bytes(bb) = &mut self.bounds {
+            bb.upd(b, is_utf8);
+        } else {
+            self.bounds = BoundAccum::Bytes(ByteBounds::from_slice(b, is_utf8));
         }
     }
 
@@ -342,27 +425,27 @@ impl ZoneMapAccum {
         }
         self.value_count += (end - start) as u64;
         let is_utf8 = matches!(self.logical_type.unwrap_dict(), LogicalType::Utf8);
-        macro_rules! scan_flat {
-            ($slice:expr, |$x:ident| $body:expr) => {
-                for (i, &$x) in $slice[start..end].iter().enumerate() {
+        macro_rules! scan {
+            ($sl:expr, |$x:ident| $b:expr) => {
+                for (i, &$x) in $sl[start..end].iter().enumerate() {
                     if !col.is_valid(start + i) {
                         self.null_count += 1;
                     } else {
-                        $body;
+                        $b;
                     }
                 }
             };
         }
         match &col.data {
-            ColumnData::FlatBool(v) => scan_flat!(v, |x| self.upd_u64(u64::from(x != 0))),
-            ColumnData::FlatI32(v) => scan_flat!(v, |x| self.upd_i64(i64::from(x))),
-            ColumnData::FlatI64(v) => scan_flat!(v, |x| self.upd_i64(x)),
-            ColumnData::FlatU64(v) => scan_flat!(v, |x| self.upd_u64(x)),
-            ColumnData::FlatI128(v) => scan_flat!(v, |x| self.upd_i128(x)),
-            ColumnData::FlatF64(v) => scan_flat!(v, |x| self.upd_f64(x)),
+            ColumnData::FlatBool(v) => scan!(v, |x| self.upd_u64(u64::from(x != 0))),
+            ColumnData::FlatI32(v) => scan!(v, |x| self.upd_i64(i64::from(x))),
+            ColumnData::FlatI64(v) => scan!(v, |x| self.upd_i64(x)),
+            ColumnData::FlatU64(v) => scan!(v, |x| self.upd_u64(x)),
+            ColumnData::FlatI128(v) => scan!(v, |x| self.upd_i128(x)),
+            ColumnData::FlatF64(v) => scan!(v, |x| self.upd_f64(x)),
             ColumnData::StringView { views, buffers } => {
                 let bufs = buffers.as_slice();
-                scan_flat!(views, |sv| self.upd_bytes(sv.as_bytes(bufs), is_utf8));
+                scan!(views, |sv| self.upd_bytes(sv.as_bytes(bufs), is_utf8));
             }
             ColumnData::Dictionary { keys, values } => {
                 for r in start..end {
@@ -378,24 +461,20 @@ impl ZoneMapAccum {
                 }
             }
             ColumnData::Constant { value, .. } => {
-                let mut valid_n = 0u64;
+                let mut vn = 0u64;
                 for r in start..end {
                     if !col.is_valid(r) || value.is_null_or_absent() {
                         self.null_count += 1;
                     } else {
-                        valid_n += 1;
+                        vn += 1;
                     }
                 }
-                if valid_n > 0 {
-                    self.observe_scalar(value, is_utf8, valid_n);
+                if vn > 0 {
+                    self.observe_scalar(value, is_utf8, vn);
                 }
             }
             ColumnData::Variant(_) | ColumnData::Struct { .. } | ColumnData::List { .. } => {
-                for r in start..end {
-                    if !col.is_valid(r) {
-                        self.null_count += 1;
-                    }
-                }
+                self.null_count += (start..end).filter(|&r| !col.is_valid(r)).count() as u64;
             }
         }
     }
@@ -419,34 +498,31 @@ impl ZoneMapAccum {
         self.value_count = self.value_count.saturating_add(other.value_count);
         self.null_count = self.null_count.saturating_add(other.null_count);
         self.nan_count = self.nan_count.saturating_add(other.nan_count);
-        if let Some((a, b)) = other.mm_i64 {
-            self.upd_i64(a);
-            self.upd_i64(b);
-        }
-        if let Some((a, b)) = other.mm_u64 {
-            self.upd_u64(a);
-            self.upd_u64(b);
-        }
-        if let Some((a, b)) = other.mm_i128 {
-            self.upd_i128(a);
-            self.upd_i128(b);
-        }
-        if let Some((a, b)) = other.mm_f64 {
-            self.upd_f64(a);
-            self.upd_f64(b);
-        }
-        if let Some(ref b) = other.min_bytes
-            && self.min_bytes.as_deref().is_none_or(|c| b.as_slice() < c)
-        {
-            (self.min_bytes, self.min_trunc) = (Some(b.clone()), other.min_trunc);
-        }
-        if other.max_overflowed {
-            (self.max_overflowed, self.max_bytes) = (true, None);
-        } else if !self.max_overflowed
-            && let Some(ref b) = other.max_bytes
-            && self.max_bytes.as_deref().is_none_or(|c| b.as_slice() > c)
-        {
-            (self.max_bytes, self.max_trunc) = (Some(b.clone()), other.max_trunc);
+        match &other.bounds {
+            BoundAccum::None => {}
+            &BoundAccum::I64(a, b) => {
+                self.upd_i64(a);
+                self.upd_i64(b);
+            }
+            &BoundAccum::U64(a, b) => {
+                self.upd_u64(a);
+                self.upd_u64(b);
+            }
+            &BoundAccum::I128(a, b) => {
+                self.upd_i128(a);
+                self.upd_i128(b);
+            }
+            &BoundAccum::F64(a, b) => {
+                self.upd_f64(a);
+                self.upd_f64(b);
+            }
+            BoundAccum::Bytes(o) => {
+                if let BoundAccum::Bytes(s) = &mut self.bounds {
+                    s.merge(o);
+                } else {
+                    self.bounds = BoundAccum::Bytes(o.clone());
+                }
+            }
         }
     }
 
@@ -468,157 +544,81 @@ impl ZoneMapAccum {
             e.stat_flags |= stat_flags::ALL_NULL;
             return Ok(e);
         }
-        let inline_bits = stat_flags::HAS_MIN | stat_flags::HAS_MAX | stat_flags::INLINE_BOUNDS;
-        match self.phys_type {
-            PhysicalType::Bool | PhysicalType::UInt64 => {
-                if let Some((lo, hi)) = self.mm_u64 {
-                    (e.min_repr, e.max_repr) = (lo, hi);
-                    e.stat_flags |= inline_bits;
-                }
+        let inline = stat_flags::HAS_MIN | stat_flags::HAS_MAX | stat_flags::INLINE_BOUNDS;
+        match (self.phys_type, &self.bounds) {
+            (PhysicalType::Bool | PhysicalType::UInt64, &BoundAccum::U64(lo, hi)) => {
+                (e.min_repr, e.max_repr, e.stat_flags) = (lo, hi, e.stat_flags | inline);
             }
-            PhysicalType::Int32 => {
-                if let Some((lo, hi)) = self.mm_i64 {
-                    (e.min_repr, e.max_repr) =
-                        (u64::from((lo as i32) as u32), u64::from((hi as i32) as u32));
-                    e.stat_flags |= inline_bits;
-                }
+            (PhysicalType::Int32, &BoundAccum::I64(lo, hi)) => {
+                (e.min_repr, e.max_repr, e.stat_flags) = (
+                    u64::from((lo as i32) as u32),
+                    u64::from((hi as i32) as u32),
+                    e.stat_flags | inline,
+                );
             }
-            PhysicalType::Int64 => {
-                if let Some((lo, hi)) = self.mm_i64 {
-                    (e.min_repr, e.max_repr) = (lo as u64, hi as u64);
-                    e.stat_flags |= inline_bits;
-                }
+            (PhysicalType::Int64, &BoundAccum::I64(lo, hi)) => {
+                (e.min_repr, e.max_repr, e.stat_flags) =
+                    (lo as u64, hi as u64, e.stat_flags | inline);
             }
-            PhysicalType::Float64 | PhysicalType::Float32 => {
-                if let Some((lo, hi)) = self.mm_f64 {
-                    (e.min_repr, e.max_repr) = (lo.to_bits(), hi.to_bits());
-                    e.stat_flags |= inline_bits;
-                }
+            (PhysicalType::Float64 | PhysicalType::Float32, &BoundAccum::F64(lo, hi)) => {
+                (e.min_repr, e.max_repr, e.stat_flags) =
+                    (lo.to_bits(), hi.to_bits(), e.stat_flags | inline);
             }
-            PhysicalType::Int128 => {
-                if let Some((lo, hi)) = self.mm_i128 {
-                    e.min_repr = u64::from(pool.intern_bytes(&lo.to_le_bytes())?) | (16u64 << 32);
-                    e.max_repr = u64::from(pool.intern_bytes(&hi.to_le_bytes())?) | (16u64 << 32);
-                    e.stat_flags |= stat_flags::HAS_MIN | stat_flags::HAS_MAX;
-                }
+            (PhysicalType::Int128, &BoundAccum::I128(lo, hi)) => {
+                e.min_repr = u64::from(pool.intern_bytes(&lo.to_le_bytes())?) | (16u64 << 32);
+                e.max_repr = u64::from(pool.intern_bytes(&hi.to_le_bytes())?) | (16u64 << 32);
+                e.stat_flags |= stat_flags::HAS_MIN | stat_flags::HAS_MAX;
             }
-            PhysicalType::Utf8 | PhysicalType::Binary => {
-                if let Some(ref lo) = self.min_bytes {
-                    e.min_repr = u64::from(pool.intern_bytes(lo)?) | ((lo.len() as u64) << 32);
-                    e.stat_flags |= stat_flags::HAS_MIN
-                        | if self.min_trunc {
-                            stat_flags::MIN_TRUNCATED
-                        } else {
-                            0
-                        };
-                }
-                if let Some(ref hi) = self.max_bytes {
+            (PhysicalType::Utf8 | PhysicalType::Binary, BoundAccum::Bytes(bb)) => {
+                e.min_repr = u64::from(pool.intern_bytes(&bb.min)?) | ((bb.min.len() as u64) << 32);
+                e.stat_flags |= stat_flags::HAS_MIN
+                    | if bb.min_tr {
+                        stat_flags::MIN_TRUNCATED
+                    } else {
+                        0
+                    };
+                if let Some(hi) = &bb.max {
                     e.max_repr = u64::from(pool.intern_bytes(hi)?) | ((hi.len() as u64) << 32);
                     e.stat_flags |= stat_flags::HAS_MAX
-                        | if self.max_trunc {
+                        | if bb.max_tr {
                             stat_flags::MAX_TRUNCATED
                         } else {
                             0
                         };
                 }
             }
-            PhysicalType::Null | PhysicalType::Container => {}
+            _ => {}
         }
         Ok(e)
     }
 }
 
 // ============================================================================
-// Section 8: Split Block Bloom Filters (StySbbfDirEntry + Sbbf256 Adapter)
+// SBBF (Parquet `Sbbf256`), UltraLogLog Adapter & Sound Pruning Gates
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StySbbfDirEntry {
-    pub(crate) file_offset: u64,
-    pub(crate) byte_len: u32,
-    pub(crate) num_blocks: u32,
-    pub(crate) ndv_target: u32,
-    pub(crate) fpp_ppm: u32,
-    pub(crate) hash_alg: u8,
-    pub(crate) filter_alg: u8,
-    pub(crate) codec: u8,
-    pub(crate) bitset_crc32c_masked: u32,
-}
-
-impl StySbbfDirEntry {
-    pub(crate) const STRIDE: usize = 32;
-
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        push_le!(
-            out,
-            self.file_offset,
-            self.byte_len,
-            self.num_blocks,
-            self.ndv_target,
-            self.fpp_ppm
-        );
-        out.extend_from_slice(&[self.hash_alg, self.filter_alg, self.codec, 0]);
-        push_le!(out, self.bitset_crc32c_masked);
-    }
-
-    pub(crate) fn decode(src: &[u8; Self::STRIDE]) -> Result<Self, StyError> {
-        if src[27] != 0 {
-            return Err(StyError::InvalidReservedBytes("SBBF dir reserved != 0"));
-        }
-        let (byte_len, num_blocks) = (read_u32_le(src, 8)?, read_u32_le(src, 12)?);
-        if num_blocks == 0
-            || !num_blocks.is_power_of_two()
-            || num_blocks > MAX_SBBF_BLOCKS
-            || u64::from(byte_len) != u64::from(num_blocks) * 32
-        {
-            return Err(StyError::CorruptFormat("invalid SBBF block geometry"));
-        }
-        if src[24] != SBBF_HASH_XXH64_SEED0 || src[25] != SBBF_ALG_PARQUET_256B || src[26] != 0 {
-            return Err(StyError::UnsupportedCapability(
-                "unsupported SBBF algorithm",
-            ));
-        }
-        Ok(Self {
-            file_offset: read_u64_le(src, 0)?,
-            byte_len,
-            num_blocks,
-            ndv_target: read_u32_le(src, 16)?,
-            fpp_ppm: read_u32_le(src, 20)?,
-            hash_alg: src[24],
-            filter_alg: src[25],
-            codec: src[26],
-            bitset_crc32c_masked: read_u32_le(src, 28)?,
-        })
-    }
-}
-
 #[must_use]
-pub(crate) fn hash_scalar_xxh64(val: &ScalarValue, logical_type: &LogicalType) -> Option<u64> {
-    match (logical_type.unwrap_dict(), val) {
-        (LogicalType::Bool, ScalarValue::Bool(b)) => Some(xxh64(&[u8::from(*b)], 0)),
+pub(crate) fn hash_scalar_xxh64(val: &ScalarValue, ty: &LogicalType) -> Option<u64> {
+    let h32 = |v: i32| Some(xxh64_seed0(&v.to_le_bytes()));
+    let h64 = |v: u64| Some(xxh64_seed0(&v.to_le_bytes()));
+    match (ty.unwrap_dict(), val) {
+        (LogicalType::Bool, ScalarValue::Bool(b)) => Some(xxh64_seed0(&[u8::from(*b)])),
         (LogicalType::Int32, ScalarValue::Int32(x))
-        | (LogicalType::Date32, ScalarValue::Date32(x)) => Some(xxh64(&x.to_le_bytes(), 0)),
-        (LogicalType::Int32, ScalarValue::Int64(x)) => {
-            i32::try_from(*x).ok().map(|v| xxh64(&v.to_le_bytes(), 0))
-        }
-        (LogicalType::Int64, ScalarValue::Int64(x)) => Some(xxh64(&x.to_le_bytes(), 0)),
-        (LogicalType::Int64, ScalarValue::Int32(x)) => Some(xxh64(&i64::from(*x).to_le_bytes(), 0)),
-        (LogicalType::UInt64, ScalarValue::UInt64(x)) => Some(xxh64(&x.to_le_bytes(), 0)),
-        (LogicalType::UInt64, ScalarValue::Int64(x)) => {
-            u64::try_from(*x).ok().map(|v| xxh64(&v.to_le_bytes(), 0))
-        }
-        (LogicalType::UInt64, ScalarValue::Int32(x)) => {
-            u64::try_from(*x).ok().map(|v| xxh64(&v.to_le_bytes(), 0))
-        }
+        | (LogicalType::Date32, ScalarValue::Date32(x)) => h32(*x),
+        (LogicalType::Int32, ScalarValue::Int64(x)) => i32::try_from(*x).ok().and_then(h32),
+        (LogicalType::Int64, ScalarValue::Int64(x)) => h64(*x as u64),
+        (LogicalType::Int64, ScalarValue::Int32(x)) => h64(i64::from(*x) as u64),
+        (LogicalType::UInt64, ScalarValue::UInt64(x)) => h64(*x),
+        (LogicalType::UInt64, ScalarValue::Int64(x)) => u64::try_from(*x).ok().and_then(h64),
+        (LogicalType::UInt64, ScalarValue::Int32(x)) => u64::try_from(*x).ok().and_then(h64),
         (
             LogicalType::Timestamp64 { unit, .. },
             ScalarValue::Timestamp64 {
                 ticks, unit: su, ..
             },
-        ) if su == unit => Some(xxh64(&ticks.to_le_bytes(), 0)),
+        ) if su == unit => h64(*ticks as u64),
         (LogicalType::Float64, ScalarValue::Float64(x)) if !x.is_nan() => {
-            let norm = if *x == 0.0 { 0.0f64 } else { *x };
-            Some(xxh64(&norm.to_bits().to_le_bytes(), 0))
+            h64((if *x == 0.0 { 0.0f64 } else { *x }).to_bits())
         }
         (
             LogicalType::Decimal { precision, scale },
@@ -626,321 +626,167 @@ pub(crate) fn hash_scalar_xxh64(val: &ScalarValue, logical_type: &LogicalType) -
                 value, scale: ss, ..
             },
         ) if ss == scale => match *precision {
-            0..=9 => i32::try_from(*value)
-                .ok()
-                .map(|v| xxh64(&v.to_le_bytes(), 0)),
-            10..=18 => i64::try_from(*value)
-                .ok()
-                .map(|v| xxh64(&v.to_le_bytes(), 0)),
-            _ => Some(xxh64(&value.to_le_bytes(), 0)),
+            0..=9 => i32::try_from(*value).ok().and_then(h32),
+            10..=18 => i64::try_from(*value).ok().and_then(|v| h64(v as u64)),
+            _ => Some(xxh64_seed0(&value.to_le_bytes())),
         },
-        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(xxh64(s.as_bytes(), 0)),
-        (LogicalType::Binary, ScalarValue::Binary(b)) => Some(xxh64(b.as_slice(), 0)),
+        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(xxh64_seed0(s.as_bytes())),
+        (LogicalType::Binary, ScalarValue::Binary(b)) => Some(xxh64_seed0(b.as_slice())),
         _ => None,
     }
 }
 
-#[must_use]
-pub(crate) fn hash_col_row_xxh64(col: &ColumnVector<'_>, row: usize) -> Option<u64> {
-    if !col.is_valid(row) {
-        return None;
+pub(crate) fn hash_column_into(
+    col: &ColumnVector<'_>,
+    mut ull: Option<&mut UltraLogLog>,
+    mut sbbf: Option<&mut Sbbf256>,
+) -> usize {
+    let mut hashed = 0usize;
+    let mut emit = |h: u64| {
+        hashed += 1;
+        if let Some(u) = ull.as_deref_mut() {
+            u.insert_hash(h);
+        }
+        if let Some(f) = sbbf.as_deref_mut() {
+            f.insert_hash(h);
+        }
+    };
+    macro_rules! flat_h {
+        ($sl:expr, |$x:ident| $h:expr) => {
+            for (r, &$x) in $sl.iter().enumerate() {
+                if col.is_valid(r) {
+                    emit($h);
+                }
+            }
+        };
     }
     match &col.data {
-        ColumnData::FlatBool(v) => Some(xxh64(&[u8::from(v[row] != 0)], 0)),
-        ColumnData::FlatI32(v) => Some(xxh64(&v[row].to_le_bytes(), 0)),
-        ColumnData::FlatI64(v) => Some(xxh64(&v[row].to_le_bytes(), 0)),
-        ColumnData::FlatU64(v) => Some(xxh64(&v[row].to_le_bytes(), 0)),
-        ColumnData::FlatI128(v) => Some(xxh64(&v[row].to_le_bytes(), 0)),
-        ColumnData::FlatF64(v) if !v[row].is_nan() => {
-            let norm = if v[row] == 0.0 { 0.0f64 } else { v[row] };
-            Some(xxh64(&norm.to_bits().to_le_bytes(), 0))
+        ColumnData::FlatBool(v) => flat_h!(v, |x| xxh64_seed0(&[u8::from(x != 0)])),
+        ColumnData::FlatI32(v) => flat_h!(v, |x| xxh64_seed0(&x.to_le_bytes())),
+        ColumnData::FlatI64(v) => flat_h!(v, |x| xxh64_seed0(&x.to_le_bytes())),
+        ColumnData::FlatU64(v) => flat_h!(v, |x| xxh64_seed0(&x.to_le_bytes())),
+        ColumnData::FlatI128(v) => flat_h!(v, |x| xxh64_seed0(&x.to_le_bytes())),
+        ColumnData::FlatF64(v) => {
+            for (r, &x) in v.iter().enumerate() {
+                if col.is_valid(r) && !x.is_nan() {
+                    emit(xxh64_seed0(
+                        &(if x == 0.0 { 0.0f64 } else { x }).to_bits().to_le_bytes(),
+                    ));
+                }
+            }
         }
-        ColumnData::StringView { views, buffers } => Some(xxh64(views[row].as_bytes(buffers), 0)),
-        ColumnData::Dictionary { keys, values } => hash_col_row_xxh64(values, keys.get(row)),
-        ColumnData::Constant { value, .. } => hash_scalar_xxh64(value, &col.logical_type),
-        _ => None,
+        ColumnData::StringView { views, buffers } => {
+            let bufs = buffers.as_slice();
+            flat_h!(views, |sv| xxh64_seed0(sv.as_bytes(bufs)));
+        }
+        ColumnData::Dictionary { keys, values } => {
+            let vh: Vec<Option<u64>> = (0..values.len())
+                .map(|i| {
+                    values
+                        .is_valid(i)
+                        .then(|| {
+                            hash_scalar_xxh64(
+                                &values.slice_row_typed_scalar(i),
+                                &values.logical_type,
+                            )
+                        })
+                        .flatten()
+                })
+                .collect();
+            for r in 0..col.len() {
+                if col.is_valid(r)
+                    && let Some(h) = vh.get(keys.get(r)).copied().flatten()
+                {
+                    emit(h);
+                }
+            }
+        }
+        ColumnData::Constant { value, len } => {
+            if let Some(h) = hash_scalar_xxh64(value, &col.logical_type) {
+                for r in 0..*len {
+                    if col.is_valid(r) {
+                        emit(h);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
+    hashed
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StySbbfBuilder {
-    blocks: Vec<[u32; 8]>,
-    shift: u32,
-    ndv_target: u32,
-}
-
-impl StySbbfBuilder {
-    #[must_use]
-    pub(crate) fn with_ndv(expected_ndv: usize) -> Self {
-        let num_blocks = Sbbf256::layout_for_ndv(expected_ndv.max(1))
+#[must_use]
+pub(crate) fn build_sbbf_parquet(expected_ndv: usize) -> Sbbf256 {
+    Sbbf256::with_blocks_parquet(
+        Sbbf256::layout_for_ndv(expected_ndv.max(1))
             .0
-            .min(MAX_SBBF_BLOCKS as usize);
-        Self {
-            blocks: vec![[0u32; 8]; num_blocks],
-            shift: 64 - num_blocks.trailing_zeros().min(63),
-            ndv_target: u32::try_from(expected_ndv.max(1)).unwrap_or(u32::MAX),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn insert_hash(&mut self, h: u64) {
-        let bi = if self.blocks.len() == 1 {
-            0
-        } else {
-            (h >> self.shift) as usize
-        };
-        let (_, mask) = Sbbf256::block_index_and_mask(0, 0, h);
-        for (dst, &m) in self.blocks[bi].iter_mut().zip(&mask) {
-            *dst |= m;
-        }
-    }
-
-    pub(crate) fn fold_to_observed_ndv(&mut self, observed_ndv: usize) {
-        let target = Sbbf256::layout_for_ndv(observed_ndv.max(1))
-            .0
-            .min(self.blocks.len())
-            .max(1);
-        while self.blocks.len() > target && self.blocks.len() >= 2 {
-            let half = self.blocks.len() / 2;
-            let mut next = Vec::with_capacity(half);
-            for i in 0..half {
-                let (a, b) = (self.blocks[i * 2], self.blocks[i * 2 + 1]);
-                next.push(core::array::from_fn(|k| a[k] | b[k]));
-            }
-            self.blocks = next;
-            self.shift = 64 - self.blocks.len().trailing_zeros().min(63);
-        }
-        self.ndv_target = u32::try_from(observed_ndv.max(1)).unwrap_or(u32::MAX);
-    }
-
-    pub(crate) fn finish_bytes(&self) -> Result<(Vec<u8>, u32, u32, u32), StyError> {
-        let byte_len = self
-            .blocks
-            .len()
-            .checked_mul(32)
-            .ok_or(StyError::AddressSpaceOverflow)?;
-        let mut out = try_vec(byte_len)?;
-        for blk in &self.blocks {
-            for &w in blk {
-                push_le!(out, w);
-            }
-        }
-        let crc = compute_masked_crc(&out);
-        Ok((out, self.blocks.len() as u32, self.ndv_target, crc))
-    }
+            .min(MAX_SBBF_BLOCKS as usize),
+    )
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StySbbfFilter {
-    inner: Sbbf256,
+pub(crate) fn finish_sbbf_parquet(
+    sbbf: &mut Sbbf256,
+    observed_ndv: usize,
+) -> Result<(Vec<u8>, u32, u32, u32), StyError> {
+    let ndv = observed_ndv.max(1);
+    sbbf.fold_to_target_fpp(ndv, 0.01);
+    let raw = sbbf.as_bytes();
+    let mut out = Vec::new();
+    try_reserve_bytes(&mut out, raw.len())?;
+    out.extend_from_slice(raw);
+    let crc = compute_masked_crc(&out);
+    Ok((
+        out,
+        u32::try_from(raw.len() / 32).map_err(|_| StyError::AddressSpaceOverflow)?,
+        u32::try_from(ndv).unwrap_or(u32::MAX),
+        crc,
+    ))
 }
 
-impl StySbbfFilter {
-    pub(crate) fn decode(raw: &[u8], entry: &StySbbfDirEntry) -> Result<Self, StyError> {
-        if raw.len() != wire_len_to_usize(u64::from(entry.byte_len))? {
-            return Err(StyError::CorruptFormat("SBBF payload length mismatch"));
-        }
-        verify_masked_crc(raw, entry.bitset_crc32c_masked, "SBBF bitset")?;
-        let (block_chunks, rem) = raw.as_chunks::<32>();
-        if !rem.is_empty() || block_chunks.len() != entry.num_blocks as usize {
-            return Err(StyError::CorruptFormat("SBBF block chunk count mismatch"));
-        }
-        let mut blocks = try_vec(block_chunks.len())?;
-        for chunk in block_chunks {
-            let (words, _) = chunk.as_chunks::<4>();
-            blocks.push(core::array::from_fn(|i| u32::from_le_bytes(words[i])));
-        }
-        Ok(Self {
-            inner: Sbbf256::from_blocks(blocks),
-        })
+pub(crate) fn decode_sbbf_parquet(
+    raw: &[u8],
+    entry: &StySbbfDirEntry,
+) -> Result<Sbbf256, StyError> {
+    if raw.len() != wire_len_to_usize(u64::from(entry.byte_len))? {
+        return Err(StyError::CorruptFormat("SBBF len mismatch"));
     }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn contains_hash(&self, h: u64) -> bool {
-        self.inner.contains_hash(h)
+    verify_masked_crc(raw, entry.bitset_crc32c_masked, "SBBF bitset")?;
+    let f = Sbbf256::from_bytes_parquet(raw).ok_or(StyError::CorruptFormat("invalid SBBF"))?;
+    if f.as_bytes().len() != raw.len() {
+        return Err(StyError::CorruptFormat("SBBF block mismatch"));
     }
+    Ok(f)
 }
 
-// ============================================================================
-// Section 7: Sketches (`StySketchEntry` + Wire UltraLogLog `p = 12`)
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StySketchEntry {
-    pub(crate) target_col_id: u32,
-    pub(crate) target_stripe_id: u32,
-    pub(crate) sketch_kind: SketchKind,
-    pub(crate) sketch_flags: u8,
-    pub(crate) sketch_param: u16,
-    pub(crate) blob_rel_offset: u32,
-    pub(crate) blob_byte_len: u32,
-    pub(crate) blob_crc32c_masked: u32,
+#[inline]
+#[must_use]
+pub(crate) fn ull_ndv_u32(ull: &UltraLogLog) -> u32 {
+    u32::try_from(ull.estimate_i64().max(0)).unwrap_or(u32::MAX)
 }
 
-impl StySketchEntry {
-    pub(crate) const STRIDE: usize = 24;
-
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        push_le!(out, self.target_col_id, self.target_stripe_id);
-        out.extend_from_slice(&[self.sketch_kind as u8, self.sketch_flags]);
-        push_le!(
-            out,
-            self.sketch_param,
-            self.blob_rel_offset,
-            self.blob_byte_len,
-            self.blob_crc32c_masked
-        );
+pub(crate) fn encode_ull_wire(ull: &UltraLogLog) -> Result<Vec<u8>, StyError> {
+    let regs = ull.to_registers();
+    if regs.len() != ULL_M {
+        return Err(StyError::InvalidArgument("ULL precision != 12"));
     }
-
-    pub(crate) fn decode(src: &[u8; Self::STRIDE]) -> Result<Self, StyError> {
-        Ok(Self {
-            target_col_id: read_u32_le(src, 0)?,
-            target_stripe_id: read_u32_le(src, 4)?,
-            sketch_kind: SketchKind::from_u8(src[8])?,
-            sketch_flags: src[9],
-            sketch_param: read_u16_le(src, 10)?,
-            blob_rel_offset: read_u32_le(src, 12)?,
-            blob_byte_len: read_u32_le(src, 16)?,
-            blob_crc32c_masked: read_u32_le(src, 20)?,
-        })
-    }
+    let nz = regs.iter().filter(|&&r| r != 0).count() as u32;
+    let mut out = Vec::new();
+    try_reserve_bytes(&mut out, 8 + ULL_M)?;
+    out.extend_from_slice(&[ULL_WIRE_MAGIC, ULL_WIRE_VER, ULL_P, 0]);
+    push_le!(out, nz);
+    out.extend_from_slice(&regs);
+    Ok(out)
 }
 
-pub(crate) const ULL_WIRE_MAGIC: u8 = 0x55;
-pub(crate) const ULL_WIRE_VER: u8 = 1;
-pub(crate) const ULL_P: u32 = 12;
-pub(crate) const ULL_M: usize = 1 << ULL_P;
-const ULL_MAX_NLZ: u8 = (64 - ULL_P + 1) as u8;
-
-#[derive(Debug, Clone)]
-pub(crate) struct UllWireBuilder {
-    regs: Box<[u8; ULL_M]>,
-}
-
-impl UllWireBuilder {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self {
-            regs: Box::new([0u8; ULL_M]),
-        }
-    }
-
-    #[inline(always)]
-    const fn update_reg(r: u8, nlz: u8) -> u8 {
-        let k = r >> 2;
-        if nlz > k {
-            let diff = nlz - k;
-            let low = if k == 0 || diff >= 3 {
-                0
-            } else {
-                ((0b100 | (r & 0b11)) >> diff) & 0b11
-            };
-            (nlz << 2) | low
-        } else if nlz < k {
-            match k - nlz {
-                1 => r | 0b10,
-                2 => r | 0b01,
-                _ => r,
-            }
-        } else {
-            r
-        }
-    }
-
-    #[inline(always)]
-    const fn merge_reg(a: u8, b: u8) -> u8 {
-        let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-        let (kh, kl) = (hi >> 2, lo >> 2);
-        let diff = kh - kl;
-        let nz = ((kl != 0) as u8).wrapping_neg();
-        let m0 = ((diff == 0) as u8).wrapping_neg();
-        let m1 = ((diff == 1) as u8).wrapping_neg();
-        let m2 = ((diff == 2) as u8).wrapping_neg();
-        hi | (nz & ((m0 & (lo & 0b11)) | (m1 & (0b10 | ((lo >> 1) & 1))) | (m2 & 1)))
-    }
-
-    #[inline]
-    pub(crate) fn insert_hash(&mut self, hash: u64) {
-        let h = mix64(hash);
-        let idx = (h >> (64 - ULL_P)) as usize;
-        let nlz = ((h << ULL_P).leading_zeros() as u8 + 1).min(ULL_MAX_NLZ);
-        self.regs[idx] = Self::update_reg(self.regs[idx], nlz);
-    }
-
-    pub(crate) fn merge(&mut self, other: &Self) {
-        for i in 0..ULL_M {
-            self.regs[i] = Self::merge_reg(self.regs[i], other.regs[i]);
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn non_zero_count(&self) -> u32 {
-        self.regs.iter().filter(|&&r| r != 0).count() as u32
-    }
-
-    #[must_use]
-    pub(crate) fn quick_ndv_estimate(&self) -> u32 {
-        let nz = self.non_zero_count() as usize;
-        if nz < ULL_M / 4 {
-            return nz as u32;
-        }
-        let sum_k: u64 = self.regs.iter().map(|&r| u64::from(r >> 2)).sum();
-        let avg_k = (sum_k / (ULL_M as u64)).min(30);
-        u32::try_from((((ULL_M as u64) << (avg_k as u32)) / 2).max(nz as u64)).unwrap_or(u32::MAX)
-    }
-
-    pub(crate) fn encode_wire(&self) -> Result<Vec<u8>, StyError> {
-        let mut out = Vec::new();
-        try_reserve_bytes(&mut out, 8 + ULL_M)?;
-        out.extend_from_slice(&[ULL_WIRE_MAGIC, ULL_WIRE_VER, ULL_P as u8, 0]);
-        push_le!(out, self.non_zero_count());
-        out.extend_from_slice(self.regs.as_slice());
-        Ok(out)
-    }
-}
-
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn parse_ull_wire_registers(blob: &[u8]) -> Option<&[u8]> {
-    (blob.len() == 8 + ULL_M
-        && blob[0] == ULL_WIRE_MAGIC
-        && blob[1] == ULL_WIRE_VER
-        && blob[2] == ULL_P as u8
-        && blob[3] == 0)
+    (blob.len() == 8 + ULL_M && blob[..4] == [ULL_WIRE_MAGIC, ULL_WIRE_VER, ULL_P, 0])
         .then_some(&blob[8..])
 }
 
-// ============================================================================
-// Sound Zone-Map + SBBF Predicate Pruning
-// ============================================================================
-
 #[must_use]
-pub(crate) fn zone_map_may_match(
-    entry: &StyZoneMapEntry,
-    logical_type: &LogicalType,
-    pool: &StringPool,
-    pred: &ScanPredicate,
-) -> bool {
-    if entry.value_count == 0 {
-        return false;
-    }
-    if entry.is_all_null() {
-        return op_matches_all_null(&pred.op);
-    }
-    if matches!(pred.op, PredicateOp::IsNull) {
-        return entry.null_count > 0;
-    }
-    if matches!(pred.op, PredicateOp::IsNotNull) {
-        return entry.null_count < entry.value_count;
-    }
-    if entry.nan_count > 0 && op_may_match_nan(&pred.op) {
-        return true;
-    }
-    let (Some(min), Some(max)) = entry.to_min_max_scalars(logical_type, pool) else {
-        return true;
-    };
-    eval_stats_may_match(pred, &min, &max, entry.null_count, entry.value_count)
+pub(crate) fn decode_ull_wire(blob: &[u8]) -> Option<UltraLogLog> {
+    UltraLogLog::from_registers(ULL_P, parse_ull_wire_registers(blob)?)
 }
 
 fn op_matches_all_null(op: &PredicateOp) -> bool {
@@ -960,47 +806,71 @@ fn op_may_match_nan(op: &PredicateOp) -> bool {
 }
 
 #[must_use]
-pub(crate) fn sbbf_may_match(
-    filter: &StySbbfFilter,
-    logical_type: &LogicalType,
+pub(crate) fn zone_map_may_match(
+    entry: &StyZoneMapEntry,
+    ty: &LogicalType,
+    pool: &StringPool,
     pred: &ScanPredicate,
 ) -> bool {
-    sbbf_op_may_match(filter, logical_type, &pred.op)
-}
-
-fn sbbf_op_may_match(filter: &StySbbfFilter, logical_type: &LogicalType, op: &PredicateOp) -> bool {
-    match op {
-        PredicateOp::Cmp(CmpOp::Eq, lit) => {
-            hash_scalar_xxh64(lit, logical_type).is_none_or(|h| filter.contains_hash(h))
-        }
-        PredicateOp::InList(lits) => lits.iter().any(|lit| {
-            !lit.is_null_or_absent()
-                && hash_scalar_xxh64(lit, logical_type).is_none_or(|h| filter.contains_hash(h))
-        }),
-        PredicateOp::Or(bs) => bs
-            .iter()
-            .any(|b| sbbf_op_may_match(filter, logical_type, b)),
-        _ => true,
+    if entry.value_count == 0 {
+        return false;
     }
+    if entry.is_all_null() {
+        return op_matches_all_null(&pred.op);
+    }
+    if matches!(pred.op, PredicateOp::IsNull) {
+        return entry.null_count > 0;
+    }
+    if matches!(pred.op, PredicateOp::IsNotNull) {
+        return entry.null_count < entry.value_count;
+    }
+    if entry.nan_count > 0 && op_may_match_nan(&pred.op) {
+        return true;
+    }
+    let (Some(min), Some(max)) = entry.to_min_max_scalars(ty, pool) else {
+        return true;
+    };
+    eval_stats_may_match(pred, &min, &max, entry.null_count, entry.value_count)
 }
 
-/// Sound 4-state predicate-skipping gate for a shredded Parquet VARIANT v1 leaf path.
-///
-/// Returns `true` if the stripe/page may match `pred` (must read), and `false` ONLY when
-/// `node.is_residual_all_null()`, all ancestor object nodes are purely shredded, and the typed
-/// leaf stats prove zero rows can match.
+#[must_use]
+pub(crate) fn sbbf_may_match(filter: &Sbbf256, ty: &LogicalType, pred: &ScanPredicate) -> bool {
+    fn check(f: &Sbbf256, ty: &LogicalType, op: &PredicateOp) -> bool {
+        match op {
+            PredicateOp::Cmp(CmpOp::Eq, l) => {
+                hash_scalar_xxh64(l, ty).is_none_or(|h| f.contains_hash(h))
+            }
+            PredicateOp::InList(ls) => ls.iter().any(|l| {
+                !l.is_null_or_absent()
+                    && hash_scalar_xxh64(l, ty).is_none_or(|h| f.contains_hash(h))
+            }),
+            PredicateOp::Or(bs) => bs.iter().any(|b| check(f, ty, b)),
+            _ => true,
+        }
+    }
+    check(filter, ty, &pred.op)
+}
+
 #[must_use]
 pub(crate) fn variant_shred_may_match(
     node: &StyVariantShredNode,
     shredded: &ShreddedVariant,
+    outer_null_count: u64,
+    outer_row_count: u64,
     field_path: &[&str],
     pred: &PredicateOp,
 ) -> bool {
     if !node.is_residual_all_null() {
         return true;
     }
-    let Some((meta, stats)) = compute_shred_skip_stats(shredded, field_path) else {
+    let Some((meta, mut stats)) = compute_shred_skip_stats(shredded, field_path) else {
         return true;
     };
-    !can_skip_shredded_unit(&meta, &stats, shredded.root.row_count as u64, pred)
+    stats.null_count = Some(
+        stats
+            .null_count
+            .unwrap_or(0)
+            .saturating_add(outer_null_count),
+    );
+    !can_skip_shredded_unit(&meta, &stats, outer_row_count, pred)
 }

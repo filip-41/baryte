@@ -457,84 +457,9 @@ const PARQUET_SBBF_SALT: [u32; 8] = [
 ];
 
 /// Standard XXH64 (`seed = 0`) defined by the Apache Parquet Bloom Filter specification.
+#[inline]
 pub(crate) fn parquet_xxh64(input: &[u8]) -> u64 {
-    const P1: u64 = 0x9E37_79B1_85EB_CA87;
-    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    const P3: u64 = 0x1656_67B1_9E37_79F9;
-    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
-    const P5: u64 = 0x27D4_EB2F_1656_67C5;
-
-    #[inline(always)]
-    fn round(acc: u64, lane: u64) -> u64 {
-        acc.wrapping_add(lane.wrapping_mul(P2))
-            .rotate_left(31)
-            .wrapping_mul(P1)
-    }
-
-    #[inline(always)]
-    fn merge_round(acc: u64, val: u64) -> u64 {
-        let v = round(0, val);
-        (acc ^ v).wrapping_mul(P1).wrapping_add(P4)
-    }
-
-    #[inline(always)]
-    fn read_u64_le(s: &[u8], off: usize) -> u64 {
-        u64::from_le_bytes(s[off..off + 8].try_into().unwrap())
-    }
-
-    let len = input.len();
-    let mut pos = 0usize;
-    let mut h: u64 = if len >= 32 {
-        let mut v1 = P1.wrapping_add(P2);
-        let mut v2 = P2;
-        let mut v3 = 0u64;
-        let mut v4 = 0u64.wrapping_sub(P1);
-        while pos + 32 <= len {
-            v1 = round(v1, read_u64_le(input, pos));
-            v2 = round(v2, read_u64_le(input, pos + 8));
-            v3 = round(v3, read_u64_le(input, pos + 16));
-            v4 = round(v4, read_u64_le(input, pos + 24));
-            pos += 32;
-        }
-        let mut acc = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-        acc = merge_round(acc, v1);
-        acc = merge_round(acc, v2);
-        acc = merge_round(acc, v3);
-        merge_round(acc, v4)
-    } else {
-        P5
-    };
-
-    h = h.wrapping_add(len as u64);
-    while pos + 8 <= len {
-        let k1 = round(0, read_u64_le(input, pos));
-        h = (h ^ k1).rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
-        pos += 8;
-    }
-    if pos + 4 <= len {
-        let k1 = u64::from(u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()));
-        h = (h ^ k1.wrapping_mul(P1))
-            .rotate_left(23)
-            .wrapping_mul(P2)
-            .wrapping_add(P3);
-        pos += 4;
-    }
-    while pos < len {
-        h = (h ^ u64::from(input[pos]).wrapping_mul(P5))
-            .rotate_left(11)
-            .wrapping_mul(P1);
-        pos += 1;
-    }
-
-    h ^= h >> 33;
-    h = h.wrapping_mul(P2);
-    h ^= h >> 29;
-    h = h.wrapping_mul(P3);
-    h ^ (h >> 32)
+    crate::io::checksum::xxh64_seed0(input)
 }
 
 #[inline]

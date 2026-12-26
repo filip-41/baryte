@@ -26,11 +26,84 @@ use crate::model::write::WriteError;
 use crate::model::{SourceError, SourceErrorKind};
 
 pub use io::{
-    StyFileMeta, StyFileSource, StyReadOptions, StyReader, StyWriteOptions, StyWriter,
-    read_sty_batches, validate_sty, write_sty_batches,
+    StyFileMeta, StyFileSource, StyReadOptions, StyReader, StyScanStats, StyWriteOptions,
+    StyWriter, read_sty_batches, validate_sty, write_sty_batches,
 };
 #[doc(hidden)]
 pub use io::{StyMorsel, StyWorkerState};
+
+/// Internal fuzzing entrypoint bypassing container CRC barriers to directly hammer deep `.sty`
+/// decoders (`alp`, `cst_slab`, `SVS1`, `StyFooter`, and raw `StyPageFrameHeader` payloads).
+#[doc(hidden)]
+pub fn fuzz_probe_internal(mode: u8, data: &[u8]) {
+    use crate::model::columnar::LogicalType as L;
+    const CAP: usize = 64 * 1024;
+    let take_u16 = |max: usize| -> Option<(usize, &[u8])> {
+        let (h, t) = data.split_at_checked(2)?;
+        Some((usize::from(u16::from_le_bytes([h[0], h[1]])).min(max), t))
+    };
+    match mode {
+        1 => {
+            if let Some((n, b)) = take_u16(8_192) {
+                let _ = alp::decode_alp_page_f64(b, n, &mut alloc::vec::Vec::new());
+            }
+        }
+        2 => {
+            #[cfg(feature = "cst")]
+            let _ = cst_slab::decode_cst_slab(data);
+            #[cfg(not(feature = "cst"))]
+            let _ = cst_slab::CstSlabHeader::parse_and_verify(data);
+        }
+        3 => {
+            if let Some((n, b)) = take_u16(4_096)
+                && let Ok(sh) = cascade::decode_shredded_variant(b, n, CAP)
+            {
+                let _ = variant_shred::reconstruct_variant_column(&sh, None);
+            }
+        }
+        4 => {
+            let _ = footer::StyFooter::decode(data);
+        }
+        5 if data.len() > wire::PAGE_HEADER_LEN => {
+            let tys = [
+                L::Int32,
+                L::Int64,
+                L::UInt64,
+                L::Float64,
+                L::Utf8,
+                L::Bool,
+                L::Variant,
+            ];
+            let ty = tys
+                .get(usize::from(data[0] & 7))
+                .cloned()
+                .unwrap_or_else(|| L::List(alloc::boxed::Box::new(L::Int64)));
+            let mut h = [0u8; wire::PAGE_HEADER_LEN];
+            h.copy_from_slice(&data[1..1 + wire::PAGE_HEADER_LEN]);
+            h[..4].copy_from_slice(&wire::PAGE_MAGIC);
+            let crc = wire::compute_masked_crc(&h[..60]);
+            h[60..64].copy_from_slice(&crc.to_le_bytes());
+            if let Ok(hdr) = wire::StyPageFrameHeader::decode(&h, wire::MAX_CASCADE, CAP) {
+                let (mut d, mut sc) = (
+                    crate::io::compress::BlockDecompressor::new(),
+                    alloc::vec::Vec::new(),
+                );
+                let _ = cascade::decode_data_page(
+                    &hdr,
+                    &data[1 + wire::PAGE_HEADER_LEN..],
+                    &ty,
+                    None,
+                    &mut d,
+                    &mut sc,
+                    None,
+                    CAP,
+                    false,
+                );
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Error returned while opening, validating, reading, or writing a `.sty` container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,37 +197,6 @@ impl From<EncodingError> for StyError {
     }
 }
 
-macro_rules! impl_from_leaf_err {
-    ($($ty:path),+ $(,)?) => {
-        $(impl From<$ty> for StyError {
-            #[inline]
-            fn from(err: $ty) -> Self {
-                use $ty as E;
-                match err {
-                    E::Truncated(m) | E::Corrupt(m) => Self::CorruptFormat(m),
-                    E::OutOfMemory => Self::OutOfMemory,
-                    E::Unsupported(m) => Self::UnsupportedCapability(m),
-                }
-            }
-        })+
-    };
-}
-impl_from_leaf_err!(alp::AlpError, variant_shred::VariantShredError);
-
-impl From<cst_slab::CstSlabError> for StyError {
-    #[inline]
-    fn from(err: cst_slab::CstSlabError) -> Self {
-        use cst_slab::CstSlabError as E;
-        match err {
-            E::Truncated(m) | E::Corrupt(m) => Self::CorruptFormat(m),
-            E::ChecksumMismatch(m) => Self::ChecksumMismatch(m),
-            E::DecompressionBomb => Self::DecompressionBombOrMismatch("CST slab cap"),
-            E::OutOfMemory => Self::OutOfMemory,
-            E::Unsupported(m) => Self::UnsupportedCapability(m),
-        }
-    }
-}
-
 impl From<StyError> for SourceError {
     fn from(err: StyError) -> Self {
         let kind = match &err {
@@ -201,13 +243,14 @@ mod tests {
         encode_schema_cols,
     };
     use super::stats::{
-        StySbbfBuilder, StySbbfFilter, StyZoneMapEntry, UllWireBuilder, ZoneMapAccum,
-        parse_ull_wire_registers, sbbf_may_match, zone_map_may_match,
+        StyZoneMapEntry, ULL_P, ZoneMapAccum, build_sbbf_parquet, decode_sbbf_parquet,
+        decode_ull_wire, encode_ull_wire, finish_sbbf_parquet, parse_ull_wire_registers,
+        sbbf_may_match, zone_map_may_match,
     };
     use super::wire::{
         BlockCodec, ENDIAN_TAG_LE, HEADER_LEN, MAJOR_VERSION, MAX_CASCADE, META_ALIGN_EXP,
-        MINOR_VERSION, PAGE_HEADER_LEN, Stage0Codec, StyHeader, StyTrailer, TRAILER_LEN,
-        align_up_8, align_up_64, compute_masked_crc, validate_cascade, xxh64,
+        MINOR_VERSION, PAGE_HEADER_LEN, Stage0Codec, StyHeader, StyTrailer, TRAILER_LEN, align_up,
+        align_up_8, compute_masked_crc, validate_cascade, xxh64,
     };
     use super::*;
     use crate::host::{CancelToken, InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
@@ -217,6 +260,7 @@ mod tests {
         VariantColumn, VariantMeta, VectorBatch, encode_variant_metadata, variant_enc,
     };
     use crate::model::format::FormatId;
+    use crate::model::sketches::UltraLogLog;
     use crate::model::write::FormatBatchWriter;
 
     struct CountingReadAt {
@@ -360,8 +404,8 @@ mod tests {
         assert_eq!(xxh64(b"a", 0), 0xD24E_C4F1_A98C_6E5B);
         assert_eq!(xxh64(b"abc", 0), 0x44BC_2CF5_AD77_0999);
         assert_eq!(xxh64(b"hello world", 0), 0x45AB_6734_B21E_6968);
-        assert_eq!(align_up_64(0).unwrap(), 0);
-        assert_eq!(align_up_64(1).unwrap(), 64);
+        assert_eq!(align_up(0, 64).unwrap(), 0);
+        assert_eq!(align_up(1, 64).unwrap(), 64);
         assert_eq!(align_up_8(9).unwrap(), 16);
 
         let hdr = StyHeader {
@@ -904,12 +948,11 @@ mod tests {
 
     #[test]
     fn sbbf_folding_and_ull_wire_roundtrip() {
-        let mut builder = StySbbfBuilder::with_ndv(10_000);
+        let mut builder = build_sbbf_parquet(10_000);
         for i in 0..50u64 {
             builder.insert_hash(xxh64(&i.to_le_bytes(), 0));
         }
-        builder.fold_to_observed_ndv(50);
-        let (raw, nblk, ndv, crc) = builder.finish_bytes().unwrap();
+        let (raw, nblk, ndv, crc) = finish_sbbf_parquet(&mut builder, 50).unwrap();
         assert!(nblk <= 8);
         let ent = super::stats::StySbbfDirEntry {
             file_offset: 64,
@@ -920,9 +963,10 @@ mod tests {
             hash_alg: 1,
             filter_alg: 1,
             codec: 0,
+            _reserved: 0,
             bitset_crc32c_masked: crc,
         };
-        let f = StySbbfFilter::decode(&raw, &ent).unwrap();
+        let f = decode_sbbf_parquet(&raw, &ent).unwrap();
         for i in 0..50u64 {
             assert!(f.contains_hash(xxh64(&i.to_le_bytes(), 0)));
             let p = ScanPredicate {
@@ -932,8 +976,11 @@ mod tests {
             assert!(sbbf_may_match(&f, &LogicalType::UInt64, &p));
         }
 
-        // ULL merge & wire parse
-        let (mut u1, mut u2) = (UllWireBuilder::new(), UllWireBuilder::new());
+        // ULL merge & wire parse via model::sketches::UltraLogLog
+        let (mut u1, mut u2) = (
+            UltraLogLog::with_precision(ULL_P),
+            UltraLogLog::with_precision(ULL_P),
+        );
         for i in 0..500u64 {
             let h = xxh64(&i.to_le_bytes(), 0);
             if i % 2 == 0 {
@@ -943,9 +990,11 @@ mod tests {
             }
         }
         u1.merge(&u2);
-        let wire = u1.encode_wire().unwrap();
+        let wire = encode_ull_wire(&u1).unwrap();
         let regs = parse_ull_wire_registers(&wire).unwrap();
         assert_eq!(regs.len(), 4096);
+        let dec = decode_ull_wire(&wire).unwrap();
+        assert!((dec.estimate() - 500.0).abs() < 60.0);
     }
 
     #[test]

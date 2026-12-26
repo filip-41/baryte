@@ -1,4 +1,4 @@
-//! IEEE 802.3 CRC-32, Castagnoli CRC-32C, and xxHash32 checksums (`no_std`,
+//! IEEE 802.3 CRC-32, Castagnoli CRC-32C, xxHash32, and xxHash64 checksums (`no_std`,
 //! `#![forbid(unsafe_code)]`).
 //!
 //! IEEE CRC-32 uses `zlib-rs` hardware acceleration on native targets when `io-gzip` is enabled
@@ -6,7 +6,8 @@
 //! without `io-gzip`. Castagnoli CRC-32C uses a pure-Rust slicing-by-8 lookup table (`0x82F63B78`
 //! reflected polynomial) and exposes RocksDB-style [`mask_crc32c`] / [`unmask_crc32c`] helpers.
 //! [`Xxh32`] / [`xxh32`] / [`xxh32_seed0`] implement streaming and one-shot xxHash32 for LZ4
-//! frame headers, block checksums, and content checksums.
+//! frame headers, block checksums, and content checksums; [`xxh64`] / [`xxh64_seed0`] implement
+//! one-shot xxHash64 for Apache Parquet and `.sty` SBBF hashing and schema fingerprinting.
 
 #![forbid(unsafe_code)]
 
@@ -308,6 +309,89 @@ pub fn xxh32_seed0(data: &[u8]) -> u32 {
     xxh32(data, 0)
 }
 
+const XXH64_P1: u64 = 0x9E37_79B1_85EB_CA87;
+const XXH64_P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const XXH64_P3: u64 = 0x1656_67B1_9E37_79F9;
+const XXH64_P4: u64 = 0x85EB_CA77_C2B2_AE63;
+const XXH64_P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+#[inline(always)]
+const fn xxh64_round(acc: u64, lane: u64) -> u64 {
+    acc.wrapping_add(lane.wrapping_mul(XXH64_P2))
+        .rotate_left(31)
+        .wrapping_mul(XXH64_P1)
+}
+
+#[inline(always)]
+const fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
+    (acc ^ xxh64_round(0, val))
+        .wrapping_mul(XXH64_P1)
+        .wrapping_add(XXH64_P4)
+}
+
+/// Computes the 64-bit xxHash64 digest of `data` with `seed` (pure safe `no_std` Rust).
+#[must_use]
+pub fn xxh64(data: &[u8], seed: u64) -> u64 {
+    let (stripes, rem) = data.as_chunks::<32>();
+    let mut h = if !stripes.is_empty() {
+        let mut v1 = seed.wrapping_add(XXH64_P1).wrapping_add(XXH64_P2);
+        let mut v2 = seed.wrapping_add(XXH64_P2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(XXH64_P1);
+        for stripe in stripes {
+            let (lanes, _) = stripe.as_chunks::<8>();
+            v1 = xxh64_round(v1, u64::from_le_bytes(lanes[0]));
+            v2 = xxh64_round(v2, u64::from_le_bytes(lanes[1]));
+            v3 = xxh64_round(v3, u64::from_le_bytes(lanes[2]));
+            v4 = xxh64_round(v4, u64::from_le_bytes(lanes[3]));
+        }
+        let acc = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+        xxh64_merge_round(
+            xxh64_merge_round(xxh64_merge_round(xxh64_merge_round(acc, v1), v2), v3),
+            v4,
+        )
+    } else {
+        seed.wrapping_add(XXH64_P5)
+    };
+    h = h.wrapping_add(data.len() as u64);
+    let (u64s, rem) = rem.as_chunks::<8>();
+    for &c in u64s {
+        h ^= xxh64_round(0, u64::from_le_bytes(c));
+        h = h
+            .rotate_left(27)
+            .wrapping_mul(XXH64_P1)
+            .wrapping_add(XXH64_P4);
+    }
+    let (u32s, rem) = rem.as_chunks::<4>();
+    for &c in u32s {
+        h ^= u64::from(u32::from_le_bytes(c)).wrapping_mul(XXH64_P1);
+        h = h
+            .rotate_left(23)
+            .wrapping_mul(XXH64_P2)
+            .wrapping_add(XXH64_P3);
+    }
+    for &b in rem {
+        h ^= u64::from(b).wrapping_mul(XXH64_P5);
+        h = h.rotate_left(11).wrapping_mul(XXH64_P1);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(XXH64_P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(XXH64_P3);
+    h ^ (h >> 32)
+}
+
+/// Computes the 64-bit xxHash64 digest of `data` with `seed = 0` (Parquet / `.sty` standard).
+#[inline]
+#[must_use]
+pub fn xxh64_seed0(data: &[u8]) -> u64 {
+    xxh64(data, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +466,15 @@ mod tests {
             by1.update(core::slice::from_ref(&b));
         }
         assert_eq!(by1.finalize(), whole);
+    }
+
+    #[test]
+    fn xxh64_standard_vectors() {
+        assert_eq!(xxh64_seed0(b""), 0xEF46_DB37_51D8_E999);
+        assert_eq!(xxh64_seed0(b"a"), 0xD24E_C4F1_A98C_6E5B);
+        assert_eq!(xxh64_seed0(b"abc"), 0x44BC_2CF5_AD77_0999);
+        assert_eq!(xxh64_seed0(b"hello world"), 0x45AB_6734_B21E_6968);
+        let long = b"0123456789abcdef0123456789abcdef0123456789";
+        assert_eq!(xxh64_seed0(long), 0xA761_90C3_ACF0_8A1C);
     }
 }

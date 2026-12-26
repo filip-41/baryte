@@ -1497,3 +1497,762 @@ fn cli_end_to_end_fmt_validate_and_sql() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ============================================================================
+// 7. Security / P0 Regression Suite, Parquet SBBF Interop & M4.2 API Seams
+// ============================================================================
+
+fn resign_sty_footer_and_trailer(buf: &mut [u8], footer_off: usize, footer_len: usize) {
+    let f = &mut buf[footer_off..footer_off + footer_len];
+    // Re-sign all 10 section CRCs in StyFooterHeader (32B header + 10 * 16B entries = 192B).
+    for i in 0..10usize {
+        let eo = 32 + i * 16;
+        let rel = u32::from_le_bytes(f[eo..eo + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(f[eo + 4..eo + 8].try_into().unwrap()) as usize;
+        let scrc = mask_crc32c(crc32c(&f[rel..rel + len]));
+        f[eo + 12..eo + 16].copy_from_slice(&scrc.to_le_bytes());
+    }
+    let fcrc = mask_crc32c(crc32c(&buf[footer_off..footer_off + footer_len]));
+    let tr = buf.len() - 64;
+    buf[tr + 40..tr + 44].copy_from_slice(&fcrc.to_le_bytes());
+    let tcrc = mask_crc32c(crc32c(&buf[tr..tr + 56]));
+    buf[tr + 56..tr + 60].copy_from_slice(&tcrc.to_le_bytes());
+}
+
+fn trailer_footer_span(buf: &[u8]) -> (usize, usize) {
+    let tr = buf.len() - 64;
+    let foff = u64::from_le_bytes(buf[tr..tr + 8].try_into().unwrap()) as usize;
+    let flen = u32::from_le_bytes(buf[tr + 8..tr + 12].try_into().unwrap()) as usize;
+    (foff, flen)
+}
+
+#[test]
+fn p0_1_run_end_integer_with_nulls_rejected() {
+    // 64 identical i64 values -> encoder selects Stage0Codec::RunEnd (code 6).
+    let batch = dense_batch(
+        vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![42i64; 64]),
+        )],
+        64,
+        0,
+    );
+    let mut raw = write_sty_batches(
+        &["x"],
+        &[LogicalType::Int64],
+        &[batch],
+        StyWriteOptions::default().with_uncompressed(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write RunEnd fixture");
+    let styp = raw
+        .windows(4)
+        .position(|w| w == b"STYP")
+        .expect("STYP frame");
+    assert_eq!(raw[styp + 6], 6, "expected Stage0Codec::RunEnd");
+
+    // Mutate header + FooterPageDesc to claim null_count = 1 with an 8-byte validity bitmap
+    // inserted before the RunEnd payload (whose logical_len = 63 valid rows).
+    let old_pay_len = u32::from_le_bytes(raw[styp + 28..styp + 32].try_into().unwrap()) as usize;
+    let mut new_pay = Vec::with_capacity(8 + old_pay_len);
+    new_pay.extend_from_slice(&(!1u64).to_le_bytes()); // row 0 null, rows 1..64 valid (63 ones)
+    let mut run_body = raw[styp + 64..styp + 64 + old_pay_len].to_vec();
+    run_body[4..8].copy_from_slice(&63u32.to_le_bytes()); // logical_len = 63
+    run_body[16..18].copy_from_slice(&63u16.to_le_bytes()); // single run end = 63
+    new_pay.extend_from_slice(&run_body);
+
+    // Build a standalone crafted frame and probe via direct decoder (plus validate rejection).
+    let mut frame = vec![0u8; 1 + 64 + new_pay.len()];
+    frame[0] = 1; // LogicalType::Int64
+    frame[1..65].copy_from_slice(&raw[styp..styp + 64]);
+    frame[1 + 24..1 + 28].copy_from_slice(&1u32.to_le_bytes()); // null_count = 1
+    frame[1 + 28..1 + 32].copy_from_slice(&(new_pay.len() as u32).to_le_bytes());
+    frame[1 + 32..1 + 36].copy_from_slice(&(new_pay.len() as u32).to_le_bytes());
+    frame[1 + 40..1 + 44].copy_from_slice(&8u32.to_le_bytes()); // validity_byte_len = 8
+    frame[1 + 48..1 + 52].copy_from_slice(&0u32.to_le_bytes()); // clear NO_NULLS flag
+    let pcrc = mask_crc32c(crc32c(&new_pay));
+    frame[1 + 56..1 + 60].copy_from_slice(&pcrc.to_le_bytes());
+    frame[65..].copy_from_slice(&new_pay);
+    // Direct probe must not panic on RunEnd + nulls.
+    stury::formats::sty::fuzz_probe_internal(5, &frame);
+
+    // Also test container-level footer vs page header null_count mismatch rejection (P0-6).
+    raw[styp + 24..styp + 28].copy_from_slice(&1u32.to_le_bytes());
+    patch_crc32c_at(&mut raw, styp..styp + 60, styp + 60);
+    let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(raw.into()));
+    let r = StyReader::open(ra, &StyReadOptions::default()).expect("open");
+    assert!(
+        r.read_all_batches(StyReadOptions::default(), &InlineExecutor, &NeverCancel)
+            .is_err()
+    );
+}
+
+#[test]
+fn p0_2_and_p0_3_oom_and_svs1_bombs_rejected_cleanly() {
+    // P0-2a: all-null page claiming row_count = u32::MAX (must fail cap without OOM/panic).
+    let mut f = vec![0u8; 1 + 64];
+    f[0] = 1; // Int64
+    f[1..5].copy_from_slice(b"STYP");
+    f[5] = 1; // PageKind::Data
+    f[1 + 20..1 + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+    f[1 + 24..1 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+    f[1 + 48..1 + 52].copy_from_slice(&1u32.to_le_bytes()); // ALL_NULL
+    stury::formats::sty::fuzz_probe_internal(5, &f);
+
+    // P0-2b: BitPackFoR bw=0 claiming huge row_count.
+    let mut bp = vec![0u8; 1 + 64 + 24];
+    bp[0] = 1;
+    bp[1..5].copy_from_slice(b"STYP");
+    bp[5..9].copy_from_slice(&[1, 1, 1, 0]); // Data, depth=1, BitPackFoR, None
+    bp[1 + 20..1 + 24].copy_from_slice(&10_000_000u32.to_le_bytes());
+    bp[1 + 28..1 + 32].copy_from_slice(&24u32.to_le_bytes());
+    bp[1 + 32..1 + 36].copy_from_slice(&24u32.to_le_bytes());
+    bp[65..69].copy_from_slice(&[0, 0, 8, 0]);
+    bp[69..73].copy_from_slice(&10_000_000u32.to_le_bytes());
+    stury::formats::sty::fuzz_probe_internal(5, &bp);
+
+    // P0-2c: Truncated 16B ALP payload claiming huge total_values.
+    let mut alp_bomb = vec![0u8; 2 + 16];
+    alp_bomb[0..2].copy_from_slice(&8192u16.to_le_bytes());
+    alp_bomb[2] = 0; // ALP_SCHEME_DECIMAL
+    alp_bomb[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    stury::formats::sty::fuzz_probe_internal(1, &alp_bomb);
+
+    // P0-3a: SVS1 metadata_len = u32::MAX pre-bounds bomb.
+    let mut svs_meta = Vec::new();
+    svs_meta.extend_from_slice(&1u16.to_le_bytes());
+    svs_meta.extend_from_slice(b"SVS1");
+    svs_meta.extend_from_slice(&1u32.to_le_bytes());
+    svs_meta.extend_from_slice(&u32::MAX.to_le_bytes());
+    stury::formats::sty::fuzz_probe_internal(3, &svs_meta);
+
+    // P0-3b: SVS1 Array with offsets [0, 100_000_000] amplification bomb.
+    let mut svs_arr = Vec::new();
+    svs_arr.extend_from_slice(&1u16.to_le_bytes());
+    svs_arr.extend_from_slice(b"SVS1");
+    svs_arr.extend_from_slice(&1u32.to_le_bytes());
+    svs_arr.extend_from_slice(&3u32.to_le_bytes());
+    svs_arr.extend_from_slice(&[1, 0, 0]); // empty variant metadata
+    svs_arr.push(3 << 1); // Array, no residual
+    svs_arr.push(0); // all valid bm
+    svs_arr.extend_from_slice(&0u32.to_le_bytes());
+    svs_arr.extend_from_slice(&100_000_000u32.to_le_bytes());
+    svs_arr.push(0); // empty child node
+    stury::formats::sty::fuzz_probe_internal(3, &svs_arr);
+}
+
+#[test]
+fn p0_4_overlapping_sketch_blobs_rejected() {
+    let batch = dense_batch(
+        vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64((0..64).collect())),
+            ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64((100..164).collect()),
+            ),
+        ],
+        64,
+        0,
+    );
+    let mut raw = write_sty_batches(
+        &["a", "b"],
+        &[LogicalType::Int64, LogicalType::Int64],
+        &[batch],
+        StyWriteOptions::default().with_uncompressed(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write 2-col sketch fixture");
+
+    let (foff, flen) = trailer_footer_span(&raw);
+    // Section 7 (sketches) directory entry is at footer_off + 32 + 7*16.
+    let s7_ent = foff + 32 + 7 * 16;
+    let s7_rel = u32::from_le_bytes(raw[s7_ent..s7_ent + 4].try_into().unwrap()) as usize;
+    let s7_cnt = u32::from_le_bytes(raw[s7_ent + 8..s7_ent + 12].try_into().unwrap());
+    assert_eq!(s7_cnt, 2, "expected 2 ULL sketches");
+    // Point sketch 1's blob_rel_offset (stride 24, field at +12) to sketch 0's blob_rel_offset!
+    let off0 = u32::from_le_bytes(
+        raw[foff + s7_rel + 12..foff + s7_rel + 16]
+            .try_into()
+            .unwrap(),
+    );
+    let len0 = u32::from_le_bytes(
+        raw[foff + s7_rel + 16..foff + s7_rel + 20]
+            .try_into()
+            .unwrap(),
+    );
+    let crc0 = u32::from_le_bytes(
+        raw[foff + s7_rel + 20..foff + s7_rel + 24]
+            .try_into()
+            .unwrap(),
+    );
+    let e1 = foff + s7_rel + 24;
+    raw[e1 + 12..e1 + 16].copy_from_slice(&off0.to_le_bytes());
+    raw[e1 + 16..e1 + 20].copy_from_slice(&len0.to_le_bytes());
+    raw[e1 + 20..e1 + 24].copy_from_slice(&crc0.to_le_bytes());
+    resign_sty_footer_and_trailer(&mut raw, foff, flen);
+
+    let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(raw.into()));
+    let err = StyReader::open(ra, &StyReadOptions::default())
+        .err()
+        .expect("overlapping sketch blobs MUST be rejected");
+    assert!(
+        matches!(err, StyError::CorruptFormat(_)),
+        "expected CorruptFormat, got {err:?}"
+    );
+}
+
+#[cfg(feature = "cst")]
+#[test]
+fn p0_5_cst_slab_shared_trivia_and_tree_overlap_rejected() {
+    use stury::model::cst::{
+        CstBuilder, SourceBuf, SyntaxKind, TokenKind, TriviaKind, TriviaPiece,
+    };
+    use stury::model::format::FormatId;
+
+    // Build a minimal valid CST with 2 tokens, each having 1 leading space trivia (" a b").
+    let src = " a b";
+    let mut b = CstBuilder::new(
+        FormatId::Json,
+        SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap(),
+    );
+    b.start_node(SyntaxKind(1), 0, 0).unwrap();
+    let l0 = b.mark_trivia();
+    b.push_trivia(TriviaPiece::new(TriviaKind::Space, false, 0, 1).unwrap())
+        .unwrap();
+    let l1 = b.mark_trivia();
+    b.push_token_marked(
+        TokenKind(2),
+        0,
+        stury::model::cst::SpanRef::source(1, 1).unwrap(),
+        l0,
+        l1,
+        l1,
+    )
+    .unwrap();
+    let l2 = b.mark_trivia();
+    b.push_trivia(TriviaPiece::new(TriviaKind::Space, false, 2, 1).unwrap())
+        .unwrap();
+    let l3 = b.mark_trivia();
+    b.push_token_marked(
+        TokenKind(2),
+        0,
+        stury::model::cst::SpanRef::source(3, 1).unwrap(),
+        l2,
+        l3,
+        l3,
+    )
+    .unwrap();
+    b.finish_node().unwrap();
+    let tree = b.finish().unwrap();
+
+    let mut w = StyWriter::new(StyWriteOptions::default().with_uncompressed());
+    w.attach_cst_tree(&tree).expect("attach cst");
+    let mut out = Vec::new();
+    w.begin(&["x"], &[LogicalType::Int64], &mut out).unwrap();
+    w.write_batch(
+        &dense_batch(
+            vec![ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vec![1]),
+            )],
+            1,
+            0,
+        ),
+        &mut out,
+    )
+    .unwrap();
+    w.finish(&mut out).unwrap();
+
+    let styc = out
+        .windows(4)
+        .position(|w| w == b"STYC")
+        .expect("STYC slab");
+    // Locate tokens section (trees=16->64, nodes=20->64, tokens starts at styc+64+128).
+    // Token 1 starts at +24; its trivia_start is at +12..+16: point token 1 to trivia index 0!
+    let tok1_triv_start = styc + 64 + 128 + 24 + 12;
+    out[tok1_triv_start..tok1_triv_start + 4].copy_from_slice(&0u32.to_le_bytes());
+    // Re-sign STYC payload CRC and header CRC, plus aux slab CRC in footer.
+    let (foff, flen) = trailer_footer_span(&out);
+    let s9_ent = foff + 32 + 9 * 16;
+    let s9_rel = u32::from_le_bytes(out[s9_ent..s9_ent + 4].try_into().unwrap()) as usize;
+    let aux_len = u64::from_le_bytes(
+        out[foff + s9_rel + 16..foff + s9_rel + 24]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let pcrc = mask_crc32c(crc32c(&out[styc + 64..styc + aux_len]));
+    out[styc + 0x38..styc + 0x3C].copy_from_slice(&pcrc.to_le_bytes());
+    patch_crc32c_at(&mut out, styc..styc + 0x3C, styc + 0x3C);
+    let scrc = mask_crc32c(crc32c(&out[styc..styc + aux_len]));
+    out[foff + s9_rel + 24..foff + s9_rel + 28].copy_from_slice(&scrc.to_le_bytes());
+    resign_sty_footer_and_trailer(&mut out, foff, flen);
+
+    let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(out.into()));
+    let r = StyReader::open(ra, &StyReadOptions::default()).expect("open");
+    assert!(
+        r.read_cst_tree().is_err(),
+        "shared CST trivia piece MUST be rejected"
+    );
+}
+
+#[test]
+fn p0_6_dict_crc_and_dict_page_idx_kind_validated() {
+    let items: Vec<Option<&[u8]>> = (0..128)
+        .map(|i| {
+            Some(if i % 2 == 0 {
+                b"alpha".as_slice()
+            } else {
+                b"beta".as_slice()
+            })
+        })
+        .collect();
+    let batch = dense_batch(vec![make_string_col(LogicalType::Utf8, &items)], 128, 0);
+    let valid = write_sty_batches(
+        &["s"],
+        &[LogicalType::Utf8],
+        &[batch],
+        StyWriteOptions::default().with_uncompressed(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write dict fixture");
+
+    // 1. Corrupt 1 byte of the uncompressed Dict page payload (first STYP frame is Dict, kind=2).
+    let dict_pos = valid
+        .windows(5)
+        .position(|w| w == [b'S', b'T', b'Y', b'P', 2])
+        .expect("Dict STYP frame");
+    let mut bad_crc = valid.clone();
+    bad_crc[dict_pos + 64] ^= 0xFF;
+    let r = StyReader::open(
+        Arc::new(OwnedReadAt::new(bad_crc.into())),
+        &StyReadOptions::default(),
+    )
+    .expect("open");
+    assert!(
+        matches!(
+            r.read_all_batches(StyReadOptions::default(), &InlineExecutor, &NeverCancel),
+            Err(StyError::ChecksumMismatch(_))
+        ),
+        "corrupted uncompressed Dict payload CRC MUST fail with ChecksumMismatch"
+    );
+
+    // 2. Point chunk.dict_page_idx to the Data page index (1) instead of Dict page index (0).
+    let mut bad_idx = valid.clone();
+    let (foff, flen) = trailer_footer_span(&bad_idx);
+    let s4_ent = foff + 32 + 4 * 16;
+    let s4_rel = u32::from_le_bytes(bad_idx[s4_ent..s4_ent + 4].try_into().unwrap()) as usize;
+    // StyColumnChunkDesc: dict_page_idx is at offset 40..44 (u32).
+    bad_idx[foff + s4_rel + 40..foff + s4_rel + 44].copy_from_slice(&1u32.to_le_bytes());
+    resign_sty_footer_and_trailer(&mut bad_idx, foff, flen);
+    assert!(
+        StyReader::open(
+            Arc::new(OwnedReadAt::new(bad_idx.into())),
+            &StyReadOptions::default()
+        )
+        .is_err(),
+        "dict_page_idx pointing to a Data page MUST be rejected in validate_layout"
+    );
+}
+
+#[test]
+fn p0_7_variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
+    // 1. Outer SQL NULL rows + non-null objects where EVERY object has non-null `price`.
+    let col = make_shredded_variant_col(64, false, 100);
+    let bytes = write_sty_batches(
+        &["v"],
+        &[LogicalType::Variant],
+        &[dense_batch(vec![col], 64, 0)],
+        StyWriteOptions::default().with_uncompressed(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write shredded variant");
+    let r = StyReader::open(
+        Arc::new(OwnedReadAt::new(bytes.into())),
+        &StyReadOptions::default(),
+    )
+    .expect("open");
+    // Row 0, 19, 38, 57 are outer SQL NULLs -> `price IS NULL` MUST NOT skip this stripe!
+    assert!(
+        r.variant_field_may_match(0, 0, &["price"], &PredicateOp::IsNull)
+            .expect("variant_field_may_match"),
+        "P0-7: outer SQL NULLs must prevent IsNull skip even when all non-null objects have non-null price"
+    );
+    // Meanwhile `price > 500` CAN still safely skip (max price is 139).
+    assert!(
+        !r.variant_field_may_match(
+            0,
+            0,
+            &["price"],
+            &PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(500))
+        )
+        .expect("variant_field_may_match > 500"),
+        "price > 500 should still skip soundly"
+    );
+
+    // 2. P2-1: literal dotted key `"a.b"` must NOT collide with nested path `["a", "b"]`!
+    let mut mb = VariantMetadataBuilder::new();
+    let r_ab = mb.intern(b"a.b") as usize;
+    let r_a = mb.intern(b"a") as usize;
+    let r_b = mb.intern(b"b") as usize;
+    let (meta, remap) = mb.finish();
+    let (k_ab, k_a, k_b) = (remap[r_ab], remap[r_a], remap[r_b]);
+    let (mut views, mut pack) = (Vec::new(), Vec::new());
+    for i in 0..32i64 {
+        let (mut v1, mut v2, mut inner, mut outer) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        variant_enc::encode_i64(&mut v1, 10 + i);
+        variant_enc::encode_i64(&mut v2, 900 + i);
+        variant_enc::encode_object(&mut inner, &[(k_b, v2.as_slice())]);
+        let mut fields = vec![(k_ab, v1.as_slice()), (k_a, inner.as_slice())];
+        fields.sort_by_key(|&(id, _)| id);
+        variant_enc::encode_object(&mut outer, &fields);
+        let sv = StringView::try_new_inline(&outer).unwrap_or_else(|| {
+            let off = pack.len() as u32;
+            pack.extend_from_slice(&outer);
+            StringView::new_outline(&outer, 0, off)
+        });
+        views.push(sv);
+    }
+    let bufs = if pack.is_empty() {
+        BufferBackingList::Empty
+    } else {
+        BufferBackingList::One(BufferBacking::from_vec(pack))
+    };
+    let vc = VariantColumn::from_parts(meta, views, bufs);
+    let col2 = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)));
+    let bytes2 = write_sty_batches(
+        &["v"],
+        &[LogicalType::Variant],
+        &[dense_batch(vec![col2], 32, 0)],
+        StyWriteOptions::default().with_uncompressed(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write dotted key variant");
+    let r2 = StyReader::open(
+        Arc::new(OwnedReadAt::new(bytes2.into())),
+        &StyReadOptions::default(),
+    )
+    .expect("open");
+    // Literal `"a.b"` is in [10..41] -> `> 500` skips; nested `["a", "b"]` is in [900..931] -> `> 500` matches!
+    assert!(
+        !r2.variant_field_may_match(
+            0,
+            0,
+            &["a.b"],
+            &PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(500))
+        )
+        .unwrap()
+    );
+    assert!(
+        r2.variant_field_may_match(
+            0,
+            0,
+            &["a", "b"],
+            &PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(500))
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn p0_8_nested_stage1_compression_inside_compressed_list_rejected() {
+    // Craft an outer List<Int64> frame with stage1=Lz4Raw whose embedded child frame also sets stage1=Lz4Raw.
+    let child_pay = vec![0u8; 64];
+    let mut child_hdr = [0u8; 64];
+    child_hdr[..4].copy_from_slice(b"STYP");
+    child_hdr[4..8].copy_from_slice(&[1, 1, 0, 2]); // Data, depth=1, Plain, Lz4Raw
+    child_hdr[20..24].copy_from_slice(&8u32.to_le_bytes()); // row_count=8
+    child_hdr[28..32].copy_from_slice(&(child_pay.len() as u32).to_le_bytes());
+    child_hdr[32..36].copy_from_slice(&64u32.to_le_bytes());
+    child_hdr[36..40].copy_from_slice(&64u32.to_le_bytes());
+    let ccrc = mask_crc32c(crc32c(&child_pay));
+    child_hdr[56..60].copy_from_slice(&ccrc.to_le_bytes());
+    patch_crc32c_at(&mut child_hdr, 0..60, 60);
+
+    let mut logical = Vec::new();
+    // List offsets for 1 row with 8 elements: [0, 8], padded to 8B.
+    logical.extend_from_slice(&0u32.to_le_bytes());
+    logical.extend_from_slice(&8u32.to_le_bytes());
+    logical.extend_from_slice(&((64 + child_pay.len()) as u32).to_le_bytes());
+    logical.extend_from_slice(&0u32.to_le_bytes());
+    logical.extend_from_slice(&child_hdr);
+    logical.extend_from_slice(&child_pay);
+
+    let mut comp = Vec::new();
+    stury::io::compress::compress_block(stury::io::compress::Codec::Lz4Raw, &logical, &mut comp)
+        .unwrap();
+    let mut frame = vec![0u8; 1 + 64 + comp.len()];
+    frame[0] = 7; // LogicalType::List(Int64)
+    frame[1..5].copy_from_slice(b"STYP");
+    frame[5..9].copy_from_slice(&[1, 1, 0, 2]); // Data, depth=1, Plain, Lz4Raw
+    frame[1 + 20..1 + 24].copy_from_slice(&1u32.to_le_bytes()); // 1 list row
+    frame[1 + 28..1 + 32].copy_from_slice(&(comp.len() as u32).to_le_bytes());
+    frame[1 + 32..1 + 36].copy_from_slice(&(logical.len() as u32).to_le_bytes());
+    frame[1 + 36..1 + 40].copy_from_slice(&(logical.len() as u32).to_le_bytes());
+    frame[65..].copy_from_slice(&comp);
+    stury::formats::sty::fuzz_probe_internal(5, &frame);
+}
+
+#[test]
+fn parquet_sbbf_wire_spec_interop_and_m42_api_seams() {
+    use stury::formats::detect::sniff_bytes;
+    use stury::host::{OsStoreVfs, StoreVfs, WriteAtByteWrite};
+    use stury::io::checksum::xxh64_seed0;
+    use stury::model::format::FormatId;
+
+    // 1. Sniff non-collision: `STYF: true\n` must NOT sniff as Sty!
+    assert_ne!(sniff_bytes(b"STYF: true\n").format, Some(FormatId::Sty));
+
+    // 2. Write via `WriteAtByteWrite` onto `OsStoreVfs` with M4.2 flags + custom aux slab.
+    let dir = std::env::temp_dir().join(format!("stury-sty-m42-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vfs = OsStoreVfs::new(dir.clone());
+    let sf = vfs.create_file("seg0.sty").unwrap();
+    let mut sink = WriteAtByteWrite::new(sf);
+
+    let mut wopts = StyWriteOptions::default()
+        .with_sorted_by_pk(true)
+        .with_immutable_dbsty_segment(true);
+    wopts.stripe_row_limit = 50;
+    let mut writer = StyWriter::new(wopts);
+    writer.add_aux_slab(String::from("dbsty.meta"), 7, 0, b"epoch=42".to_vec());
+
+    let n = 120usize;
+    let keys: Vec<i64> = (0..n as i64).map(|i| i * 10).collect();
+    let vals: Vec<Option<&[u8]>> = (0..n)
+        .map(|i| {
+            Some(if i % 3 == 0 {
+                b"red".as_slice()
+            } else {
+                b"blue".as_slice()
+            })
+        })
+        .collect();
+    writer
+        .begin(
+            &["pk", "color"],
+            &[LogicalType::Int64, LogicalType::Utf8],
+            &mut sink,
+        )
+        .unwrap();
+    for (seq, chunk_range) in [0..50usize, 50..100, 100..120].into_iter().enumerate() {
+        let len = chunk_range.len();
+        let b = dense_batch(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(keys[chunk_range.clone()].to_vec()),
+                ),
+                make_string_col(LogicalType::Utf8, &vals[chunk_range]),
+            ],
+            len,
+            seq as u64,
+        );
+        writer.write_batch(&b, &mut sink).unwrap();
+    }
+    let report = writer.finish(&mut sink).unwrap();
+    let sf = sink.into_inner();
+    assert_eq!(report.bytes_written, sf.len());
+
+    // Open back from disk and exercise every M4.2 API seam!
+    let raw = std::fs::read(dir.join("seg0.sty")).unwrap();
+    assert_eq!(sniff_bytes(&raw).format, Some(FormatId::Sty));
+    let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(raw.clone().into()));
+    let reader = StyReader::open(Arc::clone(&ra), &StyReadOptions::default()).unwrap();
+    let meta = reader.meta();
+    assert_eq!(meta.stripe_count(), 3);
+    assert_eq!(meta.stripe_row_count(0), Some(50));
+    assert_eq!(meta.stripe_first_row(1), Some(50));
+    assert_eq!(meta.stripe_row_count(2), Some(20));
+    assert_eq!(meta.stripe_first_row(2), Some(100));
+    assert_eq!(
+        meta.header_flags() & 0b110,
+        0b110,
+        "SORTED_BY_PK + IMMUTABLE_DBSTY_SEGMENT"
+    );
+    assert_eq!(
+        reader.read_aux_slab("dbsty.meta").unwrap().as_deref(),
+        Some(b"epoch=42".as_slice())
+    );
+
+    let col_ps = meta.column_pruning_stats(0).expect("col pruning stats");
+    assert_eq!(col_ps.column.min, Some(ScalarValue::Int64(0)));
+    assert_eq!(col_ps.column.max, Some(ScalarValue::Int64(1190)));
+    let ull = meta.column_ull_sketch(0).expect("ULL sketch");
+    assert!(ull.estimate_i64() >= 100);
+
+    // 3. Independent Apache Parquet Split Block Bloom Filter wire-spec verification!
+    const PARQUET_SALT: [u32; 8] = [
+        0x47b6_137b,
+        0x4497_4d91,
+        0x8824_ad5b,
+        0xa2b7_289d,
+        0x7054_95c7,
+        0x2df1_424b,
+        0x9efc_4947,
+        0x5c6b_fb31,
+    ];
+    let chk_ps = meta.chunk_pruning_stats(0, 0).expect("chunk pruning stats");
+    assert!(chk_ps.has_bloom_filter);
+    let sb_off = chk_ps.bloom_filter_offset.unwrap() as usize;
+    let sb_len = chk_ps.bloom_filter_length.unwrap() as usize;
+    let sb_bytes = &raw[sb_off..sb_off + sb_len];
+    assert_eq!(sb_len % 32, 0);
+    let num_blocks = (sb_len / 32) as u64;
+    for &k in &keys[..50] {
+        let h = xxh64_seed0(&k.to_le_bytes());
+        let bidx = (((h >> 32) * num_blocks) >> 32) as usize;
+        let blk = &sb_bytes[bidx * 32..(bidx + 1) * 32];
+        let low = h as u32;
+        for (j, &salt) in PARQUET_SALT.iter().enumerate() {
+            let word = u32::from_le_bytes(blk[j * 4..(j + 1) * 4].try_into().unwrap());
+            let bit = 1u32 << (low.wrapping_mul(salt) >> 27);
+            assert_ne!(
+                word & bit,
+                0,
+                "Parquet SBBF wire-spec check failed for key {k} word {j}"
+            );
+        }
+    }
+
+    // 4. `read_stripe` and `fetch_rows` (unsorted + duplicates + OOB rejection).
+    let s1 = reader
+        .read_stripe(1, Some(&[0]), &StyReadOptions::default(), &NeverCancel)
+        .unwrap();
+    assert_eq!(s1.raw_len, 50);
+    assert_eq!(
+        s1.columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Int64(500)
+    );
+
+    let fetched = reader
+        .fetch_rows(
+            &[119, 0, 55, 0, 100],
+            Some(&[0, 1]),
+            &StyReadOptions::default(),
+            &NeverCancel,
+        )
+        .unwrap();
+    assert_eq!(fetched.raw_len, 5);
+    assert_eq!(
+        flatten_owned_rows(&[fetched], 0),
+        vec![
+            ScalarValue::Int64(1190),
+            ScalarValue::Int64(0),
+            ScalarValue::Int64(550),
+            ScalarValue::Int64(0),
+            ScalarValue::Int64(1000),
+        ]
+    );
+    assert!(
+        reader
+            .fetch_rows(&[120], None, &StyReadOptions::default(), &NeverCancel)
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_col_predicate_and_page_zone_map_pruning_soundness() {
+    // 2,000 rows in ONE stripe with small page_target_bytes -> multiple pages per column.
+    let n = 2_000usize;
+    let a: Vec<i64> = (0..n as i64).collect();
+    let b: Vec<i64> = (0..n as i64).map(|i| (i / 100) * 10 + (i % 5)).collect();
+    let c: Vec<i64> = (0..n as i64).map(|i| i * 3).collect();
+    let mut wopts = StyWriteOptions::default().with_uncompressed();
+    wopts.stripe_row_limit = 4_000;
+    wopts.page_target_bytes = 4_096; // ~512 i64 rows per page -> 4 pages per column in 1 stripe
+    let bytes = write_sty_batches(
+        &["a", "b", "c"],
+        &[LogicalType::Int64, LogicalType::Int64, LogicalType::Int64],
+        &[dense_batch(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(a.clone())),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(b.clone())),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(c.clone())),
+            ],
+            n,
+            0,
+        )],
+        wopts,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("write multi-page stripe");
+
+    let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.into()));
+    let preds = vec![
+        ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(600)),
+        },
+        ScanPredicate {
+            col: 1,
+            op: PredicateOp::Between {
+                lo: ScalarValue::Int64(120),
+                hi: ScalarValue::Int64(145),
+                lo_inclusive: true,
+                hi_inclusive: true,
+            },
+        },
+    ];
+    let src = StyFileSource::open(
+        ra,
+        StyReadOptions {
+            predicates: preds,
+            ..StyReadOptions::default()
+        },
+    )
+    .expect("open source");
+
+    let mut state = stury::model::columnar::MorselSource::new_worker_state(&src);
+    let mut scratch =
+        VectorBatch::new_with_schema(stury::model::columnar::MorselSource::schema(&src), 2048);
+    let mut got = Vec::new();
+    while let Some(mut m) = stury::model::columnar::MorselSource::claim_morsel(&src) {
+        while stury::model::columnar::MorselSource::next_batch(
+            &src,
+            &mut m,
+            &mut state,
+            &mut scratch,
+            &NeverCancel,
+        )
+        .unwrap()
+        {
+            for r in 0..scratch.raw_len {
+                got.push((
+                    scratch.columns[0].slice_row_typed_scalar(r),
+                    scratch.columns[1].slice_row_typed_scalar(r),
+                    scratch.columns[2].slice_row_typed_scalar(r),
+                ));
+            }
+        }
+    }
+    let stats = src.scan_stats();
+    assert!(
+        stats.pages_pruned > 0,
+        "expected page zone maps to prune pages, stats={stats:?}"
+    );
+
+    let expected: Vec<_> = (0..n)
+        .filter(|&i| a[i] >= 600 && b[i] >= 120 && b[i] <= 145)
+        .map(|i| {
+            (
+                ScalarValue::Int64(a[i]),
+                ScalarValue::Int64(b[i]),
+                ScalarValue::Int64(c[i]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got, expected,
+        "multi-col page-zone-map pruned scan MUST match exact ground truth"
+    );
+}

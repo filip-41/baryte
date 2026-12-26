@@ -90,7 +90,8 @@ fuzz-smoke:
 		fuzz_html_parse_rewrite::8192 \
 		fuzz_config_cst_edit:cst:8192 \
 		fuzz_writers_transcode:json:8192 \
-		fuzz_binary_arrow::8192; do \
+		fuzz_binary_arrow::8192 \
+		fuzz_sty::8192; do \
 		target=$${spec%%:*}; rest=$${spec#*:}; dict=$${rest%%:*}; maxlen=$${rest#*:}; \
 		dflag=""; if [ -n "$$dict" ] && [ -f "fuzz/dicts/$$dict.dict" ]; then dflag="-dict=fuzz/dicts/$$dict.dict"; fi; \
 		cargo +nightly fuzz run $$target -- $$dflag -max_total_time=15 -max_len=$$maxlen || exit 1; \

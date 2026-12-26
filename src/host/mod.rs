@@ -14,7 +14,7 @@ mod pool;
 pub use io::{
     ByteRead, ByteWrite, Clock, IoError, MemSpillIo, NoopClock, OwnedReadAt, ReadAt,
     ReadAtByteRead, Rng, SliceReadAt, SpillFile, SpillIo, SplitMix64, StoreFile, StoreLock,
-    StoreVfs, WriteAt,
+    StoreVfs, WriteAt, WriteAtByteWrite,
 };
 #[cfg(feature = "std")]
 pub use io::{

@@ -263,8 +263,7 @@ fn tier(s: u8) -> Sc {
 }
 
 fn sniff_magic(b: &[u8], eof: bool) -> Option<F> {
-    if b.len() >= 4 && &b[..4] == b"STYF" && !matches!(b.get(4), Some(b',' | b'\t' | b'\r' | b'\n'))
-    {
+    if b.len() >= 6 && &b[..4] == b"STYF" && b[4..6] == [1, 0] {
         return Some(F::Sty);
     }
     if b.starts_with(b"ARROW1\0\0") {
@@ -1019,6 +1018,8 @@ mod sty_detect_tests {
         sty_hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(sniff_bytes(&sty_hdr).format, Some(F::Sty));
         assert_ne!(sniff_bytes(b"STYF,b\n1,2\n").format, Some(F::Sty));
+        assert_ne!(sniff_bytes(b"STYF: true\n").format, Some(F::Sty));
+        assert_ne!(sniff_bytes(b"STYF foo\n").format, Some(F::Sty));
     }
 
     #[test]
